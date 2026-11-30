@@ -67,7 +67,8 @@ We ran `stet check --stats` on the 1,088-file memory folder an AI cofounder uses
 
 - **0** facts had any record of who checked them or when.
 - **31** files had broken YAML frontmatter, so their metadata (type, project, status) silently vanished from search filters.
-- **10** files say SUPERSEDED or OUTDATED in their own text, and nothing stopped an agent from reading them as current. One was an old price list.
+- **1** file was an old price list. Its own text said SUPERSEDED, but it was still tagged active, so search served it as current.
+- **7** more active files mixed superseded and current sections in one file.
 
 ## Spec
 
