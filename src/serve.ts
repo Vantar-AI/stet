@@ -1,0 +1,88 @@
+// The read path agents use (CLI `get`/`search` and MCP). Applies the certificate gate and writes receipts.
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { loadConfig } from "./config";
+import { factRef, writeReceipt, type FactRef } from "./receipts";
+import { readFact, scan, type FactFile } from "./scan";
+import { search } from "./search";
+import { today, validity, type Certificate } from "./spec";
+
+export type Mode = "verified" | "annotate";
+
+export interface ServedFact {
+  file: string;
+  valid: boolean;
+  reason?: string;
+  certificate?: Certificate;
+  content?: string; // only for valid facts, or any fact in annotate mode
+  snippet?: string;
+}
+
+export interface ServeResult {
+  mode: Mode;
+  facts: ServedFact[];
+  withheld: { file: string; reason: string }[]; // found but not served in verified mode
+  receipt?: string;
+  engine?: string;
+}
+
+function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, snippet?: string): { served?: ServedFact; withheld?: { file: string; reason: string } } {
+  const v = validity(f.cert, on);
+  if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason } };
+  return {
+    served: {
+      file: f.path,
+      valid: v.valid,
+      reason: v.valid ? undefined : v.reason,
+      certificate: f.cert,
+      content: withContent ? f.body : undefined,
+      snippet,
+    },
+  };
+}
+
+function record(root: string, agent: string, tool: string, query: string | undefined, refs: FactRef[], receipts: boolean): string | undefined {
+  if (!receipts) return undefined;
+  return writeReceipt(root, { kind: "read", agent, tool, query, facts: refs }).id;
+}
+
+export interface ServeOptions {
+  mode?: Mode;
+  agent?: string;
+  receipts?: boolean;
+}
+
+export function getFact(rootIn: string, rel: string, opts: ServeOptions = {}): ServeResult {
+  const root = resolve(rootIn);
+  const abs = resolve(root, rel);
+  if (!abs.startsWith(root + "/") || !existsSync(abs)) throw new Error(`no such fact file: ${rel}`);
+  const mode = opts.mode ?? "verified";
+  const on = today();
+  const f = readFact(root, abs);
+  const g = gate(f, mode, on, true);
+  const receipt = record(root, opts.agent ?? "unknown", "get", rel, [factRef(f, on)], opts.receipts ?? true);
+  return { mode, facts: g.served ? [g.served] : [], withheld: g.withheld ? [g.withheld] : [], receipt };
+}
+
+export function searchFacts(rootIn: string, query: string, opts: ServeOptions & { limit?: number } = {}): ServeResult {
+  const root = resolve(rootIn);
+  const mode = opts.mode ?? "verified";
+  const on = today();
+  const cfg = loadConfig(root);
+  const files = scan(root);
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  const { engine, hits } = search(query, files, cfg, opts.limit ?? 10);
+  const facts: ServedFact[] = [];
+  const withheld: { file: string; reason: string }[] = [];
+  const refs: FactRef[] = [];
+  for (const h of hits) {
+    const f = byPath.get(h.file) ?? (existsSync(join(root, h.file)) ? readFact(root, join(root, h.file)) : undefined);
+    if (!f) continue;
+    const g = gate(f, mode, on, false, h.snippet);
+    if (g.served) facts.push(g.served);
+    if (g.withheld) withheld.push(g.withheld);
+    if (g.served) refs.push(factRef(f, on));
+  }
+  const receipt = record(root, opts.agent ?? "unknown", "search", query, refs, opts.receipts ?? true);
+  return { mode, facts, withheld, receipt, engine };
+}

@@ -1,0 +1,100 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import { attest } from "./attest";
+import { check, stats } from "./check";
+import { loadConfig } from "./config";
+import { factRef, readReceipts, writeReceipt } from "./receipts";
+import { renewQueue } from "./renew";
+import { readFact, scan } from "./scan";
+import { getFact, searchFacts } from "./serve";
+
+const INSTRUCTIONS = `Stet guards a folder of Markdown facts with certificates (source, who checked, when, expiry).
+- Read facts ONLY through stet_search / stet_get. Default mode "verified" serves only valid facts; anything withheld is listed with the reason. Do not present a withheld fact as true.
+- If a fact you need is withheld or expired: open its source, compare, fix the text if it changed, then call stet_attest with honest evidence. Never attest without checking the source.
+- High-risk facts (prices, policies, legal, medical) need a person: after your attest they stay "pending_sign" until a person runs \`stet sign\`. Tell the user who must sign.
+- Use stet_renew_queue when asked to maintain the knowledge base.`;
+
+const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
+
+export async function startMcp(rootIn: string) {
+  const root = resolve(rootIn);
+  const server = new McpServer({ name: "stet", version: "0.1.0" }, { instructions: INSTRUCTIONS });
+  // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
+  const who = () => {
+    if (process.env.STET_AGENT) return process.env.STET_AGENT;
+    const name = server.server.getClientVersion()?.name;
+    return name ? `agent:${name}` : "agent:mcp-client";
+  };
+
+  server.registerTool(
+    "stet_search",
+    {
+      description: "Search the fact folder. verified mode (default) returns only facts with a valid certificate; withheld matches are listed with the reason. Writes a signed receipt.",
+      inputSchema: { query: z.string(), mode: z.enum(["verified", "annotate"]).optional(), limit: z.number().int().min(1).max(50).optional() },
+    },
+    async ({ query, mode, limit }) => json(searchFacts(root, query, { mode, limit, agent: who() })),
+  );
+
+  server.registerTool(
+    "stet_get",
+    {
+      description: "Read one fact file through the certificate gate. In verified mode an invalid fact is withheld with its reason. Writes a signed receipt.",
+      inputSchema: { file: z.string().describe("path relative to the fact folder"), mode: z.enum(["verified", "annotate"]).optional() },
+    },
+    async ({ file, mode }) => json(getFact(root, file, { mode, agent: who() })),
+  );
+
+  server.registerTool(
+    "stet_check",
+    { description: "Audit the fact folder: expired, unsourced, unsigned high-risk, conflicting and stale-marked facts.", inputSchema: { include_uncertified: z.boolean().optional() } },
+    async ({ include_uncertified }) => {
+      const cfg = loadConfig(root);
+      const files = scan(root);
+      const findings = check(files, { expiringDays: cfg.expiring_days });
+      return json({ stats: stats(files, findings), findings: include_uncertified ? findings : findings.filter((f) => f.level !== "info") });
+    },
+  );
+
+  server.registerTool(
+    "stet_renew_queue",
+    { description: "Facts that need re-checking, most urgent first, each with the exact next step.", inputSchema: { max: z.number().int().min(1).max(200).optional() } },
+    async ({ max }) => json({ tasks: renewQueue(scan(root), { expiringDays: loadConfig(root).expiring_days, max: max ?? 20 }) }),
+  );
+
+  server.registerTool(
+    "stet_attest",
+    {
+      description: "Record that you checked a fact against its source. result: confirmed (still true), changed (you corrected the text first), refuted (no longer true). High-risk facts become pending_sign until a person signs.",
+      inputSchema: {
+        file: z.string(),
+        result: z.enum(["confirmed", "changed", "refuted"]),
+        evidence: z.string().min(5).describe("what you checked and what you found"),
+        source: z.string().optional(),
+        risk: z.enum(["low", "high"]).optional(),
+        owner: z.string().optional(),
+      },
+    },
+    async ({ file, result, evidence, source, risk, owner }) => {
+      const abs = resolve(root, file);
+      if (!abs.startsWith(root + "/") || !existsSync(abs)) return { isError: true, content: [{ type: "text" as const, text: `no such file: ${file}` }] };
+      try {
+        const cert = attest(root, abs, { by: who().startsWith("agent:") ? who() : `agent:${who()}`, result, evidence, source, risk, owner });
+        writeReceipt(root, { kind: "attest", agent: who(), tool: "stet_attest", facts: [factRef(readFact(root, abs))] });
+        return json({ ok: true, file, certificate: cert });
+      } catch (e) {
+        return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };
+      }
+    },
+  );
+
+  server.registerTool(
+    "stet_receipts",
+    { description: "Recent signed receipts: which facts were served or attested, to whom, and their status at that time.", inputSchema: { limit: z.number().int().min(1).max(200).optional() } },
+    async ({ limit }) => json(readReceipts(root).slice(-(limit ?? 20)).map((r) => r.receipt)),
+  );
+
+  await server.connect(new StdioServerTransport());
+}

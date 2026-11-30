@@ -1,0 +1,4 @@
+node_modules/
+.stet/keys/private.pem
+*.log
+.DS_Store

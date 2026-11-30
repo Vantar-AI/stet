@@ -1,0 +1,35 @@
+{
+  "name": "stet",
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^5"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "version": "0.1.0",
+  "description": "Certificates for the facts your AI agents use. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
+  "license": "MIT",
+  "bin": {
+    "stet": "src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "ai-agents",
+    "mcp",
+    "knowledge-base",
+    "company-brain",
+    "verification",
+    "markdown",
+    "claude"
+  ]
+}

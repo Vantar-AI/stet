@@ -1,0 +1,78 @@
+# stet
+
+**Certificates for the facts your AI agents use.**
+
+Your agents read a folder of Markdown: prices, policies, opening hours, how you do things. Some of it went stale last month. The agent can't tell, so it says the old price to a customer with full confidence.
+
+Stet is Let's Encrypt for those facts. Every fact file carries a small certificate: where it comes from, who checked it, when, and until when. Agents renew the low-risk ones. A person signs the risky ones. Agents only get facts with a valid certificate, and every read leaves a signed receipt.
+
+> *stet* (Latin, "let it stand"): the proofreader's mark for "this is checked, keep it".
+
+```bash
+bunx stet check                 # what in this folder can't be trusted right now
+```
+
+```
+error EXPIRED                    pricing/pro-plan.md
+      expired on 2026-11-01 (29 days ago)
+error NEEDS_SIGN                 policies/refunds.md
+      high-risk fact not signed by a person (owner: anna@acme.com)
+error CONFLICT                   faq/hours.md
+      subject "office-hours" has different values: faq/hours.md="9-17", team/office.md="8-16"
+warn  STALE_MARKER               onboarding/tools.md
+      text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid
+```
+
+## Built for agents first
+
+Stet never calls an LLM. It is a deterministic gate; your agent does the judgment.
+
+- **JSON by default when piped.** Stable exit codes: `0` ok, `1` findings, `2` bad input.
+- **Every finding carries the exact next command** (`fix`), so an agent can act without reading docs.
+- **`stet renew`** hands the agent a work queue: what to re-check, where the source is, and the command to record the result.
+- **`stet mcp`** is an MCP server. Agents search and read *through* the certificate gate. Expired facts are withheld with a reason instead of served as truth.
+
+## The loop
+
+```bash
+stet init                                   # .stet/config.yml + signing key
+stet renew                                  # queue for your agent
+stet attest pricing/pro-plan.md --by agent:claude --result confirmed \
+  --source https://acme.com/pricing --evidence "matches the live pricing page" --risk high --owner anna@acme.com
+#  → pending_sign: high risk needs a person
+stet sign pricing/pro-plan.md --by person:anna@acme.com
+stet search "pro plan price"                # verified mode: only valid facts
+stet receipts verify                        # signatures + hash chain intact
+```
+
+Run `stet renew` from cron or a scheduled agent, and `stet check --strict` in CI.
+
+## Use it from Claude Code, Cursor, Codex
+
+```json
+{ "mcpServers": { "stet": { "command": "bunx", "args": ["stet", "mcp", "--root", "/path/to/brain"] } } }
+```
+
+Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`.
+
+## Works with your brain, not instead of it
+
+Stet only adds a `stet:` block to frontmatter. It works on any Markdown folder: a GBrain repo, a Karpathy-style LLM wiki, an Obsidian vault, `CLAUDE.md` / `AGENTS.md` folders, agent memory folders.
+
+If [qmd](https://github.com/tobi/qmd) is installed, set `qmd_collection` in `.stet/config.yml` and Stet searches through it. Otherwise it uses a small built-in search.
+
+## Proof: our own memory folder
+
+We ran `stet check --stats` on the 1,088-file memory folder an AI cofounder uses every day:
+
+- **0** facts had any record of who checked them or when.
+- **31** files had broken YAML frontmatter, so their metadata (type, project, status) silently vanished from search filters.
+- **10** files say SUPERSEDED or OUTDATED in their own text, and nothing stopped an agent from reading them as current. One was an old price list.
+
+## Spec
+
+See [SPEC.md](SPEC.md). Certificates, validity rules, receipts and check codes are plain text, so any tool can implement them.
+
+## Status
+
+v0.1. MIT. Feedback and issues welcome.
