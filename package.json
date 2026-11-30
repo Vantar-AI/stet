@@ -1,7 +1,6 @@
 {
   "name": "stet",
   "type": "module",
-  "private": true,
   "devDependencies": {
     "@types/bun": "latest"
   },
@@ -31,5 +30,17 @@
     "verification",
     "markdown",
     "claude"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vantar-AI/stet.git"
+  },
+  "files": [
+    "src",
+    "SPEC.md",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE",
+    "skills"
   ]
 }

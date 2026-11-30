@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stet certificate spec v0.1</title>
+<meta name="description" content="The Stet certificate format: fields, validity rules, who may set what, signed receipts and check codes.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Stet certificate spec v0.1">
+<meta property="og:description" content="Certificates, validity rules, receipts and check codes in plain text, so any tool can implement them.">
+<meta property="og:image" content="og.png">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="logo" href="./" aria-label="Stet home"><img src="favicon.svg" alt="" width="24" height="24"><span>stet</span></a>
+    <nav>
+      <a href="./#how">How it works</a>
+      <a href="./#agents">For agents</a>
+      <a href="spec.html">Spec</a>
+      <a class="gh" href="https://github.com/Vantar-AI/stet">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main class="doc">
+<div class="wrap narrow">
+<!-- Generated from ../SPEC.md. Keep in sync when the spec changes. -->
+<h1>Stet certificate spec v0.1</h1>
+<p>A <strong>fact file</strong> is any Markdown file. Its <strong>certificate</strong> is a <code>stet:</code> block in the YAML frontmatter. Other frontmatter keys are left alone.</p>
+<pre class="term">---
+title: Pro plan price
+stet:
+  status: checked            # checked | unconfirmed | pending_sign
+  source: https://example.com/pricing   # URL or path the fact can be checked against
+  checked_by: agent:claude   # agent:&lt;id&gt; or person:&lt;id&gt;
+  checked_on: 2026-11-30     # YYYY-MM-DD
+  expires: 2026-12-30        # YYYY-MM-DD, the certificate is invalid after this day
+  risk: high                 # low (default) | high
+  owner: anna@example.com    # who signs high-risk facts
+  subject: pro-plan-price    # optional: facts with the same subject must agree
+  value: USD 49 per month    # optional: compared across facts with the same subject
+  superseded_by: pricing-2027.md   # optional: never serve this fact, serve that one
+  note: "confirmed: matched the live pricing page"
+---
+Pro plan: USD 49 per month.</pre>
+<h2 id="validity">Validity</h2>
+<p>A fact is <strong>valid</strong> on day D when all of these hold:</p>
+<ol><li>it has a certificate and no <code>superseded_by</code></li><li><code>status</code> is <code>checked</code></li><li><code>source</code> is set</li><li><code>expires</code> is set and <code>expires &gt;= D</code></li><li>if <code>risk: high</code>, <code>checked_by</code> is a <code>person:</code></li></ol>
+<p>Everything else is invalid, with one reason: <code>no_cert</code>, <code>superseded</code>, <code>unconfirmed</code>, <code>no_source</code>, <code>no_expiry</code>, <code>expired</code>, <code>needs_sign</code>.</p>
+<h2 id="who-may-set-what">Who may set what</h2>
+<div class="table"><table><thead><tr><th>Action</th><th>Who</th><th>Result</th></tr></thead><tbody><tr><td><code>attest --result confirmed|changed</code></td><td>agent or person</td><td>low risk: <code>checked</code>, expires in <code>ttl_days.low</code> (90). High risk by an agent: <code>pending_sign</code>.</td></tr><tr><td><code>attest --result refuted</code></td><td>agent or person</td><td><code>unconfirmed</code>, expiry unchanged</td></tr><tr><td><code>sign</code></td><td>person only</td><td><code>checked</code>, expires in <code>ttl_days.high</code> (30) for high risk</td></tr></tbody></table></div>
+<p>Evidence is required for every attest. A source is required unless the result is <code>refuted</code>.</p>
+<h2 id="receipts">Receipts</h2>
+<p>Every read through <code>stet get</code>, <code>stet search</code> or MCP, and every attest or sign, appends one line to <code>.stet/receipts/YYYY-MM-DD.jsonl</code>:</p>
+<pre class="term">{"v":1,"id":"…","ts":"2026-11-30T10:00:00Z","kind":"read","agent":"agent:claude-code","tool":"search","query":"pro price",
+ "facts":[{"file":"pricing.md","sha256":"…","valid":true,"expires":"2026-12-30","checked_by":"person:anna@example.com"}],
+ "prev":"&lt;sha256 of previous line&gt;","sig":"&lt;ed25519, base64&gt;"}</pre>
+<ul><li><code>facts</code> lists what was served, with the content hash at that moment.</li><li><code>prev</code> chains the lines, so a deleted or edited line breaks the chain.</li><li><code>sig</code> is Ed25519 over the canonical JSON (sorted keys) of all other fields. The key lives in <code>.stet/keys/</code>. Commit <code>public.pem</code>, never <code>private.pem</code>.</li><li><code>stet receipts verify</code> checks every signature and the chain.</li></ul>
+<h2 id="checks-stet-check">Checks (<code>stet check</code>)</h2>
+<div class="table"><table><thead><tr><th>Code</th><th>Level</th><th>Meaning</th></tr></thead><tbody><tr><td>NO_CERT</td><td>info (error with <code>--strict</code>)</td><td>nobody has checked this fact</td></tr><tr><td>BAD_FRONTMATTER / BAD_CERT</td><td>error</td><td>YAML or certificate does not parse</td></tr><tr><td>EXPIRED / NO_EXPIRY / NO_SOURCE</td><td>error</td><td>cannot be trusted</td></tr><tr><td>NEEDS_SIGN</td><td>error</td><td>high risk, no person signed</td></tr><tr><td>CONFLICT</td><td>error</td><td>same <code>subject</code>, different <code>value</code>, both valid</td></tr><tr><td>SUPERSEDED_TARGET_MISSING</td><td>error</td><td><code>superseded_by</code> points nowhere</td></tr><tr><td>EXPIRING</td><td>warn</td><td>expires within <code>expiring_days</code> (7)</td></tr><tr><td>UNCONFIRMED</td><td>warn</td><td>marked unconfirmed</td></tr><tr><td>STALE_MARKER</td><td>warn</td><td>text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid</td></tr></tbody></table></div>
+</div>
+</main>
+<footer>
+  <div class="wrap foot">
+    <span>MIT license</span>
+    <a href="https://github.com/Vantar-AI/stet">GitHub</a>
+    <a href="https://github.com/Vantar-AI/stet/blob/main/SPEC.md">SPEC.md</a>
+    <span class="by">Made by <a href="https://vantar.xyz">Vantar</a></span>
+  </div>
+</footer>
+</body>
+</html>

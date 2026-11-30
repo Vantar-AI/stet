@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stet: your agents only read facts someone checked</title>
+<meta name="description" content="Stet puts a certificate on every Markdown fact your agents use: the source, who checked it, and when it runs out. Open source, MIT.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<meta name="theme-color" content="#ffffff">
+<!-- OG: set og:url and make og:image absolute once the domain is live -->
+<meta property="og:type" content="website">
+<meta property="og:title" content="Stet: your agents only read facts someone checked">
+<meta property="og:description" content="A certificate on every Markdown fact: source, who checked it, when it runs out. Agents renew the easy ones. A person signs prices and policies. Open source, MIT.">
+<meta property="og:image" content="og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Stet: your agents only read facts someone checked">
+<meta name="twitter:description" content="A certificate on every Markdown fact. Agents only read the valid ones, and every read leaves a signed receipt.">
+<meta name="twitter:image" content="og.png">
+</head>
+<body>
+
+<header class="nav">
+  <div class="wrap nav-in">
+    <a class="logo" href="./" aria-label="Stet home">
+      <img src="favicon.svg" alt="" width="24" height="24">
+      <span>stet</span>
+    </a>
+    <nav>
+      <a href="#how">How it works</a>
+      <a href="#agents">For agents</a>
+      <a href="spec.html">Spec</a>
+      <a class="gh" href="https://github.com/Vantar-AI/stet">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="hero">
+  <div class="wrap">
+    <p class="eyebrow">Open source · MIT · v0.1</p>
+    <h1>Your agents only read facts someone <span class="stet">checked</span>.</h1>
+    <p class="lede">Every Markdown fact gets a small certificate: where it comes from, who checked it, and when it runs out. Agents renew the easy ones. A person signs prices and policies.</p>
+    <p class="sub">Think Let's Encrypt, for company facts.</p>
+
+    <div class="cta">
+      <div class="cmd" data-copy="bunx stet check">
+        <code><span class="p">$</span> bunx stet check</code>
+        <button type="button" class="copy" aria-label="Copy command">Copy</button>
+      </div>
+      <a class="btn" href="https://github.com/Vantar-AI/stet">GitHub</a>
+      <a class="btn ghost" href="spec.html">Read the spec</a>
+    </div>
+
+    <figure class="term hero-term">
+      <figcaption><span class="dots"><i></i><i></i><i></i></span>acme-brain</figcaption>
+<pre><span class="p">$</span> stet check
+error CONFLICT                   faq/hours.md
+      subject "office-hours" has different values: faq/hours.md="9-17", team/office.md="8-16"
+error NEEDS_SIGN                 policies/refunds.md
+      high-risk fact not signed by a person (owner: anna@acme.com)
+error EXPIRED                    pricing/pro-plan.md
+      expired on 2026-11-01 (29 days ago)
+error CONFLICT                   team/office.md
+      subject "office-hours" has different values: faq/hours.md="9-17", team/office.md="8-16"
+warn  STALE_MARKER               onboarding/tools.md
+      text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid
+
+<span class="m">5 facts · 5 certified · 3 valid · 0 uncertified (median age - days, 0 older than 90 days)
+1 facts say SUPERSEDED/OUTDATED/DEPRECATED in their text but nothing stops an agent from reading them
+findings: CONFLICT=2  NEEDS_SIGN=1  EXPIRED=1  STALE_MARKER=1</span>
+✗ 4 errors</pre>
+    </figure>
+  </div>
+</section>
+
+<section class="problem">
+  <div class="wrap narrow">
+    <h2>An old price sounds just as sure as the new one.</h2>
+    <p>Your agents read a folder of Markdown: prices, policies, opening hours, how you do things. Some of it went stale last month. The agent can't tell. So it quotes last year's price to a customer, with full confidence.</p>
+    <p>Then someone asks which file it used and who checked that file. Nobody knows.</p>
+  </div>
+</section>
+
+<section class="how" id="how">
+  <div class="wrap">
+    <h2>How it works</h2>
+    <p class="section-lede">Plain files, four steps. Stet only adds a <code>stet:</code> block to the frontmatter.</p>
+
+    <div class="step">
+      <div class="step-text">
+        <span class="num">01</span>
+        <h3>Every fact carries a certificate.</h3>
+        <p>The certificate says where the fact comes from, who checked it, when, and until when. High-risk facts also name an owner.</p>
+        <p><code>stet check</code> lists every fact you can't trust today. Run <code>stet check --strict</code> in CI and facts with no certificate fail the build too.</p>
+      </div>
+<pre class="term file"><span class="m">pricing/pro-plan.md</span>
+---
+title: Pro plan price
+stet:
+  status: checked
+  source: https://acme.com/pricing
+  checked_by: person:anna@acme.com
+  checked_on: 2026-10-02
+  expires: 2026-11-01
+  risk: high
+  owner: anna@acme.com
+---
+Pro plan: USD 49 per month.</pre>
+    </div>
+
+    <div class="step">
+      <div class="step-text">
+        <span class="num">02</span>
+        <h3>Your agent renews the low-risk facts.</h3>
+        <p><code>stet renew</code> gives the agent a work queue. Each item says what to check, where the source is, and the command to record the result.</p>
+        <p>The agent opens the source and compares. Then it runs <code>stet attest</code> with what it found. A low-risk fact is then valid for 90 days by default.</p>
+      </div>
+<pre class="term"><span class="p">$</span> stet renew
+[high] expired     pricing/pro-plan.md
+  → Open https://acme.com/pricing and compare it with pricing/pro-plan.md. Fix the text if it changed. Then run: stet attest pricing/pro-plan.md --by agent:&lt;you&gt; --result confirmed|changed|refuted --evidence "&lt;what you checked&gt;"
+[high] needs_sign  policies/refunds.md
+  → Open https://acme.com/terms#refunds and compare it with policies/refunds.md. Fix the text if it changed. Then run: stet attest policies/refunds.md --by agent:&lt;you&gt; --result confirmed|changed|refuted --evidence "&lt;what you checked&gt;"</pre>
+    </div>
+
+    <div class="step">
+      <div class="step-text">
+        <span class="num">03</span>
+        <h3>A person signs the risky ones.</h3>
+        <p>Prices, policies, anything a customer acts on. An agent can check them, but the fact stays <code>pending_sign</code> until the owner signs it.</p>
+        <p>Agents can't sign. <code>stet sign</code> only accepts a <code>person:</code>.</p>
+        <p class="coming"><span>Coming</span> Sign-off requests by Slack or email, and a hosted sign-off queue.</p>
+      </div>
+<pre class="term"><span class="p">$</span> stet attest pricing/pro-plan.md --by agent:claude --result confirmed \
+    --source https://acme.com/pricing --evidence "matches the live pricing page" \
+    --risk high --owner anna@acme.com
+pricing/pro-plan.md: pending_sign (high risk: anna@acme.com must run stet sign), expires 2026-12-30
+
+<span class="p">$</span> stet sign pricing/pro-plan.md --by person:anna@acme.com
+pricing/pro-plan.md: signed by person:anna@acme.com, expires 2026-12-30</pre>
+    </div>
+
+    <div class="step">
+      <div class="step-text">
+        <span class="num">04</span>
+        <h3>Agents read through the gate. Every read leaves a receipt.</h3>
+        <p>In the default mode an agent only gets facts with a valid certificate. Anything else is held back, with the reason.</p>
+        <p>Every read, attest and sign adds one receipt line. Each line is signed with Ed25519 and points to the line before it. Delete or edit a line and <code>stet receipts verify</code> catches it.</p>
+      </div>
+<pre class="term"><span class="p">$</span> export STET_AGENT=agent:claude-code
+<span class="p">$</span> stet search "pro plan price"
+✓ pricing/pro-plan.md
+  Pro plan: USD 49 per month.
+
+<span class="p">$</span> stet get policies/refunds.md
+withheld: needs_sign (use --mode annotate to read it anyway)
+
+<span class="p">$</span> stet receipts
+2026-11-30T12:14:25.990Z attest agent:claude attest → pricing/pro-plan.md[needs_sign]
+2026-11-30T12:14:26.043Z sign   person:anna@acme.com sign → pricing/pro-plan.md
+2026-11-30T12:14:26.096Z read   agent:claude-code search "pro plan price" → pricing/pro-plan.md
+2026-11-30T12:14:26.149Z read   agent:claude-code get "policies/refunds.md" → policies/refunds.md[needs_sign]
+
+<span class="p">$</span> stet receipts verify
+✓ 4 receipts, signatures and chain intact</pre>
+    </div>
+  </div>
+</section>
+
+<section class="agents" id="agents">
+  <div class="wrap">
+    <h2>Built for the agent that runs it.</h2>
+    <p class="section-lede">Stet never calls an LLM and needs no network. It is a plain gate. Your agent does the judgment.</p>
+
+    <div class="grid2">
+      <div>
+        <ul class="facts">
+          <li><strong>JSON when piped.</strong> Or pass <code>--json</code>. Exit codes stay the same: <code>0</code> ok, <code>1</code> findings, <code>2</code> bad input.</li>
+          <li><strong>Every finding has a fix.</strong> The <code>fix</code> field is the exact next step, so an agent can act without reading docs.</li>
+          <li><strong>Read-only by default.</strong> Only <code>init</code>, <code>attest</code>, <code>sign</code> and receipts write.</li>
+        </ul>
+      </div>
+<pre class="term"><span class="p">$</span> stet check --json | jq ".findings[2]"
+{
+  "code": "EXPIRED",
+  "level": "error",
+  "file": "pricing/pro-plan.md",
+  "message": "expired on 2026-11-01 (29 days ago)",
+  "fix": "Re-check against https://acme.com/pricing, then run: stet attest pricing/pro-plan.md --by agent:&lt;you&gt; --result confirmed|changed|refuted --evidence \"&lt;what you checked&gt;\""
+}</pre>
+    </div>
+
+    <div class="grid2 mcp">
+      <div>
+        <h3>MCP server for Claude Code, Cursor and Codex</h3>
+        <p><code>stet mcp</code> starts an MCP server over stdio. Agents search and read through the certificate gate. An expired fact comes back as withheld, with the reason, not as truth.</p>
+        <ul class="tools">
+          <li><code>stet_search</code></li>
+          <li><code>stet_get</code></li>
+          <li><code>stet_check</code></li>
+          <li><code>stet_renew_queue</code></li>
+          <li><code>stet_attest</code></li>
+          <li><code>stet_receipts</code></li>
+        </ul>
+      </div>
+<pre class="term"><span class="m">mcp.json</span>
+{
+  "mcpServers": {
+    "stet": {
+      "command": "bunx",
+      "args": ["stet", "mcp", "--root", "/path/to/brain"]
+    }
+  }
+}</pre>
+    </div>
+  </div>
+</section>
+
+<section class="proof">
+  <div class="wrap">
+    <h2>We ran it on our own memory folder first.</h2>
+    <p class="section-lede">An AI cofounder's working memory folder: 1,088 Markdown files it reads every day.</p>
+    <div class="stats">
+      <div><b>0</b><p>files had any record of who checked them, or when.</p></div>
+      <div><b>31</b><p>had broken YAML frontmatter. Their metadata silently dropped out of search filters.</p></div>
+      <div><b>1</b><p>was an old price list. Its own text said SUPERSEDED, but it was still tagged active, so search served it as current.</p></div>
+      <div><b>7</b><p>more active files mixed old and current sections in one file.</p></div>
+    </div>
+  </div>
+</section>
+
+<section class="works">
+  <div class="wrap">
+    <h2>Works with your brain, not instead of it.</h2>
+    <p class="section-lede">Stet reads any folder of Markdown. Other frontmatter keys stay as they are.</p>
+    <ul class="chips">
+      <li>GBrain</li>
+      <li>qmd</li>
+      <li>Karpathy-style LLM wikis</li>
+      <li>Obsidian vaults</li>
+      <li><code>CLAUDE.md</code> / <code>AGENTS.md</code> folders</li>
+      <li>Agent memory folders</li>
+    </ul>
+    <p class="note">If <a href="https://github.com/tobi/qmd">qmd</a> is installed, set <code>qmd_collection</code> in <code>.stet/config.yml</code> and Stet searches through it. If not, it uses a small built-in search.</p>
+  </div>
+</section>
+
+<section class="format">
+  <div class="wrap grid2">
+    <div>
+      <h2>The certificate is plain YAML.</h2>
+      <p>A fact is valid on a given day when all five hold:</p>
+      <ol class="rules">
+        <li>It has a certificate and no <code>superseded_by</code>.</li>
+        <li><code>status</code> is <code>checked</code>.</li>
+        <li><code>source</code> is set.</li>
+        <li><code>expires</code> is set and not past.</li>
+        <li>If <code>risk: high</code>, a <code>person:</code> checked it.</li>
+      </ol>
+      <p>Certificates, receipts and check codes are plain text, so any tool can implement them.</p>
+      <p><a class="btn ghost" href="spec.html">Read the full spec</a></p>
+    </div>
+<pre class="term file">---
+title: Pro plan price
+stet:
+  status: checked            <span class="m"># checked | unconfirmed | pending_sign</span>
+  source: https://example.com/pricing
+  checked_by: agent:claude   <span class="m"># agent:&lt;id&gt; or person:&lt;id&gt;</span>
+  checked_on: 2026-11-30
+  expires: 2026-12-30        <span class="m"># invalid after this day</span>
+  risk: high                 <span class="m"># low (default) | high</span>
+  owner: anna@example.com    <span class="m"># who signs high-risk facts</span>
+  subject: pro-plan-price    <span class="m"># optional: same subject must agree</span>
+  value: USD 49 per month
+---
+Pro plan: USD 49 per month.</pre>
+  </div>
+</section>
+
+<section class="end">
+  <div class="wrap narrow center">
+    <h2>Check your folder.</h2>
+    <div class="cmd" data-copy="bunx stet check">
+      <code><span class="p">$</span> bunx stet check</code>
+      <button type="button" class="copy" aria-label="Copy command">Copy</button>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <span>MIT license</span>
+    <a href="https://github.com/Vantar-AI/stet">GitHub</a>
+    <a href="spec.html">Spec</a>
+    <span class="by">Made by <a href="https://vantar.xyz">Vantar</a></span>
+  </div>
+</footer>
+
+<script>
+document.querySelectorAll(".cmd").forEach(function (el) {
+  el.querySelector(".copy").addEventListener("click", function () {
+    var b = this;
+    navigator.clipboard.writeText(el.dataset.copy).then(function () {
+      b.textContent = "Copied";
+      setTimeout(function () { b.textContent = "Copy"; }, 1500);
+    });
+  });
+});
+</script>
+</body>
+</html>
