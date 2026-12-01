@@ -36,8 +36,8 @@ export function writeCertificate(abs: string, update: (old: Certificate | undefi
   const { cert, errors } = parseCertificate(next);
   if (!cert) throw new StetError(`invalid certificate: ${errors.join("; ")}`, "BAD_CERT");
   doc.set("stet", next);
-  const fm = String(doc).replace(/\n+$/, "");
-  writeFileSync(abs, `---\n${fm}\n---\n${body.startsWith("\n") ? body.slice(1) : body}`);
+  const fm = doc.toString({ lineWidth: 0 }).replace(/\n+$/, ""); // lineWidth 0: never re-wrap other keys
+  writeFileSync(abs, `---\n${fm}\n---\n${body}`); // body exactly as it was, blank lines included
   return cert;
 }
 
@@ -80,6 +80,7 @@ export function sign(root: string, abs: string, by: string, note?: string): Cert
   const on = today();
   return writeCertificate(abs, (old) => {
     if (!old) throw new StetError("no certificate yet: an agent must attest it first", "NO_CERT");
+    if (old.status === "unconfirmed") throw new StetError("this fact is marked unconfirmed (refuted or not confirmed): correct it and attest it as confirmed or changed before a person signs", "UNCONFIRMED");
     if (!old.source) throw new StetError("no source on file: attest with --source first", "NO_SOURCE");
     const ttl = old.risk === "high" ? cfg.ttl_days.high : cfg.ttl_days.low;
     return { ...old, status: "checked", checked_by: by, checked_on: on, expires: addDays(on, ttl), note: note ? `signed: ${note}` : old.note };

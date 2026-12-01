@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
@@ -7,11 +7,12 @@ import { loadConfig, writeDefaultConfig } from "./config";
 import { ensureKeys, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
 import { buildFactsDoc, fetchVerified, writeFactsDoc } from "./publish";
 import { renewQueue } from "./renew";
+import { buildReport, renderHtml, renderText } from "./report";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 
-const VERSION = "0.2.1";
+const VERSION = "0.2.2";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -19,6 +20,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
 
   init                         Create .stet/ (config + signing key) in --root
   check [--stats] [--strict] [--format github]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
+  report [--html <file>]       Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   renew [--max N]              Work queue for an agent: which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--risk low|high] [--owner o] [--subject s --value v]
   sign <file> --by person:<email> [--note "..."]   A person confirms a high-risk fact
@@ -143,6 +145,16 @@ async function main() {
           return lines.join("\n");
         }, flags);
         process.exitCode = errors ? 1 : 0;
+        return;
+      }
+      case "report": {
+        const r = buildReport(root);
+        const html = str(flags, "html");
+        if (html) {
+          writeFileSync(resolve(html), renderHtml(r));
+          out({ ok: r.ok, html: resolve(html) }, () => `Wrote ${resolve(html)}`, flags);
+        } else out(r, () => renderText(r, !process.env.NO_COLOR), flags);
+        process.exitCode = r.ok ? 0 : 1;
         return;
       }
       case "renew": {

@@ -68,11 +68,15 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
       continue; // superseded facts are never served, nothing else to check
     }
     const attestCmd = `stet attest ${f.path} --by agent:<you> --result confirmed|changed|refuted --evidence "<what you checked>"`;
+    if (c.status === "unconfirmed") {
+      // Known to be wrong or not confirmed: never served. Signing it would be wrong, so only ask to correct it.
+      add({ code: "UNCONFIRMED", level: "warn", file: f.path, message: `marked unconfirmed${c.note ? `: ${c.note}` : ""}`, fix: `Correct the fact or confirm it, then run: ${attestCmd}` });
+      continue;
+    }
     if (!c.source) add({ code: "NO_SOURCE", level: "error", file: f.path, message: "no source: the fact cannot be checked", fix: `Find the source of ${f.path}, then run: ${attestCmd} --source <url-or-path>` });
     if (!c.expires) add({ code: "NO_EXPIRY", level: "error", file: f.path, message: "no expiry date", fix: `Run: ${attestCmd}` });
     else if (c.expires < on) add({ code: "EXPIRED", level: "error", file: f.path, message: `expired on ${c.expires} (${daysBetween(c.expires, on)} days ago)`, fix: `Re-check against ${c.source ?? "its source"}, then run: ${attestCmd}` });
     else if (daysBetween(on, c.expires) <= expiringDays) add({ code: "EXPIRING", level: "warn", file: f.path, message: `expires on ${c.expires}`, fix: `Re-check soon: ${attestCmd}` });
-    if (c.status === "unconfirmed") add({ code: "UNCONFIRMED", level: "warn", file: f.path, message: `marked unconfirmed${c.note ? `: ${c.note}` : ""}`, fix: `Correct the fact or confirm it, then run: ${attestCmd}` });
     if (c.risk === "high" && !(c.status === "checked" && c.checked_by?.startsWith("person:"))) {
       add({ code: "NEEDS_SIGN", level: "error", file: f.path, message: `high-risk fact not signed by a person${c.owner ? ` (owner: ${c.owner})` : ""}`, fix: `Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>` });
     }

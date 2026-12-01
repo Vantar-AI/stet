@@ -49,6 +49,15 @@ stet receipts verify                        # signatures + hash chain intact
 
 Run `stet renew` from cron or a scheduled agent, and `stet check --strict` in CI.
 
+## One view for people: `stet report`
+
+What needs a signature, which facts conflict, what expired, and what agents read. In the terminal, as one HTML page, or as JSON.
+
+```bash
+stet report                       # terminal
+stet report --html report.html    # one self-contained page to share
+```
+
 ## In CI: GitHub Action
 
 Fail a pull request when a fact your agents read is expired, unsourced, unsigned by a person, or in conflict. Each problem shows up as an annotation on the file.
