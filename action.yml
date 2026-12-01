@@ -17,7 +17,7 @@ runs:
     - uses: oven-sh/setup-bun@v2
     - name: Install Stet
       shell: bash
-      run: cd "$GITHUB_ACTION_PATH" && bun install --frozen-lockfile --production
+      run: cd "$GITHUB_ACTION_PATH" && bun install --frozen-lockfile
     - name: stet check
       shell: bash
       env:

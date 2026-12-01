@@ -6,3 +6,4 @@ website/_screens/
 
 # public test-vector key (no private key exists for it)
 !test/vectors/receipts/public.pem
+dist/

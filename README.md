@@ -9,7 +9,7 @@ Stet is Let's Encrypt for those facts. Every fact file carries a small certifica
 > *stet* (Latin, "let it stand"): the proofreader's mark for "this is checked, keep it".
 
 ```bash
-bunx stet check                 # what in this folder can't be trusted right now
+npx stet check                  # or bunx stet check: what in this folder cannot be trusted right now
 ```
 
 ```
