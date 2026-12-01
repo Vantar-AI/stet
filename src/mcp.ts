@@ -10,18 +10,20 @@ import { factRef, readReceipts, writeReceipt } from "./receipts";
 import { renewQueue } from "./renew";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts } from "./serve";
+import { fetchVerified } from "./publish";
 
 const INSTRUCTIONS = `Stet guards a folder of Markdown facts with certificates (source, who checked, when, expiry).
 - Read facts ONLY through stet_search / stet_get. Default mode "verified" serves only valid facts; anything withheld is listed with the reason. Do not present a withheld fact as true.
 - If a fact you need is withheld or expired: open its source, compare, fix the text if it changed, then call stet_attest with honest evidence. Never attest without checking the source.
 - High-risk facts (prices, policies, legal, medical) need a person: after your attest they stay "pending_sign" until a person runs \`stet sign\`. Tell the user who must sign.
-- Use stet_renew_queue when asked to maintain the knowledge base.`;
+- Use stet_renew_queue when asked to maintain the knowledge base.
+- For another company's facts (prices, terms, hours), use stet_fetch with their domain instead of guessing or scraping.`;
 
 const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] });
 
 export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
-  const server = new McpServer({ name: "stet", version: "0.1.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.2.0" }, { instructions: INSTRUCTIONS });
   // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
   const who = () => {
     if (process.env.STET_AGENT) return process.env.STET_AGENT;
@@ -94,6 +96,21 @@ export async function startMcp(rootIn: string) {
     "stet_receipts",
     { description: "Recent signed receipts: which facts were served or attested, to whom, and their status at that time.", inputSchema: { limit: z.number().int().min(1).max(200).optional() } },
     async ({ limit }) => json(readReceipts(root).slice(-(limit ?? 20)).map((r) => r.receipt)),
+  );
+
+  server.registerTool(
+    "stet_fetch",
+    {
+      description: "Read another company's public facts from https://<domain>/.well-known/stet.json. Checks the signature, content hashes and that each fact is still valid. verified mode (default) returns only valid facts. Writes a signed receipt.",
+      inputSchema: { target: z.string().describe("domain like acme.com, or a full URL"), mode: z.enum(["verified", "annotate"]).optional() },
+    },
+    async ({ target, mode }) => {
+      try {
+        return json(await fetchVerified(root, target, { mode, agent: who() }));
+      } catch (e) {
+        return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };
+      }
+    },
   );
 
   await server.connect(new StdioServerTransport());

@@ -1,4 +1,4 @@
-# Stet certificate spec v0.1
+# Stet certificate spec v0.2
 
 A **fact file** is any Markdown file. Its **certificate** is a `stet:` block in the YAML frontmatter. Other frontmatter keys are left alone.
 
@@ -17,6 +17,7 @@ stet:
   value: USD 49 per month    # optional: compared across facts with the same subject
   superseded_by: pricing-2027.md   # optional: never serve this fact, serve that one
   note: "confirmed: matched the live pricing page"
+  public: true               # optional: include in `stet publish` (only when valid)
 ---
 Pro plan: USD 49 per month.
 ```
@@ -56,7 +57,28 @@ Every read through `stet get`, `stet search` or MCP, and every attest or sign, a
 - `facts` lists what was served, with the content hash at that moment.
 - `prev` chains the lines, so a deleted or edited line breaks the chain.
 - `sig` is Ed25519 over the canonical JSON (sorted keys) of all other fields. The key lives in `.stet/keys/`. Commit `public.pem`, never `private.pem`.
-- `stet receipts verify` checks every signature and the chain.
+- `stet receipts verify` checks every signature and the chain. `stet receipts verify --file x.jsonl --key public.pem` checks someone else's log.
+- Optional `mandate` (id or URI of the permission the agent acted under) and `mandate_sha256` (when the mandate is a local file). Set with `--mandate` or `STET_MANDATE`.
+
+The full receipt format, signing rules and test vectors for other implementations are in [RECEIPTS.md](RECEIPTS.md).
+
+## Public facts (`.well-known/stet.json`)
+
+A company can publish facts for other companies' agents. Only facts with `public: true` and a valid certificate are published.
+
+```bash
+stet publish --origin acme.com --out ./site      # writes ./site/.well-known/stet.json
+stet fetch acme.com                               # GET https://acme.com/.well-known/stet.json
+```
+
+```json
+{"v":1,"origin":"acme.com","published":"2026-12-01T10:00:00Z","key":"<Ed25519 SPKI PEM>",
+ "facts":[{"path":"pricing/pro-plan.md","title":"Pro plan price","subject":"pro-plan-price","value":"USD 49 per month",
+           "content":"Pro plan: USD 49 per month.","sha256":"<sha256 of content>","cert":{"status":"checked","…":"…"}}],
+ "sig":"<ed25519 over the canonical JSON of all other fields>"}
+```
+
+`stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem` to detect a changed key.
 
 ## Checks (`stet check`)
 

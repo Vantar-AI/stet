@@ -44,3 +44,13 @@ stet_search, stet_get (verified-only default, annotate mode), stet_check, stet_r
 - [x] mcp server + smoke test
 - [x] docs: SPEC, README, AGENTS, skill
 - [x] proof run on ~/.claude memory (read-only, --stats): 1,088 files, 0 certified, 31 BAD_FRONTMATTER, 10 stale-marked
+
+# v0.2 plan (01.12.2026, rope=2): first steps of VISION.md levels 1-4
+
+Branch `v0.2-levels`, one PR. npm publish later (Malte).
+
+1. **GitHub Action (level 1).** `action.yml` (composite: setup-bun, install, `stet check --format github`). New `--format github` in `check`: `::error file=..,title=CODE::msg` annotations + Markdown table in `$GITHUB_STEP_SUMMARY`. Inputs via env (no `${{ }}` in shell). `examples/brain` (passes) + `examples/broken` (fails). `.github/workflows/ci.yml`: tests, tsc, action on both examples (pinned `STET_TODAY`). Test with `act`.
+2. **Receipt spec v1 (level 2).** `RECEIPTS.md` (format, canonical JSON, signature, chain, verify steps for third parties), `schema/receipt.v1.schema.json`, test vectors in `test/vectors/receipts/` (public key only, valid / tampered / broken chain). `verifyLines()` export + `stet receipts verify --file x.jsonl --key public.pem` for auditors.
+3. **Mandate hook (level 4).** Optional receipt fields `mandate` (id or URI of the permission the agent acted under) + `mandate_sha256` (when it is a local file). `--mandate <ref>` flag and `STET_MANDATE` env (CLI + MCP).
+4. **Public facts (level 3).** Cert field `public: true` opts a fact in. `stet publish --origin <domain> [--out dir]` writes signed `.well-known/stet.json` (valid public facts only). `stet fetch <domain|url> [--key pem]` verifies signature, content hashes, and validity today; verified mode serves only valid facts; writes a receipt when `.stet/` exists. Tests with a local server.
+5. Docs: SPEC.md, README, AGENTS.md, skill. Tests + tsc green.

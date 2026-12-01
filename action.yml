@@ -1,0 +1,29 @@
+name: Stet check
+description: Fail the build when facts your AI agents read are expired, unsourced, unsigned by a person, or in conflict.
+author: Stet contributors
+branding:
+  icon: check-circle
+  color: green
+inputs:
+  root:
+    description: Folder of Markdown facts to check, relative to the repository root.
+    default: "."
+  strict:
+    description: Treat facts without a certificate as errors.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: oven-sh/setup-bun@v2
+    - name: Install Stet
+      shell: bash
+      run: cd "$GITHUB_ACTION_PATH" && bun install --frozen-lockfile --production
+    - name: stet check
+      shell: bash
+      env:
+        STET_INPUT_ROOT: ${{ inputs.root }}
+        STET_INPUT_STRICT: ${{ inputs.strict }}
+      run: |
+        args=(check --root "$STET_INPUT_ROOT" --format github)
+        if [ "$STET_INPUT_STRICT" = "true" ]; then args+=(--strict); fi
+        bun "$GITHUB_ACTION_PATH/src/cli.ts" "${args[@]}"

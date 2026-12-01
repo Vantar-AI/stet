@@ -47,13 +47,54 @@ stet receipts verify                        # signatures + hash chain intact
 
 Run `stet renew` from cron or a scheduled agent, and `stet check --strict` in CI.
 
+## In CI: GitHub Action
+
+Fail a pull request when a fact your agents read is expired, unsourced, unsigned by a person, or in conflict. Each problem shows up as an annotation on the file.
+
+```yaml
+# .github/workflows/facts.yml
+on: [pull_request, push]
+jobs:
+  facts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Vantar-AI/stet@main
+        with:
+          root: brain          # your fact folder
+          strict: false        # true: facts without a certificate also fail
+```
+
+Try it on the examples: `examples/brain` passes, `examples/broken` fails with an expired price, an unsigned refund policy and two conflicting support hours.
+
+## Facts between companies
+
+Publish the facts other companies' agents may read, signed, at a well-known URL. Only valid facts marked `public: true` go out.
+
+```bash
+stet publish --origin acme.com --out ./site      # → ./site/.well-known/stet.json
+stet fetch acme.com                               # another agent reads and verifies it
+```
+
+`stet fetch` checks the signature, the content hashes and the origin, and withholds facts that expired since publishing. A changed price on the way is rejected, not served. MCP tool: `stet_fetch`.
+
+## Receipts anyone can verify
+
+Every read, fetch, attest and sign leaves a signed, hash-chained receipt. The format is a small open spec with a JSON Schema and test vectors: [RECEIPTS.md](RECEIPTS.md). Auditors verify a log without trusting you:
+
+```bash
+stet receipts verify --file receipts.jsonl --key public.pem
+```
+
+If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
+
 ## Use it from Claude Code, Cursor, Codex
 
 ```json
 { "mcpServers": { "stet": { "command": "bunx", "args": ["stet", "mcp", "--root", "/path/to/brain"] } } }
 ```
 
-Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`.
+Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`.
 
 ## Works with your brain, not instead of it
 
@@ -80,4 +121,4 @@ Stet starts with facts in one folder. The goal is an open trust layer for AI age
 
 ## Status
 
-v0.1. MIT. Feedback and issues welcome.
+v0.2. MIT. Feedback and issues welcome.

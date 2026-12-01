@@ -1,0 +1,66 @@
+# Stet receipts v1
+
+A receipt is one signed line that says: this agent, at this time, used these facts, in this state, under this permission. Receipts chain together, so a deleted or edited line is detectable. Anyone with the public key can verify them. No Stet code is needed.
+
+Status: draft v1. Schema: [`schema/receipt.v1.schema.json`](schema/receipt.v1.schema.json). Test vectors: [`test/vectors/receipts/`](test/vectors/receipts/).
+
+## Format
+
+JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `.stet/receipts/YYYY-MM-DD.jsonl`.
+
+```json
+{"v":1,"id":"…","ts":"2026-12-01T10:00:00Z","kind":"read","agent":"agent:support-bot","tool":"search","query":"pro plan price",
+ "facts":[{"file":"pricing/pro-plan.md","sha256":"…","valid":true,"expires":"2026-12-20","checked_by":"person:anna@acme.example"}],
+ "mandate":"https://acme.example/mandates/support-bot-2026",
+ "prev":"<sha256 of the previous line>","sig":"<ed25519, base64>"}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `v` | yes | Always `1` |
+| `id` | yes | Unique id |
+| `ts` | yes | ISO 8601 time |
+| `kind` | yes | `read`, `attest` or `sign` |
+| `agent` | yes | `agent:<id>` or `person:<id>` |
+| `tool` | yes | What was called: `search`, `get`, `fetch`, `attest`, `sign`, or an MCP tool |
+| `query` | no | The search text, or the URL for `fetch` |
+| `facts` | yes | Every fact served or changed: `file`, `sha256` of the file at that moment, `valid`, and `reason`, `expires`, `checked_by` when known |
+| `mandate` | no | Id or URI of the permission the agent acted under |
+| `mandate_sha256` | no | Hash of the mandate document, when it was a local file |
+| `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
+| `sig` | yes | Ed25519 signature, base64 |
+
+Unknown fields are not allowed in v1. New fields need a new version.
+
+## Signature
+
+1. Take the receipt object without `sig`.
+2. Drop fields whose value is undefined.
+3. Write canonical JSON: object keys sorted by code point, no whitespace, strings and numbers as `JSON.stringify` writes them, arrays in order.
+4. Sign the UTF-8 bytes with Ed25519. Base64 the 64-byte signature into `sig`.
+
+The public key is an Ed25519 key in SPKI PEM (`.stet/keys/public.pem`). Commit or publish the public key. Never the private key.
+
+## Verify (for auditors and other tools)
+
+For each line, in order:
+
+1. Parse it as JSON. Failure: `bad_json`.
+2. Check `sig` against the canonical JSON of all other fields. Failure: `bad_signature`.
+3. Check that `prev` equals the sha256 of the previous raw line (`null` for the first). Failure: `broken_chain`.
+
+```bash
+stet receipts verify --file receipts.jsonl --key public.pem
+```
+
+The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`).
+
+## Mandates
+
+A mandate is the permission an agent acts under: who it acts for, what it may do, and limits. Stet does not define the mandate format. It records which mandate was used, so a receipt links facts and permission in one signed line. Set it with `--mandate <id|uri|file>` or `STET_MANDATE`. When it is a local file, Stet also records its sha256.
+
+## What a receipt does not prove
+
+- That the facts were true. It proves which facts, in which certificate state, and who checked them.
+- What the model did with the facts. Pair receipts with model and runtime attestation for that.
+- Anything if the private key leaked. Rotate keys and keep the old public keys to verify old logs.
