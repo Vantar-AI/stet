@@ -34,6 +34,8 @@ A fact is **valid** on day D when all of these hold:
 
 Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`.
 
+When a folder is read as a whole (`search`, `get`, MCP, `publish`), one more rule applies: a fact that is valid on its own but has the same `subject` and a different `value` than another valid fact is withheld with reason `conflict`. The agent cannot know which of the two is right. Resolve it with `superseded_by` or by marking one `unconfirmed`.
+
 ## Who may set what
 
 | Action | Who | Result |

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { buildFactsDoc, factsUrl, fetchFactsDoc, verifyFactsDoc, type FactsDoc } from "../src/publish";
 import { readReceipts, sha, verifyLines, verifyReceipts, writeReceipt } from "../src/receipts";
 import { parseCertificate } from "../src/spec";
+import { getFact, searchFacts } from "../src/serve";
 
 let root: string;
 const VEC = join(import.meta.dir, "vectors", "receipts");
@@ -122,4 +123,27 @@ test("fetch over HTTP from a served .well-known file", async () => {
     server.stop(true);
   }
   expect(factsUrl("acme.example")).toBe("https://acme.example/.well-known/stet.json");
+});
+
+test("conflicting valid facts are withheld from search, get and publish", () => {
+  const dir = join(root, "broken");
+  cpSync(join(import.meta.dir, "..", "examples", "broken"), dir, { recursive: true });
+  for (const f of ["faq/hours.md", "faq/hours-old.md"]) {
+    const p = join(dir, f);
+    writeFileSync(p, readFileSync(p, "utf8").replace("  risk: low\n", "  risk: low\n  public: true\n"));
+  }
+  const s = searchFacts(dir, "support", { agent: "agent:t", receipts: false });
+  expect(s.facts).toEqual([]);
+  expect(s.withheld.map((w) => w.reason)).toEqual(["conflict", "conflict"]);
+  const g = getFact(dir, "faq/hours.md", { agent: "agent:t" });
+  expect(g.withheld).toEqual([{ file: "faq/hours.md", reason: "conflict" }]);
+  expect(readReceipts(dir).at(-1)!.receipt.facts[0]).toMatchObject({ valid: false, reason: "conflict" });
+  expect(getFact(dir, "faq/hours.md", { agent: "agent:t", mode: "annotate", receipts: false }).facts[0]).toMatchObject({ valid: false, reason: "conflict" });
+  const { doc, skipped } = buildFactsDoc(dir, "acme.example");
+  expect(doc.facts).toEqual([]);
+  expect(skipped.map((x) => x.reason)).toEqual(["conflict", "conflict"]);
+  // resolving it: mark the old one superseded, the other is served again
+  const old = join(dir, "faq/hours-old.md");
+  writeFileSync(old, readFileSync(old, "utf8").replace("  risk: low\n", "  risk: low\n  superseded_by: faq/hours.md\n"));
+  expect(searchFacts(dir, "support", { agent: "agent:t", receipts: false }).facts.map((f) => f.file)).toEqual(["faq/hours.md"]);
 });

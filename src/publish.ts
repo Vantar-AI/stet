@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { stetDir } from "./config";
 import { dirname, join } from "node:path";
 import { publicKeyPem, sha, signCanonical, verifyCanonical, writeReceipt } from "./receipts";
+import { conflictedPaths } from "./check";
 import { scan } from "./scan";
 import { parseCertificate, today, validity, type Certificate } from "./spec";
 
@@ -33,9 +34,12 @@ export const WELL_KNOWN = ".well-known/stet.json";
 export function buildFactsDoc(root: string, origin: string, on: string = today()): { doc: FactsDoc; skipped: { file: string; reason: string }[] } {
   const skipped: { file: string; reason: string }[] = [];
   const facts: PublishedFact[] = [];
-  for (const f of scan(root)) {
+  const files = scan(root);
+  const conflicted = conflictedPaths(files, on);
+  for (const f of files) {
     if (f.cert?.public !== true) continue;
-    const v = validity(f.cert, on);
+    const base = validity(f.cert, on);
+    const v = base.valid && conflicted.has(f.path) ? ({ valid: false, reason: "conflict" } as const) : base;
     if (!v.valid) {
       skipped.push({ file: f.path, reason: v.reason });
       continue;
@@ -103,7 +107,14 @@ export function factsUrl(target: string): string {
 
 export async function fetchFactsDoc(target: string): Promise<{ url: string; doc: FactsDoc }> {
   const url = factsUrl(target);
-  const res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
+  } catch (e) {
+    const err = e as Error & { cause?: { code?: string; errors?: { code?: string }[] } };
+    const cause = err.cause?.code ?? err.cause?.errors?.[0]?.code ?? (err.name === "TimeoutError" ? "timeout after 10 s" : err.message);
+    throw new Error(`cannot reach ${url} (${cause})`);
+  }
   if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
   return { url, doc: (await res.json()) as FactsDoc };
 }

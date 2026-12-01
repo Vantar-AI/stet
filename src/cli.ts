@@ -11,7 +11,7 @@ import { readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 

@@ -83,16 +83,7 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
   }
 
   // Conflicts: same subject, different value, both currently valid.
-  const bySubject = new Map<string, FactFile[]>();
-  for (const f of files) {
-    const c = f.cert;
-    if (!c?.subject || c.value === undefined || !validity(c, on).valid) continue;
-    const key = c.subject.toLowerCase();
-    bySubject.set(key, [...(bySubject.get(key) ?? []), f]);
-  }
-  for (const group of bySubject.values()) {
-    const values = new Set(group.map((f) => f.cert!.value!.toLowerCase()));
-    if (values.size < 2) continue;
+  for (const group of conflictGroups(files, on)) {
     const desc = group.map((f) => `${f.path}="${f.cert!.value}"`).join(", ");
     for (const f of group) {
       add({ code: "CONFLICT", level: "error", file: f.path, message: `subject "${f.cert!.subject}" has different values: ${desc}`, fix: `Decide which value is true. Set stet.superseded_by on the others, or mark them unconfirmed.` });
@@ -101,6 +92,23 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
 
   const order: Record<Level, number> = { error: 0, warn: 1, info: 2 };
   return findings.sort((a, b) => order[a.level] - order[b.level] || a.file.localeCompare(b.file));
+}
+
+/** Groups of currently valid facts that share a subject but disagree on the value. */
+export function conflictGroups(files: FactFile[], on: string = today()): FactFile[][] {
+  const bySubject = new Map<string, FactFile[]>();
+  for (const f of files) {
+    const c = f.cert;
+    if (!c?.subject || c.value === undefined || !validity(c, on).valid) continue;
+    const key = c.subject.toLowerCase();
+    bySubject.set(key, [...(bySubject.get(key) ?? []), f]);
+  }
+  return [...bySubject.values()].filter((g) => new Set(g.map((f) => f.cert!.value!.trim().toLowerCase())).size > 1);
+}
+
+/** Paths of facts that are valid on their own but contradict another valid fact. */
+export function conflictedPaths(files: FactFile[], on: string = today()): Set<string> {
+  return new Set(conflictGroups(files, on).flat().map((f) => f.path));
 }
 
 export interface Stats {
