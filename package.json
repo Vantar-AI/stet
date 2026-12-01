@@ -1,5 +1,5 @@
 {
-  "name": "stet",
+  "name": "@stetdev/stet",
   "version": "0.2.0",
   "description": "Certificates for the facts your AI agents use. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
@@ -38,7 +38,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/Vantar-AI/stet.git"
+    "url": "git+https://github.com/Vantar-AI/stet.git"
   },
   "homepage": "https://github.com/Vantar-AI/stet",
   "bugs": {
@@ -50,5 +50,8 @@
     "yaml": "^2.9.1",
     "zod": "^4.6.7",
     "typescript": "^5"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
