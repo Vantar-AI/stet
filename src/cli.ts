@@ -1,16 +1,17 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
 import { loadConfig, writeDefaultConfig } from "./config";
-import { ensureKeys, readReceipts, verifyReceipts, writeReceipt, factRef } from "./receipts";
+import { ensureKeys, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
+import { buildFactsDoc, fetchVerified, writeFactsDoc } from "./publish";
 import { renewQueue } from "./renew";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -24,9 +25,13 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
   search <query> [--mode ..] [--limit N]           Search facts; verified mode serves only valid facts
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
+  receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+  publish --origin <domain> [--out <dir>]          Write signed .well-known/stet.json with valid facts marked public: true
+  fetch <domain|url> [--key <pem>] [--mode ..]     Read another company's public facts; checks signature, hashes, validity
   mcp                          Start the MCP server (stdio)
 
 Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · --no-receipt
+        --mandate <id|uri|file> (or STET_MANDATE): the permission the agent acts under, recorded in receipts
 Exit codes: 0 ok · 1 check found errors · 2 usage or input error`;
 
 type Flags = Record<string, string | boolean>;
@@ -103,6 +108,7 @@ async function main() {
   if (!existsSync(root)) fail("NOT_FOUND", `root does not exist: ${root}`, flags);
   const agent = str(flags, "agent") ?? process.env.STET_AGENT ?? "unknown";
   const receipts = flags["no-receipt"] !== true;
+  if (str(flags, "mandate")) process.env.STET_MANDATE = str(flags, "mandate");
   const mode = (str(flags, "mode") ?? "verified") as Mode;
   if (mode !== "verified" && mode !== "annotate") fail("BAD_ARGS", "--mode must be verified or annotate", flags);
 
@@ -180,7 +186,11 @@ async function main() {
       }
       case "receipts": {
         if (pos[0] === "verify") {
-          const v = verifyReceipts(root);
+          const file = str(flags, "file");
+          const keyFile = str(flags, "key");
+          if (file && !keyFile) fail("BAD_ARGS", "--file needs --key <public.pem>", flags);
+          if (file && (!existsSync(file) || !existsSync(keyFile!))) fail("NOT_FOUND", "receipt file or key not found", flags);
+          const v = file ? verifyLines(readFileSync(file, "utf8").split("\n").filter(Boolean), readFileSync(keyFile!, "utf8")) : verifyReceipts(root);
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}`).join("\n")}`), flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
@@ -188,6 +198,29 @@ async function main() {
         const all = readReceipts(root).map((r) => r.receipt);
         const last = all.slice(-(num(flags, "limit") ?? 20));
         return out({ count: all.length, receipts: last }, () => last.map((r) => `${r.ts} ${r.kind.padEnd(6)} ${r.agent} ${r.tool}${r.query ? ` "${r.query}"` : ""} → ${r.facts.map((f) => `${f.file}${f.valid ? "" : `[${f.reason}]`}`).join(", ") || "(no facts served)"}`).join("\n") || "No receipts yet.", flags);
+      }
+      case "publish": {
+        const origin = str(flags, "origin");
+        if (!origin) fail("BAD_ARGS", "--origin <domain> is required (the domain that will serve the file)", flags);
+        const { doc, skipped } = buildFactsDoc(root, origin!);
+        const path = writeFactsDoc(resolve(str(flags, "out") ?? root), doc);
+        return out({ ok: true, path, published: doc.facts.map((f) => f.path), skipped }, () => [`Wrote ${path}: ${doc.facts.length} public facts`, ...skipped.map((x) => `  skipped ${x.file} (${x.reason})`), `Serve it at https://${origin}/.well-known/stet.json`].join("\n"), flags);
+      }
+      case "fetch": {
+        const target = pos[0];
+        if (!target) fail("BAD_ARGS", "missing <domain|url>", flags);
+        const keyFile = str(flags, "key");
+        if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `no such key file: ${keyFile}`, flags);
+        const r = await fetchVerified(root, target!, { mode, agent, receipts, key: keyFile ? readFileSync(keyFile, "utf8") : undefined });
+        const { url, problems, facts: served, withheld } = r;
+        const v = { ok: r.ok, problems };
+        out(r, () => [
+          v.ok ? `✓ ${url}: signature and hashes ok` : `✗ ${url}: ${v.problems.join("; ")}`,
+          ...served.map((f) => `${f.valid ? "✓" : "⚠"} ${f.path}${f.reason ? ` (${f.reason})` : ""}${f.value ? `: ${f.value}` : ""}`),
+          ...withheld.map((w) => `withheld ${w.file} (${w.reason})`),
+        ].join("\n"), flags);
+        process.exitCode = v.ok ? 0 : 1;
+        return;
       }
       case "mcp": {
         const { startMcp } = await import("./mcp");

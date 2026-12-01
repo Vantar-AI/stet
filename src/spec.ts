@@ -15,6 +15,7 @@ export interface Certificate {
   value?: string;
   superseded_by?: string;
   note?: string;
+  public?: boolean; // opt in to `stet publish`
 }
 
 export const STATUSES: Status[] = ["checked", "unconfirmed", "pending_sign"];
@@ -72,6 +73,7 @@ export function parseCertificate(raw: unknown): ParseResult {
   for (const k of ["checked_on", "expires"] as const) {
     if (r[k] !== undefined && !asDate(r[k])) errors.push(`${k} must be a YYYY-MM-DD date`);
   }
+  if (r.public !== undefined && typeof r.public !== "boolean") errors.push("public must be true or false");
   const checked_by = asStr(r.checked_by);
   if (checked_by && !/^(agent|person):.+/.test(checked_by)) {
     errors.push("checked_by must start with agent: or person:");
@@ -91,6 +93,7 @@ export function parseCertificate(raw: unknown): ParseResult {
       value: asStr(r.value),
       superseded_by: asStr(r.superseded_by),
       note: asStr(r.note),
+      public: r.public === true ? true : undefined,
     },
   };
 }

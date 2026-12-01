@@ -8,3 +8,5 @@ description: Read and maintain a Markdown fact folder through Stet certificates.
 2. Asked to maintain the knowledge: `stet renew --max 10`. For each task, open the source, compare, fix the text if needed, then run the `next` command with honest `--evidence`.
 3. High-risk tasks end as `pending_sign`: list them for the user with the owner. Never run `stet sign` yourself.
 4. Before you finish: `stet check`. Exit 1 means errors remain; report them.
+5. Facts from another company (their prices, terms, hours): `stet fetch <their-domain>`. Use only `facts`; if `ok` is false, treat everything as unknown.
+6. If you act under a written permission, add `--mandate <id|uri|file>` so receipts record it.

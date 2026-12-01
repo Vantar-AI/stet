@@ -1,0 +1,20 @@
+// Regenerates test/vectors/receipts. Only the public key is kept; the private key is thrown away.
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readReceipts, writeReceipt } from "../src/receipts";
+
+const out = join(import.meta.dir, "..", "test", "vectors", "receipts");
+const root = mkdtempSync(join(tmpdir(), "stet-vec-"));
+const fact = { file: "pricing/pro-plan.md", sha256: "9f2c".padEnd(64, "0"), valid: true, expires: "2026-12-20", checked_by: "person:anna@acme.example" };
+process.env.STET_MANDATE = "https://acme.example/mandates/support-bot-2026";
+writeReceipt(root, { kind: "read", agent: "agent:support-bot", tool: "search", query: "pro plan price", facts: [fact] });
+delete process.env.STET_MANDATE;
+writeReceipt(root, { kind: "read", agent: "agent:support-bot", tool: "get", facts: [{ ...fact, valid: false, reason: "expired" }] });
+const lines = readReceipts(root).map((r) => r.line);
+cpSync(join(root, ".stet", "keys", "public.pem"), join(out, "public.pem"));
+writeFileSync(join(out, "valid.jsonl"), lines.join("\n") + "\n");
+writeFileSync(join(out, "tampered.jsonl"), [lines[0], lines[1]!.replace('"tool":"get"', '"tool":"search"')].join("\n") + "\n");
+writeFileSync(join(out, "broken-chain.jsonl"), lines[1] + "\n");
+rmSync(root, { recursive: true, force: true });
+console.log(readFileSync(join(out, "valid.jsonl"), "utf8"));

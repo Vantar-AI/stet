@@ -1,0 +1,125 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildFactsDoc, factsUrl, fetchFactsDoc, verifyFactsDoc, type FactsDoc } from "../src/publish";
+import { readReceipts, sha, verifyLines, verifyReceipts, writeReceipt } from "../src/receipts";
+import { parseCertificate } from "../src/spec";
+
+let root: string;
+const VEC = join(import.meta.dir, "vectors", "receipts");
+const lines = (f: string) => readFileSync(join(VEC, f), "utf8").split("\n").filter(Boolean);
+const pub = () => readFileSync(join(VEC, "public.pem"), "utf8");
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "stet-v02-"));
+  process.env.STET_TODAY = "2026-12-01";
+  delete process.env.STET_MANDATE;
+});
+afterEach(() => {
+  rmSync(root, { recursive: true, force: true });
+  delete process.env.STET_MANDATE;
+});
+
+test("receipt test vectors: valid passes, tampered and broken chain fail", () => {
+  expect(verifyLines(lines("valid.jsonl"), pub())).toEqual({ ok: true, count: 2, problems: [] });
+  expect(verifyLines(lines("tampered.jsonl"), pub()).problems.map((p) => p.problem)).toEqual(["bad_signature"]);
+  expect(verifyLines(lines("broken-chain.jsonl"), pub()).problems.map((p) => p.problem)).toEqual(["broken_chain"]);
+  expect(verifyLines(["not json"], pub()).problems[0]!.problem).toBe("bad_json");
+});
+
+test("receipt vectors match the JSON schema's required fields", () => {
+  const schema = JSON.parse(readFileSync(join(import.meta.dir, "..", "schema", "receipt.v1.schema.json"), "utf8"));
+  for (const line of lines("valid.jsonl")) {
+    const r = JSON.parse(line);
+    for (const k of schema.required as string[]) expect(r).toHaveProperty(k);
+    for (const k of Object.keys(r)) expect(Object.keys(schema.properties)).toContain(k);
+  }
+});
+
+test("mandate: a ref is recorded, a local file is also hashed, and both are signed", () => {
+  const mandateFile = join(root, "mandate.json");
+  writeFileSync(mandateFile, JSON.stringify({ agent: "agent:support-bot", may: ["answer"], max_usd: 0 }));
+  process.env.STET_MANDATE = "https://acme.example/mandates/1";
+  const a = writeReceipt(root, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  process.env.STET_MANDATE = mandateFile;
+  const b = writeReceipt(root, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  delete process.env.STET_MANDATE;
+  const c = writeReceipt(root, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  expect(a.mandate).toBe("https://acme.example/mandates/1");
+  expect(a.mandate_sha256).toBeUndefined();
+  expect(b.mandate_sha256).toBe(sha(readFileSync(mandateFile)));
+  expect(c.mandate).toBeUndefined();
+  expect(verifyReceipts(root).ok).toBe(true);
+  // changing the mandate after the fact breaks the signature
+  const all = readReceipts(root).map((r) => r.line);
+  all[0] = all[0]!.replace("mandates/1", "mandates/2");
+  expect(verifyLines(all, readFileSync(join(root, ".stet", "keys", "public.pem"), "utf8")).ok).toBe(false);
+});
+
+test("public must be a boolean", () => {
+  expect(parseCertificate({ status: "checked", public: "yes" }).errors).toContain("public must be true or false");
+  expect(parseCertificate({ status: "checked", public: true }).cert?.public).toBe(true);
+});
+
+function brain(): string {
+  const dir = join(root, "brain");
+  cpSync(join(import.meta.dir, "..", "examples", "brain"), dir, { recursive: true });
+  return dir;
+}
+
+test("publish: only valid facts marked public, signed", () => {
+  const dir = brain();
+  const { doc, skipped } = buildFactsDoc(dir, "acme.example");
+  expect(doc.facts.map((f) => f.path).sort()).toEqual(["faq/hours.md", "policies/refunds.md", "pricing/pro-plan.md"]);
+  expect(skipped).toEqual([]);
+  expect(verifyFactsDoc(doc, { origin: "acme.example" }).ok).toBe(true);
+  // a public fact that expired is skipped, not published
+  const late = buildFactsDoc(dir, "acme.example", "2026-12-21");
+  expect(late.skipped).toEqual([
+    { file: "policies/refunds.md", reason: "expired" },
+    { file: "pricing/pro-plan.md", reason: "expired" },
+  ]);
+});
+
+test("verify: tampered content, tampered value, wrong key, wrong origin, expired since publish", () => {
+  const dir = brain();
+  const { doc } = buildFactsDoc(dir, "acme.example");
+  const copy = (): FactsDoc => JSON.parse(JSON.stringify(doc));
+
+  const t1 = copy();
+  t1.facts[0]!.content = "Pro plan: USD 9 per month.";
+  expect(verifyFactsDoc(t1).problems.some((p) => p.startsWith("bad_hash"))).toBe(true);
+
+  const t2 = copy();
+  t2.facts.find((f) => f.subject === "pro-plan-price")!.value = "USD 9 per month";
+  expect(verifyFactsDoc(t2).problems.some((p) => p.startsWith("bad_signature"))).toBe(true);
+
+  const other = mkdtempSync(join(tmpdir(), "stet-other-"));
+  const otherKey = buildFactsDoc(other, "evil.example").doc.key;
+  rmSync(other, { recursive: true, force: true });
+  expect(verifyFactsDoc(copy(), { key: otherKey }).problems.some((p) => p.startsWith("key_mismatch"))).toBe(true);
+  expect(verifyFactsDoc(copy(), { origin: "evil.example" }).problems.some((p) => p.startsWith("origin_mismatch"))).toBe(true);
+
+  const later = verifyFactsDoc(copy(), { on: "2026-12-21" });
+  expect(later.ok).toBe(true);
+  expect(later.facts.find((f) => f.path === "pricing/pro-plan.md")).toMatchObject({ valid: false, reason: "expired" });
+});
+
+test("fetch over HTTP from a served .well-known file", async () => {
+  const dir = brain();
+  const server: ReturnType<typeof Bun.serve> = Bun.serve({
+    port: 0,
+    fetch: (req: Request): Response => (new URL(req.url).pathname === "/.well-known/stet.json" ? Response.json(buildFactsDoc(dir, `127.0.0.1:${server.port}`).doc) : new Response("no", { status: 404 })),
+  });
+  try {
+    const { url, doc } = await fetchFactsDoc(`http://127.0.0.1:${server.port}/.well-known/stet.json`);
+    const v = verifyFactsDoc(doc, { origin: new URL(url).host });
+    expect(v.ok).toBe(true);
+    expect(v.facts.length).toBe(3);
+    await expect(fetchFactsDoc(`http://127.0.0.1:${server.port}/nope`)).rejects.toThrow("HTTP 404");
+  } finally {
+    server.stop(true);
+  }
+  expect(factsUrl("acme.example")).toBe("https://acme.example/.well-known/stet.json");
+});

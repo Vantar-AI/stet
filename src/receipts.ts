@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { stetDir } from "./config";
 import { validity } from "./spec";
 import type { FactFile } from "./scan";
@@ -23,11 +23,13 @@ export interface Receipt {
   tool: string;
   query?: string;
   facts: FactRef[];
+  mandate?: string; // id or URI of the permission the agent acted under (VISION.md level 4)
+  mandate_sha256?: string; // hash of the mandate document, when it is a local file
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }
 
-function canonical(v: unknown): string {
+export function canonical(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
   if (v && typeof v === "object") {
     return `{${Object.keys(v as object)
@@ -39,7 +41,7 @@ function canonical(v: unknown): string {
   return JSON.stringify(v);
 }
 
-const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+export const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 
 function keyPaths(root: string) {
   const dir = join(stetDir(root), "keys");
@@ -83,12 +85,41 @@ function lastLine(root: string): string | null {
   return null;
 }
 
+/** Sign the canonical JSON of `body` (all fields except `sig`) with the folder key. */
+export function signCanonical(root: string, body: object): string {
+  ensureKeys(root);
+  const key = createPrivateKey(readFileSync(keyPaths(root).priv));
+  return edSign(null, Buffer.from(canonical(body)), key).toString("base64");
+}
+
+export function verifyCanonical(body: object, sig: string | undefined, publicPem: string): boolean {
+  if (!sig) return false;
+  try {
+    return edVerify(null, Buffer.from(canonical(body)), createPublicKey(publicPem), Buffer.from(sig, "base64"));
+  } catch {
+    return false;
+  }
+}
+
+export function publicKeyPem(root: string): string {
+  ensureKeys(root);
+  return readFileSync(keyPaths(root).pub, "utf8");
+}
+
+/** The mandate a receipt points to: STET_MANDATE (or --mandate). A local file is also hashed. */
+export function currentMandate(): Pick<Receipt, "mandate" | "mandate_sha256"> {
+  const ref = process.env.STET_MANDATE?.trim();
+  if (!ref) return {};
+  const abs = resolve(ref);
+  if (existsSync(abs) && statSync(abs).isFile()) return { mandate: ref, mandate_sha256: sha(readFileSync(abs)) };
+  return { mandate: ref };
+}
+
 export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "sig">): Receipt {
   ensureKeys(root);
   const prevLine = lastLine(root);
-  const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...r };
-  const key = createPrivateKey(readFileSync(keyPaths(root).priv));
-  body.sig = edSign(null, Buffer.from(canonical(body)), key).toString("base64");
+  const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...currentMandate(), ...r };
+  body.sig = signCanonical(root, body);
   const dir = receiptDir(root);
   mkdirSync(dir, { recursive: true });
   appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), JSON.stringify(body) + "\n");
@@ -110,22 +141,34 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
 export interface VerifyResult {
   ok: boolean;
   count: number;
-  problems: { id: string; problem: "bad_signature" | "broken_chain" }[];
+  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" }[];
 }
 
-export function verifyReceipts(root: string): VerifyResult {
-  const { pub } = keyPaths(root);
-  const all = readReceipts(root);
-  if (!all.length) return { ok: true, count: 0, problems: [] };
-  const key = createPublicKey(readFileSync(pub));
+/** Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md). */
+export function verifyLines(lines: string[], publicPem: string): VerifyResult {
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
-  for (const { line, receipt } of all) {
+  let count = 0;
+  for (const [i, line] of lines.entries()) {
+    count++;
+    let receipt: Receipt;
+    try {
+      receipt = JSON.parse(line) as Receipt;
+    } catch {
+      problems.push({ id: `line ${i + 1}`, problem: "bad_json" });
+      prevLine = line;
+      continue;
+    }
     const { sig, ...rest } = receipt;
-    const okSig = !!sig && edVerify(null, Buffer.from(canonical(rest)), key, Buffer.from(sig, "base64"));
-    if (!okSig) problems.push({ id: receipt.id, problem: "bad_signature" });
+    if (!verifyCanonical(rest, sig, publicPem)) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     prevLine = line;
   }
-  return { ok: problems.length === 0, count: all.length, problems };
+  return { ok: problems.length === 0, count, problems };
+}
+
+export function verifyReceipts(root: string): VerifyResult {
+  const all = readReceipts(root);
+  if (!all.length) return { ok: true, count: 0, problems: [] };
+  return verifyLines(all.map((r) => r.line), readFileSync(keyPaths(root).pub, "utf8"));
 }
