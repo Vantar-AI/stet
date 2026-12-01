@@ -6,6 +6,10 @@ import { buildFactsDoc, factsUrl, fetchFactsDoc, verifyFactsDoc, type FactsDoc }
 import { readReceipts, sha, verifyLines, verifyReceipts, writeReceipt } from "../src/receipts";
 import { parseCertificate } from "../src/spec";
 import { getFact, searchFacts } from "../src/serve";
+import { attest, sign } from "../src/attest";
+import { check } from "../src/check";
+import { scan } from "../src/scan";
+import { buildReport, renderHtml, renderText } from "../src/report";
 
 let root: string;
 const VEC = join(import.meta.dir, "vectors", "receipts");
@@ -146,4 +150,35 @@ test("conflicting valid facts are withheld from search, get and publish", () => 
   const old = join(dir, "faq/hours-old.md");
   writeFileSync(old, readFileSync(old, "utf8").replace("  risk: low\n", "  risk: low\n  superseded_by: faq/hours.md\n"));
   expect(searchFacts(dir, "support", { agent: "agent:t", receipts: false }).facts.map((f) => f.file)).toEqual(["faq/hours.md"]);
+});
+
+test("real use: long frontmatter lines stay on one line; refuted facts cannot be signed and do not ask for a signature", () => {
+  const long = "x".repeat(150);
+  const p = join(root, "note.md");
+  writeFileSync(p, `---\nname: note\ndescription: "${long} end"\nmetadata:\n  type: project\n---\n\nBody.\n`);
+  attest(root, p, { by: "agent:t", result: "refuted", evidence: "the source says otherwise", source: "https://x.test", risk: "high", owner: "o" });
+  const text = readFileSync(p, "utf8");
+  expect(text).toContain(`description: "${long} end"`);
+  expect(text).toContain("metadata:\n  type: project");
+  expect(text.endsWith("---\n\nBody.\n")).toBe(true); // blank line after the frontmatter is kept
+  expect(() => sign(root, p, "person:o@x.test")).toThrow("unconfirmed");
+  const codes = check(scan(root), {}).filter((f) => f.file === "note.md").map((f) => f.code);
+  expect(codes).toEqual(["UNCONFIRMED"]);
+});
+
+test("report: groups what needs action, escapes HTML, counts receipts", () => {
+  const dir = join(root, "broken");
+  cpSync(join(import.meta.dir, "..", "examples", "broken"), dir, { recursive: true });
+  writeFileSync(join(dir, "x.md"), `---\ntitle: x\nstet:\n  status: checked\n  source: "<script>alert(1)</script>"\n  checked_by: agent:t\n  checked_on: 2026-11-01\n  expires: 2026-11-02\n  risk: low\n---\nx\n`);
+  searchFacts(dir, "pro plan", { agent: "agent:bot" });
+  const r = buildReport(dir);
+  expect(r.ok).toBe(false);
+  expect(r.needs_sign.map((x) => x.file)).toEqual(["policies/refunds.md"]);
+  expect(r.conflicts[0]!.subject).toBe("support-hours");
+  expect(r.expired.map((x) => x.file).sort()).toEqual(["pricing/pro-plan.md", "x.md"]);
+  expect(r.receipts).toMatchObject({ count: 1, chain_ok: true, invalid_served: 0 });
+  const html = renderHtml(r);
+  expect(html).not.toContain("<script>alert(1)</script>");
+  expect(html).toContain("&lt;script&gt;");
+  expect(renderText(r)).toContain("Waiting for a person to sign (1)");
 });
