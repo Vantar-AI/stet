@@ -103,7 +103,7 @@ export function factsUrl(target: string): string {
 
 export async function fetchFactsDoc(target: string): Promise<{ url: string; doc: FactsDoc }> {
   const url = factsUrl(target);
-  const res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error" });
+  const res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
   return { url, doc: (await res.json()) as FactsDoc };
 }
