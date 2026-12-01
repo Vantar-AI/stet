@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFileSync, existsSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
-import { check, stats } from "./check";
+import { check, stats, type Finding } from "./check";
 import { loadConfig, writeDefaultConfig } from "./config";
 import { ensureKeys, readReceipts, verifyReceipts, writeReceipt, factRef } from "./receipts";
 import { renewQueue } from "./renew";
@@ -17,7 +17,7 @@ const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 Usage: stet <command> [options]   (JSON output when piped or with --json)
 
   init                         Create .stet/ (config + signing key) in --root
-  check [--stats] [--strict]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
+  check [--stats] [--strict] [--format github]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
   renew [--max N]              Work queue for an agent: which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--risk low|high] [--owner o] [--subject s --value v]
   sign <file> --by person:<email> [--note "..."]   A person confirms a high-risk fact
@@ -69,6 +69,32 @@ function fileArg(root: string, pos: string[], flags: Flags): string {
   return abs;
 }
 
+// GitHub Actions: one annotation per finding, plus a Markdown table in the job summary.
+function githubReport(root: string, findings: Finding[], s: ReturnType<typeof stats>, errors: number): string {
+  const esc = (v: string) => v.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  const escProp = (v: string) => esc(v).replace(/:/g, "%3A").replace(/,/g, "%2C");
+  const cmd = { error: "error", warn: "warning", info: "notice" } as const;
+  const lines = findings.map((f) => {
+    const file = relative(process.cwd(), join(root, f.file)).split(sep).join("/");
+    return `::${cmd[f.level]} file=${escProp(file)},title=${escProp(`stet ${f.code}`)}::${esc(`${f.message}\nFix: ${f.fix}`)}`;
+  });
+  const summary = process.env.GITHUB_STEP_SUMMARY;
+  if (summary) {
+    const cell = (v: string) => v.replace(/\|/g, "\\|").replace(/\n/g, " ");
+    const md = [
+      `## Stet check: ${errors ? `✗ ${errors} errors` : "✓ no errors"}`,
+      "",
+      `${s.files} facts · ${s.certified} certified · ${s.valid} valid · ${s.uncertified} uncertified`,
+      "",
+      ...(findings.length ? ["| Level | Code | File | Message |", "|---|---|---|---|", ...findings.map((f) => `| ${f.level} | ${f.code} | \`${cell(f.file)}\` | ${cell(f.message)} |`)] : []),
+      "",
+    ].join("\n");
+    appendFileSync(summary, md);
+  }
+  lines.push(`${s.files} facts · ${s.valid} valid · ${errors ? `${errors} errors` : "no errors"}`);
+  return lines.join("\n");
+}
+
 async function main() {
   const { cmd, pos, flags } = parseArgs(process.argv.slice(2));
   if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
@@ -94,6 +120,11 @@ async function main() {
         const s = stats(files, findings);
         const errors = findings.filter((f) => f.level === "error").length;
         const shown = flags.all === true || flags.strict === true ? findings : findings.filter((f) => f.level !== "info");
+        if (str(flags, "format") === "github") {
+          process.stdout.write(githubReport(root, shown, s, errors) + "\n");
+          process.exitCode = errors ? 1 : 0;
+          return;
+        }
         out({ root, on: today(), ok: errors === 0, stats: s, findings: flags.stats === true ? undefined : shown }, () => {
           const lines = flags.stats === true ? [] : shown.map((f) => `${f.level.padEnd(5)} ${f.code.padEnd(26)} ${f.file}\n      ${f.message}`);
           const codes = Object.entries(s.by_code).map(([k, v]) => `${k}=${v}`).join("  ");

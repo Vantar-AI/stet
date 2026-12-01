@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - run: bunx tsc --noEmit
+  action:
+    runs-on: ubuntu-latest
+    env:
+      STET_TODAY: "2026-12-01" # pin the date so the example certificates stay valid
+    steps:
+      - uses: actions/checkout@v4
+      - name: Valid brain passes
+        uses: ./
+        with:
+          root: examples/brain
+      - name: Broken brain fails
+        id: broken
+        continue-on-error: true
+        uses: ./
+        with:
+          root: examples/broken
+      - name: Expect the broken brain to fail
+        if: steps.broken.outcome != 'failure'
+        run: echo "examples/broken should fail stet check" && exit 1
