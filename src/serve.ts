@@ -2,11 +2,13 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { conflictedPaths } from "./check";
+import { nextStep } from "./renew";
 import { loadConfig } from "./config";
 import { factRef, writeReceipt, type FactRef } from "./receipts";
 import { readFact, scan, type FactFile } from "./scan";
 import { search } from "./search";
-import { today, validity, type Certificate } from "./spec";
+import { today, type Certificate } from "./spec";
+import { factValidity } from "./validity";
 
 export type Mode = "verified" | "annotate";
 
@@ -22,16 +24,16 @@ export interface ServedFact {
 export interface ServeResult {
   mode: Mode;
   facts: ServedFact[];
-  withheld: { file: string; reason: string }[]; // found but not served in verified mode
+  withheld: { file: string; reason: string; next: string }[]; // found but not served in verified mode, with the step that makes it valid again
   receipt?: string;
   engine?: string;
 }
 
-function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, conflicted: Set<string>, snippet?: string): { served?: ServedFact; withheld?: { file: string; reason: string } } {
-  const base = validity(f.cert, on);
+function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, conflicted: Set<string>, snippet?: string): { served?: ServedFact; withheld?: { file: string; reason: string; next: string } } {
+  const base = factValidity(f, on);
   // A fact that contradicts another valid fact is not served as true: the agent cannot know which one is right.
   const v = base.valid && conflicted.has(f.path) ? ({ valid: false, reason: "conflict" } as const) : base;
-  if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason } };
+  if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason, next: nextStep(f, v.reason) } };
   return {
     served: {
       file: f.path,
@@ -78,7 +80,7 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
   const conflicted = conflictedPaths(files, on);
   const { engine, hits } = search(query, files, cfg, opts.limit ?? 10);
   const facts: ServedFact[] = [];
-  const withheld: { file: string; reason: string }[] = [];
+  const withheld: { file: string; reason: string; next: string }[] = [];
   const refs: FactRef[] = [];
   for (const h of hits) {
     const f = byPath.get(h.file) ?? (existsSync(join(root, h.file)) ? readFact(root, join(root, h.file)) : undefined);

@@ -2,7 +2,7 @@ import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, ran
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stetDir } from "./config";
-import { validity } from "./spec";
+import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
 
 export interface FactRef {
@@ -59,7 +59,7 @@ export function ensureKeys(root: string): { created: boolean; pub: string } {
 }
 
 export function factRef(f: FactFile, on?: string, conflicted = false): FactRef {
-  const base = validity(f.cert, on);
+  const base = factValidity(f, on);
   const v = base.valid && conflicted ? ({ valid: false, reason: "conflict" } as const) : base;
   return {
     file: f.path,

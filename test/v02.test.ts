@@ -140,7 +140,7 @@ test("conflicting valid facts are withheld from search, get and publish", () => 
   expect(s.facts).toEqual([]);
   expect(s.withheld.map((w) => w.reason)).toEqual(["conflict", "conflict"]);
   const g = getFact(dir, "faq/hours.md", { agent: "agent:t" });
-  expect(g.withheld).toEqual([{ file: "faq/hours.md", reason: "conflict" }]);
+  expect(g.withheld).toMatchObject([{ file: "faq/hours.md", reason: "conflict" }]);
   expect(readReceipts(dir).at(-1)!.receipt.facts[0]).toMatchObject({ valid: false, reason: "conflict" });
   expect(getFact(dir, "faq/hours.md", { agent: "agent:t", mode: "annotate", receipts: false }).facts[0]).toMatchObject({ valid: false, reason: "conflict" });
   const { doc, skipped } = buildFactsDoc(dir, "acme.example");

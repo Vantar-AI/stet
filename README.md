@@ -49,6 +49,26 @@ stet receipts verify                        # signatures + hash chain intact
 
 Run `stet renew` from cron or a scheduled agent, and `stet check --strict` in CI.
 
+## Keeping facts fresh, with any agent
+
+| When | What happens |
+|---|---|
+| Setup | `stet init --agents-file AGENTS.md` adds the rules to your agent file (Claude, Cursor, Codex all read it) |
+| Every day | a scheduled run of `stet renew --sources` gives an agent the queue: expired, edited, or the source changed |
+| Every read | an invalid fact is withheld, with the exact next step |
+| Every edit | the certificate covers the exact text: change the price and it is invalid until someone checks it |
+| Every week | the owner opens `stet report` and signs the high-risk facts |
+
+Attest with `--quote "USD 49 per month"` and `stet sources` tells you when that text is gone from the source page.
+
+Templates: [`examples/workflows/stet-daily-report.yml`](examples/workflows/stet-daily-report.yml) (an issue that lists what needs action, no AI key) and [`examples/workflows/stet-renew-agent.yml`](examples/workflows/stet-renew-agent.yml) (an agent re-checks facts and opens a pull request).
+
+Claude Code: show the state at every session start with a hook in `~/.claude/settings.json`:
+
+```json
+{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "npx -y @stetdev/stet brief --root /path/to/brain" } ] } ] } }
+```
+
 ## One view for people: `stet report`
 
 What needs a signature, which facts conflict, what expired, and what agents read. In the terminal, as one HTML page, or as JSON.
@@ -86,6 +106,8 @@ Publish the facts other companies' agents may read, signed, at a well-known URL.
 stet publish --origin acme.com --out ./site      # → ./site/.well-known/stet.json
 stet fetch acme.com                               # another agent reads and verifies it
 ```
+
+`publish` also writes `stet-head.html` (a `<link rel="stet-facts">` and schema.org JSON-LD for your `<head>`), adds a line to your `llms.txt`, and with `--headers` writes cache and `Link` headers. Agents can then start from any page: `stet fetch acme.com/pricing`. Your site build can take its prices from the checked facts: `stet value pro-plan-price`.
 
 `stet fetch` checks the signature, the content hashes and the origin, and withholds facts that expired since publishing. A changed price on the way is rejected, not served. MCP tool: `stet_fetch`.
 

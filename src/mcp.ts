@@ -11,6 +11,7 @@ import { renewQueue } from "./renew";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts } from "./serve";
 import { fetchVerified } from "./publish";
+import { sourceFingerprint } from "./sources";
 
 const INSTRUCTIONS = `Stet guards a folder of Markdown facts with certificates (source, who checked, when, expiry).
 - Read facts ONLY through stet_search / stet_get. Default mode "verified" serves only valid facts; anything withheld is listed with the reason. Do not present a withheld fact as true.
@@ -23,7 +24,7 @@ const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON
 
 export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
-  const server = new McpServer({ name: "stet", version: "0.2.2" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.3.0" }, { instructions: INSTRUCTIONS });
   // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
   const who = () => {
     if (process.env.STET_AGENT) return process.env.STET_AGENT;
@@ -77,13 +78,15 @@ export async function startMcp(rootIn: string) {
         source: z.string().optional(),
         risk: z.enum(["low", "high"]).optional(),
         owner: z.string().optional(),
+        quote: z.string().optional().describe("short text from the source that proves the fact; Stet checks it is there and re-checks it later"),
       },
     },
-    async ({ file, result, evidence, source, risk, owner }) => {
+    async ({ file, result, evidence, source, risk, owner, quote }) => {
       const abs = resolve(root, file);
       if (!abs.startsWith(root + "/") || !existsSync(abs)) return { isError: true, content: [{ type: "text" as const, text: `no such file: ${file}` }] };
       try {
-        const cert = attest(root, abs, { by: who().startsWith("agent:") ? who() : `agent:${who()}`, result, evidence, source, risk, owner });
+        const fp = result === "refuted" ? {} : await sourceFingerprint(root, source ?? readFact(root, abs).cert?.source, quote);
+        const cert = attest(root, abs, { by: who().startsWith("agent:") ? who() : `agent:${who()}`, result, evidence, source, risk, owner, ...fp });
         writeReceipt(root, { kind: "attest", agent: who(), tool: "stet_attest", facts: [factRef(readFact(root, abs))] });
         return json({ ok: true, file, certificate: cert });
       } catch (e) {

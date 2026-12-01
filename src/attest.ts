@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { parseDocument } from "yaml";
 import { loadConfig } from "./config";
 import { splitFrontmatter } from "./scan";
-import { addDays, parseCertificate, today, type Certificate, type Risk } from "./spec";
+import { addDays, contentHash, parseCertificate, today, type Certificate, type Risk } from "./spec";
 
 export type AttestResult = "confirmed" | "changed" | "refuted";
 
@@ -15,6 +15,8 @@ export interface AttestInput {
   owner?: string;
   subject?: string;
   value?: string;
+  source_sha256?: string; // from sourceFingerprint(); replaces any old fingerprint
+  source_quote?: string;
 }
 
 export class StetError extends Error {
@@ -32,6 +34,7 @@ export function writeCertificate(abs: string, update: (old: Certificate | undefi
   const oldRaw = doc.get("stet");
   const old = oldRaw ? parseCertificate((doc.toJS() as Record<string, unknown>).stet).cert : undefined;
   const next = update(old);
+  next.content_sha256 = contentHash(body); // the certificate covers exactly this text
   for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
   const { cert, errors } = parseCertificate(next);
   if (!cert) throw new StetError(`invalid certificate: ${errors.join("; ")}`, "BAD_CERT");
@@ -57,6 +60,8 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       owner: input.owner ?? old?.owner,
       subject: input.subject ?? old?.subject,
       value: input.value ?? old?.value,
+      source_sha256: input.source_sha256,
+      source_quote: input.source_quote,
     };
     if (input.result === "refuted") {
       return { ...base, status: "unconfirmed", checked_by: input.by, checked_on: on, note: `refuted: ${input.evidence}` };
