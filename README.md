@@ -74,6 +74,10 @@ We ran `stet check --stats` on the 1,088-file memory folder an AI cofounder uses
 
 See [SPEC.md](SPEC.md). Certificates, validity rules, receipts and check codes are plain text, so any tool can implement them.
 
+## Where this is going
+
+Stet starts with facts in one folder. The goal is an open trust layer for AI agents: checked facts, signed receipts, mandates and public logs, run by a neutral nonprofit. See [VISION.md](VISION.md).
+
 ## Status
 
 v0.1. MIT. Feedback and issues welcome.
