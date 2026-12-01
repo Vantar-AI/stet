@@ -4,7 +4,8 @@ import { check, conflictGroups, stats, type Finding, type Stats } from "./check"
 import { loadConfig } from "./config";
 import { readReceipts, verifyReceipts } from "./receipts";
 import { scan, type FactFile } from "./scan";
-import { daysBetween, today, validity } from "./spec";
+import { daysBetween, today } from "./spec";
+import { factValidity } from "./validity";
 
 export interface Report {
   root: string;
@@ -16,6 +17,8 @@ export interface Report {
   conflicts: { subject: string; facts: { file: string; value: string }[] }[];
   expired: { file: string; expired_on: string; days: number; source?: string }[];
   expiring: { file: string; expires: string; days: number }[];
+  expiring_days: number;
+  changed: { file: string; source?: string }[];
   unconfirmed: { file: string; note?: string }[];
   other_errors: Finding[];
   stale_markers: string[];
@@ -54,10 +57,10 @@ export function buildReport(root: string, on: string = today()): Report {
     return { file: f.file, expires: c.expires!, days: daysBetween(on, c.expires!) };
   });
   const unconfirmed = of("UNCONFIRMED").map((f) => ({ file: f.file, note: byPath.get(f.file)?.cert?.note }));
-  const shown = new Set(["NEEDS_SIGN", "CONFLICT", "EXPIRED", "EXPIRING", "UNCONFIRMED", "STALE_MARKER", "NO_CERT"]);
+  const shown = new Set(["NEEDS_SIGN", "CONFLICT", "EXPIRED", "EXPIRING", "UNCONFIRMED", "STALE_MARKER", "NO_CERT", "CHANGED"]);
   const other_errors = findings.filter((f) => !shown.has(f.code));
   const valid = files
-    .filter((f) => validity(f.cert, on).valid && !conflicts.some((c) => c.facts.some((x) => x.file === f.path)))
+    .filter((f) => factValidity(f, on).valid && !conflicts.some((c) => c.facts.some((x) => x.file === f.path)))
     .map((f) => ({ file: f.path, risk: f.cert!.risk, expires: f.cert!.expires, checked_by: f.cert!.checked_by, value: f.cert!.value }));
 
   const all = readReceipts(root).map((r) => r.receipt);
@@ -85,6 +88,8 @@ export function buildReport(root: string, on: string = today()): Report {
     conflicts,
     expired,
     expiring,
+    expiring_days: cfg.expiring_days,
+    changed: of("CHANGED").map((f) => ({ file: f.file, source: byPath.get(f.file)?.cert?.source })),
     unconfirmed,
     other_errors,
     stale_markers: of("STALE_MARKER").map((f) => f.file),
@@ -120,10 +125,11 @@ export function renderText(r: Report, color = false): string {
   const s = r.stats;
   out.push(bold(`Stet report · ${r.name} · ${r.on}`));
   out.push(`${s.files} facts · ${green(`${r.valid.length} valid`)} · ${s.certified} certified · ${s.uncertified} never checked`);
-  out.push(r.ok ? green("✓ no errors") : red(`✗ ${r.needs_sign.length + r.expired.length + r.conflicts.length * 2 + r.other_errors.filter((f) => f.level === "error").length} problems need action`));
+  out.push(r.ok ? green("✓ no errors") : red(`✗ ${r.needs_sign.length + r.expired.length + r.changed.length + r.conflicts.length * 2 + r.other_errors.filter((f) => f.level === "error").length} problems need action`));
 
   section("Waiting for a person to sign", r.needs_sign.length, r.needs_sign.map((x) => `  ${red("●")} ${x.file}${x.owner ? dim(` · owner ${x.owner}`) : ""}${x.note ? `\n    ${dim(x.note)}` : ""}\n    → ${x.command}`), 10);
   section("Conflicts (withheld from agents)", r.conflicts.length, r.conflicts.map((x) => `  ${red("●")} ${x.subject}: ${x.facts.map((f) => `${f.file}="${f.value}"`).join(" vs ")}`));
+  section("Text changed after the check", r.changed.length, r.changed.map((x) => `  ${red("●")} ${x.file} ${dim(`· re-check against ${x.source ?? "its source"}`)}`));
   section("Expired", r.expired.length, r.expired.map((x) => `  ${red("●")} ${x.file} ${dim(`· expired ${x.days} days ago · source ${x.source ?? "-"}`)}`));
   section("Expiring soon", r.expiring.length, r.expiring.map((x) => `  ${yellow("●")} ${x.file} ${dim(`· in ${x.days} days (${x.expires})`)}`));
   section("Marked unconfirmed (never served)", r.unconfirmed.length, r.unconfirmed.map((x) => `  ${yellow("●")} ${x.file}${x.note ? `\n    ${dim(x.note)}` : ""}`));
@@ -189,6 +195,7 @@ tr:last-child td{border-bottom:0}code{font:12.5px ui-monospace,SFMono-Regular,Me
 <div class="tiles">${tiles}</div>
 ${block("sign", "Waiting for a person to sign", r.needs_sign.length, "bad", table(["Fact", "Owner", "What the agent checked", "Command"], r.needs_sign.map((x) => [code(x.file), esc(x.owner ?? "-"), `<span class="note">${esc(x.note ?? "")}</span>`, code(x.command)])))}
 ${block("conflicts", "Conflicts (withheld from agents)", r.conflicts.length, "bad", table(["Subject", "Facts and values"], r.conflicts.map((x) => [esc(x.subject), x.facts.map((f) => `${code(f.file)} = ${esc(f.value)}`).join("<br>")])))}
+${r.changed.length ? block("changed", "Text changed after the check", r.changed.length, "bad", table(["Fact", "Source"], r.changed.map((x) => [code(x.file), esc(x.source ?? "-")]))) : ""}
 ${block("expired", "Expired", r.expired.length, "bad", table(["Fact", "Expired", "Source"], r.expired.map((x) => [code(x.file), `${esc(x.expired_on)} (${x.days} days ago)`, esc(x.source ?? "-")])))}
 ${block("expiring", "Expiring soon", r.expiring.length, "warn", table(["Fact", "Expires"], r.expiring.map((x) => [code(x.file), `${esc(x.expires)} (in ${x.days} days)`])))}
 ${block("unconfirmed", "Marked unconfirmed (never served)", r.unconfirmed.length, "warn", table(["Fact", "Why"], r.unconfirmed.map((x) => [code(x.file), `<span class="note">${esc(x.note ?? "")}</span>`])))}
@@ -209,4 +216,26 @@ ${rc.count ? table(["", ""], [
 <footer>Generated by Stet · checked facts, signed receipts · github.com/Vantar-AI/stet</footer>
 </main></body></html>
 `;
+}
+
+// ---------- Markdown (GitHub issues, job summaries, chat) ----------
+
+export function renderMarkdown(r: Report): string {
+  const cell = (v: unknown) => String(v ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+  const t = (head: string[], rows: string[][]) => (rows.length ? [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((row) => `| ${row.map(cell).join(" | ")} |`)].join("\n") : "");
+  const sec = (title: string, n: number, body: string) => (n ? `\n### ${title} (${n})\n\n${body}\n` : "");
+  const s = r.stats;
+  return [
+    `## Stet report · ${r.name} · ${r.on}`,
+    "",
+    `${r.ok ? "✓ No errors." : "✗ Action needed."} ${s.files} facts · ${r.valid.length} valid · ${s.uncertified} never checked`,
+    sec("Waiting for a person to sign", r.needs_sign.length, t(["Fact", "Owner", "Command"], r.needs_sign.map((x) => [`\`${x.file}\``, x.owner ?? "-", `\`${x.command}\``]))),
+    sec("Conflicts (withheld from agents)", r.conflicts.length, t(["Subject", "Values"], r.conflicts.map((x) => [x.subject, x.facts.map((f) => `\`${f.file}\` = ${f.value}`).join("<br>")]))),
+    sec("Text changed after the check", r.changed.length, t(["Fact", "Source"], r.changed.map((x) => [`\`${x.file}\``, x.source ?? "-"]))),
+    sec("Expired", r.expired.length, t(["Fact", "Expired", "Source"], r.expired.map((x) => [`\`${x.file}\``, `${x.expired_on} (${x.days} days ago)`, x.source ?? "-"]))),
+    sec("Expiring soon", r.expiring.length, t(["Fact", "Expires"], r.expiring.map((x) => [`\`${x.file}\``, `${x.expires} (in ${x.days} days)`]))),
+    sec("Marked unconfirmed", r.unconfirmed.length, t(["Fact", "Why"], r.unconfirmed.map((x) => [`\`${x.file}\``, x.note ?? ""]))),
+    `\nReceipts: ${r.receipts.count} · chain ${r.receipts.chain_ok ? "intact" : "BROKEN"} · ${r.receipts.last_7_days} in the last 7 days`,
+    "",
+  ].join("\n");
 }

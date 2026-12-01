@@ -1,4 +1,4 @@
-# Stet certificate spec v0.2
+# Stet certificate spec v0.3
 
 A **fact file** is any Markdown file. Its **certificate** is a `stet:` block in the YAML frontmatter. Other frontmatter keys are left alone.
 
@@ -18,6 +18,9 @@ stet:
   superseded_by: pricing-2027.md   # optional: never serve this fact, serve that one
   note: "confirmed: matched the live pricing page"
   public: true               # optional: include in `stet publish` (only when valid)
+  content_sha256: 9f2c…      # written by attest/sign: sha256 of the fact text that was checked
+  source_sha256: 41ab…       # written by attest: sha256 of the source text (URL or file) at check time
+  source_quote: "USD 49 per month"   # optional (--quote): text that must still be in the source
 ---
 Pro plan: USD 49 per month.
 ```
@@ -31,6 +34,7 @@ A fact is **valid** on day D when all of these hold:
 3. `source` is set
 4. `expires` is set and `expires >= D`
 5. if `risk: high`, `checked_by` is a `person:`
+6. if `content_sha256` is set, it equals the sha256 of the fact text (line endings normalized to `\n`, outer whitespace trimmed). Editing the text after the check makes the fact invalid with reason `changed`. Frontmatter edits (tags, titles) do not.
 
 Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`.
 
@@ -80,7 +84,35 @@ stet fetch acme.com                               # GET https://acme.com/.well-k
  "sig":"<ed25519 over the canonical JSON of all other fields>"}
 ```
 
+`stet publish` also writes:
+
+- `stet-head.html`: `<link rel="stet-facts" href="/.well-known/stet.json">` plus one `<script type="application/ld+json">` per public fact that has a `jsonld:` frontmatter object (schema.org). An `Offer` gets `priceValidUntil` = the certificate's `expires`. Put it in the `<head>` of every page.
+- one line in `llms.txt`, if the output folder has one.
+- with `--headers`, a `_headers` block (Cloudflare Pages / Netlify): `Cache-Control` until the first fact expires (max one day), `Access-Control-Allow-Origin: *`, and a `Link: </.well-known/stet.json>; rel="stet-facts"` header on every page.
+
+The document carries `valid_until` (the earliest expiry): publish again before that day.
+
+`stet fetch` accepts a domain, the `stet.json` URL, or any page of the site: it follows `rel="stet-facts"` from the HTML or the `Link` header, same origin only.
+
+Site builds read values from checked facts with `stet value <subject>`: it prints the value of the one valid fact with that subject and exits 1 when there is none or a conflict. Then the page, the docs and the agents all show the same checked value.
+
 `stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem` to detect a changed key.
+
+## Keeping certificates fresh
+
+A certificate needs a new check when one of these happens. Stet notices each one:
+
+| Trigger | How Stet notices | What the agent gets |
+|---|---|---|
+| Time | `expires` passes; `EXPIRING` 7 days before | `stet renew` queue, `stet brief` |
+| Read | an invalid fact is requested | withheld, with `reason` and the exact `next` step |
+| Edit | `content_sha256` no longer matches the text | `CHANGED`, reason `changed` |
+| Source change | `stet sources` re-reads URL/file sources: `source_quote` missing, or `source_sha256` differs | `quote_missing` / `changed`; `stet renew --sources` puts them first |
+| High risk | a person has not signed | `NEEDS_SIGN`, `stet report` lists owner and command |
+
+For web pages, prefer `--quote`: the hash of a whole page changes with every unrelated edit, the quote only when the fact does. Source text = HTML without scripts, styles and tags, whitespace collapsed.
+
+`stet init` writes `.stet/AGENT_RULES.md` (with `--agents-file`, also into your `AGENTS.md` or `CLAUDE.md`), so any agent knows the workflow.
 
 ## Checks (`stet check`)
 
@@ -94,4 +126,5 @@ stet fetch acme.com                               # GET https://acme.com/.well-k
 | SUPERSEDED_TARGET_MISSING | error | `superseded_by` points nowhere |
 | EXPIRING | warn | expires within `expiring_days` (7) |
 | UNCONFIRMED | warn | marked unconfirmed |
+| CHANGED | error | the text changed after it was checked (`content_sha256`) |
 | STALE_MARKER | warn | text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid |

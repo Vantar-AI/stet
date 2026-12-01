@@ -92,7 +92,7 @@ test("verified mode withholds invalid facts and writes receipts", () => {
   fact("old.md", valid.replace("2027-01-31", "2026-10-01"), "The office opens at 8am.");
   const r = searchFacts(root, "office opens", { agent: "agent:test" });
   expect(r.facts.map((f) => f.file)).toEqual(["good.md"]);
-  expect(r.withheld).toEqual([{ file: "old.md", reason: "expired" }]);
+  expect(r.withheld).toMatchObject([{ file: "old.md", reason: "expired" }]);
   const a = searchFacts(root, "office opens", { mode: "annotate", agent: "agent:test" });
   expect(a.facts.length).toBe(2);
   expect(getFact(root, "old.md").facts.length).toBe(0);

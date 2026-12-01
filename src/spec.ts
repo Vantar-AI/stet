@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Certificate format for a fact file. See SPEC.md.
 
 export type Status = "checked" | "unconfirmed" | "pending_sign";
@@ -16,6 +17,9 @@ export interface Certificate {
   superseded_by?: string;
   note?: string;
   public?: boolean; // opt in to `stet publish`
+  content_sha256?: string; // sha256 of the fact text when it was checked; any later edit invalidates the certificate
+  source_sha256?: string; // sha256 of the source text when it was checked (stet sources)
+  source_quote?: string; // text that must still appear in the source (stet sources)
 }
 
 export const STATUSES: Status[] = ["checked", "unconfirmed", "pending_sign"];
@@ -74,6 +78,9 @@ export function parseCertificate(raw: unknown): ParseResult {
     if (r[k] !== undefined && !asDate(r[k])) errors.push(`${k} must be a YYYY-MM-DD date`);
   }
   if (r.public !== undefined && typeof r.public !== "boolean") errors.push("public must be true or false");
+  for (const k of ["content_sha256", "source_sha256"] as const) {
+    if (r[k] !== undefined && !/^[0-9a-f]{64}$/.test(String(r[k]))) errors.push(`${k} must be a sha256 hex string`);
+  }
   const checked_by = asStr(r.checked_by);
   if (checked_by && !/^(agent|person):.+/.test(checked_by)) {
     errors.push("checked_by must start with agent: or person:");
@@ -94,8 +101,16 @@ export function parseCertificate(raw: unknown): ParseResult {
       superseded_by: asStr(r.superseded_by),
       note: asStr(r.note),
       public: r.public === true ? true : undefined,
+      content_sha256: asStr(r.content_sha256),
+      source_sha256: asStr(r.source_sha256),
+      source_quote: asStr(r.source_quote),
     },
   };
+}
+
+/** Hash of a fact's text, the same everywhere: line endings normalized, outer whitespace trimmed. */
+export function contentHash(body: string): string {
+  return createHash("sha256").update(body.replace(/\r\n/g, "\n").trim()).digest("hex");
 }
 
 export type Validity =

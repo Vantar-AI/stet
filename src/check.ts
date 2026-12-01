@@ -1,4 +1,5 @@
-import { daysBetween, today, validity } from "./spec";
+import { daysBetween, today } from "./spec";
+import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
 
 export type Level = "error" | "warn" | "info";
@@ -15,7 +16,8 @@ export type Code =
   | "NEEDS_SIGN"
   | "CONFLICT"
   | "SUPERSEDED_TARGET_MISSING"
-  | "STALE_MARKER";
+  | "STALE_MARKER"
+  | "CHANGED";
 
 export interface Finding {
   code: Code;
@@ -80,7 +82,8 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
     if (c.risk === "high" && !(c.status === "checked" && c.checked_by?.startsWith("person:"))) {
       add({ code: "NEEDS_SIGN", level: "error", file: f.path, message: `high-risk fact not signed by a person${c.owner ? ` (owner: ${c.owner})` : ""}`, fix: `Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>` });
     }
-    const v = validity(c, on);
+    const v = factValidity(f, on);
+    if (!v.valid && v.reason === "changed") add({ code: "CHANGED", level: "error", file: f.path, message: "the text changed after it was checked", fix: `Re-check the new text against ${c.source ?? "its source"}, then run: ${attestCmd}` });
     if (v.valid && STALE_RE.test(f.body + "\n" + String(f.frontmatter.description ?? ""))) {
       add({ code: "STALE_MARKER", level: "warn", file: f.path, message: "text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid", fix: `Set stet.superseded_by or stet.status: unconfirmed in ${f.path}.` });
     }
@@ -103,7 +106,7 @@ export function conflictGroups(files: FactFile[], on: string = today()): FactFil
   const bySubject = new Map<string, FactFile[]>();
   for (const f of files) {
     const c = f.cert;
-    if (!c?.subject || c.value === undefined || !validity(c, on).valid) continue;
+    if (!c?.subject || c.value === undefined || !factValidity(f, on).valid) continue;
     const key = c.subject.toLowerCase();
     bySubject.set(key, [...(bySubject.get(key) ?? []), f]);
   }
@@ -133,7 +136,7 @@ export function stats(files: FactFile[], findings: Finding[], on: string = today
   return {
     files: files.length,
     certified: files.filter((f) => f.cert).length,
-    valid: files.filter((f) => validity(f.cert, on).valid).length,
+    valid: files.filter((f) => factValidity(f, on).valid).length,
     uncertified: uncert.length,
     by_code,
     stale_marked_but_served: files.filter((f) => !f.cert?.superseded_by && f.cert?.status !== "unconfirmed" && STALE_RE.test(f.body + "\n" + String(f.frontmatter.description ?? ""))).length,

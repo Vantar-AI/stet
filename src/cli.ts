@@ -3,33 +3,42 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 import { join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
-import { loadConfig, writeDefaultConfig } from "./config";
+import { loadConfig, stetDir, writeDefaultConfig } from "./config";
 import { ensureKeys, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
-import { buildFactsDoc, fetchVerified, writeFactsDoc } from "./publish";
-import { renewQueue } from "./renew";
-import { buildReport, renderHtml, renderText } from "./report";
+import { buildFactsDoc, fetchVerified, LLMS_LINE, writeDiscovery, writeFactsDoc } from "./publish";
+import { conflictedPaths } from "./check";
+import { factValidity } from "./validity";
+import { renewQueue, sourceTask } from "./renew";
+import { buildReport, renderHtml, renderMarkdown, renderText } from "./report";
+import { brief } from "./brief";
+import { checkSources, drifted, sourceFingerprint } from "./sources";
+import { AGENT_RULES, withRules } from "./rules";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 
-const VERSION = "0.2.2";
+const VERSION = "0.3.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
 Usage: stet <command> [options]   (JSON output when piped or with --json)
 
-  init                         Create .stet/ (config + signing key) in --root
+  init [--agents-file <AGENTS.md|CLAUDE.md>]   Create .stet/ (config, signing key, agent rules); optionally add the rules to your agent file
+  brief                        Two lines for the start of an agent session (hook-friendly, always exit 0)
   check [--stats] [--strict] [--format github]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
-  report [--html <file>]       Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
-  renew [--max N]              Work queue for an agent: which facts to re-check and the exact next command
-  attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--risk low|high] [--owner o] [--subject s --value v]
+  report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
+  renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
+  attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
+  sources                      Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
   sign <file> --by person:<email> [--note "..."]   A person confirms a high-risk fact
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
   search <query> [--mode ..] [--limit N]           Search facts; verified mode serves only valid facts
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
-  publish --origin <domain> [--out <dir>]          Write signed .well-known/stet.json with valid facts marked public: true
-  fetch <domain|url> [--key <pem>] [--mode ..]     Read another company's public facts; checks signature, hashes, validity
+  publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
+                               stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
+  value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
+  fetch <domain|page|url> [--key <pem>] [--mode ..]   Read another company's public facts (finds them from any page); checks signature, hashes, validity
   mcp                          Start the MCP server (stdio)
 
 Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · --no-receipt
@@ -119,7 +128,14 @@ async function main() {
       case "init": {
         const cfg = writeDefaultConfig(root);
         const keys = ensureKeys(root);
-        return out({ ok: true, config: cfg, public_key: keys.pub }, () => `Initialized Stet in ${root}\n  config: ${cfg}\n  public key: ${keys.pub} (commit it; private.pem is gitignored)`, flags);
+        const rulesPath = join(stetDir(root), "AGENT_RULES.md");
+        writeFileSync(rulesPath, AGENT_RULES);
+        const agentsFile = str(flags, "agents-file");
+        if (agentsFile) {
+          const p = resolve(agentsFile);
+          writeFileSync(p, withRules(existsSync(p) ? readFileSync(p, "utf8") : ""));
+        }
+        return out({ ok: true, config: cfg, public_key: keys.pub, agent_rules: rulesPath, agents_file: agentsFile ? resolve(agentsFile) : undefined }, () => `Initialized Stet in ${root}\n  config: ${cfg}\n  public key: ${keys.pub} (commit it; private.pem is gitignored)\n  agent rules: ${rulesPath}${agentsFile ? `\n  added the rules to ${resolve(agentsFile)}` : "\n  add them to your AGENTS.md or CLAUDE.md: stet init --agents-file AGENTS.md"}`, flags);
       }
       case "check": {
         const cfg = loadConfig(root);
@@ -147,19 +163,42 @@ async function main() {
         process.exitCode = errors ? 1 : 0;
         return;
       }
+      case "brief": {
+        // Never fail a session start: no .stet folder means nothing to say.
+        if (!existsSync(stetDir(root))) return;
+        try {
+          process.stdout.write(brief(root) + "\n");
+        } catch {}
+        return;
+      }
       case "report": {
         const r = buildReport(root);
         const html = str(flags, "html");
         if (html) {
           writeFileSync(resolve(html), renderHtml(r));
           out({ ok: r.ok, html: resolve(html) }, () => `Wrote ${resolve(html)}`, flags);
-        } else out(r, () => renderText(r, !process.env.NO_COLOR), flags);
+        } else if (str(flags, "format") === "markdown") process.stdout.write(renderMarkdown(r));
+        else out(r, () => renderText(r, !process.env.NO_COLOR), flags);
         process.exitCode = r.ok ? 0 : 1;
+        return;
+      }
+      case "sources": {
+        const results = await checkSources(root, scan(root));
+        const bad = results.filter(drifted);
+        out({ ok: bad.length === 0, results }, () => results.map((r) => `${r.status.padEnd(14)} ${r.file}${r.detail ? `  (${r.detail})` : ""}`).join("\n") || "No facts with a certificate.", flags);
+        process.exitCode = bad.length ? 1 : 0;
         return;
       }
       case "renew": {
         const cfg = loadConfig(root);
-        const tasks = renewQueue(scan(root), { expiringDays: cfg.expiring_days, max: num(flags, "max") ?? 20, includeUncertified: flags["skip-uncertified"] !== true });
+        const files = scan(root);
+        let tasks = renewQueue(files, { expiringDays: cfg.expiring_days, max: num(flags, "max") ?? 20, includeUncertified: flags["skip-uncertified"] !== true });
+        if (flags.sources === true) {
+          const byPath = new Map(files.map((f) => [f.path, f]));
+          const changed = (await checkSources(root, files)).filter(drifted);
+          const first = changed.map((r) => sourceTask(byPath.get(r.file)!, r));
+          tasks = [...first, ...tasks.filter((t) => !changed.some((c) => c.file === t.file))].slice(0, num(flags, "max") ?? 20);
+        }
         return out({ on: today(), tasks }, () => tasks.map((t) => `[${t.risk}] ${t.why.padEnd(11)} ${t.file}\n  → ${t.next}`).join("\n") || "Nothing to renew.", flags);
       }
       case "attest": {
@@ -170,7 +209,9 @@ async function main() {
         if (!result || !["confirmed", "changed", "refuted"].includes(result)) fail("BAD_ARGS", "--result must be confirmed, changed or refuted", flags);
         const risk = str(flags, "risk") as "low" | "high" | undefined;
         if (risk && risk !== "low" && risk !== "high") fail("BAD_ARGS", "--risk must be low or high", flags);
-        const cert = attest(root, abs, { by: by!, result: result!, evidence: str(flags, "evidence") ?? "", source: str(flags, "source"), risk, owner: str(flags, "owner"), subject: str(flags, "subject"), value: str(flags, "value") });
+        const source = str(flags, "source") ?? readFact(root, abs).cert?.source;
+        const fp = result === "refuted" ? {} : await sourceFingerprint(root, source, str(flags, "quote"));
+        const cert = attest(root, abs, { by: by!, result: result!, evidence: str(flags, "evidence") ?? "", source: str(flags, "source"), risk, owner: str(flags, "owner"), subject: str(flags, "subject"), value: str(flags, "value"), ...fp });
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "attest", agent: by!, tool: "attest", facts: [factRef(f)] });
         return out({ ok: true, file: f.path, certificate: cert }, () => `${f.path}: ${cert.status}${cert.status === "pending_sign" ? ` (high risk: ${cert.owner ?? "a person"} must run stet sign)` : ""}, expires ${cert.expires ?? "-"}`, flags);
@@ -215,8 +256,36 @@ async function main() {
         const origin = str(flags, "origin");
         if (!origin) fail("BAD_ARGS", "--origin <domain> is required (the domain that will serve the file)", flags);
         const { doc, skipped } = buildFactsDoc(root, origin!);
-        const path = writeFactsDoc(resolve(str(flags, "out") ?? root), doc);
-        return out({ ok: true, path, published: doc.facts.map((f) => f.path), skipped }, () => [`Wrote ${path}: ${doc.facts.length} public facts`, ...skipped.map((x) => `  skipped ${x.file} (${x.reason})`), `Serve it at https://${origin}/.well-known/stet.json`].join("\n"), flags);
+        const outDir = resolve(str(flags, "out") ?? root);
+        const path = writeFactsDoc(outDir, doc);
+        const disc = writeDiscovery(outDir, doc, { headers: flags.headers === true });
+        return out({ ok: true, path, ...disc, valid_until: doc.valid_until, published: doc.facts.map((f) => f.path), skipped }, () => [
+          `Wrote ${path}: ${doc.facts.length} public facts${doc.valid_until ? `, valid until ${doc.valid_until}` : ""}`,
+          ...skipped.map((x) => `  skipped ${x.file} (${x.reason})`),
+          `Wrote ${disc.head}: put it in the <head> of every page`,
+          disc.llms ? `Added a line to ${disc.llms}` : `No llms.txt in ${outDir}; add this line to yours:\n  ${LLMS_LINE}`,
+          disc.headers ? `Wrote ${disc.headers} (Cloudflare Pages / Netlify format)` : "Add --headers to write cache and Link headers (_headers)",
+          `Serve it at https://${origin}/.well-known/stet.json and run publish again before ${doc.valid_until ?? "the facts expire"}`,
+        ].join("\n"), flags);
+      }
+      case "value": {
+        const subject = pos.join(" ").trim().toLowerCase();
+        if (!subject) fail("BAD_ARGS", "missing <subject>", flags);
+        const files = scan(root);
+        const conflicted = conflictedPaths(files);
+        const hits = files.filter((f) => f.cert?.subject?.toLowerCase() === subject && f.cert.value !== undefined);
+        const valid = hits.filter((f) => factValidity(f).valid && !conflicted.has(f.path));
+        if (valid.length !== 1) {
+          const why = !hits.length ? "no fact with this subject" : conflicted.size && hits.some((f) => conflicted.has(f.path)) ? "conflicting facts" : "no valid fact (expired, changed, unsigned or unconfirmed)";
+          if (flags.json === true || !process.stdout.isTTY) process.stdout.write(JSON.stringify({ ok: false, subject, error: why, files: hits.map((f) => f.path) }, null, 2) + "\n");
+          else process.stderr.write(`stet: ${subject}: ${why}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        const f = valid[0]!;
+        if (flags.json === true) return out({ ok: true, subject, value: f.cert!.value, file: f.path, expires: f.cert!.expires }, () => "", flags);
+        process.stdout.write(f.cert!.value + "\n");
+        return;
       }
       case "fetch": {
         const target = pos[0];

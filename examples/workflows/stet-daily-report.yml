@@ -1,0 +1,41 @@
+# Daily: check the fact folder and keep one GitHub issue up to date with what needs action.
+# No AI key needed. Copy to .github/workflows/ and set FACTS_ROOT.
+name: stet daily report
+on:
+  schedule:
+    - cron: "0 6 * * *" # every day 06:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+env:
+  FACTS_ROOT: brain # your fact folder
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the report
+        id: report
+        run: |
+          set +e
+          npx -y @stetdev/stet report --root "$FACTS_ROOT" --format markdown > report.md
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.report.outputs.status }}
+        run: |
+          title="Stet: facts that need action"
+          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ "$STATUS" = "0" ]; then
+            if [ -n "$num" ]; then gh issue close "$num" --comment "All facts are valid again."; fi
+          elif [ -n "$num" ]; then
+            gh issue edit "$num" --body-file report.md
+          else
+            gh issue create --title "$title" --body-file report.md
+          fi

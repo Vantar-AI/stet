@@ -1,0 +1,40 @@
+# Daily: an agent re-checks expired, changed and expiring facts against their sources and opens a pull request.
+# High-risk facts stay pending_sign: a person signs them after review.
+# Needs the ANTHROPIC_API_KEY secret. Copy to .github/workflows/ and set FACTS_ROOT.
+name: stet renew agent
+on:
+  schedule:
+    - cron: "0 5 * * 1-5" # weekdays 05:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  id-token: write
+env:
+  FACTS_ROOT: brain
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Anything to renew?
+        id: queue
+        run: |
+          npx -y @stetdev/stet renew --root "$FACTS_ROOT" --max 10 --skip-uncertified --json > queue.json
+          echo "count=$(node -p 'require("./queue.json").tasks.length')" >> "$GITHUB_OUTPUT"
+      - name: Re-check facts
+        if: steps.queue.outputs.count != '0'
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          prompt: |
+            You maintain the fact folder ${{ env.FACTS_ROOT }} with Stet. The work queue is in queue.json.
+            For each task: open the source, compare it with the fact, fix the text if it changed,
+            then run the `next` command from the task with honest --evidence (what you saw, where).
+            Use --by agent:renew-bot. Never run `stet sign`. If a source is unreachable, skip the task and say so.
+            Finally run `npx -y @stetdev/stet report --root ${{ env.FACTS_ROOT }} --format markdown`,
+            commit your changes on a new branch and open a pull request with that report as the body.
+          claude_args: --allowedTools "Bash(npx -y @stetdev/stet:*),Bash(git:*),Bash(gh pr create:*),Read,Edit,WebFetch"
