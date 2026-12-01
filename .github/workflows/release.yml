@@ -15,7 +15,7 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm install -g npm@latest # trusted publishing needs npm 11.5.1+
+      - run: npm install -g npm@latest # trusted publishing + npm stage need a recent npm
       - run: bun install --frozen-lockfile
       - run: bun test
       - run: bunx tsc --noEmit
@@ -23,4 +23,5 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: test "$TAG" = "v$(node -p 'require("./package.json").version')"
-      - run: npm publish --provenance --access public
+      # Staged: the version goes live only after a maintainer approves it on npmjs.com with 2FA.
+      - run: npm stage publish . --provenance --access public
