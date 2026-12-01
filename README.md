@@ -9,8 +9,10 @@ Stet is Let's Encrypt for those facts. Every fact file carries a small certifica
 > *stet* (Latin, "let it stand"): the proofreader's mark for "this is checked, keep it".
 
 ```bash
-npx stet check                  # or bunx stet check: what in this folder cannot be trusted right now
+npx @stetdev/stet check         # what in this folder cannot be trusted right now
 ```
+
+Install it once with `npm i -g @stetdev/stet` (Node 20+) and the command is `stet`. `bunx @stetdev/stet` works too.
 
 ```
 error EXPIRED                    pricing/pro-plan.md
@@ -91,7 +93,7 @@ If the agent acts under a written permission, pass `--mandate <id|uri|file>` and
 ## Use it from Claude Code, Cursor, Codex
 
 ```json
-{ "mcpServers": { "stet": { "command": "bunx", "args": ["stet", "mcp", "--root", "/path/to/brain"] } } }
+{ "mcpServers": { "stet": { "command": "npx", "args": ["-y", "@stetdev/stet", "mcp", "--root", "/path/to/brain"] } } }
 ```
 
 Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`.
