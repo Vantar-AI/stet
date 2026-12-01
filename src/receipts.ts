@@ -58,8 +58,9 @@ export function ensureKeys(root: string): { created: boolean; pub: string } {
   return { created: true, pub: k.pub };
 }
 
-export function factRef(f: FactFile, on?: string): FactRef {
-  const v = validity(f.cert, on);
+export function factRef(f: FactFile, on?: string, conflicted = false): FactRef {
+  const base = validity(f.cert, on);
+  const v = base.valid && conflicted ? ({ valid: false, reason: "conflict" } as const) : base;
   return {
     file: f.path,
     sha256: sha(readFileSync(f.abs)),

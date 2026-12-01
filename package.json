@@ -1,6 +1,6 @@
 {
   "name": "@stetdev/stet",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Certificates for the facts your AI agents use. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
   "type": "module",

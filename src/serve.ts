@@ -1,6 +1,7 @@
 // The read path agents use (CLI `get`/`search` and MCP). Applies the certificate gate and writes receipts.
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { conflictedPaths } from "./check";
 import { loadConfig } from "./config";
 import { factRef, writeReceipt, type FactRef } from "./receipts";
 import { readFact, scan, type FactFile } from "./scan";
@@ -26,8 +27,10 @@ export interface ServeResult {
   engine?: string;
 }
 
-function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, snippet?: string): { served?: ServedFact; withheld?: { file: string; reason: string } } {
-  const v = validity(f.cert, on);
+function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, conflicted: Set<string>, snippet?: string): { served?: ServedFact; withheld?: { file: string; reason: string } } {
+  const base = validity(f.cert, on);
+  // A fact that contradicts another valid fact is not served as true: the agent cannot know which one is right.
+  const v = base.valid && conflicted.has(f.path) ? ({ valid: false, reason: "conflict" } as const) : base;
   if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason } };
   return {
     served: {
@@ -59,8 +62,9 @@ export function getFact(rootIn: string, rel: string, opts: ServeOptions = {}): S
   const mode = opts.mode ?? "verified";
   const on = today();
   const f = readFact(root, abs);
-  const g = gate(f, mode, on, true);
-  const receipt = record(root, opts.agent ?? "unknown", "get", rel, [factRef(f, on)], opts.receipts ?? true);
+  const conflicted = f.cert?.subject ? conflictedPaths(scan(root), on) : new Set<string>();
+  const g = gate(f, mode, on, true, conflicted);
+  const receipt = record(root, opts.agent ?? "unknown", "get", rel, [factRef(f, on, conflicted.has(f.path))], opts.receipts ?? true);
   return { mode, facts: g.served ? [g.served] : [], withheld: g.withheld ? [g.withheld] : [], receipt };
 }
 
@@ -71,6 +75,7 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
   const cfg = loadConfig(root);
   const files = scan(root);
   const byPath = new Map(files.map((f) => [f.path, f]));
+  const conflicted = conflictedPaths(files, on);
   const { engine, hits } = search(query, files, cfg, opts.limit ?? 10);
   const facts: ServedFact[] = [];
   const withheld: { file: string; reason: string }[] = [];
@@ -78,10 +83,10 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
   for (const h of hits) {
     const f = byPath.get(h.file) ?? (existsSync(join(root, h.file)) ? readFact(root, join(root, h.file)) : undefined);
     if (!f) continue;
-    const g = gate(f, mode, on, false, h.snippet);
+    const g = gate(f, mode, on, false, conflicted, h.snippet);
     if (g.served) facts.push(g.served);
     if (g.withheld) withheld.push(g.withheld);
-    if (g.served) refs.push(factRef(f, on));
+    if (g.served) refs.push(factRef(f, on, conflicted.has(f.path)));
   }
   const receipt = record(root, opts.agent ?? "unknown", "search", query, refs, opts.receipts ?? true);
   return { mode, facts, withheld, receipt, engine };
