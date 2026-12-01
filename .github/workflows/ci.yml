@@ -14,6 +14,14 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun test
       - run: bunx tsc --noEmit
+      - run: bun run build
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Node smoke test
+        env:
+          STET_TODAY: "2026-12-01"
+        run: node dist/cli.js check --root examples/brain --json > /dev/null
   action:
     runs-on: ubuntu-latest
     env:

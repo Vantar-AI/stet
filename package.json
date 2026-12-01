@@ -1,26 +1,31 @@
 {
   "name": "stet",
-  "type": "module",
-  "devDependencies": {
-    "@types/bun": "latest"
-  },
-  "peerDependencies": {
-    "typescript": "^5"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "yaml": "^2.9.1",
-    "zod": "^4.6.7"
-  },
   "version": "0.2.0",
   "description": "Certificates for the facts your AI agents use. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
+  "type": "module",
   "bin": {
-    "stet": "src/cli.ts"
+    "stet": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "SPEC.md",
+    "RECEIPTS.md",
+    "VISION.md",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE",
+    "schema",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=20"
   },
   "scripts": {
+    "build": "bun build src/cli.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "bun run build && bun test"
   },
   "keywords": [
     "ai-agents",
@@ -35,15 +40,15 @@
     "type": "git",
     "url": "https://github.com/Vantar-AI/stet.git"
   },
-  "files": [
-    "src",
-    "SPEC.md",
-    "RECEIPTS.md",
-    "VISION.md",
-    "schema",
-    "README.md",
-    "AGENTS.md",
-    "LICENSE",
-    "skills"
-  ]
+  "homepage": "https://github.com/Vantar-AI/stet",
+  "bugs": {
+    "url": "https://github.com/Vantar-AI/stet/issues"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7",
+    "typescript": "^5"
+  }
 }
