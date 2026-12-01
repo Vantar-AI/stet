@@ -1,6 +1,5 @@
 # Stet v0.1 build plan (30.11.2026, rope=2)
 
-PRD: ~/Business/VantarGroup/Projects/Stet/2026-11-30_PRD_Stet-Audit-Layer_v2.md
 Core idea: Let's Encrypt for company facts. Every fact file carries a certificate (source, checked_by, checked_on, expires, risk). Agents renew low-risk facts, people sign high-risk facts, agents only read valid facts, every read leaves a signed receipt.
 
 ## Design rules
