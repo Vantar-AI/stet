@@ -39,8 +39,13 @@ A fact is **valid** on day D when all of these hold:
 5. if `risk: high`, `checked_by` is a `person:`
 6. if `content_sha256` is set, it equals the sha256 of the fact text (line endings normalized to `\n`, outer whitespace trimmed). Editing the text after the check makes the fact invalid with reason `changed`. Frontmatter edits (tags, titles) do not.
 7. if the folder has `.stet/people.yml` and the fact is `risk: high` with a `person:` in `checked_by`: `signature` verifies with that person's listed key (see [Who may sign](#who-may-sign)). Otherwise the reason is `bad_signer`.
+8. if `risk: high`, `content_sha256` is set. Otherwise the reason is `no_hash` (since 0.7).
+9. if the path matches `risk.high_paths` in `.stet/config.yml` (globs such as `pricing/**`), the fact says `risk: high`. Otherwise the reason is `risk_policy`. A hand edit to `risk: low` cannot remove the need for a person.
+10. if the signing policy is pinned (see [Pinned policy](#pinned-policy)), it is unchanged. Otherwise every fact in the folder is invalid with reason `policy_changed`.
 
-Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`, `changed`, `bad_signer`.
+Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`, `changed`, `bad_signer`, `no_hash`, `risk_policy`, `policy_changed`.
+
+Dates must be real calendar days (`2026-02-30` is not a date). Only a person can lower a fact from `high` to `low` risk (with `people.yml`: with their key); an agent gets `RISK_DOWNGRADE`.
 
 All dates are UTC days (`YYYY-MM-DD`). "Today" is the current UTC date, so every machine agrees on the day a fact expires.
 
@@ -83,6 +88,16 @@ people:
 - Low-risk facts and agent ids are not affected.
 - High-risk facts signed before the file existed become `bad_signer` until their person signs again with a key. `stet check` lists them with the command.
 - Who may add people: whoever may merge changes to `people.yml`. Protect it with code owners or branch rules. Stet does not decide who your signers are. It makes the signature checkable.
+
+### Pinned policy
+
+`people.yml` lives in the folder, so someone who can write to the folder could delete it, and unsigned facts would count again. The pin stops that. It is the sha256 of `people.yml` plus `risk.high_paths`, kept **outside** the folder:
+
+- `stet person add` writes it, and `stet pin` writes it after a person reviewed a change. File: `$STET_STATE_DIR` (default `~/.local/state/stet`)`/pins/<folder id>.json`. The folder id is the hash of the folder's public key.
+- On a server or in CI, set `STET_POLICY_SHA256` (for example as a secret). It wins over the file.
+- When the policy differs from the pin, nothing is served (`policy_changed`) until a person runs `stet pin` again or restores the file.
+
+Without a pin and without the variable, nothing changes (as before 0.7).
 
 ## Receipts
 
@@ -132,7 +147,11 @@ Site builds read values from checked facts with `stet value <subject>`: it print
 
 People in published certificates: by default (`publish.people: pseudonym`) `checked_by` of a person becomes a stable pseudonym `person:anon-<16 hex>` (a keyed hash only this folder can compute), and `owner`, `note` and `signature` are left out. Readers still see that a person signed a high-risk fact. Set `publish.people: show` to publish names.
 
-`stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem` to detect a changed key.
+`stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem`. Without `--key`, Stet keeps the first key seen per origin (`known-origins.json` in the state folder, like SSH `known_hosts`) and refuses a different key later (`key_changed`) until `--accept-new-key`.
+
+Fetch limits (since 0.7): https only (plain http only for localhost), at most 2 MB, no redirects. Through MCP, where the agent picks the target, addresses that resolve to loopback, private, link-local or cloud metadata ranges are refused.
+
+A source that is not an `https://` URL (a file path, an internal wiki) is published as `internal`, without its quote.
 
 ## Keeping certificates fresh
 

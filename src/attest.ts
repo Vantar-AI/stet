@@ -4,6 +4,7 @@ import type { KeyObject } from "node:crypto";
 import { publicPemOf } from "./keys";
 import { loadPeople, personSignature, requireOwnKey } from "./people";
 import { parseDocument } from "yaml";
+import { highRiskPath } from "./anchor";
 import { loadConfig } from "./config";
 import { splitFrontmatter } from "./scan";
 import { addDays, contentHash, parseCertificate, today, type Certificate, type Risk } from "./spec";
@@ -64,7 +65,7 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       if (people && !input.key) throw new StetError("this folder has .stet/people.yml: lowering risk needs your own key (--key)", "NEEDS_KEY");
       if (people && input.key) requireOwnKey(people, input.by, publicPemOf(input.key));
     }
-    const risk = input.risk ?? old?.risk ?? "low";
+    const risk: Risk = highRiskPath(root, file) ? "high" : (input.risk ?? old?.risk ?? "low"); // risk.high_paths always wins
     const source = input.source ?? old?.source;
     if (input.result !== "refuted" && !source) throw new StetError("no source on file: pass --source <url-or-path>", "NO_SOURCE");
     const base = {

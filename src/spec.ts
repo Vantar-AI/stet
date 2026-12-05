@@ -28,9 +28,12 @@ export const RISKS: Risk[] = ["low", "high"];
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+/** Test mode: `bun test` (NODE_ENV=test) or STET_TEST=1. Only then do STET_TODAY and STET_TRUST_ROOTS count. */
+export const testMode = () => process.env.NODE_ENV === "test" || process.env.STET_TEST === "1";
+
 export function today(): string {
   const env = process.env.STET_TODAY;
-  if (env && DATE_RE.test(env)) return env;
+  if (env && DATE_RE.test(env) && testMode()) return env;
   return new Date().toISOString().slice(0, 10); // UTC: the same day for every machine
 }
 

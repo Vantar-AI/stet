@@ -107,6 +107,19 @@ async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoot
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
   const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
   const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on });
+  // Online, fail closed: a certificate whose revocation list or log cannot be read is not valid.
+  // (Someone who can block or replace those files must not turn a revoked certificate into a valid one.)
+  if (!o.offline && (!revoked || !log)) {
+    const missing = [!revoked && "revocation list", !log && "issuance log"].filter(Boolean).join(" and ");
+    if (!r.reasons.includes("status_unchecked")) r.reasons.push("status_unchecked");
+    r.details.push(`status_unchecked: no ${missing}${registry ? ` at ${registry}` : ""}: cannot tell if the certificate was revoked`);
+    r.valid = false;
+    r.status = "invalid";
+    r.label = null;
+  }
+  if (!o.offline && registry && /^https?:\/\//.test(registry) && typeof cert?.status_uri === "string" && !cert.status_uri.startsWith(registry.replace(/\/$/, "") + "/")) {
+    warnings.push(`registry ${registry} is not the one named in the certificate (${cert.status_uri})`);
+  }
   // A missing revocation list or log means "not checked", which verifyCert reports as a warning.
   r.warnings.push(...warnings);
   if (warnings.some((w) => w.startsWith("domain not checked:"))) r.warnings = r.warnings.filter((w) => w !== "domain not checked");

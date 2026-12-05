@@ -57,6 +57,10 @@ stet receipts verify --file receipts.jsonl --key public.pem
 
 The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`).
 
+A signature has exactly one encoding: 86 base64 characters plus `==`, and it must decode and encode back to the same text. Other forms fail.
+
+**Deleted tail lines.** A hash chain cannot show that the last lines were removed. Since 0.7, `stet` keeps the head of the chain (`count` and the sha256 of the last line) outside the folder, in `$STET_STATE_DIR/heads/<folder id>.json` (default `~/.local/state/stet`). `stet receipts verify` then reports `truncated` when the chain is shorter than the head or its line at that position differs. An auditor gets the same protection by keeping a copy of a recent head, or the hash of a recent line.
+
 ## Search text
 
 Search text can hold personal data ("refund for order 123 of jane@…"). Stet does not write it in clear text by default. `query` holds `hmac-sha256:<hex>`: HMAC-SHA256 of the NFC-normalized text, with a key derived from the folder's private key (`sha256("stet-hmac-v1:query:" + PKCS#8 DER)`). Only the folder that wrote the receipts can recompute it, so an outsider cannot guess short queries. The owner finds receipts for a known text with `stet receipts query "<text>"`, and can show an auditor the text and the matching line.

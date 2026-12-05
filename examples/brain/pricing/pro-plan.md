@@ -7,6 +7,7 @@ stet:
   checked_on: 2026-11-20
   expires: 2026-12-20
   risk: high
+  content_sha256: 91fbfef0c05c2bda78aa63fe3c6016b404b0ae8fa4753eaf80250857f0910c6e
   owner: anna@acme.example
   subject: pro-plan-price
   value: USD 49 per month

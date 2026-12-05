@@ -153,6 +153,8 @@ stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/per
 
 With `.stet/people.yml` in the folder, a high-risk fact is valid only with a signature from the listed key. A hand edit of the price or the expiry date breaks it.
 
+`stet person add` also pins this policy outside the folder. If someone deletes or edits `people.yml` later, Stet serves nothing until a person runs `stet pin`. List paths that are always high risk in `.stet/config.yml` (`risk.high_paths: ["pricing/**"]`), so a hand edit to `risk: low` does not help either.
+
 Privacy by default: receipts store a keyed hash of the search text (`stet receipts query "<text>"` finds them again), published facts show people as pseudonyms, and all dates are UTC.
 
 ## Test how an agent behaves
@@ -199,4 +201,4 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 ## Status
 
-v0.6 (npm `@stetdev/stet` 0.6.1). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.7 (npm `@stetdev/stet` 0.7.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

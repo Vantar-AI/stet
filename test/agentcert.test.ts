@@ -137,7 +137,7 @@ test("serial in revoked.json gives revoked; a tampered revoked.json is rejected"
   t.entries = [];
   const r = full(vec("revoked.json"), { revoked: t, domainSerials: undefined });
   expect(r.valid).toBe(false);
-  expect(r.reasons).toEqual(["bad_revocation_list"]);
+  expect(r.reasons).toEqual(["bad_revocation_list", "revoked"]); // the log still has the revoke entry
   const offline = full(vec("valid.json"), { revoked: undefined });
   expect(offline.valid).toBe(true);
   expect(offline.warnings).toContain("revocation not checked");
