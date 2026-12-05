@@ -87,5 +87,10 @@ test("an agent certificate binds the Web Bot Auth key; verify checks the operato
   const list = readFileSync(join(reg, "v1", "wba", "registry.txt"), "utf8");
   expect(list).toContain(`${base}/v1/wba/cards/${cert.serial}.json`);
   const card = JSON.parse(readFileSync(join(reg, "v1", "wba", "cards", `${cert.serial}.json`), "utf8"));
+  // draft-04: client_id equals the URL the card is served from; bot metadata is in web_bot_auth.
+  expect(card.client_id).toBe(`${base}/v1/wba/cards/${cert.serial}.json`);
+  expect(card.web_bot_auth.trigger).toBe("fetcher");
+  expect(card.purpose).toBeUndefined();
+  expect(card.jwks).toBeUndefined();
   expect(card).toMatchObject({ client_name: "Acme bot", client_uri: "https://acme.example", jwks_uri: "https://acme.example/.well-known/http-message-signatures-directory", stet_certificate: { serial: cert.serial, keyid, level: "verified" } });
 });

@@ -175,7 +175,7 @@ stet agent init … --wba-key web.pub.pem                 # binds the keyid in t
 - A site that verified a request signed with `keyid` X looks up the certificate with that `keyid` and reads owner, mandate, level and receipts.
 - The Web Bot Auth key must not be the receipt key (`stet agent init` refuses it). A key that signs every HTTP request is exposed more often than a key that signs receipts.
 - `stet agent verify` (online) fetches the directory and fails with `wba_key_missing` when the key is not listed. The thumbprint is computed from the key, never taken from `kid`.
-- The registry also publishes a Signature Agent Card per current certificate with a key (`/v1/wba/cards/<serial>.json`: `client_name`, `client_uri`, `purpose`, `jwks_uri`, and the extension `stet_certificate`) and the plain list of card URLs `/v1/wba/registry.txt` ([draft-meunier-webbotauth-registry](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-registry/)). Revoked and expired agents are left out.
+- The registry also publishes a Signature Agent Card per current certificate with a key (`/v1/wba/cards/<serial>.json`, an OAuth Client ID Metadata Document as in draft -04: `client_id` = the card's own URL, `client_name`, `client_uri`, `jwks_uri`, `web_bot_auth` with `trigger: fetcher` and the declared purpose, and the extension `stet_certificate`) and the plain list of card URLs `/v1/wba/registry.txt` ([draft-meunier-webbotauth-registry](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-registry/)). Revoked and expired agents are left out.
 
 ## Behaviour report
 
