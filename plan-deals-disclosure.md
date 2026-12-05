@@ -1,6 +1,6 @@
 # Plan: deals between certified agents, cancel and dispute, show only what is needed
 
-Status (05.12.2026): A, B in 0.10.1 (after an independent review fixed 7 findings). C in PR #24 for Malte's review. Open questions 1 and 2 answered: cancel policy per deal (mutual or window), payment ref in the terms.
+Status (05.12.2026): A, B in 0.10.1 (after an independent review fixed 7 findings). C released in 0.11.0 (Malte: merge and release, 05.12.). Open questions 1 and 2 answered: cancel policy per deal (mutual or window), payment ref in the terms.
 Rope-length: 1. This is signature and certificate code. `issuer.ts` and `keys.ts` changes are reviewed by a person.
 
 ## Why
