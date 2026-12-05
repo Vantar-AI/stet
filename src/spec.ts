@@ -46,7 +46,12 @@ export function daysBetween(from: string, to: string): number {
 
 function asDate(v: unknown): string | undefined {
   if (v instanceof Date) return v.toISOString().slice(0, 10);
-  if (typeof v === "string" && DATE_RE.test(v.trim())) return v.trim();
+  if (typeof v === "string" && DATE_RE.test(v.trim())) {
+    const d = v.trim();
+    // A real calendar day only: 2026-99-99 or 2026-02-30 is not a date.
+    const t = Date.parse(`${d}T00:00:00Z`);
+    return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === d ? d : undefined;
+  }
   return undefined;
 }
 

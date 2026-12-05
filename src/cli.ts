@@ -13,7 +13,7 @@ import { buildReport, renderHtml, renderMarkdown, renderText } from "./report";
 import { brief } from "./brief";
 import { checkSources, drifted, sourceFingerprint } from "./sources";
 import { AGENT_RULES, withRules } from "./rules";
-import { readFact, scan } from "./scan";
+import { factPath, readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
@@ -26,7 +26,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -141,9 +141,9 @@ function isInside(p: string, dir: string): boolean {
 function fileArg(root: string, pos: string[], flags: Flags): string {
   const rel = pos[0];
   if (!rel) fail("BAD_ARGS", "missing <file>", flags);
-  const abs = resolve(root, rel);
-  if (!abs.startsWith(root + "/") || !existsSync(abs)) fail("NOT_FOUND", `no such file under root: ${rel}`, flags);
-  return abs;
+  const abs = factPath(root, rel!);
+  if (!abs) fail("NOT_FOUND", `no such fact file: ${rel} (only .md files inside the folder, not in .stet or other dot-folders)`, flags);
+  return abs!;
 }
 
 // GitHub Actions: one annotation per finding, plus a Markdown table in the job summary.

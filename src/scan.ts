@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative, sep } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { parseCertificate, type Certificate } from "./spec";
 
@@ -47,6 +47,30 @@ export function readFact(root: string, abs: string): FactFile {
     frontmatterError,
     mtime: statSync(abs).mtime.toISOString().slice(0, 10),
   };
+}
+
+/**
+ * The absolute path of a fact file given by a caller (CLI, MCP, search engine), or null.
+ * Only Markdown files inside the folder: no `..`, no dot-folders (.stet holds the keys), no
+ * skipped folders, and no symlink that leads outside the folder.
+ */
+export function factPath(root: string, rel: string): string | null {
+  if (typeof rel !== "string" || !rel || rel.includes("\0")) return null;
+  const top = resolve(root);
+  const base = realpathSync(top);
+  const abs = resolve(top, rel);
+  const inside = relative(top, abs);
+  if (!inside || inside.startsWith("..") || isAbsolute(inside)) return null;
+  const parts = inside.split(sep);
+  if (parts.some((p) => p.startsWith(".") || SKIP_DIRS.has(p))) return null;
+  if (!abs.toLowerCase().endsWith(".md")) return null;
+  if (!existsSync(abs)) return null;
+  const real = realpathSync(abs);
+  const realInside = relative(base, real);
+  if (!realInside || realInside.startsWith("..") || isAbsolute(realInside)) return null;
+  if (realInside.split(sep).some((p) => p.startsWith(".") || SKIP_DIRS.has(p))) return null;
+  if (!statSync(real).isFile()) return null;
+  return abs;
 }
 
 export function scan(root: string): FactFile[] {

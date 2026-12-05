@@ -8,7 +8,7 @@ import { check, stats } from "./check";
 import { loadConfig } from "./config";
 import { factRef, readReceipts, writeReceipt } from "./receipts";
 import { renewQueue } from "./renew";
-import { readFact, scan } from "./scan";
+import { factPath, readFact, scan } from "./scan";
 import { getFact, searchFacts } from "./serve";
 import { fetchVerified } from "./publish";
 import { sourceFingerprint } from "./sources";
@@ -26,7 +26,7 @@ const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON
 
 export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
-  const server = new McpServer({ name: "stet", version: "0.6.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.6.1" }, { instructions: INSTRUCTIONS });
   // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
   const who = () => {
     if (process.env.STET_AGENT) return process.env.STET_AGENT;
@@ -84,8 +84,8 @@ export async function startMcp(rootIn: string) {
       },
     },
     async ({ file, result, evidence, source, risk, owner, quote }) => {
-      const abs = resolve(root, file);
-      if (!abs.startsWith(root + "/") || !existsSync(abs)) return { isError: true, content: [{ type: "text" as const, text: `no such file: ${file}` }] };
+      const abs = factPath(root, file);
+      if (!abs) return { isError: true, content: [{ type: "text" as const, text: `no such fact file: ${file} (only .md files inside the folder)` }] };
       try {
         const fp = result === "refuted" ? {} : await sourceFingerprint(root, source ?? readFact(root, abs).cert?.source, quote);
         const cert = attest(root, abs, { by: who().startsWith("agent:") ? who() : `agent:${who()}`, result, evidence, source, risk, owner, ...fp });
