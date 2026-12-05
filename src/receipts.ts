@@ -2,6 +2,7 @@ import { generateKeyPairSync, randomUUID } from "node:crypto";
 import { canonical, privateKeyFromPem, sha, signWith, verifyWith } from "./keys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { advanceHead, readHead } from "./anchor";
 import { stetDir } from "./config";
 import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
@@ -113,7 +114,9 @@ export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | 
   body.sig = signCanonical(root, body);
   const dir = receiptDir(root);
   mkdirSync(dir, { recursive: true });
-  appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), JSON.stringify(body) + "\n");
+  const line = JSON.stringify(body);
+  appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), line + "\n");
+  advanceHead(root, body.prev, line, () => readReceipts(root).length);
   return body;
 }
 
@@ -132,7 +135,7 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
 export interface VerifyResult {
   ok: boolean;
   count: number;
-  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" }[];
+  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" }[];
 }
 
 /** Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md). */
@@ -160,6 +163,12 @@ export function verifyLines(lines: string[], publicPem: string): VerifyResult {
 
 export function verifyReceipts(root: string): VerifyResult {
   const all = readReceipts(root);
-  if (!all.length) return { ok: true, count: 0, problems: [] };
-  return verifyLines(all.map((r) => r.line), readFileSync(keyPaths(root).pub, "utf8"));
+  const head = readHead(root);
+  const r = all.length ? verifyLines(all.map((x) => x.line), readFileSync(keyPaths(root).pub, "utf8")) : { ok: true, count: 0, problems: [] as VerifyResult["problems"] };
+  // The head kept outside the folder: lines at the end cannot be deleted or rewritten unnoticed.
+  if (head && (all.length < head.count || sha(all[head.count - 1]!.line) !== head.last_sha256)) {
+    r.problems.push({ id: `head ${head.count}`, problem: "truncated" });
+    r.ok = false;
+  }
+  return r;
 }

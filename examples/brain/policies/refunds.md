@@ -7,6 +7,7 @@ stet:
   checked_on: 2026-11-15
   expires: 2026-12-15
   risk: high
+  content_sha256: f861275fad9f62ace3e2cb89cb500c5bacf54b250193df77c22264d6c0c8c880
   owner: ben@acme.example
   public: true
 ---

@@ -9,6 +9,7 @@ export interface Config {
   qmd_collection?: string;
   receipts: { query: "hmac" | "plain" | "none" }; // search text in receipts: keyed hash (default), clear text, or left out
   publish: { people: "pseudonym" | "show" }; // person ids in stet.json: stable pseudonym (default) or as written
+  risk: { high_paths: string[] }; // globs: facts here are always high risk (an edit to risk: low does not lower them)
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -17,6 +18,7 @@ export const DEFAULT_CONFIG: Config = {
   search: "auto",
   receipts: { query: "hmac" },
   publish: { people: "pseudonym" },
+  risk: { high_paths: [] },
 };
 
 export const stetDir = (root: string) => join(root, ".stet");
@@ -31,6 +33,7 @@ export function loadConfig(root: string): Config {
     ttl_days: { ...DEFAULT_CONFIG.ttl_days, ...(raw.ttl_days ?? {}) },
     receipts: { ...DEFAULT_CONFIG.receipts, ...(raw.receipts ?? {}) },
     publish: { ...DEFAULT_CONFIG.publish, ...(raw.publish ?? {}) },
+    risk: { high_paths: Array.isArray(raw.risk?.high_paths) ? raw.risk!.high_paths.filter((x): x is string => typeof x === "string") : [] },
   };
 }
 
@@ -52,6 +55,8 @@ receipts:
   query: hmac      # hmac = keyed hash of the search text (only this folder's key can match it), plain, or none
 publish:
   people: pseudonym # person ids in .well-known/stet.json: pseudonym (person:anon-…) or show; owner and note are only published with show
+risk:
+  high_paths: []    # e.g. ["pricing/**", "policies/**", "legal/**"]: always high risk, whatever the file says
 `,
     );
   }

@@ -18,7 +18,10 @@ export type Code =
   | "SUPERSEDED_TARGET_MISSING"
   | "STALE_MARKER"
   | "CHANGED"
-  | "BAD_SIGNER";
+  | "BAD_SIGNER"
+  | "RISK_POLICY"
+  | "POLICY_CHANGED"
+  | "NO_HASH";
 
 export interface Finding {
   code: Code;
@@ -85,6 +88,9 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
     }
     const v = factValidity(f, on);
     if (!v.valid && v.reason === "bad_signer") add({ code: "BAD_SIGNER", level: "error", file: f.path, message: `no valid signature by ${c.checked_by} with the key in .stet/people.yml`, fix: `${c.checked_by} runs: stet sign ${f.path} --by ${c.checked_by} --key <their private.pem>` });
+    if (!v.valid && v.reason === "policy_changed") add({ code: "POLICY_CHANGED", level: "error", file: f.path, message: ".stet/people.yml or risk.high_paths changed since it was pinned: no fact is served", fix: "A person reviews the change, then runs: stet pin (or restores the old file)" });
+    if (!v.valid && v.reason === "no_hash") add({ code: "NO_HASH", level: "error", file: f.path, message: "high-risk fact without content_sha256: the text it was checked with is unknown", fix: `A person re-checks it, then runs: stet sign ${f.path} --by person:<email>` });
+    if (!v.valid && v.reason === "risk_policy") add({ code: "RISK_POLICY", level: "error", file: f.path, message: "this path is listed in risk.high_paths, but the certificate says risk: low", fix: `A person checks it, then runs: stet sign ${f.path} --by person:<email>` });
     if (!v.valid && v.reason === "changed") add({ code: "CHANGED", level: "error", file: f.path, message: "the text changed after it was checked", fix: `Re-check the new text against ${c.source ?? "its source"}, then run: ${attestCmd}` });
     if (v.valid && STALE_RE.test(f.body + "\n" + String(f.frontmatter.description ?? ""))) {
       add({ code: "STALE_MARKER", level: "warn", file: f.path, message: "text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid", fix: `Set stet.superseded_by or stet.status: unconfirmed in ${f.path}.` });

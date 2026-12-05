@@ -14,6 +14,7 @@ import { brief } from "./brief";
 import { checkSources, drifted, sourceFingerprint } from "./sources";
 import { AGENT_RULES, withRules } from "./rules";
 import { factPath, readFact, scan } from "./scan";
+import { writePin } from "./anchor";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
@@ -26,7 +27,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.6.1";
+const VERSION = "0.7.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -42,6 +43,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   sign <file> --by person:<email> [--key <private.pem>|-] [--note "..."]   A person confirms a high-risk fact
                                (with .stet/people.yml, --key is required and must match the listed key)
   person keygen --out <dir>    A personal signing key, outside the fact folder
+  pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
   person list                  Who may sign, with key fingerprints
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
@@ -52,7 +54,8 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
-  fetch <domain|page|url> [--key <pem>] [--mode ..]   Read another company's public facts (finds them from any page); checks signature, hashes, validity
+  fetch <domain|page|url> [--key <pem>] [--mode ..]   Read another company's public facts (finds them from any page); checks signature, hashes, validity.
+                       https only. Without --key, the first key seen per domain is kept; a new key needs --accept-new-key
   mcp                          Start the MCP server (stdio)
 
 Behaviour check (see AGENT-CERT.md#behaviour-report):
@@ -362,7 +365,7 @@ async function main() {
         if (!target) fail("BAD_ARGS", "missing <domain|url>", flags);
         const keyFile = str(flags, "key");
         if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `no such key file: ${keyFile}`, flags);
-        const r = await fetchVerified(root, target!, { mode, agent, receipts, key: keyFile ? readFileSync(keyFile, "utf8") : undefined });
+        const r = await fetchVerified(root, target!, { mode, agent, receipts, key: keyFile ? readFileSync(keyFile, "utf8") : undefined, acceptNewKey: flags["accept-new-key"] === true });
         const { url, problems, facts: served, withheld } = r;
         const v = { ok: r.ok, problems };
         out(r, () => [
@@ -375,6 +378,12 @@ async function main() {
       }
       case "behave":
         return await behaveCommand(root, pos, flags);
+      case "pin": {
+        // A person reviewed .stet/people.yml and risk.high_paths: record this policy outside the folder.
+        const p = writePin(root);
+        if (!p) fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
+        return out({ ok: true, ...p }, () => `✓ pinned the signing policy ${p!.policy_sha256.slice(0, 16)}… in ${p!.path}\n  For CI or a server, set STET_POLICY_SHA256=${p!.policy_sha256}`, flags);
+      }
       case "person": {
         const sub = pos[0];
         if (sub === "keygen") {

@@ -122,12 +122,27 @@ test("after revoke and rebuild, verify says revoked; a tampered registry is caug
   const list = JSON.parse(readFileSync(join(reg, "v1", "revoked.json"), "utf8"));
   list.entries = [];
   writeFileSync(join(reg, "v1", "revoked.json"), JSON.stringify(list));
-  expect((await verifyTarget(cert.serial, opts())).results[0]!.reasons).toEqual(["bad_revocation_list"]);
+  expect((await verifyTarget(cert.serial, opts())).results[0]!.reasons).toEqual(["bad_revocation_list", "revoked"]);
   const v = await verifyRegistry(reg, { roots: [root.publicPem] });
   expect(v.ok).toBe(false);
   expect(v.problems.join(" ")).toContain("revocation list");
   // a registry under another root is not trusted
   expect((await verifyRegistry(reg, { roots: [generateEd25519().publicPem] })).ok).toBe(false);
+});
+
+test("fail closed: no revocation list or no log means not valid online; the log alone still shows a revocation", async () => {
+  revokeCert(state, privateKeyFromPem(issuing.privatePem), cert.serial, "key_compromise");
+  buildRegistry(state, reg, { url: base });
+  // the revocation list is removed (or an old one from before the revocation is served): the log still shows it
+  rmSync(join(reg, "v1", "revoked.json"));
+  const noList = await verifyTarget(cert.serial, opts());
+  expect(noList.valid).toBe(false);
+  expect(noList.results[0]!.reasons).toEqual(["revoked", "status_unchecked"]);
+  // the attacker also removes the log: online that is not valid (before 0.7 it was valid, with warnings)
+  rmSync(join(reg, "v1", "log.jsonl"));
+  const gone = await verifyTarget(cert.serial, opts());
+  expect(gone.valid).toBe(false);
+  expect(gone.results[0]!.reasons).toEqual(["status_unchecked"]);
 });
 
 const runCli = (args: string[], env: Record<string, string> = {}, stdin?: string) => {

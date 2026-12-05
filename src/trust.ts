@@ -2,6 +2,7 @@
 // SECURITY CODE (rope 1). Only certificates that chain to a pinned root are "Stet Certified".
 import { existsSync, readFileSync } from "node:fs";
 import { keyFingerprint } from "./keys";
+import { testMode } from "./spec";
 
 /**
  * Pinned Stet root public keys (Ed25519, SPKI PEM), owned by Vantar Group LLC.
@@ -30,6 +31,8 @@ export interface TrustRoots {
  */
 export function trustRoots(env: string | undefined = process.env.STET_TRUST_ROOTS): TrustRoots {
   if (!env?.trim()) return { roots: [...PINNED_ROOTS], source: "pinned" };
+  // A replaced root decides every agent check. Never accept it silently in production.
+  if (!testMode()) throw new Error("STET_TRUST_ROOTS is for tests and demos only: also set STET_TEST=1");
   const roots = env
     .split(",")
     .map((p) => p.trim())

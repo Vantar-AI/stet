@@ -66,7 +66,9 @@ export function signWith(priv: KeyObject, body: object): string {
 
 /** Check a base64 Ed25519 signature over the canonical JSON of `body`. Never throws. */
 export function verifyWith(publicPem: string, body: object, sig: string | undefined): boolean {
-  if (typeof sig !== "string" || !sig) return false;
+  // Exactly one encoding per signature: 64 bytes, canonical base64. Spare bits or extra text make it invalid.
+  if (typeof sig !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(sig)) return false;
+  if (Buffer.from(sig, "base64").toString("base64") !== sig) return false;
   try {
     const key = createPublicKey(publicPem);
     if (key.asymmetricKeyType !== "ed25519") return false;

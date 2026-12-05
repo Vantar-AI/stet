@@ -6,6 +6,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { writePin } from "./anchor";
 import { stetDir } from "./config";
 import { keyFingerprint, samePublicKey, signWith, verifyWith } from "./keys";
 import type { Certificate } from "./spec";
@@ -17,13 +18,14 @@ export interface Person {
 
 export const peoplePath = (root: string) => join(stetDir(root), "people.yml");
 
-const cache = new Map<string, { mtime: number; people: Map<string, string> }>();
+const cache = new Map<string, { mtime: string; people: Map<string, string> }>();
 
 /** The people file as id → public key, or null when the folder has no people file. */
 export function loadPeople(root: string): Map<string, string> | null {
   const p = peoplePath(root);
   if (!existsSync(p)) return null;
-  const mtime = statSync(p).mtimeMs;
+  const st = statSync(p);
+  const mtime = `${st.mtimeMs}:${st.size}:${st.ino}`;
   const hit = cache.get(p);
   if (hit && hit.mtime === mtime) return hit.people;
   const raw = (parseYaml(readFileSync(p, "utf8")) ?? {}) as { people?: { id?: unknown; key?: unknown }[] };
@@ -49,6 +51,7 @@ export function addPerson(root: string, id: string, publicPem: string): { path: 
   const header = "# People who may sign high-risk facts (stet sign). Review every change to this file like code.\n";
   writeFileSync(p, header + stringifyYaml({ people: list }, { lineWidth: 0 }));
   cache.delete(p);
+  writePin(root); // a person changed the signing policy: pin it outside the folder
   return { path: p, fingerprint };
 }
 

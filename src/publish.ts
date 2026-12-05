@@ -12,12 +12,16 @@ import { factValidity } from "./validity";
 import { parseCertificate, today, validity, type Certificate } from "./spec";
 import { loadConfig } from "./config";
 import { pseudonym } from "./privacy";
+import { stateDir } from "./anchor";
 
 /** The certificate as published: person ids become pseudonyms, owner and note stay home, unless publish.people is "show". */
 export function publicCert(root: string, c: Certificate, people: "pseudonym" | "show"): Certificate {
-  if (people === "show") return c;
+  // A source that is not a public web page (a file path, an internal tool) is not published, nor its quote.
+  const internal = !!c.source && !/^https:\/\//i.test(c.source);
+  const src: Partial<Certificate> = internal ? { source: "internal", source_quote: undefined, source_sha256: undefined } : {};
+  if (people === "show") return { ...c, ...src };
   const { owner: _o, note: _n, signature: _s, ...rest } = c;
-  return { ...rest, checked_by: rest.checked_by ? pseudonym(root, rest.checked_by) : undefined };
+  return { ...rest, ...src, checked_by: rest.checked_by ? pseudonym(root, rest.checked_by) : undefined };
 }
 
 export interface PublishedFact {
@@ -181,10 +185,61 @@ export function verifyFactsDoc(doc: FactsDoc, opts: { key?: string; on?: string;
   return { ok: problems.length === 0, problems, facts };
 }
 
-/** `acme.com` → https://acme.com/.well-known/stet.json; a full URL is used as given. */
-export function factsUrl(target: string): string {
-  if (/^https?:\/\//.test(target)) return target;
-  return `https://${target.replace(/\/+$/, "")}/${WELL_KNOWN}`;
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const MAX_BYTES = 2_000_000; // a facts document larger than 2 MB is refused
+
+export interface FetchSafety {
+  /** CLI and tests: true. MCP (the agent picks the target): false, so no private or loopback address and no plain http. */
+  allowPrivate?: boolean;
+}
+
+/** `acme.com` → https://acme.com/.well-known/stet.json; a full URL is used as given. Plain http only for localhost. */
+export function factsUrl(target: string, safety: FetchSafety = {}): string {
+  const url = /^https?:\/\//i.test(target) ? target : `https://${target.replace(/\/+$/, "")}/${WELL_KNOWN}`;
+  const u = new URL(url);
+  if (u.protocol === "http:" && !(safety.allowPrivate !== false && LOOPBACK.has(u.hostname))) throw new Error(`${url}: only https (plain http only for localhost, for tests)`);
+  return url;
+}
+
+/** True for loopback, private, link-local, CGNAT and unique-local addresses. */
+export function privateAddress(ip: string): boolean {
+  const v4 = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(v4);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
+  }
+  const x = ip.toLowerCase();
+  return x === "::" || x === "::1" || /^f[cd]/.test(x) || /^fe[89ab]/.test(x);
+}
+
+async function assertPublicHost(url: string): Promise<void> {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+  const { lookup } = await import("node:dns/promises");
+  const addrs = /^[\d.]+$|:/.test(host) ? [{ address: host }] : await lookup(host, { all: true }).catch(() => []);
+  if (!addrs.length) throw new Error(`cannot resolve ${host}`);
+  const bad = addrs.find((a) => privateAddress(a.address));
+  if (bad) throw new Error(`${host} resolves to a private address (${bad.address}): refused`);
+}
+
+async function readCapped(res: Response, url: string): Promise<string> {
+  const len = Number(res.headers.get("content-length") ?? "0");
+  if (len > MAX_BYTES) throw new Error(`${url}: larger than ${MAX_BYTES} bytes`);
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_BYTES) {
+      await reader.cancel();
+      throw new Error(`${url}: larger than ${MAX_BYTES} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export function discoverLink(linkHeader: string | null, html: string): string | undefined {
@@ -196,8 +251,9 @@ export function discoverLink(linkHeader: string | null, html: string): string | 
   return undefined;
 }
 
-export async function fetchFactsDoc(target: string, depth = 0): Promise<{ url: string; doc: FactsDoc }> {
-  const url = factsUrl(target);
+export async function fetchFactsDoc(target: string, depth = 0, safety: FetchSafety = {}): Promise<{ url: string; doc: FactsDoc }> {
+  const url = factsUrl(target, safety);
+  if (safety.allowPrivate === false) await assertPublicHost(url);
   let res: Response;
   try {
     res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
@@ -207,15 +263,20 @@ export async function fetchFactsDoc(target: string, depth = 0): Promise<{ url: s
     throw new Error(`cannot reach ${url} (${cause})`);
   }
   if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
+  const text = await readCapped(res, url);
   if ((res.headers.get("content-type") ?? "").includes("html") && depth === 0) {
     // A normal page: follow its rel="stet-facts" link (HTML or Link header), same origin only.
-    const href = discoverLink(res.headers.get("link"), await res.text());
+    const href = discoverLink(res.headers.get("link"), text);
     if (!href) throw new Error(`${url} is a page without a rel="stet-facts" link`);
     const next = new URL(href, url);
     if (next.origin !== new URL(url).origin) throw new Error(`rel="stet-facts" points to another origin: ${next.origin}`);
-    return fetchFactsDoc(next.toString(), 1);
+    return fetchFactsDoc(next.toString(), 1, safety);
   }
-  return { url, doc: (await res.json()) as FactsDoc };
+  try {
+    return { url, doc: JSON.parse(text) as FactsDoc };
+  } catch {
+    throw new Error(`${url}: not JSON`);
+  }
 }
 
 export interface FetchResult {
@@ -229,10 +290,18 @@ export interface FetchResult {
 }
 
 /** Fetch, verify and gate another domain's facts. Writes a receipt when `root` has a .stet folder. */
-export async function fetchVerified(root: string, target: string, opts: { mode?: "verified" | "annotate"; agent: string; receipts?: boolean; key?: string }): Promise<FetchResult> {
+export async function fetchVerified(root: string, target: string, opts: { mode?: "verified" | "annotate"; agent: string; receipts?: boolean; key?: string; acceptNewKey?: boolean } & FetchSafety): Promise<FetchResult> {
   const mode = opts.mode ?? "verified";
-  const { url, doc } = await fetchFactsDoc(target);
+  const { url, doc } = await fetchFactsDoc(target, 0, opts);
   const v = verifyFactsDoc(doc, { key: opts.key, origin: new URL(url).host });
+  // Without --key: remember the key seen first for this origin; a different key later is refused (like SSH known_hosts).
+  if (v.ok && !opts.key && typeof doc.key === "string") {
+    const k = knownKey(new URL(url).host, doc.key, opts.acceptNewKey === true);
+    if (k) {
+      v.ok = false;
+      v.problems.push(k);
+    }
+  }
   const facts = v.ok ? v.facts.filter((f) => f.valid || mode === "annotate") : [];
   const withheld = v.ok
     ? v.facts.filter((f) => !f.valid && mode === "verified").map((f) => ({ file: f.path, reason: f.reason }))
@@ -247,4 +316,18 @@ export async function fetchVerified(root: string, target: string, opts: { mode?:
     });
   }
   return { url, origin: doc.origin, ok: v.ok, problems: v.problems, mode, facts, withheld };
+}
+
+/** The known-origins file (outside the folder). Returns a problem text when the origin's key changed. */
+function knownKey(origin: string, keyPem: string, acceptNew: boolean): string | undefined {
+  const file = join(stateDir(), "known-origins.json");
+  const known: Record<string, string> = existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Record<string, string>) : {};
+  const fp = sha(keyPem.trim());
+  if (known[origin] && known[origin] !== fp && !acceptNew) return `key_changed: ${origin} signed with a different key than seen before (${file}). If the company rotated its key, fetch again with --accept-new-key`;
+  if (known[origin] !== fp) {
+    known[origin] = fp;
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(file, JSON.stringify(known, null, 2) + "\n", { mode: 0o600 });
+  }
+  return undefined;
 }

@@ -8,6 +8,7 @@ import { delegate, revokeCert, statePaths, type IssuerDoc } from "../src/issuer"
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { readReceipts, writeReceipt } from "../src/receipts";
 
+process.env.STET_TEST = "1";
 process.env.STET_TODAY = "2026-12-01";
 const out = join(import.meta.dir, "..", "test", "vectors", "agent-cert");
 mkdirSync(out, { recursive: true });

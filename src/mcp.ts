@@ -26,7 +26,7 @@ const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON
 
 export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
-  const server = new McpServer({ name: "stet", version: "0.6.1" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.7.0" }, { instructions: INSTRUCTIONS });
   // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
   const who = () => {
     if (process.env.STET_AGENT) return process.env.STET_AGENT;
@@ -111,7 +111,7 @@ export async function startMcp(rootIn: string) {
     },
     async ({ target, mode }) => {
       try {
-        return json(await fetchVerified(root, target, { mode, agent: who() }));
+        return json(await fetchVerified(root, target, { mode, agent: who(), allowPrivate: false })); // the agent picks the target: no internal hosts
       } catch (e) {
         return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };
       }

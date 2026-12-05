@@ -371,6 +371,7 @@ export type Reason =
   | "not_in_log"
   | "domain_mismatch"
   | "bad_receipts"
+  | "status_unchecked"
   | "self_declared";
 
 export interface CertCheck {
@@ -503,6 +504,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     else {
       const h = certSha(cert);
       if (!l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h)) add("not_in_log", `no issue entry for ${cert.serial} with this certificate hash`);
+      // The log is append-only and signed line by line: a revoke entry there counts even when an
+      // older revocation list (from before the revocation) is served.
+      const rev = l.entries.find((e) => e.event === "revoke" && e.serial === cert.serial);
+      if (rev) add("revoked", `revoke entry in the log${(rev as { reason?: string }).reason ? ` (${(rev as { reason?: string }).reason})` : ""}`);
     }
   } else warnings.push("log not checked");
 

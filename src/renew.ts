@@ -5,7 +5,7 @@ import type { FactFile } from "./scan";
 
 export interface RenewTask {
   file: string;
-  why: "source_changed" | "no_cert" | "changed" | "expired" | "expiring" | "no_source" | "no_expiry" | "unconfirmed" | "needs_sign" | "bad_signer";
+  why: "source_changed" | "no_cert" | "changed" | "expired" | "expiring" | "no_source" | "no_expiry" | "unconfirmed" | "needs_sign" | "bad_signer" | "policy_changed" | "risk_policy" | "no_hash";
   risk: "low" | "high";
   source?: string;
   owner?: string;
@@ -40,7 +40,7 @@ export function renewQueue(files: FactFile[], opts: { on?: string; expiringDays?
         : attest(c.source);
     tasks.push({ file: f.path, why, risk: c.risk, source: c.source, owner: c.owner, excerpt, next });
   }
-  const rank: Record<RenewTask["why"], number> = { source_changed: 0, changed: 0, expired: 0, needs_sign: 1, bad_signer: 1, unconfirmed: 2, no_source: 3, no_expiry: 4, expiring: 5, no_cert: 6 };
+  const rank: Record<RenewTask["why"], number> = { source_changed: 0, changed: 0, expired: 0, policy_changed: 0, needs_sign: 1, bad_signer: 1, risk_policy: 1, no_hash: 1, unconfirmed: 2, no_source: 3, no_expiry: 4, expiring: 5, no_cert: 6 };
   tasks.sort((a, b) => (a.risk === b.risk ? 0 : a.risk === "high" ? -1 : 1) || rank[a.why] - rank[b.why] || a.file.localeCompare(b.file));
   return opts.max ? tasks.slice(0, opts.max) : tasks;
 }
@@ -54,6 +54,12 @@ export function nextStep(f: FactFile, reason: string): string {
       return c?.status === "pending_sign"
         ? `An agent already checked this. Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>`
         : `Check it against ${c?.source ?? "its source"}, then run: ${attest} (a person must sign it after)`;
+    case "policy_changed":
+      return "A person reviews .stet/people.yml and risk.high_paths in .stet/config.yml, then runs: stet pin";
+    case "no_hash":
+      return `A high-risk fact needs the hash of the checked text. A person re-checks it, then runs: stet sign ${f.path} --by person:<email>`;
+    case "risk_policy":
+      return `This path is high risk (risk.high_paths): a person signs it: stet sign ${f.path} --by person:<email>`;
     case "bad_signer":
       return `The signature does not match the key listed for ${c?.checked_by ?? "the signer"} in .stet/people.yml. That person runs: stet sign ${f.path} --by ${c?.checked_by ?? "person:<email>"} --key <their private.pem>`;
     case "conflict":
