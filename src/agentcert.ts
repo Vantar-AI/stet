@@ -121,7 +121,7 @@ export interface AgentCert {
 /** The checks each level needs, all with result "pass". */
 export const REQUIRED_CHECKS: Record<"verified" | "audited", string[]> = {
   verified: ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain"],
-  audited: ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain", "receipts_review", "limits_sandbox", "facts_strict"],
+  audited: ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain", "receipts_review", "limits_sandbox", "facts_strict", "behavior_facts"],
 };
 
 export const LEVEL_LABEL: Record<Level, string> = {

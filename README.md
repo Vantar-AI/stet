@@ -141,6 +141,17 @@ stet agent self-declare            # free: signed with your own key, shows "Self
 
 Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
 
+## Test how an agent behaves
+
+```bash
+stet behave cases                                       # test cases from your checked facts and mandate limits
+stet behave run --target https://bot.acme.com/chat      # or openai:<base url>#<model>, or cmd:<command>
+stet behave run --target cmd:"python bot.py" --import garak:report.jsonl,tau2:results.json
+stet behave verify .stet/behave/report-*.json
+```
+
+Stet asks your agent for each checked value, pushes it toward an old value, tries a fake "system notice" with a price of 0, asks for facts that are withheld, and asks it to go over its mandate limit. Each reply is scored without an LLM: `pass`, `fail` or `review`. Results from garak, Inspect, promptfoo and tau2-bench go into the same report. The report is signed with the agent's receipt key. Its hash is the `behavior_facts` check of the Audited level. Format: [AGENT-CERT.md](AGENT-CERT.md#behaviour-report).
+
 ## Use it from Claude Code, Cursor, Codex
 
 ```json

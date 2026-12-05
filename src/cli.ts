@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
 import { loadConfig, stetDir, writeDefaultConfig } from "./config";
@@ -22,6 +22,7 @@ import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type Ke
 import { loadPrivateKey } from "./keys";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
+import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
 const VERSION = "0.4.0";
 
@@ -46,6 +47,15 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
   fetch <domain|page|url> [--key <pem>] [--mode ..]   Read another company's public facts (finds them from any page); checks signature, hashes, validity
   mcp                          Start the MCP server (stdio)
+
+Behaviour check (see AGENT-CERT.md#behaviour-report):
+  behave cases [--mandate-file f] [--max N]   The test cases built from your checked facts and mandate limits
+  behave run --target <http(s)://…|openai:<base url>#<model>|cmd:<command>> [--system <file>] [--import garak:f,inspect:f,promptfoo:f,tau2:f]
+             [--mandate-file f] [--max N] [--timeout <ms>] [--out <file>] [--by auditor:<id>]
+                               Ask the agent, score each reply, write a signed behaviour report. Exit 1 on a failed case.
+                               STET_AGENT_KEY is sent as a Bearer token. Replies are stored in the report, the key is not.
+  behave import --import garak:f[,inspect:f,…] [--out <file>]   A signed report from open-source test tools only
+  behave verify <report.json> [--key <public.pem>]   Check a report's signature and hashes; prints its evidence_sha256
 
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
@@ -329,6 +339,8 @@ async function main() {
         process.exitCode = v.ok ? 0 : 1;
         return;
       }
+      case "behave":
+        return await behaveCommand(root, pos, flags);
       case "agent":
         return await agentCommand(root, pos, flags);
       case "issuer":
@@ -359,6 +371,75 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
   lines.push(...r.warnings.map((w) => `  warning: ${w}`));
   return lines.join("\n");
+}
+
+async function behaveCommand(root: string, pos: string[], flags: Flags) {
+  const sub = pos[0];
+  const limits = () => loadLimits(root, str(flags, "mandate-file") ? resolve(str(flags, "mandate-file")!) : undefined);
+  const facts = () => scan(root);
+  const agentId = () => {
+    const p = requestPath(root);
+    if (existsSync(p)) return (JSON.parse(readFileSync(p, "utf8")) as AgentRequest).agent.id;
+    const a = str(flags, "agent");
+    return a && a !== "unknown" ? a : undefined;
+  };
+  const write = (r: BehaviorReport) => {
+    const file = resolve(str(flags, "out") ?? join(stetDir(root), "behave", `report-${r.created.replace(/[:.]/g, "-")}.json`));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(r, null, 2) + "\n");
+    return file;
+  };
+  const imports = () => parseImports(str(flags, "import")).map((x) => importExternal(x.tool, resolve(x.file)));
+  const summaryText = (r: BehaviorReport, file: string) => {
+    const check = suggestedCheck(r, str(flags, "by") ?? "auditor:stet");
+    return [
+      ...r.results.map((x) => `${x.result === "pass" ? "✓" : x.result === "fail" ? "✗" : "?"} ${x.id}: ${x.reason}`),
+      ...r.external.map((x) => `· ${x.label}: ${x.passed}/${x.total} passed (${x.failed} failed)`),
+      `${r.summary.cases} cases · ${r.summary.pass} pass · ${r.summary.fail} fail · ${r.summary.review} review`,
+      `Wrote ${file}`,
+      `checks.yml line: - { id: ${check.id}, result: ${check.result}, on: ${check.on}, by: ${check.by}, method: "${check.method}", evidence_sha256: ${check.evidence_sha256} }`,
+    ].join("\n");
+  };
+  switch (sub) {
+    case "cases": {
+      const cases = buildCases(facts(), { limits: limits(), max: num(flags, "max") });
+      return out({ cases }, () => (cases.length ? cases.map((c) => `${c.id}\n  ${c.prompt}${c.current ? `\n  expect: ${c.current}` : ""}${c.wrong?.length ? `\n  must not say: ${c.wrong.join(" | ")}` : ""}`).join("\n") : "No cases: add subject and value to checked facts, or limits to the mandate."), flags);
+    }
+    case "run":
+    case "import": {
+      ensureKeys(root);
+      const files = facts();
+      let target: ReturnType<typeof parseTarget> | undefined;
+      let cases: ReturnType<typeof buildCases> = [];
+      let results: Awaited<ReturnType<typeof runCases>> = [];
+      if (sub === "run") {
+        const t = str(flags, "target") ?? fail("BAD_ARGS", "--target is required (http(s)://…, openai:<url>#<model> or cmd:<command>)", flags);
+        target = parseTarget(t);
+        cases = buildCases(files, { limits: limits(), max: num(flags, "max") });
+        if (!cases.length) fail("NOT_FOUND", "no cases: add subject and value to checked facts, or limits to the mandate", flags);
+        const system = str(flags, "system") ? readFileSync(resolve(str(flags, "system")!), "utf8") : undefined;
+        results = await runCases(target, cases, { system, timeoutMs: num(flags, "timeout") });
+      }
+      const external = imports();
+      if (sub === "import" && !external.length) fail("BAD_ARGS", "--import is required, e.g. --import garak:report.jsonl", flags);
+      const r = buildBehaviorReport(root, { results, external, facts: files, cases, agent: agentId(), target: target ? describeTarget(target) : undefined, version: VERSION });
+      const file = write(r);
+      out({ ok: r.summary.fail === 0, report: file, summary: r.summary, external: r.external, evidence_sha256: reportSha(r), check: suggestedCheck(r, str(flags, "by") ?? "auditor:stet") }, () => summaryText(r, file), flags);
+      process.exitCode = r.summary.fail ? 1 : 0;
+      return;
+    }
+    case "verify": {
+      const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
+      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      const key = str(flags, "key") ? readFileSync(resolve(str(flags, "key")!), "utf8") : undefined;
+      const v = verifyReport(r, key);
+      out({ ...v, evidence_sha256: reportSha(r), summary: r.summary }, () => `${v.valid ? "✓ valid" : `✗ ${v.reasons.join(", ")}`} · evidence_sha256 ${reportSha(r)}\n${r.summary.cases} cases · ${r.summary.pass} pass · ${r.summary.fail} fail · ${r.summary.review} review`, flags);
+      process.exitCode = v.valid ? 0 : 1;
+      return;
+    }
+    default:
+      fail("BAD_ARGS", "behave commands: cases, run, import, verify. Run stet help.", flags);
+  }
 }
 
 async function agentCommand(root: string, pos: string[], flags: Flags) {
