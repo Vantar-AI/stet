@@ -77,3 +77,14 @@ A mandate is the permission an agent acts under: who it acts for, what it may do
 - That the facts were true. It proves which facts, in which certificate state, and who checked them.
 - What the model did with the facts. Pair receipts with model and runtime attestation for that.
 - Anything if the private key leaked. Rotate keys and keep the old public keys to verify old logs.
+
+## Proof for one receipt (since 0.10)
+
+The hash chain proves the order, but to check one receipt you need all lines before it. To give an insurer or auditor one receipt only:
+
+1. `stet receipts checkpoint` signs `{v, type: "stet-receipt-checkpoint", size, root, last, ts}` with the folder key. `root` is the Merkle tree hash of the first `size` lines as in RFC 9162 section 2.1 (leaf = SHA-256(0x00 || raw line), node = SHA-256(0x01 || left || right)). `last` is the sha256 of line `size`.
+2. `stet receipts prove <receipt-id>` writes `{v, type: "stet-receipt-proof", receipt, index, path, checkpoint}`. It reuses the newest checkpoint that still matches the log, or signs a new one.
+3. `stet receipts verify-proof proof.json --key public.pem` checks the checkpoint signature, the receipt signature, and that the path leads from the receipt to the root.
+
+A checkpoint does not stop someone with the private key from signing a different log later. Publishing checkpoints in a public log closes that gap.
+

@@ -52,6 +52,9 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+  receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
+  receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
+  receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
@@ -322,6 +325,28 @@ async function main() {
           const v = file ? verifyLines(readFileSync(file, "utf8").split("\n").filter(Boolean), readFileSync(keyFile!, "utf8")) : verifyReceipts(root);
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}`).join("\n")}`), flags);
           process.exitCode = v.ok ? 0 : 1;
+          return;
+        }
+        if (pos[0] === "checkpoint") {
+          const { writeCheckpoint } = await import("./proofs");
+          const c = writeCheckpoint(root);
+          return out(c, () => `✓ signed checkpoint over ${c.size} receipts, root ${c.root.slice(0, 16)}…`, flags);
+        }
+        if (pos[0] === "prove") {
+          const id = pos[1] ?? fail("BAD_ARGS", "missing <receipt-id> (see stet receipts --json)", flags);
+          const { proveReceipt } = await import("./proofs");
+          const p = proveReceipt(root, id!);
+          const file = str(flags, "out");
+          if (file) writeFileSync(resolve(file), JSON.stringify(p, null, 2) + "\n");
+          return out(file ? { ok: true, file, index: p.index, size: p.checkpoint.size } : p, () => `${file ? `Wrote ${file}: ` : ""}receipt ${p.index + 1} of ${p.checkpoint.size}, ${p.path.length} hashes. Check it with: stet receipts verify-proof <file> --key public.pem`, flags);
+        }
+        if (pos[0] === "verify-proof") {
+          const f = pos[1] ?? fail("BAD_ARGS", "missing <proof.json>", flags);
+          const keyFile = str(flags, "key");
+          const { verifyProof, proofKey } = await import("./proofs");
+          const v = verifyProof(JSON.parse(readFileSync(resolve(f!), "utf8")), keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
+          out(v, () => (v.valid ? `✓ receipt ${v.receipt?.id} (${v.receipt?.kind} by ${v.receipt?.agent}) is in the signed log` : `✗ ${v.problems.join("; ")}`), flags);
+          process.exitCode = v.valid ? 0 : 1;
           return;
         }
         if (pos[0] === "query") {
