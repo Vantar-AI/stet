@@ -57,9 +57,10 @@ test("keys: canonical sign and verify, Ed25519 only, fingerprints ignore PEM for
   expect(loadPrivateKey(f).asymmetricKeyType).toBe("ed25519");
 });
 
-test("trust: no real root is pinned yet; STET_TRUST_ROOTS replaces the pinned roots and is reported", () => {
-  expect(PINNED_ROOTS).toEqual([]);
-  expect(trustRoots(undefined)).toEqual({ roots: [], source: "pinned" });
+test("trust: the real Stet root is pinned, a test-root certificate fails against it; STET_TRUST_ROOTS replaces the pinned roots and is reported", () => {
+  expect(PINNED_ROOTS.length).toBe(1);
+  expect(keyFingerprint(PINNED_ROOTS[0]!)).toBe("21bf1a96d5f80b24dd8f026c29887969024863c3bf95d62aff8215885db6ca9f");
+  expect(trustRoots(undefined)).toEqual({ roots: [...PINNED_ROOTS], source: "pinned" });
   const r = verifyCert(vec("valid.json"), { ...trustRoots(undefined), issuer: issuer(), on: ON });
   expect(r.valid).toBe(false);
   expect(r.reasons).toContain("untrusted_issuer");

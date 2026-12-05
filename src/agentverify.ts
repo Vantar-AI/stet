@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
-import { trustRoots, type TrustRoots } from "./trust";
+import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 
@@ -59,7 +59,7 @@ async function registryJson<T>(registry: string, rel: string): Promise<T | undef
 }
 
 function needRegistry(o: AgentVerifyOptions): string {
-  const r = o.registry ?? process.env.STET_REGISTRY;
+  const r = o.registry ?? process.env.STET_REGISTRY ?? (o.offline ? undefined : DEFAULT_REGISTRY);
   if (!r) throw new Error("no registry: pass --registry <url> or set STET_REGISTRY");
   if (o.offline && /^https?:\/\//.test(r)) throw new Error("--offline cannot use a registry URL");
   return r;
