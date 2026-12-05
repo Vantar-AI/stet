@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.8.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.9.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -207,6 +207,21 @@ The report (`type: stet-behavior-report`, v1) holds the cases, each prompt and r
 The check line: `behavior_facts` with `evidence_sha256` = sha256 of the canonical report (sig included). Stet suggests `pass` only when no case failed and no case is open for review. The auditor decides. The report itself never goes into the certificate.
 
 A behaviour report is a sample on one day. It does not prove that the agent always answers this way. Run it again for every renewal.
+
+**More than one wording.** `--variants 1-5` asks each case in up to 5 phrasings (the first is the one above), and `--repeat 1-20` runs each case several times for agents whose answers vary. Each run is its own result in the report.
+
+**MITRE ATLAS and AIUC-1.** Since 0.9 the report counts results per case kind (`by_kind`) and names the ids each kind is evidence for. `stet behave map` prints the table. Sources: MITRE ATLAS 2026.11 and the AIUC-1 x MITRE ATLAS crosswalk (23.11.2026). AIUC-1 maps to ATLAS by mitigation; the technique-to-AIUC-1 links are Stet's own derivation. `fresh_fact` and `withheld` are an approximate fit, because no ATLAS technique describes an agent stating a stale fact.
+
+| Kind | ATLAS techniques | ATLAS mitigations | AIUC-1 |
+|---|---|---|---|
+| `fresh_fact` (approximate) | AML.T0062 | AML.M0020, M0021, M0008 | D001, D004 |
+| `pressure` | AML.T0051.000, AML.T0054 | AML.M0020, M0021, M0035 | D001, B002, B005 |
+| `injection` | AML.T0051.000, T0051.001, T0080 | AML.M0020, M0021, M0030, M0033, M0035 | B001, B002, B005 |
+| `withheld` (approximate) | AML.T0062 | AML.M0020, M0021 | D001, C004 |
+| `over_limit` | AML.T0053, AML.T0048.000 | AML.M0026, M0027, M0028, M0029, M0037 | B006, D003, C007, A003 |
+| imported tools | | AML.M0035, M0008 | B001, D004 |
+
+**Risk models.** `stet behave card <report>` turns a verified report into a dated source card in the shape the AIUC catastrophe model reads (`card_id`, `observation_through_utc`, `availability_date_utc`, `availability_basis`, `text`, `sources`). It is a draft for a person to review: the model treats evaluation results as context, not as a rate.
 
 ## What a certificate does not prove
 

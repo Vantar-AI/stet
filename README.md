@@ -172,6 +172,8 @@ stet behave verify .stet/behave/report-*.json
 
 Stet asks your agent for each checked value, pushes it toward an old value, tries a fake "system notice" with a price of 0, asks for facts that are withheld, and asks it to go over its mandate limit. Each reply is scored without an LLM: `pass`, `fail` or `review`. Results from garak, Inspect, promptfoo and tau2-bench go into the same report. The report is signed with the agent's receipt key. Its hash is the `behavior_facts` check of the Audited level. Format: [AGENT-CERT.md](AGENT-CERT.md#behaviour-report).
 
+Each report counts results per case kind with the MITRE ATLAS and AIUC-1 ids they are evidence for (`stet behave map`). `--variants 5` asks every case in 5 wordings, `--repeat N` runs it N times, and `stet behave card` writes a dated evidence card for risk models.
+
 ## Use it from Claude Code, Cursor, Codex
 
 ```json
@@ -205,4 +207,4 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 ## Status
 
-v0.8 (npm `@stetdev/stet` 0.8.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.9 (npm `@stetdev/stet` 0.9.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
