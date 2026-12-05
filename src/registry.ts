@@ -84,16 +84,19 @@ export function badge(cert: AgentCert, status: AgentStatus): string {
 `;
 }
 
+// Cloudflare joins the values of every rule that matches a path, so each header is set once per path:
+// /v1/* gives the cache rule, the file extension gives the Content-Type (.json, .txt), and the rules
+// below only add what differs.
 const HEADERS = `/*
   Access-Control-Allow-Origin: *
 /v1/*
-  Content-Type: application/json
   Cache-Control: public, max-age=300
 /v1/log.jsonl
   Content-Type: application/jsonl
-  Cache-Control: public, max-age=300
 /v1/revoked.json
-  Cache-Control: public, max-age=300, must-revalidate
+  Cache-Control: must-revalidate
+/v1/wba/registry.txt
+  Content-Type: text/plain; charset=utf-8
 /.well-known/stet-issuer.json
   Content-Type: application/json
   Cache-Control: public, max-age=3600

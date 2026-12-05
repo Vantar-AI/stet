@@ -202,3 +202,19 @@ test("MCP smoke test: stet_agent_verify returns the same JSON as the CLI", async
     await client.close();
   }
 });
+
+test("_headers sets Content-Type at most once for every registry path (Cloudflare joins matching rules)", () => {
+  const src = readFileSync(join(import.meta.dir, "..", "src", "registry.ts"), "utf8");
+  const block = src.slice(src.indexOf("const HEADERS = `") + 17, src.indexOf("`;", src.indexOf("const HEADERS = `")));
+  const rules: { pattern: string; headers: string[] }[] = [];
+  for (const line of block.split("\n")) {
+    if (!line.trim()) continue;
+    if (!line.startsWith(" ")) rules.push({ pattern: line.trim(), headers: [] });
+    else rules.at(-1)!.headers.push(line.trim().split(":")[0]!.toLowerCase());
+  }
+  const match = (p: string, path: string) => (p.endsWith("*") ? path.startsWith(p.slice(0, -1)) : p === path);
+  for (const path of ["/v1/index.json", "/v1/log.jsonl", "/v1/revoked.json", "/v1/wba/registry.txt", "/v1/wba/cards/sac_2026_000001.json", "/.well-known/stet-issuer.json", "/badge/x.svg"]) {
+    const hs = rules.filter((r) => match(r.pattern, path)).flatMap((r) => r.headers);
+    expect(hs.filter((h) => h === "content-type").length).toBeLessThanOrEqual(1);
+  }
+});
