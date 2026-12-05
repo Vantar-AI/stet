@@ -61,6 +61,6 @@ risk:
     );
   }
   const gi = join(dir, ".gitignore");
-  if (!existsSync(gi)) writeFileSync(gi, "keys/private.pem\n");
+  if (!existsSync(gi)) writeFileSync(gi, "keys/private.pem\nagent/disclosures.json\n");
   return p;
 }

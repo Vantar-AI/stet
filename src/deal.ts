@@ -3,6 +3,7 @@
 // not move money; the deal, its cancel records and both certificates are the evidence.
 import { randomBytes } from "node:crypto";
 import { verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { applyDisclosures, isPresentation, type Presentation } from "./disclose";
 import { trustRoots } from "./trust";
 import { canonical, samePublicKey, sha, signWith, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, writeReceipt } from "./receipts";
@@ -60,7 +61,9 @@ export type DealReason =
   | "over_mandate"
   | "currency_mismatch"
   | "cert_not_valid_at_deal"
-  | "bad_cancel";
+  | "bad_cancel"
+  | "bad_disclosure"
+  | "limit_hidden";
 
 export interface DealCheck {
   status: DealStatus;
@@ -199,12 +202,26 @@ function revokedAt(check: CertCheck): string | undefined {
 }
 
 export interface VerifyDealOptions {
-  certs: AgentCert[]; // the certificates of both parties (from the bundle or the registry)
+  // The certificates of both parties (from the bundle or the registry). A certificate with hidden
+  // fields can come as a presentation that reveals the mandate fields the deal needs.
+  certs: (AgentCert | Presentation)[];
   // Result of verifying each certificate on the deal date (stet agent verify with --on), by serial.
   // Without it only the signatures and mandates are checked, and a warning says so.
   certChecks?: Record<string, CertCheck>;
   records?: DealCancel[]; // cancel and accept-cancel records
   roots?: string[]; // trust roots for the certificate signatures (default: the pinned Stet root)
+}
+
+/** Each certificate as issued (for hashes and signatures) and as a view with revealed fields (for mandates). */
+type Resolved = { issued: AgentCert; view: AgentCert; hidden: number; problems: string[] };
+function resolveCerts(list: (AgentCert | Presentation)[]): Resolved[] {
+  return list.flatMap((x) => {
+    const issued = isPresentation(x) ? x.certificate : x;
+    if (!issued || typeof issued !== "object") return [];
+    if (!Array.isArray((issued as unknown as { _sd?: unknown })._sd)) return [{ issued, view: issued, hidden: 0, problems: [] }];
+    const a = applyDisclosures(issued, isPresentation(x) && Array.isArray(x.disclosures) ? x.disclosures : []);
+    return [{ issued, view: a.view, hidden: a.hidden, problems: a.problems }];
+  });
 }
 
 export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
@@ -223,13 +240,15 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     details,
     warnings,
     parties: (Array.isArray(deal?.parties) ? deal.parties : []).filter((p) => p && typeof p === "object").map((p) => {
-      const c = o.certs.find((x) => x.serial === p.cert && sha(canonical(x)) === p.cert_sha256);
+      const c = findCert(p)?.issued;
       return { role: p.role, agent: p.agent, cert: p.cert, level: c?.level, operator: c?.operator.legal_name };
     }),
     ...(cancelInfo ? { cancel: cancelInfo } : {}),
   });
   let status: DealStatus = "valid";
   let cancelInfo: DealCheck["cancel"];
+  const resolved = resolveCerts(Array.isArray(o.certs) ? o.certs : []);
+  const findCert = (p: DealParty) => resolved.find((c) => c.issued.serial === p.cert && sha(canonical(c.issued)) === p.cert_sha256);
 
   if (deal?.type !== "stet-deal" || deal.v !== 1 || typeof deal.id !== "string" || !Array.isArray(deal.parties)) {
     add("bad_format", "not a stet-deal v1");
@@ -252,8 +271,9 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
   const body = dealBody(deal);
   const t = deal.terms;
   for (const p of deal.parties) {
-    const cert = o.certs.find((c) => c.serial === p.cert && sha(canonical(c)) === p.cert_sha256);
-    if (!cert) {
+    const found = findCert(p);
+    const cert = found?.issued;
+    if (!found || !cert) {
       add("cert_mismatch", `${p.agent}: no certificate ${p.cert} with sha256 ${p.cert_sha256.slice(0, 12)}…`);
       continue;
     }
@@ -265,10 +285,13 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     const { sig: _s, ...pFields } = p;
     if (!verifyWith(cert.agent.receipt_key, partyBody(body, pFields), p.sig)) add("bad_sig", `${p.agent}: signature does not match the terms, its party fields and its receipt_key`);
     if (p.mandate_sha256 !== cert.mandate.sha256) add("mandate_mismatch", `${p.agent}: mandate hash is not the certificate's`);
+    // A changed or foreign disclosure is an attempt to show a mandate that was never signed.
+    for (const why of found.problems) add("bad_disclosure", `${p.agent}: ${why}`);
 
     // The mandate in the certificate must allow this action and amount.
-    const sum = cert.mandate.summary;
+    const sum = found.view.mandate.summary;
     if (!sum) warnings.push(`${p.agent}: the certificate has no mandate summary; the limit was not checked`);
+    else if (!Array.isArray(sum.actions)) add("action_not_in_mandate", `${p.agent}: its mandate actions are hidden; present mandate.summary.actions`);
     else {
       if (!sum.actions.includes(t.action)) add("action_not_in_mandate", `${p.agent}: ${t.action} is not in its mandate (${sum.actions.join(", ")})`);
       const lim = sum.limits?.find((l) => l.action === t.action && l.max_per_action !== undefined);
@@ -276,6 +299,9 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
       else if (lim) {
         if (lim.currency !== t.currency) add("currency_mismatch", `${p.agent}: limit is in ${lim.currency}, the deal in ${t.currency}`);
         else if (compareDecimal(t.amount, lim.max_per_action!) > 0) add("over_mandate", `${p.agent}: ${t.amount} ${t.currency} is over its limit of ${lim.max_per_action} per ${t.action}`);
+      } else if (sum.actions.includes(t.action) && found.hidden > 0) {
+        // The limit may be one of the hidden fields. Fail closed until it is shown.
+        add("limit_hidden", `${p.agent}: no visible limit for ${t.action} and ${found.hidden} hidden field(s); present mandate.summary.limits.${t.action} (or every hidden field if there is no limit)`);
       } else if (sum.actions.includes(t.action)) warnings.push(`${p.agent}: no limit per action for ${t.action} in its mandate`);
     }
 
@@ -294,7 +320,7 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
 
   // Cancel records: never delete the deal; decide the status.
   const dealTs = deal.parties.map((p) => p.ts).sort().at(-1)!;
-  const keyOf = (agent: string) => o.certs.find((c) => c.agent.id === agent && deal.parties.some((p) => p.agent === agent && p.cert === c.serial))?.agent.receipt_key;
+  const keyOf = (agent: string) => resolved.find((c) => c.issued.agent.id === agent && deal.parties.some((p) => p.agent === agent && p.cert === c.issued.serial))?.issued.agent.receipt_key;
   const goodRecord = (r: DealCancel) => {
     const { sig, ...rest } = r;
     const key = keyOf(r.agent);
@@ -320,7 +346,8 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
 }
 
 /** Everything an insurer or a payment provider needs, in one file. */
-export function dealBundle(deal: Deal, certs: AgentCert[], records: DealCancel[] = []) {
-  const used = certs.filter((c) => deal.parties.some((p) => p.cert === c.serial && p.cert_sha256 === sha(canonical(c))));
+export function dealBundle(deal: Deal, certs: (AgentCert | Presentation)[], records: DealCancel[] = []) {
+  const issued = (c: AgentCert | Presentation) => (isPresentation(c) ? c.certificate : c);
+  const used = certs.filter((c) => deal.parties.some((p) => p.cert === issued(c).serial && p.cert_sha256 === sha(canonical(issued(c)))));
   return { v: 1 as const, type: "stet-deal-bundle" as const, deal, records, certificates: used, deal_sha256: dealSha(deal) };
 }

@@ -1,0 +1,147 @@
+// Selective disclosure for agent certificates (AGENT-CERT.md, "Hidden fields"), in the style of
+// SD-JWT (IETF): the issuer signs salted hashes of some fields instead of the fields. The agent keeps
+// the salts and values (disclosures) and reveals only what a site needs. Accountability fields
+// (serial, level, operator name and domain, keys, mandate hash, dates, issuer) can never be hidden.
+import { createHash, randomBytes } from "node:crypto";
+import type { AgentCert, MandateLimit } from "./agentcert";
+
+/** Paths that may be hidden. `mandate.summary.limits.<action>` hides one limit. */
+export const HIDEABLE = [
+  "agent.purpose",
+  "agent.runtime",
+  "operator.responsible_person",
+  "operator.contact",
+  "operator.registration_id",
+  "mandate.summary.actions",
+  "mandate.summary.counterparties",
+  "mandate.summary.human_approval_over",
+] as const;
+const LIMIT_PATH = /^mandate\.summary\.limits\.([a-z][a-z0-9_]{0,63})$/;
+
+export const hideable = (path: string) => (HIDEABLE as readonly string[]).includes(path) || LIMIT_PATH.test(path);
+
+const b64u = (s: string) => Buffer.from(s, "utf8").toString("base64url");
+const unb64u = (s: string) => Buffer.from(s, "base64url").toString("utf8");
+export const disclosureDigest = (disclosure: string) => createHash("sha256").update(Buffer.from(disclosure, "utf8")).digest("hex");
+const B64U = /^[A-Za-z0-9_-]+$/;
+
+export interface Presentation {
+  v: 1;
+  type: "stet-agent-presentation";
+  certificate: AgentCert;
+  disclosures: string[]; // base64url of JSON [salt, path, value]
+}
+
+type Obj = Record<string, unknown>;
+const get = (o: Obj, path: string[]): unknown => path.reduce<unknown>((x, k) => (x && typeof x === "object" ? (x as Obj)[k] : undefined), o);
+
+/**
+ * Take the fields at `paths` out of an unsigned certificate body and return the body with `_sd`
+ * (sorted digests) and the disclosures the agent keeps. Call before signing.
+ */
+export function hideFields<T extends Obj>(body: T, paths: string[]): { body: T & { _sd: string[]; sd_alg: "sha-256" }; disclosures: string[] } {
+  const out = structuredClone(body) as Obj;
+  const disclosures: string[] = [];
+  for (const path of [...new Set(paths)]) {
+    if (!hideable(path)) throw new Error(`${path} cannot be hidden (allowed: ${HIDEABLE.join(", ")}, mandate.summary.limits.<action>)`);
+    const lim = LIMIT_PATH.exec(path);
+    let value: unknown;
+    if (lim) {
+      const sum = get(out, ["mandate", "summary"]) as { limits?: MandateLimit[] } | undefined;
+      const i = sum?.limits?.findIndex((l) => l.action === lim[1]) ?? -1;
+      if (i < 0) throw new Error(`${path}: the mandate has no limit for ${lim[1]}`);
+      value = sum!.limits![i];
+      sum!.limits!.splice(i, 1);
+      if (!sum!.limits!.length) delete sum!.limits;
+    } else {
+      const keys = path.split(".");
+      const parent = get(out, keys.slice(0, -1)) as Obj | undefined;
+      value = parent?.[keys.at(-1)!];
+      if (value === undefined) throw new Error(`${path}: the certificate has no such field`);
+      delete parent![keys.at(-1)!];
+    }
+    disclosures.push(b64u(JSON.stringify([randomBytes(16).toString("base64url"), path, value])));
+  }
+  return { body: { ...(out as T), _sd: disclosures.map(disclosureDigest).sort(), sd_alg: "sha-256" }, disclosures };
+}
+
+/** A presentation that reveals only the chosen paths. */
+export function present(cert: AgentCert, disclosures: string[], reveal: string[]): Presentation {
+  const want = new Set(reveal);
+  const chosen = disclosures.filter((d) => {
+    try {
+      return want.has(JSON.parse(unb64u(d))[1]);
+    } catch {
+      return false;
+    }
+  });
+  const missing = [...want].filter((p) => !chosen.some((d) => JSON.parse(unb64u(d))[1] === p));
+  if (missing.length) throw new Error(`no disclosure for: ${missing.join(", ")}`);
+  return { v: 1, type: "stet-agent-presentation", certificate: cert, disclosures: chosen };
+}
+
+export const isPresentation = (v: unknown): v is Presentation => !!v && typeof v === "object" && (v as Presentation).type === "stet-agent-presentation";
+
+/**
+ * Check disclosures against the certificate's `_sd` and return a view of the certificate with the
+ * revealed fields put back. The signature is checked on the certificate as issued, not on this view.
+ */
+export function applyDisclosures(cert: AgentCert, disclosures: string[]): { view: AgentCert; revealed: string[]; hidden: number; problems: string[] } {
+  const problems: string[] = [];
+  const sd = (cert as unknown as { _sd?: string[] })._sd ?? [];
+  const view = structuredClone(cert) as unknown as Obj;
+  const revealed: string[] = [];
+  const seen = new Set<string>();
+  for (const d of disclosures) {
+    if (typeof d !== "string" || !B64U.test(d)) {
+      problems.push("a disclosure has characters outside base64url");
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(unb64u(d));
+    } catch {
+      problems.push("a disclosure is not base64url JSON");
+      continue;
+    }
+    const [salt, path, value] = Array.isArray(parsed) ? parsed : [];
+    if (typeof salt !== "string" || typeof path !== "string" || parsed === undefined || (parsed as unknown[]).length !== 3) {
+      problems.push("a disclosure is not [salt, path, value]");
+      continue;
+    }
+    if (!sd.includes(disclosureDigest(d))) problems.push(`${path}: not in the certificate's _sd (changed or from another certificate)`);
+    else if (!hideable(path)) problems.push(`${path}: cannot be a hidden field`);
+    else if (seen.has(path)) problems.push(`${path}: disclosed twice`);
+    else {
+      seen.add(path);
+      const lim = LIMIT_PATH.exec(path);
+      if (lim) {
+        const l = value as MandateLimit;
+        if (!l || l.action !== lim[1]) {
+          problems.push(`${path}: the value is for another action`);
+          continue;
+        }
+        const m = view.mandate as Obj;
+        const sum = (m.summary ??= { actions: [] }) as { limits?: MandateLimit[] };
+        if (sum.limits?.some((x) => x.action === l.action)) {
+          problems.push(`${path}: the certificate already shows this limit`);
+          continue;
+        }
+        (sum.limits ??= []).push(l);
+      } else {
+        const keys = path.split(".");
+        let parent = view;
+        for (const k of keys.slice(0, -1)) parent = (parent[k] ??= {}) as Obj;
+        if (parent[keys.at(-1)!] !== undefined) {
+          problems.push(`${path}: the certificate already shows this field`);
+          continue;
+        }
+        parent[keys.at(-1)!] = value;
+      }
+      revealed.push(path);
+    }
+  }
+  delete view._sd;
+  delete view.sd_alg;
+  return { view: view as unknown as AgentCert, revealed, hidden: sd.length - revealed.length, problems };
+}

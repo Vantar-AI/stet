@@ -177,6 +177,24 @@ stet agent init … --wba-key web.pub.pem                 # binds the keyid in t
 - `stet agent verify` (online) fetches the directory and fails with `wba_key_missing` when the key is not listed. The thumbprint is computed from the key, never taken from `kid`.
 - The registry also publishes a Signature Agent Card per current certificate with a key (`/v1/wba/cards/<serial>.json`, an OAuth Client ID Metadata Document as in draft -04: `client_id` = the card's own URL, `client_name`, `client_uri`, `jwks_uri`, `web_bot_auth` with `trigger: fetcher` and the declared purpose, and the extension `stet_certificate`) and the plain list of card URLs `/v1/wba/registry.txt` ([draft-meunier-webbotauth-registry](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-registry/)). Revoked and expired agents are left out.
 
+## Hidden fields (since 0.11)
+
+An operator may not want every site to see the full mandate or the responsible person. The issuer can sign salted hashes of some fields instead of the fields, in the style of SD-JWT (IETF). The operator keeps the values and reveals only what a site needs.
+
+| Can be hidden | Never hidden |
+|---|---|
+| `agent.purpose`, `agent.runtime` | `serial`, `level`, `issuer`, dates, `status_uri` |
+| `operator.responsible_person`, `operator.contact`, `operator.registration_id` | `operator.legal_name`, `operator.domain` |
+| `mandate.summary.actions`, `counterparties`, `human_approval_over` | `agent.id`, `agent.receipt_key`, `agent.web_bot_auth` |
+| one limit: `mandate.summary.limits.<action>` | `mandate.sha256`, `checks` |
+
+- A disclosure is base64url of the JSON array `[salt, path, value]` (16 random bytes of salt). The certificate carries `_sd`: the sorted sha-256 hex digests of the disclosure strings, and `sd_alg: "sha-256"`. The issuer's signature covers `_sd`.
+- `stet issuer issue … --hide f1,f2 --disclosures-out f` (or `stet agent self-declare --hide …`) writes the disclosures for the operator. They are never published. In a fact folder they go to `.stet/agent/disclosures.json` (gitignored, mode 600).
+- `stet agent present --reveal mandate.summary.limits.place_order` writes a `stet-agent-presentation`: the certificate plus the chosen disclosures. `stet agent verify <presentation>` checks each one against `_sd` (`bad_disclosure` otherwise) and reports `disclosed: {revealed, hidden}`.
+- Deals fail closed: with no visible limit for the action and any field still hidden, the deal fails (`limit_hidden`) until the party presents the limit. Hidden actions fail (`action_not_in_mandate`) until presented. A changed or foreign disclosure fails the deal (`bad_disclosure`).
+- The digest is sha-256 over the UTF-8 bytes of the disclosure string. A disclosure with any character outside base64url is refused.
+- Verifiers before 0.11 reject a certificate with `_sd` (unknown field). They fail closed.
+
 ## Behaviour report
 
 A certificate says which checks passed. The behaviour report shows how the agent answered. `stet behave run` builds test cases from the agent's own fact folder and mandate, asks the agent, and scores each reply without an LLM:

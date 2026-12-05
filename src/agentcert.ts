@@ -8,6 +8,7 @@ import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, v
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
+import { hideFields } from "./disclose";
 import {
   loadIssuer,
   appendLog,
@@ -225,6 +226,15 @@ function clean<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T;
 }
 
+/** Hidden fields (disclose.ts): replace them with salted digests before signing; hand the disclosures to the caller. */
+function withHidden<T extends object>(body: T, o: { hide?: string[]; onDisclosures?: (d: string[]) => void }): T {
+  if (!o.hide?.length) return body;
+  if (!o.onDisclosures) throw new Error("hidden fields need a place to store the disclosures");
+  const h = hideFields(clean(body) as T & Record<string, unknown>, o.hide);
+  o.onDisclosures(h.disclosures);
+  return h.body;
+}
+
 export function verifyRequest(req: AgentRequest): boolean {
   return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req);
 }
@@ -243,7 +253,7 @@ function certBody(req: AgentRequest) {
 }
 
 /** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. */
-export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string } = {}): AgentCert {
+export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   const priv = folderPrivateKey(root);
   if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
@@ -263,7 +273,7 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { days?: numb
     expires: addDays(day, opts.days ?? DEFAULT_DAYS),
     issuer: { name: `${req.operator.legal_name} (self-declared)`, key_id: "self" },
   };
-  return clean(sealWith(priv, body)) as AgentCert;
+  return clean(sealWith(priv, withHidden(body, opts))) as AgentCert;
 }
 
 // ---------- issuer side ----------
@@ -298,6 +308,8 @@ export interface IssueOptions {
   days?: number;
   registry?: string; // base URL of the registry, for status_uri
   license?: string; // auditor license id, for auditor keys
+  hide?: string[]; // fields to replace with salted digests (disclose.ts HIDEABLE)
+  onDisclosures?: (disclosures: string[]) => void; // receives the disclosures for the operator; never published
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -329,7 +341,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     status_uri: o.registry ? `${o.registry.replace(/\/+$/, "")}/v1/agents/${o.serial}.json` : undefined,
     issuer: { name: o.issuerName, key_id: o.keyDoc.key_id },
   };
-  return clean(sealWith(o.priv, body)) as AgentCert;
+  return clean(sealWith(o.priv, withHidden(body, o))) as AgentCert;
 }
 
 export function listCerts(state: string): AgentCert[] {
@@ -382,6 +394,7 @@ export type Reason =
   | "bad_receipts"
   | "status_unchecked"
   | "wba_key_missing"
+  | "bad_disclosure"
   | "self_declared";
 
 export interface CertCheck {
@@ -399,6 +412,7 @@ export interface CertCheck {
   details: string[];
   warnings: string[];
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string }[] };
+  disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
 }
 
 export interface VerifyOptions {
@@ -412,7 +426,7 @@ export interface VerifyOptions {
   on?: string;
 }
 
-const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "sig"];
+const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
 export function certShapeProblems(c: unknown): string[] {
@@ -423,6 +437,8 @@ export function certShapeProblems(c: unknown): string[] {
   for (const k of Object.keys(x)) if (!TOP_KEYS.includes(k)) p.push(`unknown field ${k}`);
   if (x.v !== 1 || x.type !== "stet-agent-cert") p.push("not a stet-agent-cert v1");
   if (!["self_declared", "verified", "audited"].includes(x.level as string)) p.push("bad level");
+  if (x._sd !== undefined && (!Array.isArray(x._sd) || !x._sd.every((d) => typeof d === "string" && /^[0-9a-f]{64}$/.test(d)) || x.sd_alg !== "sha-256")) p.push("_sd must be a list of sha-256 hex digests with sd_alg sha-256");
+  if (x._sd === undefined && x.sd_alg !== undefined) p.push("sd_alg without _sd");
   const a = x.agent as AgentPart | undefined;
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
   if (a?.web_bot_auth !== undefined) {

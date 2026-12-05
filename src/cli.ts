@@ -86,7 +86,8 @@ Certified agents (see AGENT-CERT.md):
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
-  agent self-declare [--days N]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
+  agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
+  agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
   agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
              [--issuer f] [--revoked f] [--log f]   Check a certificate. Exit 0 only for a valid Stet Certified agent.
   agent show <target>          Same check, longer human summary
@@ -95,6 +96,7 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer keygen --root|--issuing|--auditor --out <dir>
   issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
   issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
+             [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir>
   issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
@@ -567,6 +569,16 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
   }
 }
 
+/** Disclosures reveal hidden certificate fields: keep them out of git, readable by the agent only. */
+function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "agent", "disclosures.json")) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
+  const gi = join(stetDir(root), ".gitignore");
+  const text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
+  if (file.startsWith(stetDir(root)) && !text.split("\n").includes("agent/disclosures.json")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}agent/disclosures.json\n`);
+  return file;
+}
+
 async function dealCommand(root: string, pos: string[], flags: Flags) {
   const D = await import("./deal");
   const sub = pos[0];
@@ -697,10 +709,29 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
     case "self-declare": {
       const p = requestPath(root);
       if (!existsSync(p)) fail("NOT_FOUND", "no .stet/agent/request.json: run stet agent init first", flags);
-      const cert = selfDeclare(root, JSON.parse(readFileSync(p, "utf8")) as AgentRequest, { days: num(flags, "days") });
+      const hide = (str(flags, "hide") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+      const cert = selfDeclare(root, JSON.parse(readFileSync(p, "utf8")) as AgentRequest, { days: num(flags, "days"), hide, onDisclosures: (d) => saveDisclosures(root, d) });
       const path = join(stetDir(root), "agent", "self-declared.json");
       writeFileSync(path, JSON.stringify(cert, null, 2) + "\n");
       return out({ ok: true, certificate: path, serial: cert.serial, expires: cert.expires, label: LEVEL_LABEL.self_declared }, () => `Wrote ${path} (${LEVEL_LABEL.self_declared}), expires ${cert.expires}`, flags);
+    }
+    case "present": {
+      // Show a site only the hidden fields it needs: stet agent present --reveal mandate.summary.limits.place_order
+      const { present } = await import("./disclose");
+      const certFile = str(flags, "cert") ?? ["certificate.json", "self-declared.json"].map((f) => join(stetDir(root), "agent", f)).find((f) => existsSync(f));
+      if (!certFile) fail("NOT_FOUND", "no certificate: pass --cert <file>", flags);
+      const dFile = str(flags, "disclosures") ?? join(stetDir(root), "agent", "disclosures.json");
+      if (!existsSync(dFile)) fail("NOT_FOUND", `no disclosures at ${dFile}`, flags);
+      const reveal = (str(flags, "reveal") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+      let pres;
+      try {
+        pres = present(JSON.parse(readFileSync(resolve(certFile!), "utf8")), JSON.parse(readFileSync(dFile, "utf8")), reveal);
+      } catch (e) {
+        return fail("BAD_ARGS", (e as Error).message, flags);
+      }
+      const file = resolve(str(flags, "out") ?? join(stetDir(root), "agent", "presentation.json"));
+      writeFileSync(file, JSON.stringify(pres, null, 2) + "\n");
+      return out({ ok: true, file, revealed: reveal }, () => `Wrote ${file}: the certificate with ${reveal.length ? reveal.join(", ") : "no hidden field"} revealed. Others check it with: stet agent verify ${file}`, flags);
     }
     case "verify":
     case "show": {
@@ -760,6 +791,11 @@ async function issuerCommand(pos: string[], flags: Flags) {
         days: num(flags, "days"),
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
+        hide: (str(flags, "hide") ?? "").split(",").map((x) => x.trim()).filter(Boolean),
+        onDisclosures: (d) => {
+          const f = resolve(str(flags, "disclosures-out") ?? fail("BAD_ARGS", "--hide needs --disclosures-out <file> (send that file to the operator, never publish it)", flags));
+          writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
+        },
       });
       return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
