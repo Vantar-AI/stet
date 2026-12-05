@@ -17,7 +17,8 @@ export type Code =
   | "CONFLICT"
   | "SUPERSEDED_TARGET_MISSING"
   | "STALE_MARKER"
-  | "CHANGED";
+  | "CHANGED"
+  | "BAD_SIGNER";
 
 export interface Finding {
   code: Code;
@@ -83,6 +84,7 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
       add({ code: "NEEDS_SIGN", level: "error", file: f.path, message: `high-risk fact not signed by a person${c.owner ? ` (owner: ${c.owner})` : ""}`, fix: `Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>` });
     }
     const v = factValidity(f, on);
+    if (!v.valid && v.reason === "bad_signer") add({ code: "BAD_SIGNER", level: "error", file: f.path, message: `no valid signature by ${c.checked_by} with the key in .stet/people.yml`, fix: `${c.checked_by} runs: stet sign ${f.path} --by ${c.checked_by} --key <their private.pem>` });
     if (!v.valid && v.reason === "changed") add({ code: "CHANGED", level: "error", file: f.path, message: "the text changed after it was checked", fix: `Re-check the new text against ${c.source ?? "its source"}, then run: ${attestCmd}` });
     if (v.valid && STALE_RE.test(f.body + "\n" + String(f.frontmatter.description ?? ""))) {
       add({ code: "STALE_MARKER", level: "warn", file: f.path, message: "text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid", fix: `Set stet.superseded_by or stet.status: unconfirmed in ${f.path}.` });

@@ -141,6 +141,20 @@ stet agent self-declare            # free: signed with your own key, shows "Self
 
 Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
 
+## Who signed it, really
+
+By default a person's signature is a name. For a team, a buyer or an auditor, bind it to a key:
+
+```bash
+stet person keygen --out ~/.stet-person
+stet person add person:anna@acme.com --pub ~/.stet-person/person.pub.pem   # commit people.yml through a reviewed PR
+stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/person.pem
+```
+
+With `.stet/people.yml` in the folder, a high-risk fact is valid only with a signature from the listed key. A hand edit of the price or the expiry date breaks it.
+
+Privacy by default: receipts store a keyed hash of the search text (`stet receipts query "<text>"` finds them again), published facts show people as pseudonyms, and all dates are UTC.
+
 ## Test how an agent behaves
 
 ```bash
@@ -185,4 +199,4 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 ## Status
 
-v0.5 (npm `@stetdev/stet` 0.5.0). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.6 (npm `@stetdev/stet` 0.6.0). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

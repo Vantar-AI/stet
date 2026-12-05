@@ -5,6 +5,7 @@ import { conflictedPaths } from "./check";
 import { nextStep } from "./renew";
 import { loadConfig } from "./config";
 import { factRef, writeReceipt, type FactRef } from "./receipts";
+import { queryHmac } from "./privacy";
 import { readFact, scan, type FactFile } from "./scan";
 import { search } from "./search";
 import { today, type Certificate } from "./spec";
@@ -90,6 +91,8 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
     if (g.withheld) withheld.push(g.withheld);
     if (g.served) refs.push(factRef(f, on, conflicted.has(f.path)));
   }
-  const receipt = record(root, opts.agent ?? "unknown", "search", query, refs, opts.receipts ?? true);
+  const mode_ = cfg.receipts.query;
+  const recorded = mode_ === "plain" ? query : mode_ === "none" ? undefined : queryHmac(root, query);
+  const receipt = record(root, opts.agent ?? "unknown", "search", recorded, refs, opts.receipts ?? true);
   return { mode, facts, withheld, receipt, engine };
 }

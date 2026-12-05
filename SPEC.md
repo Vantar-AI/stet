@@ -1,4 +1,4 @@
-# Stet certificate spec v0.3
+# Stet certificate spec v0.4
 
 Stet Standard. (c) Vantar Group LLC. You may implement this format. 'Stet' and 'Stet Certified' are trademarks of Vantar Group LLC.
 
@@ -23,6 +23,7 @@ stet:
   content_sha256: 9f2c…      # written by attest/sign: sha256 of the fact text that was checked
   source_sha256: 41ab…       # written by attest: sha256 of the source text (URL or file) at check time
   source_quote: "USD 49 per month"   # optional (--quote): text that must still be in the source
+  signature: MEUC…==         # written by sign --key: the person's own Ed25519 signature (see "Who may sign")
 ---
 Pro plan: USD 49 per month.
 ```
@@ -37,8 +38,11 @@ A fact is **valid** on day D when all of these hold:
 4. `expires` is set and `expires >= D`
 5. if `risk: high`, `checked_by` is a `person:`
 6. if `content_sha256` is set, it equals the sha256 of the fact text (line endings normalized to `\n`, outer whitespace trimmed). Editing the text after the check makes the fact invalid with reason `changed`. Frontmatter edits (tags, titles) do not.
+7. if the folder has `.stet/people.yml` and the fact is `risk: high` with a `person:` in `checked_by`: `signature` verifies with that person's listed key (see [Who may sign](#who-may-sign)). Otherwise the reason is `bad_signer`.
 
-Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`.
+Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`, `changed`, `bad_signer`.
+
+All dates are UTC days (`YYYY-MM-DD`). "Today" is the current UTC date, so every machine agrees on the day a fact expires.
 
 When a folder is read as a whole (`search`, `get`, MCP, `publish`), one more rule applies: a fact that is valid on its own but has the same `subject` and a different `value` than another valid fact is withheld with reason `conflict`. The agent cannot know which of the two is right. Resolve it with `superseded_by` or by marking one `unconfirmed`.
 
@@ -51,6 +55,34 @@ When a folder is read as a whole (`search`, `get`, MCP, `publish`), one more rul
 | `sign` | person only | `checked`, expires in `ttl_days.high` (30) for high risk |
 
 Evidence is required for every attest. A source is required unless the result is `refuted`.
+
+## Who may sign
+
+Without a people file, `stet sign --by person:<id>` is a claim. Anyone who can write to the folder can type any name. That is fine for one person's notes. It is not enough when a buyer, an auditor or a team relies on "a person checked this price".
+
+With `.stet/people.yml`, each person who may sign has an Ed25519 key:
+
+```bash
+stet person keygen --out ~/.stet-person          # private key stays outside the fact folder
+stet person add person:anna@acme.com --pub ~/.stet-person/person.pub.pem
+stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/person.pem
+```
+
+```yaml
+# .stet/people.yml: review every change to this file like code
+people:
+  - id: person:anna@acme.com
+    key: |
+      -----BEGIN PUBLIC KEY-----
+      …
+```
+
+- `sign` then requires `--key` (or `--key -` for stdin), and the key must be the one listed for `--by`.
+- The signature covers `{ v: 1, type: "stet-sign", file, by, on, expires, risk, source, content_sha256, subject, value }` (canonical JSON, Ed25519, as in [RECEIPTS.md](RECEIPTS.md#signature)). Changing any of these by hand, or the text, breaks it.
+- A person who attests a high-risk fact without `--key` gets `pending_sign`, the same as an agent. An agent attest removes an old signature.
+- Low-risk facts and agent ids are not affected.
+- High-risk facts signed before the file existed become `bad_signer` until their person signs again with a key. `stet check` lists them with the command.
+- Who may add people: whoever may merge changes to `people.yml`. Protect it with code owners or branch rules. Stet does not decide who your signers are. It makes the signature checkable.
 
 ## Receipts
 
@@ -97,6 +129,8 @@ The document carries `valid_until` (the earliest expiry): publish again before t
 `stet fetch` accepts a domain, the `stet.json` URL, or any page of the site: it follows `rel="stet-facts"` from the HTML or the `Link` header, same origin only.
 
 Site builds read values from checked facts with `stet value <subject>`: it prints the value of the one valid fact with that subject and exits 1 when there is none or a conflict. Then the page, the docs and the agents all show the same checked value.
+
+People in published certificates: by default (`publish.people: pseudonym`) `checked_by` of a person becomes a stable pseudonym `person:anon-<16 hex>` (a keyed hash only this folder can compute), and `owner`, `note` and `signature` are left out. Readers still see that a person signed a high-risk fact. Set `publish.people: show` to publish names.
 
 `stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem` to detect a changed key.
 

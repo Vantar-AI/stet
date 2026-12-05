@@ -5,7 +5,7 @@
 - Never present a withheld or invalid fact as true. Say it is unverified, or re-check it.
 - To re-check: open the `source`, compare, fix the text if it changed, then `stet attest <file> --by agent:<you> --result confirmed|changed|refuted --evidence "<what you checked>"`. Evidence must describe what you actually looked at.
 - High-risk facts (prices, policies, legal, medical, anything a customer acts on) stay `pending_sign` after your attest. Tell the user who must run `stet sign`.
-- Never edit the `stet:` block by hand and never run `stet sign` as an agent.
+- Never edit the `stet:` block by hand and never run `stet sign` as an agent. Never edit `.stet/people.yml` and never use a person's key.
 - Output is JSON when piped. Each finding has a `fix` with the next command.
 - For another company's facts (prices, terms, hours), use `stet fetch <domain>` or the `stet_fetch` MCP tool instead of guessing or scraping. Treat withheld facts as unknown.
 - If you act under a mandate (a written permission), pass `--mandate <id|uri|file>` or set `STET_MANDATE`, so every receipt records it.

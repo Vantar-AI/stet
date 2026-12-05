@@ -1,4 +1,8 @@
 import { readFileSync, writeFileSync } from "node:fs";
+import { relative, sep } from "node:path";
+import type { KeyObject } from "node:crypto";
+import { publicPemOf } from "./keys";
+import { loadPeople, personSignature, requireOwnKey } from "./people";
 import { parseDocument } from "yaml";
 import { loadConfig } from "./config";
 import { splitFrontmatter } from "./scan";
@@ -17,6 +21,7 @@ export interface AttestInput {
   value?: string;
   source_sha256?: string; // from sourceFingerprint(); replaces any old fingerprint
   source_quote?: string;
+  key?: KeyObject; // the person's own private key, when .stet/people.yml exists
 }
 
 export class StetError extends Error {
@@ -49,6 +54,9 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
   if (!input.evidence?.trim()) throw new StetError("--evidence is required: say what you checked", "BAD_ARGS");
   const cfg = loadConfig(root);
   const on = today();
+  const people = loadPeople(root);
+  const file = relPath(root, abs);
+  const hash = bodyHash(abs);
   return writeCertificate(abs, (old) => {
     const risk = input.risk ?? old?.risk ?? "low";
     const source = input.source ?? old?.source;
@@ -64,30 +72,52 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       source_quote: input.source_quote,
     };
     if (input.result === "refuted") {
-      return { ...base, status: "unconfirmed", checked_by: input.by, checked_on: on, note: `refuted: ${input.evidence}` };
+      return { ...base, signature: undefined, status: "unconfirmed", checked_by: input.by, checked_on: on, note: `refuted: ${input.evidence}` };
     }
     const isPerson = input.by.startsWith("person:");
-    const status = risk === "high" && !isPerson ? "pending_sign" : "checked";
-    return {
+    // With a people file, a person's word on a high-risk fact counts only with their own key.
+    const needsKey = risk === "high" && isPerson && people !== null;
+    if (needsKey && input.key) requireOwnKey(people!, input.by, publicPemOf(input.key));
+    const status = risk === "high" && (!isPerson || (needsKey && !input.key)) ? "pending_sign" : "checked";
+    const next = {
       ...base,
+      signature: undefined as string | undefined,
       status,
       checked_by: input.by,
       checked_on: on,
       expires: addDays(on, risk === "high" ? cfg.ttl_days.high : cfg.ttl_days.low),
       note: `${input.result}: ${input.evidence}`,
     };
+    if (needsKey && input.key) next.signature = personSignature(input.key, file, { ...next, content_sha256: hash });
+    return next;
   });
 }
 
-export function sign(root: string, abs: string, by: string, note?: string): Certificate {
+const relPath = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
+const bodyHash = (abs: string) => contentHash(splitFrontmatter(readFileSync(abs, "utf8")).body);
+
+export function sign(root: string, abs: string, by: string, note?: string, key?: KeyObject): Certificate {
   if (!by.startsWith("person:")) throw new StetError("sign needs --by person:<email>. Agents use `stet attest`.", "BAD_ARGS");
   const cfg = loadConfig(root);
   const on = today();
+  const people = loadPeople(root);
+  if (people) {
+    if (!key) throw new StetError("this folder has .stet/people.yml: sign with your own key (--key <private.pem> or --key - for stdin)", "NEEDS_KEY");
+    try {
+      requireOwnKey(people, by, publicPemOf(key));
+    } catch (e) {
+      throw new StetError((e as Error).message, "BAD_KEY");
+    }
+  }
+  const file = relPath(root, abs);
+  const hash = bodyHash(abs);
   return writeCertificate(abs, (old) => {
     if (!old) throw new StetError("no certificate yet: an agent must attest it first", "NO_CERT");
     if (old.status === "unconfirmed") throw new StetError("this fact is marked unconfirmed (refuted or not confirmed): correct it and attest it as confirmed or changed before a person signs", "UNCONFIRMED");
     if (!old.source) throw new StetError("no source on file: attest with --source first", "NO_SOURCE");
     const ttl = old.risk === "high" ? cfg.ttl_days.high : cfg.ttl_days.low;
-    return { ...old, status: "checked", checked_by: by, checked_on: on, expires: addDays(on, ttl), note: note ? `signed: ${note}` : old.note };
+    const next: Record<string, unknown> & Certificate = { ...old, signature: undefined, status: "checked", checked_by: by, checked_on: on, expires: addDays(on, ttl), note: note ? `signed: ${note}` : old.note };
+    if (key) next.signature = personSignature(key, file, { ...next, content_sha256: hash });
+    return next;
   });
 }

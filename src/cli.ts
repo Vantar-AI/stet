@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
 import { loadConfig, stetDir, writeDefaultConfig } from "./config";
@@ -19,12 +19,14 @@ import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { loadPrivateKey } from "./keys";
+import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
+import { addPerson, loadPeople, peoplePath } from "./people";
+import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -37,10 +39,15 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
   sources                      Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
-  sign <file> --by person:<email> [--note "..."]   A person confirms a high-risk fact
+  sign <file> --by person:<email> [--key <private.pem>|-] [--note "..."]   A person confirms a high-risk fact
+                               (with .stet/people.yml, --key is required and must match the listed key)
+  person keygen --out <dir>    A personal signing key, outside the fact folder
+  person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
+  person list                  Who may sign, with key fingerprints
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
   search <query> [--mode ..] [--limit N]           Search facts; verified mode serves only valid facts
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
+  receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
@@ -111,6 +118,24 @@ function fail(code: string, message: string, flags: Flags): never {
   if (asJson) process.stdout.write(JSON.stringify({ error: { code, message } }, null, 2) + "\n");
   else process.stderr.write(`stet: ${message}\n`);
   process.exit(2);
+}
+
+/** True when `p` is `dir` or below it, after resolving symlinks (on macOS /var is /private/var). */
+function isInside(p: string, dir: string): boolean {
+  const real = (x: string): string => {
+    let cur = resolve(x);
+    const rest: string[] = [];
+    while (!existsSync(cur)) {
+      rest.unshift(basename(cur));
+      const up = dirname(cur);
+      if (up === cur) break;
+      cur = up;
+    }
+    return join(realpathSync(cur), ...rest);
+  };
+  const a = real(p);
+  const b = real(dir);
+  return a === b || a.startsWith(b + sep);
 }
 
 function fileArg(root: string, pos: string[], flags: Flags): string {
@@ -247,7 +272,8 @@ async function main() {
         if (risk && risk !== "low" && risk !== "high") fail("BAD_ARGS", "--risk must be low or high", flags);
         const source = str(flags, "source") ?? readFact(root, abs).cert?.source;
         const fp = result === "refuted" ? {} : await sourceFingerprint(root, source, str(flags, "quote"));
-        const cert = attest(root, abs, { by: by!, result: result!, evidence: str(flags, "evidence") ?? "", source: str(flags, "source"), risk, owner: str(flags, "owner"), subject: str(flags, "subject"), value: str(flags, "value"), ...fp });
+        const key = str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined;
+        const cert = attest(root, abs, { by: by!, result: result!, evidence: str(flags, "evidence") ?? "", source: str(flags, "source"), risk, owner: str(flags, "owner"), subject: str(flags, "subject"), value: str(flags, "value"), key, ...fp });
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "attest", agent: by!, tool: "attest", facts: [factRef(f)] });
         return out({ ok: true, file: f.path, certificate: cert }, () => `${f.path}: ${cert.status}${cert.status === "pending_sign" ? ` (high risk: ${cert.owner ?? "a person"} must run stet sign)` : ""}, expires ${cert.expires ?? "-"}`, flags);
@@ -256,7 +282,7 @@ async function main() {
         const abs = fileArg(root, pos, flags);
         const by = str(flags, "by");
         if (!by) fail("BAD_ARGS", "--by person:<email> is required", flags);
-        const cert = sign(root, abs, by!, str(flags, "note"));
+        const cert = sign(root, abs, by!, str(flags, "note"), str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined);
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "sign", agent: by!, tool: "sign", facts: [factRef(f)] });
         return out({ ok: true, file: f.path, certificate: cert }, () => `${f.path}: signed by ${by}, expires ${cert.expires}`, flags);
@@ -283,6 +309,14 @@ async function main() {
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}`).join("\n")}`), flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
+        }
+        if (pos[0] === "query") {
+          const text = pos.slice(1).join(" ");
+          if (!text) fail("BAD_ARGS", "missing <search text>", flags);
+          if (!hasFolderKey(root)) fail("NOT_FOUND", "no folder key in .stet/keys: only the folder that wrote the receipts can match a query", flags);
+          const h = queryHmac(root, text);
+          const hits = readReceipts(root).map((r) => r.receipt).filter((r) => r.query === h || r.query === text);
+          return out({ query_hmac: h, count: hits.length, receipts: hits }, () => `${hits.length} receipts for this search text (${h.slice(0, 24)}…)\n${hits.map((r) => `${r.ts} ${r.agent} → ${r.facts.map((f) => f.file).join(", ") || "(no facts served)"}`).join("\n")}`, flags);
         }
         const all = readReceipts(root).map((r) => r.receipt);
         const last = all.slice(-(num(flags, "limit") ?? 20));
@@ -341,6 +375,33 @@ async function main() {
       }
       case "behave":
         return await behaveCommand(root, pos, flags);
+      case "person": {
+        const sub = pos[0];
+        if (sub === "keygen") {
+          const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the private key out of the fact folder)", flags));
+          if (isInside(dir, root)) fail("BAD_ARGS", "--out must be outside the fact folder: the private key must never be committed", flags);
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const k = generateEd25519();
+          const priv = join(dir, "person.pem");
+          const pub = join(dir, "person.pub.pem");
+          if (existsSync(priv)) fail("BAD_ARGS", `${priv} exists: not overwriting a key`, flags);
+          writeFileSync(priv, k.privatePem, { mode: 0o600 });
+          writeFileSync(pub, k.publicPem);
+          return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem) }, () => `Wrote ${priv} (keep it private) and ${pub}\n  Next: stet person add person:<email> --pub ${pub}`, flags);
+        }
+        if (sub === "add") {
+          const id = pos[1] ?? fail("BAD_ARGS", "missing person:<email>", flags);
+          const pub = str(flags, "pub") ?? fail("BAD_ARGS", "--pub <public.pem> is required", flags);
+          const r = addPerson(root, id, readFileSync(resolve(pub), "utf8"));
+          return out({ ok: true, ...r }, () => `Added ${id} (key ${r.fingerprint.slice(0, 16)}…) to ${r.path}. Commit it through a reviewed pull request.`, flags);
+        }
+        if (sub === "list" || !sub) {
+          const people = loadPeople(root);
+          const list = people ? [...people].map(([id, key]) => ({ id, fingerprint: keyFingerprint(key) })) : [];
+          return out({ file: people ? peoplePath(root) : null, people: list }, () => (people ? list.map((p) => `${p.id}  ${p.fingerprint.slice(0, 16)}…`).join("\n") || "people.yml has no entries" : "No .stet/people.yml: person signatures are not bound to keys. Run stet person keygen, then stet person add."), flags);
+        }
+        return fail("BAD_ARGS", "person commands: keygen, add, list", flags);
+      }
       case "agent":
         return await agentCommand(root, pos, flags);
       case "issuer":
