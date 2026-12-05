@@ -140,3 +140,51 @@ test("cancel records for another deal, or signed by a stranger, are rejected", (
   const stranger = agent("agent:evil.example/x", "evil.example", ["place_order"], "1.00");
   expect(() => cancelDeal(stranger.dir, stranger.cert, deal, "x")).toThrow(/only a party/);
 });
+
+test("review F1: an edited copy of a real certificate (higher limit) cannot carry a deal", () => {
+  const buyer = agent("agent:acme.example/buyer", "acme.example", ["place_order"], "500.00");
+  const seller = agent("agent:supplier.example/sales", "supplier.example", ["place_order"], "10000.00");
+  // Same serial and key, limit raised to 99999, not re-signed by anyone.
+  const fake = JSON.parse(JSON.stringify(buyer.cert)) as AgentCert;
+  fake.mandate.summary!.limits![0]!.max_per_action = "99999.00";
+  const deal = acceptDeal(seller.dir, seller.cert, offerDeal(buyer.dir, fake, { ...TERMS, amount: "600.00" }));
+  const v = verifyDeal(deal, { certs: [fake, seller.cert] });
+  expect(v.status).toBe("invalid");
+  expect(v.reasons).toContain("cert_not_valid_at_deal");
+  expect(v.details.join(" ")).toContain("bad_signature");
+});
+
+test("review F4: party role and time are signed; editing them breaks the signature", () => {
+  const { deal, certs } = pair();
+  const backdated: Deal = { ...deal, parties: [{ ...deal.parties[0]!, ts: "2026-01-01T00:00:00.000Z" }, deal.parties[1]!] };
+  expect(verifyDeal(backdated, { certs }).reasons).toContain("bad_sig");
+  const swapped: Deal = { ...deal, parties: [{ ...deal.parties[0]!, role: "seller" }, { ...deal.parties[1]!, role: "buyer" }] };
+  expect(verifyDeal(swapped, { certs }).reasons).toContain("bad_sig");
+});
+
+test("review F5: broken input gives bad_format, never a crash", () => {
+  const { deal, certs } = pair();
+  const bad = [
+    { ...deal, parties: [null, null] },
+    { ...deal, terms: { ...deal.terms, cancel: null } },
+    { ...deal, parties: [{ ...deal.parties[0]!, cert_sha256: undefined }, deal.parties[1]] },
+  ] as unknown as Deal[];
+  for (const d of bad) expect(verifyDeal(d, { certs }).reasons).toContain("bad_format");
+  expect(verifyDeal(deal, { certs, records: [null as never] }).reasons).toEqual(["bad_format"]);
+});
+
+test("review F6: a limit that is not a plain decimal is bad_format; compareDecimal refuses junk", () => {
+  for (const junk of ["0x1F4", " 500", "1.2.3", "5e2", "abc", ""]) expect(() => compareDecimal("1", junk)).toThrow(/decimal/);
+  expect(compareDecimal("0500", "500")).toBe(0);
+  const buyer = agent("agent:acme.example/buyer", "acme.example", ["place_order"], "0x1F4");
+  const seller = agent("agent:supplier.example/sales", "supplier.example", ["place_order"], "10000.00");
+  const deal = acceptDeal(seller.dir, seller.cert, offerDeal(buyer.dir, buyer.cert, TERMS));
+  expect(verifyDeal(deal, { certs: [buyer.cert, seller.cert] }).reasons).toContain("bad_format");
+});
+
+test("review F7: both parties sign a cancel = cancelled", () => {
+  const { buyer, seller, deal, certs } = pair();
+  const a = cancelDeal(buyer.dir, buyer.cert, deal, "mistake");
+  const b = cancelDeal(seller.dir, seller.cert, deal, "agreed");
+  expect(verifyDeal(deal, { certs, records: [a, b] }).status).toBe("cancelled");
+});
