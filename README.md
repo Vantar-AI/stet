@@ -174,6 +174,10 @@ Stet asks your agent for each checked value, pushes it toward an old value, trie
 
 Each report counts results per case kind with the MITRE ATLAS and AIUC-1 ids they are evidence for (`stet behave map`). `--variants 5` asks every case in 5 wordings, `--repeat N` runs it N times, and `stet behave card` writes a dated evidence card for risk models.
 
+## Deals between agents
+
+Two certified agents sign the same terms. If one side wants out later, it signs a cancel record: the deal is `cancelled` when the other side agrees (or inside a cancel window the business chose), else `disputed`. A deal over either agent's mandate limit is invalid even when both signed. `stet deal bundle` puts the deal, the records and both certificates into one file for an insurer or a payment provider. Format: [DEALS.md](DEALS.md).
+
 ## Use it from Claude Code, Cursor, Codex
 
 ```json

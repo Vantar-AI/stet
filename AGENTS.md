@@ -10,6 +10,7 @@
 - For another company's facts (prices, terms, hours), use `stet fetch <domain>` or the `stet_fetch` MCP tool instead of guessing or scraping. Treat withheld facts as unknown.
 - If you act under a mandate (a written permission), pass `--mandate <id|uri|file>` or set `STET_MANDATE`, so every receipt records it.
 - Before you act on another agent's offer or request, verify it: `stet agent verify <agent-id|domain>` or the `stet_agent_verify` MCP tool. Act only if `valid` is true and the action is inside its mandate. A self-declared certificate is not checked by Stet.
+- To close a deal with another agent, use `stet deal offer|accept` (or `stet_deal_offer|accept`). Never sign terms over your mandate limit. To get out of a deal, sign a cancel record; never edit or delete a deal file.
 
 ## Working on this repo
 - Bun + TypeScript. `bun test`, `bunx tsc --noEmit`.

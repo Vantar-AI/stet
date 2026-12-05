@@ -20,13 +20,14 @@ export interface Receipt {
   v: 1;
   id: string;
   ts: string;
-  kind: "read" | "attest" | "sign";
+  kind: "read" | "attest" | "sign" | "deal";
   agent: string;
   tool: string;
   query?: string;
   facts: FactRef[];
   mandate?: string; // id or URI of the permission the agent acted under (VISION.md level 4)
   mandate_sha256?: string; // hash of the mandate document, when it is a local file
+  deal_sha256?: string; // kind "deal": the stet-deal it offers, accepts or cancels (DEALS.md)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }

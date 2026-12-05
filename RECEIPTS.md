@@ -22,7 +22,8 @@ JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `
 | `v` | yes | Always `1` |
 | `id` | yes | Unique id |
 | `ts` | yes | ISO 8601 time |
-| `kind` | yes | `read`, `attest` or `sign` |
+| `kind` | yes | `read`, `attest`, `sign` or `deal` (since 0.10) |
+| `deal_sha256` | for `deal` | the deal it offers, accepts or cancels ([DEALS.md](DEALS.md)) |
 | `agent` | yes | `agent:<id>` or `person:<id>` |
 | `tool` | yes | What was called: `search`, `get`, `fetch`, `attest`, `sign`, or an MCP tool |
 | `query` | no | For `search`: by default `hmac-sha256:<hex>`, a keyed hash of the search text (see [Search text](#search-text)). For `get`: the file. For `fetch`: the URL. |

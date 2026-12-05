@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildRequest, selfDeclare, type AgentCert, type CertCheck } from "../src/agentcert";
+import { acceptCancel, acceptDeal, cancelDeal, compareDecimal, dealBundle, dealSha, offerDeal, termsProblems, verifyDeal, type Deal, type DealTerms } from "../src/deal";
+import { readReceipts, verifyReceipts } from "../src/receipts";
+
+let dirs: string[] = [];
+beforeEach(() => {
+  process.env.STET_TODAY = "2026-12-01";
+  delete process.env.STET_MANDATE;
+});
+afterEach(() => {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  dirs = [];
+});
+
+/** An agent folder with its own key and a self-declared certificate whose mandate allows place_order / sell up to a limit. */
+function agent(id: string, domain: string, actions: string[], limit: string) {
+  const dir = mkdtempSync(join(tmpdir(), "stet-deal-"));
+  dirs.push(dir);
+  const mandate = join(dir, "mandate.json");
+  writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: id, actions, limits: actions.map((a) => ({ action: a, max_per_action: limit, currency: "USD" })), signed_by: `person:ops@${domain}` }));
+  const req = buildRequest(dir, { id, operator: `${domain} Inc.`, domain, mandateFile: mandate });
+  return { dir, cert: selfDeclare(dir, req) };
+}
+
+const TERMS: DealTerms = { action: "place_order", amount: "480.00", currency: "USD", items: [{ ref: "sku-118", qty: 40, unit: "12.00" }], payment: { provider: "stripe", ref: "pi_test_118" } };
+
+function pair(terms: DealTerms = TERMS) {
+  const buyer = agent("agent:acme.example/buyer", "acme.example", ["place_order"], "500.00");
+  const seller = agent("agent:supplier.example/sales", "supplier.example", ["place_order"], "10000.00");
+  const offer = offerDeal(buyer.dir, buyer.cert, terms);
+  const deal = acceptDeal(seller.dir, seller.cert, offer);
+  return { buyer, seller, deal, certs: [buyer.cert, seller.cert] as AgentCert[] };
+}
+
+const ok = (serial: string): CertCheck => ({ valid: true, status: "certified", label: "x", serial, reasons: [], details: [], warnings: [] });
+
+test("decimals compare exactly; terms are checked", () => {
+  expect(compareDecimal("480.00", "500")).toBe(-1);
+  expect(compareDecimal("500.001", "500.00")).toBe(1);
+  expect(compareDecimal("0.1", "0.10")).toBe(0);
+  expect(termsProblems({ action: "Place Order", amount: "1e3", currency: "usd" })).toHaveLength(3);
+  expect(termsProblems({ ...TERMS, cancel: { mode: "window", hours: 0 } })[0]).toMatch(/hours/);
+  expect(termsProblems(TERMS)).toEqual([]);
+});
+
+test("two agents sign the same terms; the deal verifies and sits in both receipt chains", () => {
+  const { buyer, seller, deal, certs } = pair();
+  expect(deal.parties.map((p) => p.role)).toEqual(["buyer", "seller"]);
+  expect(deal.terms.cancel).toEqual({ mode: "mutual" });
+  const v = verifyDeal(deal, { certs });
+  expect(v.status).toBe("valid");
+  expect(v.reasons).toEqual([]);
+  expect(v.warnings.some((w) => w.includes("not checked"))).toBe(true);
+  for (const a of [buyer, seller]) {
+    const r = readReceipts(a.dir).map((x) => x.receipt).filter((x) => x.kind === "deal");
+    expect(r).toHaveLength(1);
+    expect(r[0]!.deal_sha256).toBe(dealSha(deal));
+    expect(verifyReceipts(a.dir).ok).toBe(true);
+  }
+  expect(dealBundle(deal, [...certs]).certificates).toHaveLength(2);
+});
+
+test("a changed amount, a missing party, a wrong certificate or a foreign key fail", () => {
+  const { deal, certs, buyer } = pair();
+  const tampered: Deal = { ...deal, terms: { ...deal.terms, amount: "48.00" } };
+  expect(verifyDeal(tampered, { certs }).reasons).toContain("bad_sig");
+  expect(verifyDeal({ ...deal, parties: deal.parties.slice(0, 1) }, { certs }).reasons).toEqual(["missing_party"]);
+  expect(verifyDeal(deal, { certs: [certs[0]!] }).reasons).toContain("cert_mismatch");
+  // A folder whose key is not the certificate's receipt_key cannot sign for it.
+  const other = agent("agent:evil.example/x", "evil.example", ["place_order"], "500.00");
+  expect(() => offerDeal(other.dir, buyer.cert, TERMS)).toThrow(/receipt_key/);
+  expect(() => acceptDeal(buyer.dir, buyer.cert, offerDeal(buyer.dir, buyer.cert, TERMS))).toThrow(/own offer/);
+});
+
+test("both signed, but over one agent's limit or outside its actions: invalid", () => {
+  const over = pair({ ...TERMS, amount: "600.00" });
+  const v = verifyDeal(over.deal, { certs: over.certs });
+  expect(v.status).toBe("invalid");
+  expect(v.reasons).toEqual(["over_mandate"]);
+  expect(v.details[0]).toContain("agent:acme.example/buyer");
+  const wrong = pair({ ...TERMS, action: "issue_refund" });
+  expect(verifyDeal(wrong.deal, { certs: wrong.certs }).reasons).toContain("action_not_in_mandate");
+  const eur = pair({ ...TERMS, currency: "EUR" });
+  expect(verifyDeal(eur.deal, { certs: eur.certs }).reasons).toContain("currency_mismatch");
+});
+
+test("a certificate revoked after the deal: the deal stands with a warning; revoked before: invalid", () => {
+  const { deal, certs } = pair();
+  const [b, s] = certs;
+  const revokedAt = (at: string): CertCheck => ({ ...ok(b!.serial), valid: false, status: "invalid", label: null, reasons: ["revoked"], details: [`revoked: key_compromise at ${at}`] });
+  const after = verifyDeal(deal, { certs, certChecks: { [b!.serial]: revokedAt("2099-01-01T00:00:00Z"), [s!.serial]: ok(s!.serial) } });
+  expect(after.status).toBe("valid");
+  expect(after.warnings.join(" ")).toContain("after the deal");
+  const before = verifyDeal(deal, { certs, certChecks: { [b!.serial]: revokedAt("2020-01-01T00:00:00Z"), [s!.serial]: ok(s!.serial) } });
+  expect(before.reasons).toEqual(["cert_not_valid_at_deal"]);
+  const expired = verifyDeal(deal, { certs, certChecks: { [b!.serial]: { ...revokedAt("x"), reasons: ["expired"], details: [] }, [s!.serial]: ok(s!.serial) } });
+  expect(expired.reasons).toEqual(["cert_not_valid_at_deal"]);
+});
+
+test("mutual cancel: one side alone = disputed, both = cancelled; the deal itself never changes", () => {
+  const { buyer, seller, deal, certs } = pair();
+  const c = cancelDeal(buyer.dir, buyer.cert, deal, "ordered by mistake");
+  const one = verifyDeal(deal, { certs, records: [c] });
+  expect(one.status).toBe("disputed");
+  expect(one.cancel).toMatchObject({ by: "agent:acme.example/buyer", reason: "ordered by mistake" });
+  expect(() => acceptCancel(buyer.dir, buyer.cert, deal, c)).toThrow(/other party/);
+  const a = acceptCancel(seller.dir, seller.cert, deal, c);
+  const both = verifyDeal(deal, { certs, records: [c, a] });
+  expect(both.status).toBe("cancelled");
+  expect(both.cancel?.accepted_by).toBe("agent:supplier.example/sales");
+  expect(readReceipts(buyer.dir).filter((x) => x.receipt.tool === "deal_cancel")).toHaveLength(1);
+  expect(readReceipts(seller.dir).filter((x) => x.receipt.tool === "deal_accept_cancel")).toHaveLength(1);
+});
+
+test("window cancel: inside the window one side is enough, after it the deal is disputed", () => {
+  const { buyer, deal, certs } = pair({ ...TERMS, cancel: { mode: "window", hours: 24 } });
+  const c = cancelDeal(buyer.dir, buyer.cert, deal, "changed plans");
+  expect(verifyDeal(deal, { certs, records: [c] })).toMatchObject({ status: "cancelled", cancel: { within_window: true } });
+  // A cancel 2 days later, re-signed so the signature is valid: outside the window.
+  const late = cancelDeal(buyer.dir, buyer.cert, deal, "too late");
+  const lateTs = new Date(Date.parse(deal.parties[1]!.ts) + 48 * 3_600_000).toISOString();
+  const { sig: _old, ...body } = { ...late, ts: lateTs };
+  const { signWith } = require("../src/keys") as typeof import("../src/keys");
+  const { folderPrivateKey } = require("../src/receipts") as typeof import("../src/receipts");
+  const resigned = { ...body, sig: signWith(folderPrivateKey(buyer.dir), body) };
+  expect(verifyDeal(deal, { certs, records: [resigned] })).toMatchObject({ status: "disputed", cancel: { within_window: false } });
+});
+
+test("cancel records for another deal, or signed by a stranger, are rejected", () => {
+  const { buyer, deal, certs } = pair();
+  const second = pair();
+  const foreign = cancelDeal(second.buyer.dir, second.buyer.cert, second.deal, "x");
+  expect(verifyDeal(deal, { certs, records: [foreign] }).reasons).toEqual(["bad_cancel"]);
+  const forged = { ...cancelDeal(buyer.dir, buyer.cert, deal, "x"), reason: "edited later" };
+  expect(verifyDeal(deal, { certs, records: [forged] }).reasons).toEqual(["bad_cancel"]);
+  const stranger = agent("agent:evil.example/x", "evil.example", ["place_order"], "1.00");
+  expect(() => cancelDeal(stranger.dir, stranger.cert, deal, "x")).toThrow(/only a party/);
+});
