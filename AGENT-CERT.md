@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.7.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.8.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -97,6 +97,7 @@ Stet root (pinned in the verifier)
 | `sig` verifies with that key | `bad_signature` |
 | Today is between `not_before` and `expires` | `not_yet_valid`, `expired` |
 | The revocation list is signed by a trusted issuing key, and the serial is not in it | `bad_revocation_list`, `revoked` |
+| If `agent.web_bot_auth` is set (online only): the operator's key directory lists that key | `wba_key_missing` |
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
 | With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256` | `bad_receipts` |
@@ -153,6 +154,28 @@ The operator serves `https://<domain>/.well-known/stet-agent.json`:
 ```
 
 `stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`.
+
+## Web Bot Auth
+
+[Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) (IETF webbotauth, used by Cloudflare for signed agents) lets an agent sign its HTTP requests (RFC 9421) with an Ed25519 key. The key is published at `https://<domain>/.well-known/http-message-signatures-directory` (a JWKS) and named by its RFC 7638 JWK thumbprint (`keyid`). A website then knows **who sends** a request. It does not know who owns the agent, what it may do, or what it did.
+
+A Stet agent certificate can name that key:
+
+```json
+"agent": { "id": "agent:acme.com/buyer", "receipt_key": "…", "web_bot_auth": {
+  "keyid": "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k",
+  "directory": "https://acme.com/.well-known/http-message-signatures-directory" } }
+```
+
+```bash
+stet agent wba --pub web.pub.pem --domain acme.com     # prints the JWKS to serve and the keyid
+stet agent init … --wba-key web.pub.pem                 # binds the keyid in the request
+```
+
+- A site that verified a request signed with `keyid` X looks up the certificate with that `keyid` and reads owner, mandate, level and receipts.
+- The Web Bot Auth key must not be the receipt key (`stet agent init` refuses it). A key that signs every HTTP request is exposed more often than a key that signs receipts.
+- `stet agent verify` (online) fetches the directory and fails with `wba_key_missing` when the key is not listed. The thumbprint is computed from the key, never taken from `kid`.
+- The registry also publishes a Signature Agent Card per current certificate with a key (`/v1/wba/cards/<serial>.json`: `client_name`, `client_uri`, `purpose`, `jwks_uri`, and the extension `stet_certificate`) and the plain list of card URLs `/v1/wba/registry.txt` ([draft-meunier-webbotauth-registry](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-registry/)). Revoked and expired agents are left out.
 
 ## Behaviour report
 

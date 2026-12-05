@@ -4,6 +4,7 @@ import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck } from "./agent
 import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
+import { directoryHasKey } from "./wba";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 
@@ -26,6 +27,7 @@ export interface AgentVerifyOptions {
   on?: string;
   roots?: TrustRoots;
   wellKnown?: (domain: string) => string; // tests: where to find a domain's stet-agent.json
+  wbaDirectory?: (domain: string) => string; // tests: where to find a domain's Web Bot Auth key directory
 }
 
 export interface AgentVerifyReport {
@@ -107,6 +109,28 @@ async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoot
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
   const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
   const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on });
+  // Web Bot Auth: the request-signing key named in the certificate must be in the operator's key directory.
+  const wba = cert?.agent?.web_bot_auth;
+  if (wba && r.status !== "self_declared") {
+    if (o.offline) r.warnings.push("web bot auth key not checked (offline)");
+    else {
+      try {
+        const dir = await getJson<unknown>(o.wbaDirectory ? o.wbaDirectory(cert.operator.domain) : wba.directory);
+        if (!directoryHasKey(dir, wba.keyid)) {
+          r.reasons.push("wba_key_missing");
+          r.details.push(`wba_key_missing: ${wba.directory} does not list the key ${wba.keyid}`);
+        }
+      } catch (e) {
+        r.reasons.push("wba_key_missing");
+        r.details.push(`wba_key_missing: ${(e as Error).message}`);
+      }
+      if (r.reasons.includes("wba_key_missing")) {
+        r.valid = false;
+        r.status = "invalid";
+        r.label = null;
+      }
+    }
+  }
   // Online, fail closed: a certificate whose revocation list or log cannot be read is not valid.
   // (Someone who can block or replace those files must not turn a revoked certificate into a valid one.)
   if (!o.offline && (!revoked || !log)) {

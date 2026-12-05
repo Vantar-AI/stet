@@ -142,6 +142,24 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     const [, domain, name] = AGENT_ID_RE.exec(cert.agent.id)!;
     put(`a/${domain}/${name}/index.html`, verifyPage(cert, statusOf(cert, revoked, on).status, url));
   }
+  // Web Bot Auth registry (draft-meunier-webbotauth-registry): one Signature Agent Card per current
+  // certificate that binds a request-signing key, and a plain list of card URLs. Revoked or expired
+  // agents are left out. `stet_certificate` is an extension field; card readers ignore unknown fields.
+  const cards: string[] = [];
+  for (const cert of certs) {
+    if (index.agents[cert.agent.id] !== cert.serial || !cert.agent.web_bot_auth) continue;
+    if (statusOf(cert, revoked, on).status !== "active") continue;
+    const card = {
+      client_name: cert.agent.name ?? cert.agent.id,
+      client_uri: `https://${cert.operator.domain}`,
+      purpose: cert.mandate.summary ? `${cert.mandate.summary.actions.join(", ")}` : undefined,
+      jwks_uri: cert.agent.web_bot_auth.directory,
+      stet_certificate: { serial: cert.serial, level: cert.level, operator: cert.operator.legal_name, expires: cert.expires, keyid: cert.agent.web_bot_auth.keyid, verify: `${url}/v1/agents/${cert.serial}.json` },
+    };
+    put(`v1/wba/cards/${cert.serial}.json`, json(card));
+    cards.push(`${url}/v1/wba/cards/${cert.serial}.json`);
+  }
+  put("v1/wba/registry.txt", `# Web Bot Auth signature agent cards for Stet Certified Agents (current, not revoked).\n# Built ${on}. Each card links to its Stet certificate.\n${cards.join("\n")}${cards.length ? "\n" : ""}`);
   put(PATHS.index, json(index));
   put("_headers", HEADERS);
   return { files, agents: certs.length };

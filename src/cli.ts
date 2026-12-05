@@ -15,6 +15,7 @@ import { checkSources, drifted, sourceFingerprint } from "./sources";
 import { AGENT_RULES, withRules } from "./rules";
 import { factPath, readFact, scan } from "./scan";
 import { writePin } from "./anchor";
+import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
@@ -27,7 +28,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -70,8 +71,9 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
-             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..]
+             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
+  agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
              [--issuer f] [--revoked f] [--log f]   Check a certificate. Exit 0 only for a valid Stet Certified agent.
@@ -534,9 +536,18 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         model: str(flags, "model"),
         host: str(flags, "host"),
         receiptsUri: str(flags, "receipts-uri"),
+        wbaKey: str(flags, "wba-key") ? readFileSync(str(flags, "wba-key")!, "utf8") : undefined,
       });
       const path = writeRequest(root, req);
       return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+    }
+    case "wba": {
+      // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).
+      const pub = str(flags, "pub") ?? fail("BAD_ARGS", "--pub <public.pem> is required (the key the agent signs HTTP requests with)", flags);
+      if (!existsSync(pub!)) fail("NOT_FOUND", `no such key file: ${pub}`, flags);
+      const dir = wbaDirectory([readFileSync(pub!, "utf8")]);
+      const domain = str(flags, "domain");
+      return out({ keyid: dir.keys[0]!.kid, directory: dir, serve_at: domain ? wbaDirectoryUrl(domain) : `https://<domain>/${WBA_DIRECTORY_PATH}`, content_type: "application/http-message-signatures-directory+json" }, () => `keyid ${dir.keys[0]!.kid}\nServe this at ${domain ? wbaDirectoryUrl(domain) : `https://<domain>/${WBA_DIRECTORY_PATH}`} (content-type application/http-message-signatures-directory+json):\n${JSON.stringify(dir, null, 2)}`, flags);
     }
     case "self-declare": {
       const p = requestPath(root);
