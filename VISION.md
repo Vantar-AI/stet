@@ -1,6 +1,6 @@
 # Where Stet is going
 
-Today Stet checks the facts in one folder. The goal is bigger: a shared, open trust layer for AI agents.
+Today Stet checks the facts in one folder. The goal is bigger: the trust layer for AI agents. Any company can check any agent with one command.
 
 When billions of agents buy, sell, answer and act for people, every action needs four answers:
 
@@ -11,7 +11,7 @@ When billions of agents buy, sell, answer and act for people, every action needs
 | What was the agent allowed to do, and for whom? | Mandates |
 | Can a third party check all of this without trusting the operator? | Public logs |
 
-## Five levels
+## Six levels
 
 | Level | What it adds | Closest thing that exists |
 |---|---|---|
@@ -20,6 +20,7 @@ When billions of agents buy, sell, answer and act for people, every action needs
 | **3. Facts between companies** | A company publishes its signed facts (prices, stock, terms, policies) at a well-known URL. Other agents read and verify them instead of scraping or guessing. | DNS and TLS certificates |
 | **4. Mandates** | A signed permission: which agent may do what, for whom, up to which amount. A receipt then links the facts used and the mandate used. | A power of attorney, a card spend limit |
 | **5. Public transparency logs** | High-risk facts and receipts go into append-only public logs that anyone can audit. | Certificate Transparency |
+| **6. Certified agents** | One signed certificate per agent: owner, mandate, facts, receipts key. Issued by Stet, checked by anyone. | A TLS certificate for a website |
 
 ## Why it matters most where money moves
 
@@ -30,9 +31,15 @@ When billions of agents buy, sell, answer and act for people, every action needs
 
 ## How it is run
 
-The model is Let's Encrypt: a neutral nonprofit owns the standard and the free tools, sponsors fund it, and anyone can build a business on top. Nobody owns the trust layer.
+Stet is built and run by Vantar Group LLC.
 
-The goal is to bring the spec to a neutral home such as the Agentic AI Foundation (Linux Foundation), next to MCP and A2A.
+**Open to check.** The code (CLI, verify library, MCP server, GitHub Action) is MIT. Anyone can read, verify and implement the format.
+
+**Owned to issue.** The Stet Standard, the "Stet Certified" mark, the Stet root key and the registry belong to Vantar Group LLC. Only Stet and licensed Stet auditors issue Stet Certified certificates.
+
+**Public log.** Every certificate we issue, renew or revoke goes into a public, signed, append-only log, so nobody must trust us blindly.
+
+Stet builds on open protocols (MCP, A2A, HTTP Message Signatures, agent payment protocols) and does not replace them.
 
 ## Works with
 

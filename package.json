@@ -1,7 +1,7 @@
 {
   "name": "@stetdev/stet",
-  "version": "0.3.0",
-  "description": "Certificates for the facts your AI agents use. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
+  "version": "0.4.0",
+  "description": "Certificates for the facts your AI agents use, and certified agents. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -11,6 +11,8 @@
     "dist",
     "SPEC.md",
     "RECEIPTS.md",
+    "TRADEMARKS.md",
+    "AGENT-CERT.md",
     "VISION.md",
     "README.md",
     "AGENTS.md",
@@ -34,7 +36,9 @@
     "company-brain",
     "verification",
     "markdown",
-    "claude"
+    "claude",
+    "agent-certificate",
+    "agent-verification"
   ],
   "repository": {
     "type": "git",

@@ -1,5 +1,7 @@
 # Stet certificate spec v0.3
 
+Stet Standard. (c) Vantar Group LLC. You may implement this format. 'Stet' and 'Stet Certified' are trademarks of Vantar Group LLC.
+
 A **fact file** is any Markdown file. Its **certificate** is a `stet:` block in the YAML frontmatter. Other frontmatter keys are left alone.
 
 ```yaml
