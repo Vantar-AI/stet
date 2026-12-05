@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.4.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.5.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -82,7 +82,7 @@ Stet root (pinned in the verifier)
 ```
 
 - The issuer document is served at `/.well-known/stet-issuer.json`: `name`, `root` (public key), `keys` (key documents), `revoked_keys` (key revocations). Each key document and key revocation is signed by the root and carries `root_sha256`, the sha256 of the root's SPKI DER bytes.
-- A verifier trusts only roots pinned in its code. `stet` 0.4.0 pins none yet. For tests and demos, `STET_TRUST_ROOTS=<pem>[,<pem>]` replaces the pinned roots, and every result then carries a warning.
+- A verifier trusts only roots pinned in its code. `stet` pins the Stet root since 0.4.0 (`src/trust.ts`). For tests and demos, `STET_TRUST_ROOTS=<pem>[,<pem>]` replaces the pinned roots, and every result then carries a warning.
 - The root signs key documents only. It never signs certificates.
 - An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
 
