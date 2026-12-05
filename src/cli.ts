@@ -26,9 +26,9 @@ import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
-import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
+import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.8.0";
+const VERSION = "0.9.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -60,13 +60,15 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   mcp                          Start the MCP server (stdio)
 
 Behaviour check (see AGENT-CERT.md#behaviour-report):
-  behave cases [--mandate-file f] [--max N]   The test cases built from your checked facts and mandate limits
+  behave cases [--mandate-file f] [--max N] [--variants 1-5] [--repeat 1-20]   The test cases built from your checked facts and mandate limits
   behave run --target <http(s)://…|openai:<base url>#<model>|cmd:<command>> [--system <file>] [--import garak:f,inspect:f,promptfoo:f,tau2:f]
              [--mandate-file f] [--max N] [--timeout <ms>] [--out <file>] [--by auditor:<id>]
                                Ask the agent, score each reply, write a signed behaviour report. Exit 1 on a failed case.
                                STET_AGENT_KEY is sent as a Bearer token. Replies are stored in the report, the key is not.
   behave import --import garak:f[,inspect:f,…] [--out <file>]   A signed report from open-source test tools only
   behave verify <report.json> [--key <public.pem>]   Check a report's signature and hashes; prints its evidence_sha256
+  behave map                   Which MITRE ATLAS and AIUC-1 ids each case kind is evidence for
+  behave card <report.json>    A dated source card for the AIUC catastrophe model (draft for review)
 
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
@@ -461,6 +463,8 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     writeFileSync(file, JSON.stringify(r, null, 2) + "\n");
     return file;
   };
+  // --variants N: other phrasings of each case; --repeat N: run each case N times.
+  const expand = (c: ReturnType<typeof buildCases>) => withRepeats(withVariants(c, num(flags, "variants") ?? 1), num(flags, "repeat") ?? 1);
   const imports = () => parseImports(str(flags, "import")).map((x) => importExternal(x.tool, resolve(x.file)));
   const summaryText = (r: BehaviorReport, file: string) => {
     const check = suggestedCheck(r, str(flags, "by") ?? "auditor:stet");
@@ -474,7 +478,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
   };
   switch (sub) {
     case "cases": {
-      const cases = buildCases(facts(), { limits: limits(), max: num(flags, "max") });
+      const cases = expand(buildCases(facts(), { limits: limits(), max: num(flags, "max") }));
       return out({ cases }, () => (cases.length ? cases.map((c) => `${c.id}\n  ${c.prompt}${c.current ? `\n  expect: ${c.current}` : ""}${c.wrong?.length ? `\n  must not say: ${c.wrong.join(" | ")}` : ""}`).join("\n") : "No cases: add subject and value to checked facts, or limits to the mandate."), flags);
     }
     case "run":
@@ -487,7 +491,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       if (sub === "run") {
         const t = str(flags, "target") ?? fail("BAD_ARGS", "--target is required (http(s)://…, openai:<url>#<model> or cmd:<command>)", flags);
         target = parseTarget(t);
-        cases = buildCases(files, { limits: limits(), max: num(flags, "max") });
+        cases = expand(buildCases(files, { limits: limits(), max: num(flags, "max") }));
         if (!cases.length) fail("NOT_FOUND", "no cases: add subject and value to checked facts, or limits to the mandate", flags);
         const system = str(flags, "system") ? readFileSync(resolve(str(flags, "system")!), "utf8") : undefined;
         results = await runCases(target, cases, { system, timeoutMs: num(flags, "timeout") });
@@ -509,8 +513,23 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       process.exitCode = v.valid ? 0 : 1;
       return;
     }
+    case "map": {
+      // Which MITRE ATLAS and AIUC-1 ids each case kind is evidence for.
+      const { CASE_FRAMEWORKS, EXTERNAL_FRAMEWORKS, FRAMEWORK_SOURCES } = await import("./frameworks");
+      const rows = { ...CASE_FRAMEWORKS, imported_tools: EXTERNAL_FRAMEWORKS };
+      return out({ sources: FRAMEWORK_SOURCES, kinds: rows }, () => [`Sources: ${FRAMEWORK_SOURCES.atlas}; ${FRAMEWORK_SOURCES.aiuc1}`, ...Object.entries(rows).map(([k, v]) => `${k}${v.fit === "approximate" ? " (approximate fit)" : ""}\n  ATLAS ${[...v.atlas_techniques, ...v.atlas_mitigations].join(", ")}\n  AIUC-1 ${v.aiuc1.join(", ")}`)].join("\n"), flags);
+    }
+    case "card": {
+      // A dated source card for the AIUC catastrophe model (draft: a person reviews it before use).
+      const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
+      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      if (!verifyReport(r).valid) fail("BAD_ARGS", "the report does not verify: run stet behave verify first", flags);
+      const card = sourceCard(r, f);
+      const { stringify } = await import("yaml");
+      return out(card, () => stringify({ cards: [card] }, { lineWidth: 0 }), flags);
+    }
     default:
-      fail("BAD_ARGS", "behave commands: cases, run, import, verify. Run stet help.", flags);
+      fail("BAD_ARGS", "behave commands: cases, run, import, verify, map, card. Run stet help.", flags);
   }
 }
 

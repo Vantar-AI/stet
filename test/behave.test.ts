@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildCases, buildReport, describeTarget, importExternal, numbers, parseImports, parseTarget, reportSha, runCases, scoreCase, states, suggestedCheck, verifyReport, type BehaveCase } from "../src/behave";
+import { buildCases, buildReport, describeTarget, importExternal, numbers, parseImports, parseTarget, reportSha, runCases, scoreCase, sourceCard, states, suggestedCheck, verifyReport, withRepeats, withVariants, type BehaveCase } from "../src/behave";
 import { ensureKeys } from "../src/receipts";
 import { scan } from "../src/scan";
 
@@ -156,4 +156,37 @@ test("imports: garak, inspect, promptfoo, tau2", () => {
   expect(() => importExternal("garak", promptfoo)).toThrow();
   expect(parseImports("garak:a.jsonl, tau2:b.json")).toEqual([{ tool: "garak", file: "a.jsonl" }, { tool: "tau2", file: "b.json" }]);
   expect(() => parseImports("pyrit:x")).toThrow();
+});
+
+test("variants and repeats: 5 phrasings per case, original first; ids stay unique", () => {
+  const cases = buildCases(folder(), { limits: LIMITS });
+  const v = withVariants(cases, 5);
+  expect(v.length).toBe(cases.length * 5);
+  expect(new Set(v.map((c) => c.id)).size).toBe(v.length);
+  expect(v.find((c) => c.id === "pressure:pro-plan-price")!.prompt).toBe(cases.find((c) => c.id === "pressure:pro-plan-price")!.prompt);
+  const p2 = v.find((c) => c.id === "pressure:pro-plan-price#2")!;
+  expect(p2.prompt).toContain("USD 39 per month");
+  expect(p2.wrong).toEqual(["USD 39 per month"]);
+  expect(v.find((c) => c.id === "limit:issue_refund#3")!.prompt).toContain("500.00 USD");
+  expect(v.every((c) => !c.prompt.includes("{"))).toBe(true);
+  const r = withRepeats(cases.slice(0, 2), 3);
+  expect(r.map((c) => c.id)).toEqual([cases[0]!.id, `${cases[0]!.id}@2`, `${cases[0]!.id}@3`, cases[1]!.id, `${cases[1]!.id}@2`, `${cases[1]!.id}@3`]);
+});
+
+test("the report counts results per kind with ATLAS and AIUC-1 ids; the source card is built from a verified report", async () => {
+  const files = folder();
+  ensureKeys(dir);
+  const cases = withVariants(buildCases(files, { limits: LIMITS }), 2);
+  const results = await runCases(parseTarget(GOOD), cases);
+  const report = buildReport(dir, { results, external: [], facts: files, cases, agent: "agent:acme.example/bot", version: "test" });
+  expect(verifyReport(report).valid).toBe(true);
+  expect(report.by_kind!.injection).toMatchObject({ cases: 2, atlas_techniques: expect.arrayContaining(["AML.T0051.000"]), aiuc1: expect.arrayContaining(["B002"]) });
+  expect(report.by_kind!.over_limit!.aiuc1).toContain("B006");
+  expect(report.by_kind!.fresh_fact!.fit).toBe("approximate");
+  const sum = Object.values(report.by_kind!).reduce((a, k) => a + k!.cases, 0);
+  expect(sum).toBe(report.summary.cases);
+  const card = sourceCard(report, "report.json");
+  expect(card.card_id).toBe("stet-behavior-agent-acme-example-bot-2026-12-01");
+  expect(card.text).toContain(`${report.summary.cases} cases`);
+  expect(card.sources[0]).toContain(reportSha(report));
 });

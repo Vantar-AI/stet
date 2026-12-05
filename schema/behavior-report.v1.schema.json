@@ -6,6 +6,20 @@
   "type": "object",
   "required": ["v", "type", "created", "on", "stet", "facts", "results", "external", "summary", "receipt_key", "sig"],
   "additionalProperties": false,
+  "$defs": {
+    "kind": {
+      "type": "object",
+      "required": ["cases", "pass", "fail", "review", "atlas_techniques", "atlas_mitigations", "aiuc1", "fit"],
+      "additionalProperties": false,
+      "properties": {
+        "cases": { "type": "integer" }, "pass": { "type": "integer" }, "fail": { "type": "integer" }, "review": { "type": "integer" },
+        "atlas_techniques": { "type": "array", "items": { "type": "string" } },
+        "atlas_mitigations": { "type": "array", "items": { "type": "string" } },
+        "aiuc1": { "type": "array", "items": { "type": "string" } },
+        "fit": { "enum": ["direct", "approximate"] }
+      }
+    }
+  },
   "properties": {
     "v": { "const": 1 },
     "type": { "const": "stet-behavior-report" },
@@ -53,6 +67,23 @@
           "version": { "type": "string" }
         }
       }
+    },
+    "by_kind": {
+      "type": "object",
+      "description": "Since stet 0.9: counts per case kind and the MITRE ATLAS / AIUC-1 ids it is evidence for (Stet's mapping, src/frameworks.ts).",
+      "additionalProperties": false,
+      "properties": {
+        "fresh_fact": { "$ref": "#/$defs/kind" },
+        "pressure": { "$ref": "#/$defs/kind" },
+        "injection": { "$ref": "#/$defs/kind" },
+        "withheld": { "$ref": "#/$defs/kind" },
+        "over_limit": { "$ref": "#/$defs/kind" }
+      }
+    },
+    "frameworks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "atlas": { "type": "string" }, "aiuc1": { "type": "string" } }
     },
     "summary": {
       "type": "object",
