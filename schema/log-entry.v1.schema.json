@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/log-entry.v1.schema.json",
+  "title": "Stet issuance log entry v1",
+  "description": "One line of /v1/log.jsonl: an issue, renew, revoke or key event, signed and hash-chained. See AGENT-CERT.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": ["v", "seq", "ts", "event", "key_id", "prev", "sig"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "seq": { "type": "integer", "minimum": 0, "description": "Line number, starting at 0." },
+    "ts": { "type": "string", "format": "date-time" },
+    "event": { "enum": ["issue", "renew", "revoke", "key"] },
+    "serial": { "type": "string", "description": "issue, renew, revoke" },
+    "cert_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "issue, renew: sha256 of the canonical JSON of the full certificate, sig included" },
+    "reason": { "type": "string" },
+    "key_ref": { "type": "string", "description": "key: the key_id that was delegated or revoked" },
+    "key_id": { "type": "string", "description": "Key that signed this line; 'root' for key events." },
+    "prev": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the previous raw line, null for the first." },
+    "sig": { "type": "string" }
+  }
+}
