@@ -5,11 +5,18 @@ import { keyFingerprint } from "./keys";
 
 /**
  * Pinned Stet root public keys (Ed25519, SPKI PEM), owned by Vantar Group LLC.
- * EMPTY ON PURPOSE in 0.4.0: the real root is created offline by the key owner and pinned
- * in a separate, reviewed change. Until then no certificate verifies as Stet Certified
- * unless trust roots are given explicitly (tests, demos).
+ * stet-root-2026, created 2026-12-05. sha256 of SPKI DER:
+ * 21bf1a96d5f80b24dd8f026c29887969024863c3bf95d62aff8215885db6ca9f
  */
-export const PINNED_ROOTS: readonly string[] = [];
+export const PINNED_ROOTS: readonly string[] = [
+  `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA4TDYC7/ucQnHCO+UMwQD3d3fzKYY6TWyaHDSrHt2xUM=
+-----END PUBLIC KEY-----
+`,
+];
+
+/** The public Stet registry. Used when no --registry or STET_REGISTRY is given. */
+export const DEFAULT_REGISTRY = "https://stet.vantar.xyz";
 
 export interface TrustRoots {
   roots: string[];
