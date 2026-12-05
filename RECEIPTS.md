@@ -38,7 +38,7 @@ Unknown fields are not allowed in v1. New fields need a new version.
 
 1. Take the receipt object without `sig`.
 2. Drop fields whose value is undefined.
-3. Write canonical JSON: object keys sorted by code point, no whitespace, strings and numbers as `JSON.stringify` writes them, arrays in order.
+3. Write canonical JSON: object keys sorted by UTF-16 code unit (the same order as RFC 8785, JCS), no whitespace, strings and numbers as `JSON.stringify` writes them, arrays in order.
 4. Sign the UTF-8 bytes with Ed25519. Base64 the 64-byte signature into `sig`.
 
 The public key is an Ed25519 key in SPKI PEM (`.stet/keys/public.pem`). Commit or publish the public key. Never the private key.
