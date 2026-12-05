@@ -32,7 +32,7 @@ Stet does not move or refund money. The payment provider does that. Stet shows w
 | `terms.facts` | Optional. The facts (with hashes) the price came from |
 | `terms.payment` | Optional. The payment reference, so the deal can be matched to the money |
 | `terms.cancel` | `mutual` (default): cancelled only when both sign. `window` with `hours`: inside the window one side is enough. The business picks it per deal |
-| `parties[].sig` | Ed25519 over canonical JSON of `{v, type, id, terms}`, with the `receipt_key` of the party's certificate |
+| `parties[].sig` | Ed25519 over canonical JSON of `{v, type, id, terms, party}`, where `party` is this party's own `{role, agent, cert, cert_sha256, mandate_sha256, ts}`, with the `receipt_key` of the party's certificate. No party field can be edited later. |
 | `parties[].cert_sha256` | sha256 of the canonical certificate the party used |
 
 The deal hash (`deal_sha256`) is the sha256 of canonical `{v, type, id, terms}`. Each party also writes a receipt with `kind: "deal"` and this hash, so the deal sits in both receipt chains.
@@ -69,6 +69,12 @@ stet deal verify bundle.json --online
 ```
 
 MCP: `stet_deal_offer`, `stet_deal_accept`, `stet_deal_verify`.
+
+## What verify checks on each certificate
+
+- The certificate in the bundle must hash to `cert_sha256` and must itself be genuine: signed by a trusted Stet issuer key (or, if self-declared, by its own `receipt_key`) and inside its validity dates on the party's `ts`. An edited copy of a real certificate fails with `cert_not_valid_at_deal`.
+- A limit in the mandate that is not a plain decimal (`"500.00"`) fails with `bad_format`.
+- A cancel signed by each party counts as both agreeing: `cancelled`.
 
 ## Known limits
 

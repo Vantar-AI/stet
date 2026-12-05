@@ -80,6 +80,7 @@ export function verifyProof(p: ReceiptProof, publicPem: string): ProofCheck {
   } catch {
     problems.push("receipt is not JSON");
   }
+  if (!Number.isInteger(p.index) || p.index < 0) problems.push("index must be a whole number");
   if (rootFromPath(p.receipt, p.index, p.checkpoint?.size, p.path) !== p.checkpoint?.root) problems.push("the path does not lead to the checkpoint root");
   return { valid: problems.length === 0, problems, ...(receipt ? { receipt } : {}) };
 }

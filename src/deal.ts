@@ -2,7 +2,8 @@
 // keys. A deal is never deleted or revoked: a party that wants out signs a cancel record. Stet does
 // not move money; the deal, its cancel records and both certificates are the evidence.
 import { randomBytes } from "node:crypto";
-import type { AgentCert, CertCheck } from "./agentcert";
+import { verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { trustRoots } from "./trust";
 import { canonical, samePublicKey, sha, signWith, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, writeReceipt } from "./receipts";
 
@@ -26,7 +27,7 @@ export interface DealParty {
   cert_sha256: string;
   mandate_sha256: string;
   ts: string; // when this party signed (claimed by the party)
-  sig: string; // Ed25519 over canonical {v, type, id, terms} with the certificate's receipt_key
+  sig: string; // Ed25519 over canonical partyBody: {v, type, id, terms} plus this party's own fields (DEALS.md)
 }
 
 export interface Deal {
@@ -80,6 +81,7 @@ export const dealSha = (d: Pick<Deal, "v" | "type" | "id" | "terms">) => sha(can
 
 /** Compare two non-negative decimal strings exactly (no floating point). */
 export function compareDecimal(a: string, b: string): number {
+  if (!AMOUNT_RE.test(a) || !AMOUNT_RE.test(b)) throw new Error(`not a decimal amount: ${AMOUNT_RE.test(a) ? b : a}`);
   const [ai, af = ""] = a.split(".");
   const [bi, bf = ""] = b.split(".");
   const n = Math.max(af.length, bf.length);
@@ -97,7 +99,8 @@ export function termsProblems(t: unknown): string[] {
   if (typeof x.currency !== "string" || !/^[A-Z]{3}$/.test(x.currency)) p.push("terms.currency must be a 3-letter code like USD");
   if (x.cancel !== undefined) {
     const c = x.cancel as CancelPolicy;
-    if (c.mode === "window") {
+    if (!c || typeof c !== "object") p.push('terms.cancel must be {"mode":"mutual"} or {"mode":"window","hours":N}');
+    else if (c.mode === "window") {
       if (!Number.isInteger(c.hours) || c.hours < 1 || c.hours > 24 * 90) p.push("terms.cancel.hours must be a whole number from 1 to 2160");
     } else if (c.mode !== "mutual") p.push('terms.cancel.mode must be "mutual" or "window"');
   }
@@ -106,20 +109,40 @@ export function termsProblems(t: unknown): string[] {
   return p;
 }
 
+/** What one party signs: the shared deal body plus its own role, certificate and time, so none of them can be edited later. */
+export const partyBody = (body: object, p: Omit<DealParty, "sig">) => ({ ...body, party: { role: p.role, agent: p.agent, cert: p.cert, cert_sha256: p.cert_sha256, mandate_sha256: p.mandate_sha256, ts: p.ts } });
+
 function party(root: string, cert: AgentCert, role: string, body: object): DealParty {
   if (!samePublicKey(publicKeyPem(root), cert.agent.receipt_key)) {
     throw new Error("this folder's key is not the receipt_key of the certificate: sign deals from the agent's own folder");
   }
-  return {
+  const p: Omit<DealParty, "sig"> = {
     role,
     agent: cert.agent.id,
     cert: cert.serial,
     cert_sha256: sha(canonical(cert)),
     mandate_sha256: cert.mandate.sha256,
     ts: nowIso(),
-    sig: signWith(folderPrivateKey(root), body),
   };
+  return { ...p, sig: signWith(folderPrivateKey(root), partyBody(body, p)) };
 }
+
+const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const partyProblem = (p: unknown): string | undefined => {
+  if (!p || typeof p !== "object") return "a party is not an object";
+  const x = p as Record<string, unknown>;
+  for (const k of ["role", "agent", "cert", "cert_sha256", "mandate_sha256", "ts", "sig"]) if (!isStr(x[k])) return `a party has no ${k}`;
+  if (Number.isNaN(Date.parse(x.ts as string))) return "a party ts is not a date";
+  return undefined;
+};
+const recordProblem = (r: unknown): string | undefined => {
+  if (!r || typeof r !== "object") return "a record is not an object";
+  const x = r as Record<string, unknown>;
+  if (x.type !== "stet-deal-cancel" && x.type !== "stet-deal-accept-cancel") return "a record is not a cancel or accept-cancel";
+  for (const k of ["deal_sha256", "agent", "ts", "sig"]) if (!isStr(x[k])) return `a ${x.type} record has no ${k}`;
+  if (Number.isNaN(Date.parse(x.ts as string))) return `a ${x.type} record ts is not a date`;
+  return undefined;
+};
 
 /** First party: write and sign the offer. */
 export function offerDeal(root: string, cert: AgentCert, terms: DealTerms, role = "buyer", receipts = true): Deal {
@@ -181,6 +204,7 @@ export interface VerifyDealOptions {
   // Without it only the signatures and mandates are checked, and a warning says so.
   certChecks?: Record<string, CertCheck>;
   records?: DealCancel[]; // cancel and accept-cancel records
+  roots?: string[]; // trust roots for the certificate signatures (default: the pinned Stet root)
 }
 
 export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
@@ -198,7 +222,7 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     reasons,
     details,
     warnings,
-    parties: (deal?.parties ?? []).map((p) => {
+    parties: (Array.isArray(deal?.parties) ? deal.parties : []).filter((p) => p && typeof p === "object").map((p) => {
       const c = o.certs.find((x) => x.serial === p.cert && sha(canonical(x)) === p.cert_sha256);
       return { role: p.role, agent: p.agent, cert: p.cert, level: c?.level, operator: c?.operator.legal_name };
     }),
@@ -212,6 +236,15 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     return out();
   }
   for (const p of termsProblems(deal.terms)) add("bad_format", p);
+  for (const p of deal.parties) {
+    const why = partyProblem(p);
+    if (why) add("bad_format", why);
+  }
+  for (const r of o.records ?? []) {
+    const why = recordProblem(r);
+    if (why) add("bad_format", why);
+  }
+  if (reasons.length) return out();
   if (deal.parties.length !== 2) add("missing_party", `${deal.parties.length} of 2 parties signed`);
   if (new Set(deal.parties.map((p) => p.agent)).size !== deal.parties.length) add("bad_format", "the same agent signed twice");
   if (reasons.length) return out();
@@ -225,7 +258,12 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
       continue;
     }
     if (cert.agent.id !== p.agent) add("cert_mismatch", `${p.agent}: certificate ${p.cert} is for ${cert.agent.id}`);
-    if (!verifyWith(cert.agent.receipt_key, body, p.sig)) add("bad_sig", `${p.agent}: signature does not match the terms and its receipt_key`);
+    // The certificate copy itself must be genuine: signed by a trusted issuer (or, self-declared, by its own key), valid on the deal date.
+    const own = verifyCert(cert, { roots: o.roots ?? trustRoots().roots, on: p.ts.slice(0, 10) });
+    const fatal = own.reasons.filter((r) => ["bad_format", "bad_signature", "untrusted_issuer", "not_yet_valid", "expired"].includes(r));
+    if (fatal.length) add("cert_not_valid_at_deal", `${p.agent}: certificate ${p.cert}: ${own.details.filter((d) => fatal.some((f) => d.startsWith(f))).join("; ")}`);
+    const { sig: _s, ...pFields } = p;
+    if (!verifyWith(cert.agent.receipt_key, partyBody(body, pFields), p.sig)) add("bad_sig", `${p.agent}: signature does not match the terms, its party fields and its receipt_key`);
     if (p.mandate_sha256 !== cert.mandate.sha256) add("mandate_mismatch", `${p.agent}: mandate hash is not the certificate's`);
 
     // The mandate in the certificate must allow this action and amount.
@@ -233,8 +271,9 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     if (!sum) warnings.push(`${p.agent}: the certificate has no mandate summary; the limit was not checked`);
     else {
       if (!sum.actions.includes(t.action)) add("action_not_in_mandate", `${p.agent}: ${t.action} is not in its mandate (${sum.actions.join(", ")})`);
-      const lim = sum.limits?.find((l) => l.action === t.action && l.max_per_action);
-      if (lim) {
+      const lim = sum.limits?.find((l) => l.action === t.action && l.max_per_action !== undefined);
+      if (lim && (typeof lim.max_per_action !== "string" || !AMOUNT_RE.test(lim.max_per_action))) add("bad_format", `${p.agent}: its limit for ${t.action} is not a decimal amount (${JSON.stringify(lim.max_per_action)})`);
+      else if (lim) {
         if (lim.currency !== t.currency) add("currency_mismatch", `${p.agent}: limit is in ${lim.currency}, the deal in ${t.currency}`);
         else if (compareDecimal(t.amount, lim.max_per_action!) > 0) add("over_mandate", `${p.agent}: ${t.amount} ${t.currency} is over its limit of ${lim.max_per_action} per ${t.action}`);
       } else if (sum.actions.includes(t.action)) warnings.push(`${p.agent}: no limit per action for ${t.action} in its mandate`);
@@ -267,7 +306,8 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
   const cancel = recs.filter((r) => r.type === "stet-deal-cancel").sort((a, b) => a.ts.localeCompare(b.ts))[0];
   if (cancel) {
     const cancelSha = sha(canonical(cancel));
-    const accept = recs.find((r) => r.type === "stet-deal-accept-cancel" && r.cancel_sha256 === cancelSha && r.agent !== cancel.agent);
+    // The other party agrees by accepting this cancel, or by signing a cancel of its own.
+    const accept = recs.find((r) => r.agent !== cancel.agent && ((r.type === "stet-deal-accept-cancel" && r.cancel_sha256 === cancelSha) || r.type === "stet-deal-cancel"));
     const policy = t.cancel ?? { mode: "mutual" };
     const within = policy.mode === "window" ? Date.parse(cancel.ts) - Date.parse(dealTs) <= policy.hours * 3_600_000 : undefined;
     cancelInfo = { by: cancel.agent, ts: cancel.ts, reason: cancel.reason, ...(accept ? { accepted_by: accept.agent } : {}), ...(within !== undefined ? { within_window: within } : {}) };
