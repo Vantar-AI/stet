@@ -51,7 +51,7 @@ The deal hash (`deal_sha256`) is the sha256 of canonical `{v, type, id, terms}`.
 | `valid` | Both signatures match, both certificates match, the action and amount fit both mandates, no cancel |
 | `cancelled` | A cancel, and the other party accepted it, or the cancel came inside the window |
 | `disputed` | A cancel that the other party did not accept, outside a window (or with `mutual`) |
-| `invalid` | `bad_sig`, `missing_party`, `cert_mismatch`, `mandate_mismatch`, `action_not_in_mandate`, `over_mandate`, `currency_mismatch`, `cert_not_valid_at_deal`, `bad_cancel` |
+| `invalid` | `bad_sig`, `missing_party`, `cert_mismatch`, `mandate_mismatch`, `action_not_in_mandate`, `over_mandate`, `currency_mismatch`, `cert_not_valid_at_deal`, `bad_cancel`, `bad_disclosure`, `limit_hidden` (AGENT-CERT.md, Hidden fields) |
 
 - A deal over either party's limit is invalid even when both signed.
 - With `--online`, each certificate is checked on the deal date. A certificate revoked after the deal: the deal stands, with a warning that shows the revocation time. Revoked or expired before: invalid.

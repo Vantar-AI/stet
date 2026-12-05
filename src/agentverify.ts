@@ -1,4 +1,5 @@
 // `stet agent verify <target>`: find a certificate (file, URL, serial, agent id or domain), then check it.
+import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
@@ -37,6 +38,12 @@ export interface AgentVerifyReport {
 }
 
 const wellKnownUrl = (domain: string) => `https://${domain}/.well-known/stet-agent.json`;
+
+/** A presentation (certificate + chosen disclosures) from a file or URL. */
+function unwrapPresentation(v: unknown): { cert: AgentCert; disclosures?: string[] } {
+  if (isPresentation(v)) return { cert: v.certificate, disclosures: Array.isArray(v.disclosures) ? v.disclosures : [] };
+  return { cert: unwrap(v) };
+}
 
 function unwrap(v: unknown): AgentCert {
   const x = v as { certificate?: AgentCert };
@@ -85,7 +92,32 @@ async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: st
   }
 }
 
-async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[] }): Promise<CertCheck> {
+async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
+  return withDisclosures(await checkOneInner(cert, o, roots, known), cert, known.disclosures);
+}
+
+/** Put revealed fields into the report. The signature was checked on the certificate as issued. */
+function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | undefined): CertCheck {
+  const sd = (cert as unknown as { _sd?: unknown })?._sd;
+  if (!Array.isArray(sd) || !sd.length) {
+    if (disclosures?.length) r.warnings.push("disclosures were given, but the certificate hides no fields");
+    return r;
+  }
+  const a = applyDisclosures(cert, disclosures ?? []);
+  if (a.problems.length) {
+    if (!r.reasons.includes("bad_disclosure")) r.reasons.push("bad_disclosure");
+    r.details.push(...a.problems.map((p) => `bad_disclosure: ${p}`));
+    r.valid = false;
+    r.status = "invalid";
+    r.label = null;
+  }
+  r.mandate = a.view.mandate.summary;
+  r.disclosed = { revealed: a.revealed, hidden: a.hidden };
+  if (a.hidden) r.warnings.push(`${a.hidden} field${a.hidden === 1 ? " is" : "s are"} hidden by the operator; ask for a presentation if you need them`);
+  return r;
+}
+
+async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[] }): Promise<CertCheck> {
   const warnings: string[] = [];
   const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
   if (cert?.level === "self_declared") return verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on });
@@ -156,13 +188,15 @@ export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): 
   const done = (): AgentVerifyReport => ({ target, valid: results.length > 0 && results.every((r) => r.valid), results });
 
   if (existsSync(target)) {
-    results.push(await checkOne(unwrap(JSON.parse(readFile(target))), o, roots, {}));
+    const p = unwrapPresentation(JSON.parse(readFile(target)));
+    results.push(await checkOne(p.cert, o, roots, { disclosures: p.disclosures }));
     return done();
   }
   if (/^https?:\/\//.test(target)) {
     if (o.offline) throw new Error("--offline cannot fetch a URL");
-    const cert = unwrap(await getJson<unknown>(target));
-    results.push(await checkOne(cert, o, roots, { registry: o.registry ?? (target.includes("/v1/agents/") ? target.split("/v1/agents/")[0] : undefined) }));
+    const p = unwrapPresentation(await getJson<unknown>(target));
+    const cert = p.cert;
+    results.push(await checkOne(cert, o, roots, { disclosures: p.disclosures, registry: o.registry ?? (target.includes("/v1/agents/") ? target.split("/v1/agents/")[0] : undefined) }));
     return done();
   }
   if (SERIAL_RE.test(target)) {

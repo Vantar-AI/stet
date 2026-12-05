@@ -144,6 +144,8 @@
       "additionalProperties": false,
       "properties": { "name": { "type": "string" }, "key_id": { "type": "string" } }
     },
+    "_sd": { "type": "array", "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "description": "Since stet 0.11: sha-256 digests of hidden fields (AGENT-CERT.md, Hidden fields). Verifiers before 0.11 reject such certificates." },
+    "sd_alg": { "const": "sha-256" },
     "sig": { "type": "string", "description": "Ed25519 over the canonical JSON of all other fields, base64 (RECEIPTS.md rules)." }
   }
 }
