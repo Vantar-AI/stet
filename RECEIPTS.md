@@ -25,7 +25,7 @@ JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `
 | `kind` | yes | `read`, `attest` or `sign` |
 | `agent` | yes | `agent:<id>` or `person:<id>` |
 | `tool` | yes | What was called: `search`, `get`, `fetch`, `attest`, `sign`, or an MCP tool |
-| `query` | no | The search text, or the URL for `fetch` |
+| `query` | no | For `search`: by default `hmac-sha256:<hex>`, a keyed hash of the search text (see [Search text](#search-text)). For `get`: the file. For `fetch`: the URL. |
 | `facts` | yes | Every fact served or changed: `file`, `sha256` of the file at that moment, `valid`, and `reason`, `expires`, `checked_by` when known |
 | `mandate` | no | Id or URI of the permission the agent acted under |
 | `mandate_sha256` | no | Hash of the mandate document, when it was a local file |
@@ -56,6 +56,12 @@ stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
 The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`).
+
+## Search text
+
+Search text can hold personal data ("refund for order 123 of jane@…"). Stet does not write it in clear text by default. `query` holds `hmac-sha256:<hex>`: HMAC-SHA256 of the NFC-normalized text, with a key derived from the folder's private key (`sha256("stet-hmac-v1:query:" + PKCS#8 DER)`). Only the folder that wrote the receipts can recompute it, so an outsider cannot guess short queries. The owner finds receipts for a known text with `stet receipts query "<text>"`, and can show an auditor the text and the matching line.
+
+Config `receipts.query`: `hmac` (default), `plain` (clear text, for local debugging), or `none` (left out). The value is a string in every case, so v1 verifiers are unaffected.
 
 ## Mandates
 

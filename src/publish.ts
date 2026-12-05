@@ -10,6 +10,15 @@ import { conflictedPaths } from "./check";
 import { scan } from "./scan";
 import { factValidity } from "./validity";
 import { parseCertificate, today, validity, type Certificate } from "./spec";
+import { loadConfig } from "./config";
+import { pseudonym } from "./privacy";
+
+/** The certificate as published: person ids become pseudonyms, owner and note stay home, unless publish.people is "show". */
+export function publicCert(root: string, c: Certificate, people: "pseudonym" | "show"): Certificate {
+  if (people === "show") return c;
+  const { owner: _o, note: _n, signature: _s, ...rest } = c;
+  return { ...rest, checked_by: rest.checked_by ? pseudonym(root, rest.checked_by) : undefined };
+}
 
 export interface PublishedFact {
   path: string;
@@ -105,6 +114,7 @@ export function buildFactsDoc(root: string, origin: string, on: string = today()
   const facts: PublishedFact[] = [];
   const files = scan(root);
   const conflicted = conflictedPaths(files, on);
+  const people = loadConfig(root).publish.people;
   for (const f of files) {
     if (f.cert?.public !== true) continue;
     const base = factValidity(f, on);
@@ -117,7 +127,7 @@ export function buildFactsDoc(root: string, origin: string, on: string = today()
     const title = typeof f.frontmatter.title === "string" ? f.frontmatter.title : undefined;
     const raw = f.frontmatter.jsonld;
     const jsonld = raw && typeof raw === "object" && !Array.isArray(raw) ? withValidity(raw as Record<string, unknown>, f.cert.expires) : undefined;
-    facts.push({ path: f.path, title, subject: f.cert.subject, value: f.cert.value, content, sha256: sha(content), cert: f.cert, jsonld });
+    facts.push({ path: f.path, title, subject: f.cert.subject, value: f.cert.value, content, sha256: sha(content), cert: publicCert(root, f.cert, people), jsonld });
   }
   const expiries = facts.map((f) => f.cert.expires).filter((x): x is string => !!x).sort();
   const doc: FactsDoc = { v: 1, origin, published: new Date().toISOString(), key: publicKeyPem(root), valid_until: expiries[0], facts };

@@ -20,6 +20,7 @@ export interface Certificate {
   content_sha256?: string; // sha256 of the fact text when it was checked; any later edit invalidates the certificate
   source_sha256?: string; // sha256 of the source text when it was checked (stet sources)
   source_quote?: string; // text that must still appear in the source (stet sources)
+  signature?: string; // Ed25519 by the person in checked_by, over people.ts signedPayload (stet sign --key)
 }
 
 export const STATUSES: Status[] = ["checked", "unconfirmed", "pending_sign"];
@@ -30,9 +31,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 export function today(): string {
   const env = process.env.STET_TODAY;
   if (env && DATE_RE.test(env)) return env;
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return new Date().toISOString().slice(0, 10); // UTC: the same day for every machine
 }
 
 export function addDays(date: string, days: number): string {
@@ -81,6 +80,7 @@ export function parseCertificate(raw: unknown): ParseResult {
   for (const k of ["content_sha256", "source_sha256"] as const) {
     if (r[k] !== undefined && !/^[0-9a-f]{64}$/.test(String(r[k]))) errors.push(`${k} must be a sha256 hex string`);
   }
+  if (r.signature !== undefined && !/^[A-Za-z0-9+/]{86}==$/.test(String(r.signature))) errors.push("signature must be a base64 Ed25519 signature");
   const checked_by = asStr(r.checked_by);
   if (checked_by && !/^(agent|person):.+/.test(checked_by)) {
     errors.push("checked_by must start with agent: or person:");
@@ -104,6 +104,7 @@ export function parseCertificate(raw: unknown): ParseResult {
       content_sha256: asStr(r.content_sha256),
       source_sha256: asStr(r.source_sha256),
       source_quote: asStr(r.source_quote),
+      signature: asStr(r.signature),
     },
   };
 }
