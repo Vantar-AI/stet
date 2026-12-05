@@ -1,0 +1,99 @@
+{
+  "v": 1,
+  "type": "stet-agent-cert",
+  "serial": "sac_2026_000099",
+  "level": "verified",
+  "agent": {
+    "id": "agent:acme.example/support-bot",
+    "name": "Acme support bot",
+    "purpose": "declared: Answers customer questions and issues refunds",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAU/YM6PsgnguIRgxJYM19cMUzVy7f68VnkMHD5WXfeC4=\n-----END PUBLIC KEY-----\n",
+    "autonomy": "human_approves_over_limit"
+  },
+  "operator": {
+    "legal_name": "Acme Example Inc.",
+    "jurisdiction": "US-DE",
+    "registration_id": "0000000",
+    "domain": "acme.example",
+    "contact": "security@acme.example",
+    "responsible_person": "person:jane@acme.example"
+  },
+  "mandate": {
+    "summary": {
+      "actions": [
+        "answer_questions",
+        "issue_refund"
+      ],
+      "limits": [
+        {
+          "action": "issue_refund",
+          "max_per_action": "250.00",
+          "max_per_day": "2000.00",
+          "currency": "USD"
+        }
+      ],
+      "counterparties": "customers of acme.example",
+      "human_approval_over": "250.00 USD"
+    },
+    "uri": "https://acme.example/.well-known/stet-mandates/support-bot.json",
+    "sha256": "30df44cec7b7ba86f75f643fb71b7caf6bdba5f98a42b170b1b7a9e43843b894",
+    "format": "stet-mandate-v1",
+    "signed_by": "person:jane@acme.example"
+  },
+  "facts": {
+    "origin": "acme.example",
+    "key_sha256": "2797bdd2c654cf14ab15143712949ec917e5b2e72c9f5e50c198ba6c3dc7d968"
+  },
+  "receipts": {
+    "head_sha256": "58dd9245d22239f3df174add72e8217a3d3c4fa3992fd69df48f303805b46c92"
+  },
+  "checks": [
+    {
+      "id": "entity",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "responsible_person",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "domain",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "mandate_signed",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "receipts_chain",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "key_possession",
+      "result": "pass",
+      "method": "request signed with agent.receipt_key"
+    }
+  ],
+  "auditor": {
+    "id": "auditor:stet",
+    "license": null
+  },
+  "issued": "2026-12-01T12:00:00.000Z",
+  "not_before": "2026-12-01",
+  "expires": "2027-03-01",
+  "issuer": {
+    "name": "Vantar Group LLC (Stet)",
+    "key_id": "rogue-issuing-1"
+  },
+  "sig": "5Hqwu2sd5REYGdP7+ikMvk8wHiiRODSnCmc2seQo/2/hJGY4G3S2Qlmb9XI1K+EKdmJObFiQm6InVOATGmOfCQ=="
+}

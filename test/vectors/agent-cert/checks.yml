@@ -1,0 +1,21 @@
+# checks.yml for stet issuer issue (evidence stays private, only its hash goes in)
+- id: entity
+  result: pass
+  on: 2026-11-30
+  by: auditor:stet
+- id: responsible_person
+  result: pass
+  on: 2026-11-30
+  by: auditor:stet
+- id: domain
+  result: pass
+  on: 2026-11-30
+  by: auditor:stet
+- id: mandate_signed
+  result: pass
+  on: 2026-11-30
+  by: auditor:stet
+- id: receipts_chain
+  result: pass
+  on: 2026-11-30
+  by: auditor:stet

@@ -1,5 +1,7 @@
 # Stet receipts v1
 
+Stet Standard. (c) Vantar Group LLC. You may implement this format. 'Stet' and 'Stet Certified' are trademarks of Vantar Group LLC.
+
 A receipt is one signed line that says: this agent, at this time, used these facts, in this state, under this permission. Receipts chain together, so a deleted or edited line is detectable. Anyone with the public key can verify them. No Stet code is needed.
 
 Status: draft v1. Schema: [`schema/receipt.v1.schema.json`](schema/receipt.v1.schema.json). Test vectors: [`test/vectors/receipts/`](test/vectors/receipts/).

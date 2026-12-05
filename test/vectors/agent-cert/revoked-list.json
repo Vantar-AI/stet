@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "type": "stet-revocations",
+  "updated": "2026-12-02T08:00:00.000Z",
+  "key_id": "test-issuing-1",
+  "entries": [
+    {
+      "serial": "sac_2026_000003",
+      "reason": "mandate_breach",
+      "revoked_at": "2026-12-02T08:00:00.000Z"
+    }
+  ],
+  "sig": "SCnxfsewWt0XyYh0RveRNF2rPe3GSZdXlYuzDYGoPYbzrQ494s1A6DMBSgNOiX+Q4qwAivJiM12MWdvIwl9hCg=="
+}

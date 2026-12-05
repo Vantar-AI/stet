@@ -7,3 +7,8 @@ website/_screens/
 # public test-vector key (no private key exists for it)
 !test/vectors/receipts/public.pem
 dist/
+
+# keys: never commit a private key. Only test public keys are allowed.
+*.pem
+!test/vectors/receipts/public.pem
+!test/vectors/agent-cert/*.pub.pem

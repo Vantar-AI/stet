@@ -1,0 +1,155 @@
+# Stet Certified Agent v1
+
+Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "Stet Certified" are trademarks of Vantar Group LLC. See [TRADEMARKS.md](TRADEMARKS.md).
+
+A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
+
+Status: draft v1 (stet 0.4.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+
+## Certificate
+
+```json
+{
+  "v": 1,
+  "type": "stet-agent-cert",
+  "serial": "sac_2026_000001",
+  "level": "verified",
+  "agent": {
+    "id": "agent:acme.com/support-bot",
+    "name": "Acme support bot",
+    "purpose": "declared: Answers customer questions and issues refunds",
+    "receipt_key": "<Ed25519 SPKI PEM that signs this agent's receipts>",
+    "runtime": { "model": "declared: …", "host": "declared: …" },
+    "autonomy": "human_approves_over_limit"
+  },
+  "operator": { "legal_name": "Acme Inc.", "jurisdiction": "US-DE", "registration_id": "1234567", "domain": "acme.com", "contact": "security@acme.com", "responsible_person": "person:jane@acme.com" },
+  "mandate": {
+    "summary": { "actions": ["answer_questions", "issue_refund"], "limits": [{ "action": "issue_refund", "max_per_action": "250.00", "max_per_day": "2000.00", "currency": "USD" }], "counterparties": "customers of acme.com", "human_approval_over": "250.00 USD" },
+    "uri": "https://acme.com/.well-known/stet-mandates/support-bot.json",
+    "sha256": "<sha256 of the full mandate document>",
+    "format": "stet-mandate-v1",
+    "signed_by": "person:jane@acme.com"
+  },
+  "facts": { "origin": "acme.com", "key_sha256": "<sha256 of the facts signing key>" },
+  "receipts": { "uri": "https://acme.com/.well-known/stet-receipts/", "head_sha256": "<last receipt line hash at check time>" },
+  "links": [{ "kind": "aiuc-1", "ref": "…" }],
+  "checks": [{ "id": "entity", "result": "pass", "on": "2026-12-10", "by": "auditor:stet", "evidence_sha256": "…" }],
+  "auditor": { "id": "auditor:stet", "license": null },
+  "issued": "2026-12-10T12:00:00Z",
+  "not_before": "2026-12-10",
+  "expires": "2027-03-10",
+  "status_uri": "https://<registry>/v1/agents/sac_2026_000001.json",
+  "issuer": { "name": "Vantar Group LLC (Stet)", "key_id": "stet-issuing-2026-1" },
+  "sig": "<Ed25519 over the canonical JSON of all other fields>"
+}
+```
+
+Rules:
+
+- `sig` uses the same canonical JSON and Ed25519 rules as [RECEIPTS.md](RECEIPTS.md#signature). No other crypto.
+- `agent.id` is `agent:<domain>/<name>`, lowercase. The domain must equal `operator.domain`.
+- `agent.receipt_key` links the certificate to the receipts: a buyer checks a receipt log against the certificate with no other trust.
+- Fields the operator states but Stet did not check start with `declared: `.
+- Evidence (register extracts, call notes) never goes into the certificate. Only `evidence_sha256`.
+- `expires` is the last valid day. Validity is 90 days for every level.
+- `level` is `self_declared`, `verified` or `audited`.
+- Unknown top-level fields are not allowed in v1.
+
+## Levels
+
+| Level | Signed by | Checks (all `pass`) | Label |
+|---|---|---|---|
+| Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
+| Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
+| Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict` | "Stet Certified Agent: Audited" |
+
+## Request
+
+The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type `stet-agent-request`, the `agent`, `operator`, `mandate`, `facts` and `receipts` parts, a `created` time, and `sig` by the folder key. That key becomes `agent.receipt_key`, so the signed request proves key possession.
+
+## Mandate
+
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+
+## Trust chain
+
+```
+Stet root (pinned in the verifier)
+ └─ key document (role issuing or auditor, validity, signed by the root)
+     └─ certificate, revocation list, log lines (signed by that key)
+```
+
+- The issuer document is served at `/.well-known/stet-issuer.json`: `name`, `root` (public key), `keys` (key documents), `revoked_keys` (key revocations). Each key document and key revocation is signed by the root and carries `root_sha256`, the sha256 of the root's SPKI DER bytes.
+- A verifier trusts only roots pinned in its code. `stet` 0.4.0 pins none yet. For tests and demos, `STET_TRUST_ROOTS=<pem>[,<pem>]` replaces the pinned roots, and every result then carries a warning.
+- The root signs key documents only. It never signs certificates.
+- An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
+
+## Verify
+
+`stet agent verify <serial | agent id | domain | URL | file>` checks, and reports one reason per failure:
+
+| Step | Reason |
+|---|---|
+| Fields and types are valid | `bad_format` |
+| The issuer key is in the issuer document, signed by a pinned root, not revoked, and valid on the `issued` date | `untrusted_issuer` |
+| `sig` verifies with that key | `bad_signature` |
+| Today is between `not_before` and `expires` | `not_yet_valid`, `expired` |
+| The revocation list is signed by a trusted issuing key, and the serial is not in it | `bad_revocation_list`, `revoked` |
+| The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
+| `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
+| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256` | `bad_receipts` |
+| Level is self-declared | `self_declared` |
+
+`valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid. A step that could not run (offline, or a file was not given) adds a warning such as "revocation not checked". It is not a failure.
+
+## Revocation
+
+`/v1/revoked.json` (type `stet-revocations`): `updated`, `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, and `sig` by an issuing key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour.
+
+Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `license_end`, `retired`. Every certificate signed by a revoked key then fails with `untrusted_issuer`, so its active certificates must be re-issued with another key.
+
+## Issuance log
+
+`/v1/log.jsonl`: one JSON line per event, append-only.
+
+| Field | Meaning |
+|---|---|
+| `v`, `seq` | `1`, and the line number from 0 |
+| `ts` | ISO time |
+| `event` | `issue`, `renew`, `revoke` or `key` |
+| `serial`, `cert_sha256` | For certificate events. `cert_sha256` is the sha256 of the canonical JSON of the full certificate, `sig` included. |
+| `reason` | For `revoke` and key revocations |
+| `key_ref` | For `key`: the key that was delegated or revoked |
+| `key_id` | The key that signed the line. `root` for `key` events. |
+| `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
+
+## Registry
+
+A static folder, served by any web host.
+
+| Path | Content |
+|---|---|
+| `/.well-known/stet-issuer.json` | Issuer document |
+| `/v1/agents/<serial>.json` | `{ v, serial, agent, status, status_on, revocation?, certificate }`. `status` is a hint; verifiers compute their own. |
+| `/v1/index.json` | `agents` (agent id to current serial), `domains` (domain to serials) |
+| `/v1/revoked.json`, `/v1/log.jsonl` | Revocation list and log |
+| `/a/<serial>/`, `/a/<domain>/<name>/` | Human verify page with the command to verify yourself |
+| `/badge/<serial>.svg` | Badge |
+
+`stet issuer registry build` writes it from the issuer state. The same state on the same day gives the same bytes. `stet issuer registry verify <dir|url>` checks the whole registry.
+
+## Domain proof
+
+The operator serves `https://<domain>/.well-known/stet-agent.json`:
+
+```json
+{ "v": 1, "type": "stet-agent-list", "domain": "acme.com", "agents": [{ "id": "agent:acme.com/support-bot", "serial": "sac_2026_000001" }], "nonce": "<optional, for the domain check>" }
+```
+
+`stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`.
+
+## What a certificate does not prove
+
+- That the agent is safe or always stays inside its mandate. It proves which checks passed, by whom, and when.
+- Anything about the model's output. Pair it with receipts and runtime attestation.
+- Anything if the issuing key leaked. Then the root revokes the key, and the log shows when.

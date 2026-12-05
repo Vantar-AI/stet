@@ -1,0 +1,37 @@
+// Which Stet root keys this build of Stet trusts.
+// SECURITY CODE (rope 1). Only certificates that chain to a pinned root are "Stet Certified".
+import { existsSync, readFileSync } from "node:fs";
+import { keyFingerprint } from "./keys";
+
+/**
+ * Pinned Stet root public keys (Ed25519, SPKI PEM), owned by Vantar Group LLC.
+ * EMPTY ON PURPOSE in 0.4.0: the real root is created offline by the key owner and pinned
+ * in a separate, reviewed change. Until then no certificate verifies as Stet Certified
+ * unless trust roots are given explicitly (tests, demos).
+ */
+export const PINNED_ROOTS: readonly string[] = [];
+
+export interface TrustRoots {
+  roots: string[];
+  /** "pinned" = built in; "override" = from STET_TRUST_ROOTS (tests and demos only). */
+  source: "pinned" | "override";
+}
+
+/**
+ * The trust roots to use. STET_TRUST_ROOTS replaces the pinned roots: a comma-separated list of
+ * PEM file paths. It exists for tests and demos with a test root; every result made with it says so.
+ */
+export function trustRoots(env: string | undefined = process.env.STET_TRUST_ROOTS): TrustRoots {
+  if (!env?.trim()) return { roots: [...PINNED_ROOTS], source: "pinned" };
+  const roots = env
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .map((p) => {
+      if (!existsSync(p)) throw new Error(`STET_TRUST_ROOTS: no such file: ${p}`);
+      const pem = readFileSync(p, "utf8");
+      keyFingerprint(pem); // throws on a bad key
+      return pem;
+    });
+  return { roots, source: "override" };
+}

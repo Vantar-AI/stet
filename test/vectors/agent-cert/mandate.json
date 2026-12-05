@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/support-bot",
+  "actions": [
+    "answer_questions",
+    "issue_refund"
+  ],
+  "limits": [
+    {
+      "action": "issue_refund",
+      "max_per_action": "250.00",
+      "max_per_day": "2000.00",
+      "currency": "USD"
+    }
+  ],
+  "counterparties": "customers of acme.example",
+  "human_approval_over": "250.00 USD",
+  "expires": "2027-12-01",
+  "signed_by": "person:jane@acme.example"
+}

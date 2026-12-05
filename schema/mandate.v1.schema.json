@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/mandate.v1.schema.json",
+  "title": "Stet mandate v1",
+  "description": "A minimal written permission for one agent: what it may do, up to which amount, for whom. The certificate stores its sha256 and a summary. See AGENT-CERT.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": ["v", "type", "agent", "actions", "signed_by"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "stet-mandate" },
+    "agent": { "type": "string", "description": "agent:<domain>/<name>" },
+    "actions": { "type": "array", "items": { "type": "string" } },
+    "limits": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["action", "currency"],
+        "additionalProperties": false,
+        "properties": {
+          "action": { "type": "string" },
+          "max_per_action": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" },
+          "max_per_day": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" },
+          "currency": { "type": "string", "description": "ISO 4217 code" }
+        }
+      }
+    },
+    "counterparties": { "type": "string" },
+    "human_approval_over": { "type": "string" },
+    "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "signed_by": { "type": "string", "description": "person:<email> of the responsible person" }
+  }
+}

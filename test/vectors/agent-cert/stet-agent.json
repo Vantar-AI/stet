@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "type": "stet-agent-list",
+  "domain": "acme.example",
+  "agents": [
+    {
+      "id": "agent:acme.example/support-bot",
+      "serial": "sac_2026_000001"
+    }
+  ]
+}

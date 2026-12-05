@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/agent-cert.v1.schema.json",
+  "title": "Stet Certified Agent certificate v1",
+  "description": "One signed certificate per agent: owner, mandate, facts, receipt key, checks. See AGENT-CERT.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"],
+  "additionalProperties": false,
+  "$defs": {
+    "decimal": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+  },
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "stet-agent-cert" },
+    "serial": { "type": "string", "description": "sac_YYYY_NNNNNN for Stet-issued, self_<hex> for self-declared." },
+    "level": { "enum": ["self_declared", "verified", "audited"] },
+    "agent": {
+      "type": "object",
+      "required": ["id", "receipt_key", "autonomy"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^agent:[a-z0-9-]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$" },
+        "name": { "type": "string" },
+        "purpose": { "type": "string", "description": "Declared by the operator, starts with 'declared: '." },
+        "receipt_key": { "type": "string", "description": "Ed25519 SPKI PEM that signs this agent's receipts (RECEIPTS.md)." },
+        "runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": { "model": { "type": "string" }, "host": { "type": "string" } }
+        },
+        "autonomy": { "enum": ["acts_alone", "human_approves_over_limit", "human_in_loop"] }
+      }
+    },
+    "operator": {
+      "type": "object",
+      "required": ["legal_name", "domain"],
+      "additionalProperties": false,
+      "properties": {
+        "legal_name": { "type": "string" },
+        "jurisdiction": { "type": "string" },
+        "registration_id": { "type": "string" },
+        "domain": { "type": "string" },
+        "contact": { "type": "string" },
+        "responsible_person": { "type": "string" }
+      }
+    },
+    "mandate": {
+      "type": "object",
+      "required": ["sha256", "format"],
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "type": "object",
+          "required": ["actions"],
+          "additionalProperties": false,
+          "properties": {
+            "actions": { "type": "array", "items": { "type": "string" } },
+            "limits": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["action", "currency"],
+                "additionalProperties": false,
+                "properties": {
+                  "action": { "type": "string" },
+                  "max_per_action": { "$ref": "#/$defs/decimal" },
+                  "max_per_day": { "$ref": "#/$defs/decimal" },
+                  "currency": { "type": "string" }
+                }
+              }
+            },
+            "counterparties": { "type": "string" },
+            "human_approval_over": { "type": "string" }
+          }
+        },
+        "uri": { "type": "string" },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "format": { "enum": ["stet-mandate-v1", "ap2-intent-mandate", "other"] },
+        "signed_by": { "type": "string" }
+      }
+    },
+    "facts": {
+      "type": "object",
+      "required": ["origin", "key_sha256"],
+      "additionalProperties": false,
+      "properties": { "origin": { "type": "string" }, "key_sha256": { "$ref": "#/$defs/sha256" } }
+    },
+    "receipts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "uri": { "type": "string" }, "head_sha256": { "$ref": "#/$defs/sha256" } }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "ref"],
+        "additionalProperties": false,
+        "properties": { "kind": { "type": "string" }, "ref": { "type": "string" } }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "result"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "result": { "enum": ["pass", "fail"] },
+          "on": { "$ref": "#/$defs/date" },
+          "by": { "type": "string" },
+          "method": { "type": "string" },
+          "evidence_sha256": { "$ref": "#/$defs/sha256" },
+          "lines": { "type": "integer" }
+        }
+      }
+    },
+    "auditor": {
+      "type": "object",
+      "required": ["id", "license"],
+      "additionalProperties": false,
+      "properties": { "id": { "type": "string" }, "license": { "type": ["string", "null"] } }
+    },
+    "issued": { "type": "string", "format": "date-time" },
+    "not_before": { "$ref": "#/$defs/date" },
+    "expires": { "$ref": "#/$defs/date", "description": "Last valid day." },
+    "status_uri": { "type": "string" },
+    "issuer": {
+      "type": "object",
+      "required": ["name", "key_id"],
+      "additionalProperties": false,
+      "properties": { "name": { "type": "string" }, "key_id": { "type": "string" } }
+    },
+    "sig": { "type": "string", "description": "Ed25519 over the canonical JSON of all other fields, base64 (RECEIPTS.md rules)." }
+  }
+}

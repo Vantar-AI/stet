@@ -4,7 +4,7 @@
 
 Your agents read a folder of Markdown: prices, policies, opening hours, how you do things. Some of it went stale last month. The agent can't tell, so it says the old price to a customer with full confidence.
 
-Stet is Let's Encrypt for those facts. Every fact file carries a small certificate: where it comes from, who checked it, when, and until when. Agents renew the low-risk ones. A person signs the risky ones. Agents only get facts with a valid certificate, and every read leaves a signed receipt.
+Stet puts a certificate on those facts. Every fact file carries a small certificate: where it comes from, who checked it, when, and until when. Agents renew the low-risk ones. A person signs the risky ones. Agents only get facts with a valid certificate, and every read leaves a signed receipt.
 
 > *stet* (Latin, "let it stand"): the proofreader's mark for "this is checked, keep it".
 
@@ -121,13 +121,33 @@ stet receipts verify --file receipts.jsonl --key public.pem
 
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
 
+## Verify an agent
+
+Before your agent acts on another agent's offer, check who owns it and what it may do:
+
+```bash
+npx @stetdev/stet agent verify agent:acme.com/support-bot   # also a serial, a domain, a certificate URL or a file
+npx @stetdev/stet agent verify acme.com --receipts receipts.jsonl   # also check its receipts against the certificate
+```
+
+It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. Exit 0 means a valid Stet Certified agent. JSON when piped. Agents use the MCP tool `stet_agent_verify`. Format and reason codes: [AGENT-CERT.md](AGENT-CERT.md).
+
+## Certify an agent
+
+```bash
+stet agent init --id agent:acme.com/support-bot --operator "Acme Inc." --domain acme.com --mandate mandate.json
+stet agent self-declare            # free: signed with your own key, shows "Self-declared, not checked by Stet"
+```
+
+Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
+
 ## Use it from Claude Code, Cursor, Codex
 
 ```json
 { "mcpServers": { "stet": { "command": "npx", "args": ["-y", "@stetdev/stet", "mcp", "--root", "/path/to/brain"] } } }
 ```
 
-Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`.
+Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`, `stet_agent_verify`.
 
 ## Works with your brain, not instead of it
 
@@ -150,8 +170,8 @@ See [SPEC.md](SPEC.md). Certificates, validity rules, receipts and check codes a
 
 ## Where this is going
 
-Stet starts with facts in one folder. The goal is an open trust layer for AI agents: checked facts, signed receipts, mandates and public logs, run by a neutral nonprofit. See [VISION.md](VISION.md).
+Stet starts with facts in one folder. The goal is the trust layer for AI agents: checked facts, signed receipts, mandates, and Stet Certified agents that anyone can verify with one command. Stet is built by Vantar Group LLC. The code is MIT; 'Stet' and 'Stet Certified' are trademarks of Vantar Group LLC. See [VISION.md](VISION.md).
 
 ## Status
 
-v0.2. MIT. Feedback and issues welcome.
+v0.4. Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
