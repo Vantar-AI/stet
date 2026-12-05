@@ -1,0 +1,311 @@
+// The Stet issuer side: root and issuing keys, key documents, the issuance log and the revocation list.
+// SECURITY CODE (rope 1). Format: AGENT-CERT.md. The code is public; it is useless without the Stet keys.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { KeyObject } from "node:crypto";
+import { generateEd25519, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { today } from "./spec";
+
+export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
+export type KeyRole = "issuing" | "auditor";
+export const KEY_ROLES: KeyRole[] = ["issuing", "auditor"];
+export const KEY_REVOKE_REASONS = ["key_compromise", "license_end", "retired"] as const;
+export const CERT_REVOKE_REASONS = ["key_compromise", "mandate_breach", "operator_request", "non_payment", "misstatement"] as const;
+export type CertRevokeReason = (typeof CERT_REVOKE_REASONS)[number];
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Now as ISO time; with STET_TODAY set (tests, CI) it is that day at 00:00 UTC. */
+export const nowIso = () => (process.env.STET_TODAY ? `${today()}T00:00:00.000Z` : new Date().toISOString());
+const KEY_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const SERIAL_RE = /^sac_\d{4}_\d{6}$/;
+
+/** A key the root delegates to: signed by the root. */
+export interface KeyDoc {
+  v: 1;
+  type: "stet-key";
+  key_id: string;
+  role: KeyRole;
+  public_key: string; // Ed25519 SPKI PEM
+  not_before: string; // YYYY-MM-DD
+  not_after: string; // YYYY-MM-DD
+  auditor?: string; // auditor:<id>, only for role auditor
+  root_sha256: string; // fingerprint of the root that signed this
+  sig: string;
+}
+
+export interface KeyRevocation {
+  v: 1;
+  type: "stet-key-revocation";
+  key_id: string;
+  revoked_on: string;
+  reason: (typeof KEY_REVOKE_REASONS)[number];
+  root_sha256: string;
+  sig: string;
+}
+
+/** /.well-known/stet-issuer.json. The container is not signed; every key document and key revocation in it is. */
+export interface IssuerDoc {
+  v: 1;
+  type: "stet-issuer";
+  name: string;
+  root: string; // root public key, SPKI PEM
+  keys: KeyDoc[];
+  revoked_keys: KeyRevocation[];
+}
+
+export interface RevocationEntry {
+  serial: string;
+  reason: CertRevokeReason;
+  revoked_at: string; // ISO time
+}
+
+export interface RevocationList {
+  v: 1;
+  type: "stet-revocations";
+  updated: string;
+  key_id: string; // issuing key (or "root") that signed the list
+  entries: RevocationEntry[];
+  sig: string;
+}
+
+export type LogEvent = "issue" | "renew" | "revoke" | "key";
+
+export interface LogEntry {
+  v: 1;
+  seq: number;
+  ts: string;
+  event: LogEvent;
+  serial?: string; // issue, renew, revoke
+  cert_sha256?: string; // issue, renew: sha256 of the canonical JSON of the full certificate
+  reason?: string; // revoke, key revocation
+  key_ref?: string; // key: the key_id that was delegated or revoked
+  key_id: string; // key that signed this line ("root" for key events)
+  prev: string | null; // sha256 of the previous raw line
+  sig: string;
+}
+
+export type KeyCheck = { ok: true; key: KeyDoc } | { ok: false; why: string; key?: KeyDoc };
+
+const rootTrusted = (issuer: IssuerDoc, roots: string[]) => roots.some((r) => samePublicKey(r, issuer.root));
+
+function rootFp(issuer: IssuerDoc): string | undefined {
+  try {
+    return keyFingerprint(issuer.root);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Is this key revoked by a valid root signature? */
+export function keyRevoked(issuer: IssuerDoc, keyId: string): KeyRevocation | undefined {
+  const fp = rootFp(issuer);
+  return (issuer.revoked_keys ?? []).find((r) => r.key_id === keyId && r.root_sha256 === fp && verifySealed(issuer.root, r));
+}
+
+/**
+ * Find a key in the issuer document and check that it chains to a trusted root:
+ * the issuer root is pinned, the key document is signed by it, the key is not revoked,
+ * and (when `on` is given) the date is inside the key's validity.
+ */
+export function trustedKey(issuer: IssuerDoc | undefined, keyId: string, roots: string[], opts: { on?: string; roles?: KeyRole[] } = {}): KeyCheck {
+  if (!issuer || issuer.type !== "stet-issuer" || typeof issuer.root !== "string" || !Array.isArray(issuer.keys)) return { ok: false, why: "no valid issuer document" };
+  if (!roots.length) return { ok: false, why: "no trusted Stet root is configured in this version of stet" };
+  if (!rootTrusted(issuer, roots)) return { ok: false, why: "the issuer root is not a trusted Stet root" };
+  const matches = issuer.keys.filter((k) => k?.key_id === keyId);
+  if (!matches.length) return { ok: false, why: `unknown key ${keyId}` };
+  if (matches.length > 1) return { ok: false, why: `key id ${keyId} appears more than once` };
+  const key = matches[0]!;
+  if (key.type !== "stet-key" || key.root_sha256 !== rootFp(issuer) || !verifySealed(issuer.root, key)) return { ok: false, why: `key ${keyId} is not signed by the issuer root`, key };
+  if (!KEY_ROLES.includes(key.role)) return { ok: false, why: `key ${keyId} has an unknown role`, key };
+  if (opts.roles && !opts.roles.includes(key.role)) return { ok: false, why: `key ${keyId} has role ${key.role}`, key };
+  const rev = keyRevoked(issuer, keyId);
+  if (rev) return { ok: false, why: `key ${keyId} was revoked on ${rev.revoked_on} (${rev.reason})`, key };
+  if (opts.on && (opts.on < key.not_before || opts.on > key.not_after)) return { ok: false, why: `key ${keyId} is valid ${key.not_before} to ${key.not_after}, not on ${opts.on}`, key };
+  return { ok: true, key };
+}
+
+/** Check a signed object made by `keyId`: "root" means the issuer root itself. */
+function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: IssuerDoc | undefined, roots: string[], opts: { on?: string; roles?: KeyRole[] }): string | undefined {
+  if (keyId === "root") {
+    if (!issuer || !roots.length || !rootTrusted(issuer, roots)) return "the issuer root is not a trusted Stet root";
+    return verifySealed(issuer.root, doc) ? undefined : "bad signature by the root";
+  }
+  const k = trustedKey(issuer, keyId, roots, opts);
+  if (!k.ok) return k.why;
+  return verifySealed(k.key.public_key, doc) ? undefined : `bad signature by ${keyId}`;
+}
+
+export function verifyRevocations(list: RevocationList | undefined, issuer: IssuerDoc | undefined, roots: string[]): { ok: boolean; why?: string } {
+  if (!list || list.type !== "stet-revocations" || !Array.isArray(list.entries) || typeof list.key_id !== "string") return { ok: false, why: "not a stet revocation list" };
+  const why = signedByTrusted(list, list.key_id, issuer, roots, { roles: ["issuing"] });
+  return why ? { ok: false, why } : { ok: true };
+}
+
+export interface LogCheck {
+  ok: boolean;
+  count: number;
+  problems: { seq: number; problem: string }[];
+  entries: LogEntry[];
+}
+
+/** Verify the issuance log: JSON, sequence numbers, hash chain, and each line's signature by a trusted key. */
+export function verifyLog(lines: string[], issuer: IssuerDoc | undefined, roots: string[]): LogCheck {
+  const problems: LogCheck["problems"] = [];
+  const entries: LogEntry[] = [];
+  let prev: string | null = null;
+  for (const [i, line] of lines.entries()) {
+    let e: LogEntry;
+    try {
+      e = JSON.parse(line) as LogEntry;
+    } catch {
+      problems.push({ seq: i, problem: "bad_json" });
+      prev = line;
+      continue;
+    }
+    if (e.seq !== i) problems.push({ seq: i, problem: "bad_seq" });
+    if (e.prev !== (prev === null ? null : sha(prev))) problems.push({ seq: i, problem: "broken_chain" });
+    const why = typeof e.key_id === "string" ? signedByTrusted(e, e.key_id, issuer, roots, { on: typeof e.ts === "string" ? e.ts.slice(0, 10) : undefined, roles: ["issuing", "auditor"] }) : "no key_id";
+    if (why) problems.push({ seq: i, problem: `bad_signature: ${why}` });
+    entries.push(e);
+    prev = line;
+  }
+  return { ok: problems.length === 0, count: lines.length, problems, entries };
+}
+
+// ---------- issuer state folder (offline, on the key owner's machine) ----------
+
+export function statePaths(state: string) {
+  return {
+    issuer: join(state, "issuer.json"),
+    certs: join(state, "certs"),
+    revoked: join(state, "revoked.json"),
+    log: join(state, "log.jsonl"),
+  };
+}
+
+const readJson = <T>(p: string): T => JSON.parse(readFileSync(p, "utf8")) as T;
+const writeJson = (p: string, v: unknown) => writeFileSync(p, JSON.stringify(v, null, 2) + "\n");
+
+export function loadIssuer(state: string): IssuerDoc {
+  const p = statePaths(state).issuer;
+  if (!existsSync(p)) throw new Error(`no issuer.json in ${state}: run stet issuer delegate first`);
+  return readJson<IssuerDoc>(p);
+}
+
+export function loadRevocations(state: string): RevocationList | undefined {
+  const p = statePaths(state).revoked;
+  return existsSync(p) ? readJson<RevocationList>(p) : undefined;
+}
+
+export function readLogLines(state: string): string[] {
+  const p = statePaths(state).log;
+  return existsSync(p) ? readFileSync(p, "utf8").split("\n").filter(Boolean) : [];
+}
+
+/** Append one signed, hash-chained line to the issuance log. */
+export function appendLog(state: string, priv: KeyObject, keyId: string, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts = nowIso()): LogEntry {
+  const lines = readLogLines(state);
+  const last = lines[lines.length - 1];
+  const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
+  mkdirSync(state, { recursive: true });
+  appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
+  return entry;
+}
+
+/** Write a new key pair. The private key file is mode 0600; move it into a password manager and delete it. */
+export function keygen(role: "root" | KeyRole, outDir: string): { private: string; public: string; sha256: string } {
+  mkdirSync(outDir, { recursive: true });
+  const priv = join(outDir, `${role}.private.pem`);
+  const pub = join(outDir, `${role}.pub.pem`);
+  if (existsSync(priv) || existsSync(pub)) throw new Error(`${priv} or ${pub} exists already: refusing to overwrite a key`);
+  const k = generateEd25519();
+  writeFileSync(priv, k.privatePem, { mode: 0o600 });
+  writeFileSync(pub, k.publicPem);
+  return { private: priv, public: pub, sha256: keyFingerprint(k.publicPem) };
+}
+
+export interface DelegateInput {
+  publicPem: string;
+  role: KeyRole;
+  keyId: string;
+  validFrom?: string;
+  validUntil: string;
+  auditor?: string;
+  name?: string; // issuer name, used only when issuer.json is created
+  ts?: string;
+}
+
+/** The root signs a key document and adds it to the issuer document. Creates issuer.json on first use. */
+export function delegate(state: string, rootPriv: KeyObject, input: DelegateInput): KeyDoc {
+  if (!KEY_ID_RE.test(input.keyId) || input.keyId === "root" || input.keyId === "self") throw new Error("--key-id must be lowercase letters, digits, '.', '_' or '-' (not 'root' or 'self')");
+  if (!KEY_ROLES.includes(input.role)) throw new Error("--role must be issuing or auditor");
+  const from = input.validFrom ?? today();
+  if (!DATE_RE.test(from) || !DATE_RE.test(input.validUntil) || input.validUntil < from) throw new Error("--valid-from / --valid-until must be YYYY-MM-DD, until after from");
+  if (input.role === "auditor" && !/^auditor:[a-z0-9][a-z0-9._-]*$/.test(input.auditor ?? "")) throw new Error("an auditor key needs --auditor auditor:<id>");
+  keyFingerprint(input.publicPem); // throws on a bad key
+  const rootPub = publicPemOf(rootPriv);
+  const p = statePaths(state);
+  mkdirSync(state, { recursive: true });
+  const issuer: IssuerDoc = existsSync(p.issuer) ? loadIssuer(state) : { v: 1, type: "stet-issuer", name: input.name ?? STET_ISSUER_NAME, root: rootPub, keys: [], revoked_keys: [] };
+  if (!samePublicKey(issuer.root, rootPub)) throw new Error("this root key is not the root of the issuer.json in --state");
+  if (issuer.keys.some((k) => k.key_id === input.keyId)) throw new Error(`key id ${input.keyId} exists already`);
+  if (samePublicKey(input.publicPem, rootPub)) throw new Error("never delegate the root key to itself: make a separate issuing key");
+  const doc = sealWith(rootPriv, {
+    v: 1 as const,
+    type: "stet-key" as const,
+    key_id: input.keyId,
+    role: input.role,
+    public_key: input.publicPem,
+    not_before: from,
+    not_after: input.validUntil,
+    auditor: input.role === "auditor" ? input.auditor : undefined,
+    root_sha256: keyFingerprint(rootPub),
+  });
+  issuer.keys.push(doc);
+  writeJson(p.issuer, issuer);
+  appendLog(state, rootPriv, "root", { event: "key", key_ref: input.keyId }, input.ts);
+  return doc;
+}
+
+/** The root revokes an issuing or auditor key (compromise, license end). */
+export function revokeKey(state: string, rootPriv: KeyObject, keyId: string, reason: KeyRevocation["reason"], ts?: string): KeyRevocation {
+  if (!KEY_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${KEY_REVOKE_REASONS.join(", ")}`);
+  const issuer = loadIssuer(state);
+  if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
+  if (!issuer.keys.some((k) => k.key_id === keyId)) throw new Error(`unknown key ${keyId}`);
+  if (keyRevoked(issuer, keyId)) throw new Error(`key ${keyId} is revoked already`);
+  const rev = sealWith(rootPriv, { v: 1 as const, type: "stet-key-revocation" as const, key_id: keyId, revoked_on: today(), reason, root_sha256: keyFingerprint(issuer.root) });
+  issuer.revoked_keys = [...(issuer.revoked_keys ?? []), rev];
+  writeJson(statePaths(state).issuer, issuer);
+  appendLog(state, rootPriv, "root", { event: "key", key_ref: keyId, reason: `revoked: ${reason}` }, ts);
+  return rev;
+}
+
+/** The key document in issuer.json that belongs to this private key. It must be trusted under the state's own root today. */
+export function signerFor(state: string, priv: KeyObject, roles: KeyRole[] = ["issuing", "auditor"]): KeyDoc {
+  const issuer = loadIssuer(state);
+  const pub = publicPemOf(priv);
+  if (samePublicKey(pub, issuer.root)) throw new Error("this is the root key: sign certificates with an issuing key, never the root");
+  const doc = issuer.keys.find((k) => samePublicKey(k.public_key, pub));
+  if (!doc) throw new Error("this key is not delegated in issuer.json: run stet issuer delegate first");
+  const k = trustedKey(issuer, doc.key_id, [issuer.root], { on: today(), roles });
+  if (!k.ok) throw new Error(`cannot sign with ${doc.key_id}: ${k.why}`);
+  return k.key;
+}
+
+/** Revoke a certificate: add it to the signed revocation list and the log. */
+export function revokeCert(state: string, priv: KeyObject, serial: string, reason: CertRevokeReason, ts = nowIso()): RevocationList {
+  if (!CERT_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${CERT_REVOKE_REASONS.join(", ")}`);
+  if (!SERIAL_RE.test(serial) || !existsSync(join(statePaths(state).certs, `${serial}.json`))) throw new Error(`no certificate ${serial} in ${state}`);
+  const signer = signerFor(state, priv, ["issuing"]);
+  const old = loadRevocations(state);
+  if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
+  const entries = [...(old?.entries ?? []), { serial, reason, revoked_at: ts }].sort((a, b) => a.serial.localeCompare(b.serial));
+  const list = sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, key_id: signer.key_id, entries });
+  writeJson(statePaths(state).revoked, list);
+  appendLog(state, priv, signer.key_id, { event: "revoke", serial, reason }, ts);
+  return list;
+}
+
+export { readJson, writeJson };

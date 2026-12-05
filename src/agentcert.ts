@@ -1,0 +1,516 @@
+// Stet Certified Agent certificates: request, self-declare, issue, verify. Format: AGENT-CERT.md.
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { KeyObject } from "node:crypto";
+import { parse as parseYaml } from "yaml";
+import { stetDir } from "./config";
+import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
+import { addDays, today } from "./spec";
+import {
+  loadIssuer,
+  appendLog,
+  nowIso,
+  SERIAL_RE,
+  signerFor,
+  statePaths,
+  trustedKey,
+  verifyLog,
+  verifyRevocations,
+  writeJson,
+  readJson,
+  type IssuerDoc,
+  type KeyDoc,
+  type RevocationList,
+} from "./issuer";
+
+export type Level = "self_declared" | "verified" | "audited";
+export type Autonomy = "acts_alone" | "human_approves_over_limit" | "human_in_loop";
+export const AUTONOMY: Autonomy[] = ["acts_alone", "human_approves_over_limit", "human_in_loop"];
+export const MANDATE_FORMATS = ["stet-mandate-v1", "ap2-intent-mandate", "other"] as const;
+export const DEFAULT_DAYS = 90;
+
+/** agent:<domain>/<name>. Lowercase, so it is safe as a path in the registry. */
+export const AGENT_ID_RE = /^agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+
+export interface MandateLimit {
+  action: string;
+  max_per_action?: string;
+  max_per_day?: string;
+  currency: string;
+}
+
+export interface MandateSummary {
+  actions: string[];
+  limits?: MandateLimit[];
+  counterparties?: string;
+  human_approval_over?: string;
+}
+
+export interface AgentPart {
+  id: string;
+  name?: string;
+  purpose?: string; // declared by the operator
+  receipt_key: string; // Ed25519 SPKI PEM that signs this agent's receipts
+  runtime?: { model?: string; host?: string }; // declared
+  autonomy: Autonomy;
+}
+
+export interface OperatorPart {
+  legal_name: string;
+  jurisdiction?: string;
+  registration_id?: string;
+  domain: string;
+  contact?: string;
+  responsible_person?: string;
+}
+
+export interface MandatePart {
+  summary?: MandateSummary;
+  uri?: string;
+  sha256: string;
+  format: (typeof MANDATE_FORMATS)[number];
+  signed_by?: string;
+}
+
+export interface Check {
+  id: string;
+  result: "pass" | "fail";
+  on?: string;
+  by?: string;
+  method?: string;
+  evidence_sha256?: string;
+  lines?: number;
+}
+
+export interface AgentRequest {
+  v: 1;
+  type: "stet-agent-request";
+  created: string;
+  agent: AgentPart;
+  operator: OperatorPart;
+  mandate: MandatePart;
+  facts?: { origin: string; key_sha256: string };
+  receipts?: { uri?: string; head_sha256?: string };
+  links?: { kind: string; ref: string }[];
+  sig: string; // by agent.receipt_key: proves the operator holds that key
+}
+
+export interface AgentCert {
+  v: 1;
+  type: "stet-agent-cert";
+  serial: string;
+  level: Level;
+  agent: AgentPart;
+  operator: OperatorPart;
+  mandate: MandatePart;
+  facts?: { origin: string; key_sha256: string };
+  receipts?: { uri?: string; head_sha256?: string };
+  links?: { kind: string; ref: string }[];
+  checks: Check[];
+  auditor: { id: string; license: string | null };
+  issued: string; // ISO time
+  not_before: string; // YYYY-MM-DD
+  expires: string; // YYYY-MM-DD, last valid day
+  status_uri?: string;
+  issuer: { name: string; key_id: string };
+  sig: string;
+}
+
+/** The checks each level needs, all with result "pass". */
+export const REQUIRED_CHECKS: Record<"verified" | "audited", string[]> = {
+  verified: ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain"],
+  audited: ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain", "receipts_review", "limits_sandbox", "facts_strict"],
+};
+
+export const LEVEL_LABEL: Record<Level, string> = {
+  self_declared: "Self-declared, not checked by Stet",
+  verified: "Stet Certified Agent: Verified",
+  audited: "Stet Certified Agent: Audited",
+};
+
+export const certSha = (cert: AgentCert) => sha(canonical(cert));
+
+// ---------- operator side ----------
+
+export interface RequestInput {
+  id: string;
+  operator: string;
+  domain: string;
+  mandateFile: string;
+  mandateUri?: string;
+  mandateFormat?: MandatePart["format"];
+  name?: string;
+  purpose?: string;
+  autonomy?: Autonomy;
+  jurisdiction?: string;
+  registrationId?: string;
+  contact?: string;
+  responsible?: string;
+  model?: string;
+  host?: string;
+  receiptsUri?: string;
+}
+
+function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
+  if (!existsSync(file)) throw new Error(`no such mandate file: ${file}`);
+  const bytes = readFileSync(file);
+  let doc: Record<string, unknown> | undefined;
+  try {
+    doc = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    doc = undefined;
+  }
+  const isStet = doc?.type === "stet-mandate" && doc.v === 1;
+  const fmt = format ?? (isStet ? "stet-mandate-v1" : "other");
+  if (!MANDATE_FORMATS.includes(fmt)) throw new Error(`--mandate-format must be one of ${MANDATE_FORMATS.join(", ")}`);
+  let summary: MandateSummary | undefined;
+  if (isStet && doc) {
+    if (!Array.isArray(doc.actions) || !doc.actions.every((a) => typeof a === "string")) throw new Error("stet mandate: actions must be a list of strings");
+    summary = {
+      actions: doc.actions as string[],
+      limits: Array.isArray(doc.limits) ? (doc.limits as MandateLimit[]) : undefined,
+      counterparties: typeof doc.counterparties === "string" ? doc.counterparties : undefined,
+      human_approval_over: typeof doc.human_approval_over === "string" ? doc.human_approval_over : undefined,
+    };
+  }
+  return { summary, uri, sha256: sha(bytes), format: fmt, signed_by: isStet && typeof doc?.signed_by === "string" ? doc.signed_by : undefined };
+}
+
+/** Build and sign a certificate request with the folder key (.stet/keys), which becomes agent.receipt_key. */
+export function buildRequest(root: string, input: RequestInput, created = nowIso()): AgentRequest {
+  const m = AGENT_ID_RE.exec(input.id);
+  if (!m) throw new Error("--id must be agent:<domain>/<name>, lowercase (for example agent:acme.com/support-bot)");
+  if (!DOMAIN_RE.test(input.domain)) throw new Error("--domain must be a lowercase domain like acme.com");
+  if (m[1] !== input.domain) throw new Error(`the agent id domain (${m[1]}) must equal --domain (${input.domain})`);
+  if (!input.operator?.trim()) throw new Error("--operator \"<legal name>\" is required");
+  const autonomy = input.autonomy ?? "human_approves_over_limit";
+  if (!AUTONOMY.includes(autonomy)) throw new Error(`--autonomy must be one of ${AUTONOMY.join(", ")}`);
+  const receiptKey = publicKeyPem(root);
+  const receipts = readReceipts(root);
+  const head = receipts.length ? sha(receipts[receipts.length - 1]!.line) : undefined;
+  const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
+  const body = {
+    v: 1 as const,
+    type: "stet-agent-request" as const,
+    created,
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy },
+    operator: {
+      legal_name: input.operator.trim(),
+      jurisdiction: input.jurisdiction,
+      registration_id: input.registrationId,
+      domain: input.domain,
+      contact: input.contact,
+      responsible_person: input.responsible,
+    },
+    mandate: mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat),
+    facts: { origin: input.domain, key_sha256: keyFingerprint(receiptKey) },
+    receipts: input.receiptsUri || head ? { uri: input.receiptsUri, head_sha256: head } : undefined,
+  };
+  return clean(sealWith(folderPrivateKey(root), body)) as AgentRequest;
+}
+
+/** Drop undefined fields so the JSON on disk equals what was signed. */
+function clean<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
+}
+
+export function verifyRequest(req: AgentRequest): boolean {
+  return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req);
+}
+
+export const requestPath = (root: string) => join(stetDir(root), "agent", "request.json");
+
+export function writeRequest(root: string, req: AgentRequest): string {
+  const p = requestPath(root);
+  mkdirSync(join(stetDir(root), "agent"), { recursive: true });
+  writeFileSync(p, JSON.stringify(req, null, 2) + "\n");
+  return p;
+}
+
+function certBody(req: AgentRequest) {
+  return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links };
+}
+
+/** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. */
+export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string } = {}): AgentCert {
+  if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
+  const priv = folderPrivateKey(root);
+  if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
+  const issued = opts.issued ?? nowIso();
+  const day = issued.slice(0, 10);
+  const { sig: _s, ...reqBody } = req;
+  const body = {
+    v: 1 as const,
+    type: "stet-agent-cert" as const,
+    serial: `self_${sha(canonical(reqBody)).slice(0, 16)}`,
+    level: "self_declared" as const,
+    ...certBody(req),
+    checks: [],
+    auditor: { id: "self", license: null },
+    issued,
+    not_before: day,
+    expires: addDays(day, opts.days ?? DEFAULT_DAYS),
+    issuer: { name: `${req.operator.legal_name} (self-declared)`, key_id: "self" },
+  };
+  return clean(sealWith(priv, body)) as AgentCert;
+}
+
+// ---------- issuer side ----------
+
+export function parseChecks(text: string): Check[] {
+  const raw = parseYaml(text) as unknown;
+  const list = Array.isArray(raw) ? raw : (raw as { checks?: unknown })?.checks;
+  if (!Array.isArray(list)) throw new Error("checks file must be a YAML list, or a map with a `checks:` list");
+  return list.map((c, i) => {
+    const x = c as Record<string, unknown>;
+    if (typeof x?.id !== "string" || (x.result !== "pass" && x.result !== "fail")) throw new Error(`check ${i + 1}: needs id and result pass|fail`);
+    const out: Check = { id: x.id, result: x.result };
+    for (const k of ["on", "by", "method", "evidence_sha256"] as const) {
+      const v = x[k];
+      if (v instanceof Date) out[k] = v.toISOString().slice(0, 10);
+      else if (v !== undefined) out[k] = String(v);
+    }
+    if (out.evidence_sha256 && !/^[0-9a-f]{64}$/.test(out.evidence_sha256)) throw new Error(`check ${x.id}: evidence_sha256 must be 64 hex characters`);
+    if (typeof x.lines === "number") out.lines = x.lines;
+    return out;
+  });
+}
+
+export interface IssueOptions {
+  level: "verified" | "audited";
+  checks: Check[];
+  priv: KeyObject;
+  keyDoc: KeyDoc;
+  issuerName: string;
+  serial: string;
+  issued?: string;
+  days?: number;
+  registry?: string; // base URL of the registry, for status_uri
+  license?: string; // auditor license id, for auditor keys
+}
+
+/** Sign a certificate for a checked request. All required checks must be present and pass. */
+export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
+  if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key (key possession not proven)");
+  if (!AGENT_ID_RE.test(req.agent.id) || AGENT_ID_RE.exec(req.agent.id)![1] !== req.operator.domain) throw new Error("request: agent id and operator domain do not match");
+  if (o.level !== "verified" && o.level !== "audited") throw new Error("--level must be verified or audited");
+  if (!SERIAL_RE.test(o.serial)) throw new Error("bad serial");
+  const checks = [...o.checks];
+  if (!checks.some((c) => c.id === "key_possession")) checks.push({ id: "key_possession", result: "pass", method: "request signed with agent.receipt_key" });
+  const failed = checks.filter((c) => c.result !== "pass").map((c) => c.id);
+  if (failed.length) throw new Error(`checks did not pass: ${failed.join(", ")}`);
+  const missing = REQUIRED_CHECKS[o.level].filter((id) => !checks.some((c) => c.id === id));
+  if (missing.length) throw new Error(`missing checks for ${o.level}: ${missing.join(", ")}`);
+  if (!samePublicKey(publicPemOf(o.priv), o.keyDoc.public_key)) throw new Error("the private key does not match the key document");
+  const issued = o.issued ?? nowIso();
+  const day = issued.slice(0, 10);
+  const body = {
+    v: 1 as const,
+    type: "stet-agent-cert" as const,
+    serial: o.serial,
+    level: o.level,
+    ...certBody(req),
+    checks,
+    auditor: o.keyDoc.role === "auditor" ? { id: o.keyDoc.auditor!, license: o.license ?? null } : { id: "auditor:stet", license: null },
+    issued,
+    not_before: day,
+    expires: addDays(day, o.days ?? DEFAULT_DAYS),
+    status_uri: o.registry ? `${o.registry.replace(/\/+$/, "")}/v1/agents/${o.serial}.json` : undefined,
+    issuer: { name: o.issuerName, key_id: o.keyDoc.key_id },
+  };
+  return clean(sealWith(o.priv, body)) as AgentCert;
+}
+
+export function listCerts(state: string): AgentCert[] {
+  const dir = statePaths(state).certs;
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter((f) => /^sac_\d{4}_\d{6}\.json$/.test(f))
+    .sort()
+    .map((f) => readJson<AgentCert>(join(dir, f)));
+}
+
+function nextSerial(state: string, year: string): string {
+  const n = listCerts(state).filter((c) => c.serial.startsWith(`sac_${year}_`)).length + 1;
+  return `sac_${year}_${String(n).padStart(6, "0")}`;
+}
+
+/** Issue into the issuer state folder: certificate file, log line, and an (empty) signed revocation list on first use. */
+export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial"> & { serial?: string }): AgentCert {
+  const keyDoc = signerFor(state, o.priv);
+  const issuer = loadIssuer(state);
+  const issued = o.issued ?? nowIso();
+  if (Number.isNaN(Date.parse(issued))) throw new Error("bad issued time");
+  const inWindow = trustedKey(issuer, keyDoc.key_id, [issuer.root], { on: issued.slice(0, 10) });
+  if (!inWindow.ok) throw new Error(`cannot issue on ${issued.slice(0, 10)}: ${inWindow.why}`);
+  const serial = o.serial ?? nextSerial(state, issued.slice(0, 4));
+  const p = statePaths(state);
+  if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
+  const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial });
+  mkdirSync(p.certs, { recursive: true });
+  writeJson(join(p.certs, `${serial}.json`), cert);
+  if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
+    writeJson(p.revoked, sealWith(o.priv, { v: 1 as const, type: "stet-revocations" as const, updated: issued, key_id: keyDoc.key_id, entries: [] }));
+  }
+  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert) }, issued);
+  return cert;
+}
+
+// ---------- verify ----------
+
+export type Reason =
+  | "bad_format"
+  | "bad_signature"
+  | "untrusted_issuer"
+  | "not_yet_valid"
+  | "expired"
+  | "revoked"
+  | "bad_revocation_list"
+  | "not_in_log"
+  | "domain_mismatch"
+  | "bad_receipts"
+  | "self_declared";
+
+export interface CertCheck {
+  valid: boolean; // true only for a Stet Certified certificate with no failed check
+  status: "certified" | "self_declared" | "invalid";
+  label: string | null; // "Stet Certified Agent: Verified" only when valid
+  serial?: string;
+  level?: Level;
+  agent?: string;
+  operator?: { legal_name: string; domain: string };
+  mandate?: MandateSummary;
+  expires?: string;
+  issuer?: string;
+  reasons: Reason[];
+  details: string[];
+  warnings: string[];
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string }[] };
+}
+
+export interface VerifyOptions {
+  roots: string[];
+  rootsSource?: "pinned" | "override";
+  issuer?: IssuerDoc;
+  revoked?: RevocationList;
+  log?: string[];
+  domainSerials?: string[]; // serials listed at https://<domain>/.well-known/stet-agent.json
+  receipts?: string[]; // receipt lines to check against agent.receipt_key and the mandate hash
+  on?: string;
+}
+
+const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "sig"];
+const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
+
+export function certShapeProblems(c: unknown): string[] {
+  if (!c || typeof c !== "object" || Array.isArray(c)) return ["not a JSON object"];
+  const x = c as Record<string, unknown>;
+  const p: string[] = [];
+  for (const k of REQUIRED_KEYS) if (x[k] === undefined) p.push(`missing ${k}`);
+  for (const k of Object.keys(x)) if (!TOP_KEYS.includes(k)) p.push(`unknown field ${k}`);
+  if (x.v !== 1 || x.type !== "stet-agent-cert") p.push("not a stet-agent-cert v1");
+  if (!["self_declared", "verified", "audited"].includes(x.level as string)) p.push("bad level");
+  const a = x.agent as AgentPart | undefined;
+  if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
+  const o = x.operator as OperatorPart | undefined;
+  if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
+  const m = x.mandate as MandatePart | undefined;
+  if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
+  if (!Array.isArray(x.checks)) p.push("checks must be a list");
+  const i = x.issuer as AgentCert["issuer"] | undefined;
+  if (!i || typeof i.key_id !== "string") p.push("issuer needs key_id");
+  for (const k of ["not_before", "expires"]) if (typeof x[k] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(x[k] as string)) p.push(`${k} must be YYYY-MM-DD`);
+  if (typeof x.issued !== "string" || Number.isNaN(Date.parse(x.issued))) p.push("issued must be an ISO time");
+  if (x.level !== "self_declared" && (typeof x.serial !== "string" || !SERIAL_RE.test(x.serial))) p.push("bad serial");
+  return p;
+}
+
+/** Check receipt lines against a certificate: signatures with agent.receipt_key, the chain, and the mandate hash. */
+export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<CertCheck["receipts"]> {
+  const v = verifyLines(lines, cert.agent.receipt_key);
+  const problems: { id: string; problem: string }[] = [...v.problems];
+  for (const line of lines) {
+    try {
+      const r = JSON.parse(line) as Receipt;
+      if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
+    } catch {}
+  }
+  return { ok: problems.length === 0, count: v.count, problems };
+}
+
+export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
+  const on = o.on ?? today();
+  const reasons: Reason[] = [];
+  const details: string[] = [];
+  const warnings: string[] = [];
+  const add = (r: Reason, d: string) => {
+    if (!reasons.includes(r)) reasons.push(r);
+    details.push(`${r}: ${d}`);
+  };
+  const shape = certShapeProblems(cert);
+  if (shape.length) {
+    shape.forEach((s) => add("bad_format", s));
+    return { valid: false, status: "invalid", label: null, reasons, details, warnings };
+  }
+  const base = {
+    serial: cert.serial,
+    level: cert.level,
+    agent: cert.agent.id,
+    operator: { legal_name: cert.operator.legal_name, domain: cert.operator.domain },
+    mandate: cert.mandate.summary,
+    expires: cert.expires,
+    issuer: cert.issuer.name,
+  };
+  if (on < cert.not_before) add("not_yet_valid", `valid from ${cert.not_before}`);
+  if (on > cert.expires) add("expired", `expired after ${cert.expires}`);
+  const m = AGENT_ID_RE.exec(cert.agent.id);
+  if (!m || m[1] !== cert.operator.domain) add("bad_format", "agent id domain does not match operator.domain");
+
+  let receipts: CertCheck["receipts"];
+  if (o.receipts) {
+    receipts = checkReceipts(cert, o.receipts);
+    if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
+  }
+
+  if (cert.level === "self_declared") {
+    if (!verifySealed(cert.agent.receipt_key, cert)) add("bad_signature", "not signed by agent.receipt_key");
+    add("self_declared", "signed by the operator itself, not checked by Stet");
+    const ok = reasons.length === 1;
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts };
+  }
+
+  if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
+  const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10) });
+  if (!key.ok) add("untrusted_issuer", key.why);
+  const pub = key.ok ? key.key.public_key : key.key?.public_key;
+  if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
+  if (key.ok && key.key.role === "auditor" && cert.auditor.id !== key.key.auditor) add("untrusted_issuer", `key ${key.key.key_id} belongs to ${key.key.auditor}, not ${cert.auditor.id}`);
+
+  if (o.revoked) {
+    const r = verifyRevocations(o.revoked, o.issuer, o.roots);
+    if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
+    else {
+      const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
+      if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
+    }
+  } else warnings.push("revocation not checked");
+
+  if (o.log) {
+    const l = verifyLog(o.log, o.issuer, o.roots);
+    if (!l.ok) add("not_in_log", `log is invalid: ${l.problems.slice(0, 3).map((p) => `line ${p.seq} ${p.problem}`).join("; ")}`);
+    else {
+      const h = certSha(cert);
+      if (!l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h)) add("not_in_log", `no issue entry for ${cert.serial} with this certificate hash`);
+    }
+  } else warnings.push("log not checked");
+
+  if (o.domainSerials) {
+    if (!o.domainSerials.includes(cert.serial)) add("domain_mismatch", `${cert.operator.domain} does not list ${cert.serial}`);
+  } else warnings.push("domain not checked");
+
+  const valid = reasons.length === 0;
+  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts };
+}
+

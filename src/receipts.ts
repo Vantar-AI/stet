@@ -1,4 +1,5 @@
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign as edSign, verify as edVerify } from "node:crypto";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { canonical, privateKeyFromPem, sha, signWith, verifyWith } from "./keys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stetDir } from "./config";
@@ -29,19 +30,8 @@ export interface Receipt {
   sig?: string; // ed25519 over canonical JSON of all other fields
 }
 
-export function canonical(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
-  if (v && typeof v === "object") {
-    return `{${Object.keys(v as object)
-      .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(v);
-}
-
-export const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
+// Canonical JSON and hashing live in keys.ts; re-exported so existing imports keep working.
+export { canonical, sha };
 
 function keyPaths(root: string) {
   const dir = join(stetDir(root), "keys");
@@ -89,17 +79,17 @@ function lastLine(root: string): string | null {
 /** Sign the canonical JSON of `body` (all fields except `sig`) with the folder key. */
 export function signCanonical(root: string, body: object): string {
   ensureKeys(root);
-  const key = createPrivateKey(readFileSync(keyPaths(root).priv));
-  return edSign(null, Buffer.from(canonical(body)), key).toString("base64");
+  return signWith(privateKeyFromPem(readFileSync(keyPaths(root).priv, "utf8")), body);
 }
 
 export function verifyCanonical(body: object, sig: string | undefined, publicPem: string): boolean {
-  if (!sig) return false;
-  try {
-    return edVerify(null, Buffer.from(canonical(body)), createPublicKey(publicPem), Buffer.from(sig, "base64"));
-  } catch {
-    return false;
-  }
+  return verifyWith(publicPem, body, sig);
+}
+
+/** The folder's private key (receipt key). Used to sign agent requests and self-declared certificates. */
+export function folderPrivateKey(root: string) {
+  ensureKeys(root);
+  return privateKeyFromPem(readFileSync(keyPaths(root).priv, "utf8"));
 }
 
 export function publicKeyPem(root: string): string {

@@ -1,0 +1,167 @@
+// `stet agent verify <target>`: find a certificate (file, URL, serial, agent id or domain), then check it.
+import { existsSync, readFileSync } from "node:fs";
+import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
+import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
+import { trustRoots, type TrustRoots } from "./trust";
+
+const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
+
+/** https://<domain>/.well-known/stet-agent.json: the agents an operator domain stands behind. */
+export interface AgentList {
+  v: 1;
+  type: "stet-agent-list";
+  domain: string;
+  agents: { id: string; serial: string }[];
+  nonce?: string;
+}
+
+export interface AgentVerifyOptions {
+  registry?: string; // URL or folder of a registry; default STET_REGISTRY, else from the certificate's status_uri
+  offline?: boolean; // never use the network
+  issuerFile?: string;
+  revokedFile?: string;
+  logFile?: string;
+  receiptsFile?: string;
+  on?: string;
+  roots?: TrustRoots;
+  wellKnown?: (domain: string) => string; // tests: where to find a domain's stet-agent.json
+}
+
+export interface AgentVerifyReport {
+  target: string;
+  valid: boolean; // every certificate found is Stet Certified and valid
+  results: CertCheck[];
+}
+
+const wellKnownUrl = (domain: string) => `https://${domain}/.well-known/stet-agent.json`;
+
+function unwrap(v: unknown): AgentCert {
+  const x = v as { certificate?: AgentCert };
+  return (x && typeof x === "object" && x.certificate ? x.certificate : v) as AgentCert;
+}
+
+async function getJson<T>(url: string): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
+  } catch (e) {
+    throw new Error(`cannot reach ${url} (${(e as Error).name === "TimeoutError" ? "timeout" : (e as Error).message})`);
+  }
+  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+async function registryJson<T>(registry: string, rel: string): Promise<T | undefined> {
+  const text = await readRegistryFile(registry, rel);
+  if (text === undefined) return undefined;
+  return JSON.parse(text) as T;
+}
+
+function needRegistry(o: AgentVerifyOptions): string {
+  const r = o.registry ?? process.env.STET_REGISTRY;
+  if (!r) throw new Error("no registry: pass --registry <url> or set STET_REGISTRY");
+  if (o.offline && /^https?:\/\//.test(r)) throw new Error("--offline cannot use a registry URL");
+  return r;
+}
+
+const readFile = (p: string) => {
+  if (!existsSync(p)) throw new Error(`no such file: ${p}`);
+  return readFileSync(p, "utf8");
+};
+
+/** Domain proof: the serials the operator domain lists. undefined (with a warning) when it cannot be read. */
+async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: string[]): Promise<string[] | undefined> {
+  if (o.offline) return undefined;
+  try {
+    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain));
+    if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error("not a stet-agent-list");
+    return list.agents.map((a) => a.serial);
+  } catch (e) {
+    warnings.push(`domain not checked: ${(e as Error).message}`);
+    return undefined;
+  }
+}
+
+async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[] }): Promise<CertCheck> {
+  const warnings: string[] = [];
+  const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
+  if (cert?.level === "self_declared") return verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on });
+
+  // Where the issuer document, revocation list and log come from. Trust comes from the pinned roots, not from the location.
+  let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
+  if (!registry && !o.offline && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) registry = cert.status_uri.split("/v1/agents/")[0];
+  if (o.offline && registry && /^https?:\/\//.test(registry)) registry = undefined;
+
+  let issuer: IssuerDoc | undefined;
+  let revoked: RevocationList | undefined;
+  let log: string[] | undefined;
+  try {
+    issuer = o.issuerFile ? JSON.parse(readFile(o.issuerFile)) : registry ? await registryJson<IssuerDoc>(registry, PATHS.issuer) : undefined;
+    revoked = o.revokedFile ? JSON.parse(readFile(o.revokedFile)) : registry ? await registryJson<RevocationList>(registry, PATHS.revoked) : undefined;
+    const logText = o.logFile ? readFile(o.logFile) : registry ? await readRegistryFile(registry, PATHS.log) : undefined;
+    log = logText === undefined ? undefined : logText.split("\n").filter(Boolean);
+  } catch (e) {
+    warnings.push(`registry not fully read: ${(e as Error).message}`);
+  }
+  if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
+  const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
+  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on });
+  // A missing revocation list or log means "not checked", which verifyCert reports as a warning.
+  r.warnings.push(...warnings);
+  if (warnings.some((w) => w.startsWith("domain not checked:"))) r.warnings = r.warnings.filter((w) => w !== "domain not checked");
+  return r;
+}
+
+export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+  const roots = o.roots ?? trustRoots();
+  const results: CertCheck[] = [];
+  const done = (): AgentVerifyReport => ({ target, valid: results.length > 0 && results.every((r) => r.valid), results });
+
+  if (existsSync(target)) {
+    results.push(await checkOne(unwrap(JSON.parse(readFile(target))), o, roots, {}));
+    return done();
+  }
+  if (/^https?:\/\//.test(target)) {
+    if (o.offline) throw new Error("--offline cannot fetch a URL");
+    const cert = unwrap(await getJson<unknown>(target));
+    results.push(await checkOne(cert, o, roots, { registry: o.registry ?? (target.includes("/v1/agents/") ? target.split("/v1/agents/")[0] : undefined) }));
+    return done();
+  }
+  if (SERIAL_RE.test(target)) {
+    const registry = needRegistry(o);
+    const doc = await registryJson<unknown>(registry, PATHS.agent(target));
+    if (!doc) throw new Error(`${target} is not in the registry ${registry}`);
+    results.push(await checkOne(unwrap(doc), o, roots, { registry }));
+    return done();
+  }
+  if (AGENT_ID_RE.test(target)) {
+    const registry = needRegistry(o);
+    const index = await registryJson<RegistryIndex>(registry, PATHS.index);
+    const serial = index?.agents?.[target];
+    if (!serial || !SERIAL_RE.test(serial)) throw new Error(`${target} is not in the registry ${registry}`);
+    const doc = await registryJson<unknown>(registry, PATHS.agent(serial));
+    if (!doc) throw new Error(`${serial} is listed but missing in the registry ${registry}`);
+    results.push(await checkOne(unwrap(doc), o, roots, { registry }));
+    return done();
+  }
+  if (DOMAIN_RE.test(target)) {
+    if (o.offline) throw new Error("--offline cannot look up a domain");
+    const domain = target.toLowerCase();
+    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain));
+    if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error(`${domain}: not a stet-agent-list`);
+    const registry = needRegistry(o);
+    const serials = list.agents.map((a) => a.serial);
+    for (const serial of serials) {
+      if (!SERIAL_RE.test(serial)) continue;
+      const doc = await registryJson<unknown>(registry, PATHS.agent(serial));
+      if (!doc) continue;
+      const cert = unwrap(doc);
+      const r = await checkOne(cert, o, roots, { registry, domainSerials: cert.operator?.domain === domain ? serials : [] });
+      results.push(r);
+    }
+    if (!results.length) throw new Error(`${domain} lists no certificate found in the registry ${registry}`);
+    return done();
+  }
+  throw new Error("target must be a file, a URL, a serial (sac_YYYY_NNNNNN), an agent id (agent:<domain>/<name>) or a domain");
+}

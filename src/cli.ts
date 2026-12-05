@@ -16,8 +16,14 @@ import { AGENT_RULES, withRules } from "./rules";
 import { readFact, scan } from "./scan";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
+import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { verifyTarget } from "./agentverify";
+import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
+import { loadPrivateKey } from "./keys";
+import { buildRegistry, verifyRegistry } from "./registry";
+import { trustRoots } from "./trust";
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -40,6 +46,26 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
   fetch <domain|page|url> [--key <pem>] [--mode ..]   Read another company's public facts (finds them from any page); checks signature, hashes, validity
   mcp                          Start the MCP server (stdio)
+
+Certified agents (see AGENT-CERT.md):
+  agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
+             [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
+             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..]
+                               Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
+  agent self-declare [--days N]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
+  agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
+             [--issuer f] [--revoked f] [--log f]   Check a certificate. Exit 0 only for a valid Stet Certified agent.
+  agent show <target>          Same check, longer human summary
+
+Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
+  issuer keygen --root|--issuing|--auditor --out <dir>
+  issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
+  issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
+  issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir>
+  issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
+  issuer registry build --state <dir> --out <dir> [--url <registry url>]
+  issuer registry verify <dir|url>
+  --key - reads the private key from stdin, so it never touches disk.
 
 Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · --no-receipt
         --mandate <id|uri|file> (or STET_MANDATE): the permission the agent acts under, recorded in receipts
@@ -303,6 +329,10 @@ async function main() {
         process.exitCode = v.ok ? 0 : 1;
         return;
       }
+      case "agent":
+        return await agentCommand(root, pos, flags);
+      case "issuer":
+        return await issuerCommand(pos, flags);
       case "mcp": {
         const { startMcp } = await import("./mcp");
         return void (await startMcp(root));
@@ -313,6 +343,147 @@ async function main() {
   } catch (e) {
     if (e instanceof StetError) fail(e.code, e.message, flags);
     fail("ERROR", (e as Error).message, flags);
+  }
+}
+
+function verifyText(r: CertCheck, long: boolean): string {
+  const head = r.valid ? `✓ ${r.label}  ${r.serial}` : r.status === "self_declared" ? `• ${r.label}  ${r.serial}` : `✗ not valid${r.serial ? `  ${r.serial}` : ""}: ${r.reasons.join(", ")}`;
+  const lines = [head];
+  if (r.agent) lines.push(`  ${r.agent} · ${r.operator?.legal_name} (${r.operator?.domain}) · expires ${r.expires}`);
+  if (r.mandate && r.status !== "invalid") {
+    const limits = (r.mandate.limits ?? []).map((l) => `${l.action} max ${l.max_per_action ?? "-"} ${l.currency} per action${l.max_per_day ? `, ${l.max_per_day} per day` : ""}`);
+    lines.push(`  may: ${r.mandate.actions.join(", ")}${limits.length ? ` (${limits.join("; ")})` : ""}`);
+  }
+  if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
+  if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
+  if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
+  lines.push(...r.warnings.map((w) => `  warning: ${w}`));
+  return lines.join("\n");
+}
+
+async function agentCommand(root: string, pos: string[], flags: Flags) {
+  const sub = pos[0];
+  switch (sub) {
+    case "init": {
+      const need = (k: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required`, flags);
+      const req = buildRequest(root, {
+        id: need("id"),
+        operator: need("operator"),
+        domain: need("domain"),
+        mandateFile: resolve(need("mandate")),
+        mandateUri: str(flags, "mandate-uri"),
+        mandateFormat: str(flags, "mandate-format") as MandatePart["format"] | undefined,
+        name: str(flags, "name"),
+        purpose: str(flags, "purpose"),
+        autonomy: str(flags, "autonomy") as Autonomy | undefined,
+        jurisdiction: str(flags, "jurisdiction"),
+        registrationId: str(flags, "registration-id"),
+        contact: str(flags, "contact"),
+        responsible: str(flags, "responsible"),
+        model: str(flags, "model"),
+        host: str(flags, "host"),
+        receiptsUri: str(flags, "receipts-uri"),
+      });
+      const path = writeRequest(root, req);
+      return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+    }
+    case "self-declare": {
+      const p = requestPath(root);
+      if (!existsSync(p)) fail("NOT_FOUND", "no .stet/agent/request.json: run stet agent init first", flags);
+      const cert = selfDeclare(root, JSON.parse(readFileSync(p, "utf8")) as AgentRequest, { days: num(flags, "days") });
+      const path = join(stetDir(root), "agent", "self-declared.json");
+      writeFileSync(path, JSON.stringify(cert, null, 2) + "\n");
+      return out({ ok: true, certificate: path, serial: cert.serial, expires: cert.expires, label: LEVEL_LABEL.self_declared }, () => `Wrote ${path} (${LEVEL_LABEL.self_declared}), expires ${cert.expires}`, flags);
+    }
+    case "verify":
+    case "show": {
+      const target = pos[1];
+      if (!target) fail("BAD_ARGS", "missing <serial|agent-id|domain|url|file>", flags);
+      const report = await verifyTarget(target!, {
+        registry: str(flags, "registry"),
+        offline: flags.offline === true,
+        issuerFile: str(flags, "issuer"),
+        revokedFile: str(flags, "revoked"),
+        logFile: str(flags, "log"),
+        receiptsFile: str(flags, "receipts"),
+      });
+      out(report, () => report.results.map((r) => verifyText(r, sub === "show")).join("\n\n"), flags);
+      process.exitCode = report.valid ? 0 : 1;
+      return;
+    }
+    default:
+      fail("BAD_ARGS", "agent commands: init, self-declare, verify, show. Run stet help.", flags);
+  }
+}
+
+async function issuerCommand(pos: string[], flags: Flags) {
+  const sub = pos[0];
+  const need = (k: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required`, flags);
+  const state = () => resolve(need("state"));
+  switch (sub) {
+    case "keygen": {
+      const role = (str(flags, "role") ?? (flags.root === true ? "root" : flags.issuing === true ? "issuing" : flags.auditor === true ? "auditor" : undefined)) as "root" | KeyRole | undefined;
+      if (!role || !["root", "issuing", "auditor"].includes(role)) fail("BAD_ARGS", "pick one: --root, --issuing or --auditor", flags);
+      const k = keygen(role!, resolve(need("out")));
+      return out({ ok: true, role, ...k }, () => `Wrote ${k.public} and ${k.private} (mode 600)\n  key sha256 ${k.sha256}\n  Move the private key into your password manager now, then delete the file.`, flags);
+    }
+    case "delegate": {
+      const pubFile = need("pub");
+      if (!existsSync(pubFile)) fail("NOT_FOUND", `no such file: ${pubFile}`, flags);
+      const doc = delegate(state(), loadPrivateKey(need("root-key")), {
+        publicPem: readFileSync(pubFile, "utf8"),
+        role: need("role") as KeyRole,
+        keyId: need("key-id"),
+        validFrom: str(flags, "valid-from"),
+        validUntil: need("valid-until"),
+        auditor: str(flags, "auditor"),
+        name: str(flags, "name"),
+      });
+      return out({ ok: true, key_id: doc.key_id, role: doc.role, not_before: doc.not_before, not_after: doc.not_after }, () => `Delegated ${doc.key_id} (${doc.role}) ${doc.not_before} to ${doc.not_after}`, flags);
+    }
+    case "issue": {
+      const reqFile = pos[1];
+      if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
+      const checksFile = need("checks");
+      if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
+      const cert = issueIntoState(state(), JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest, {
+        level: need("level") as "verified" | "audited",
+        checks: parseChecks(readFileSync(checksFile, "utf8")),
+        priv: loadPrivateKey(need("key")),
+        days: num(flags, "days"),
+        registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
+        license: str(flags, "license"),
+      });
+      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+    }
+    case "revoke": {
+      const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);
+      const list = revokeCert(state(), loadPrivateKey(need("key")), serial, need("reason") as CertRevokeReason);
+      return out({ ok: true, serial, revoked: list.entries.length }, () => `Revoked ${serial}. Rebuild and publish the registry now.`, flags);
+    }
+    case "revoke-key": {
+      const keyId = pos[1] ?? fail("BAD_ARGS", "missing <key-id>", flags);
+      const rev = revokeKey(state(), loadPrivateKey(need("root-key")), keyId, need("reason") as KeyRevocation["reason"]);
+      return out({ ok: true, key_id: rev.key_id, revoked_on: rev.revoked_on }, () => `Revoked key ${rev.key_id}. Re-issue its active certificates with another key.`, flags);
+    }
+    case "registry": {
+      if (pos[1] === "build") {
+        const outDir = resolve(need("out"));
+        const r = buildRegistry(state(), outDir, { url: str(flags, "url") });
+        return out({ ok: true, out: outDir, ...r }, () => `Built the registry in ${outDir}: ${r.agents} certificates, ${r.files.length} files`, flags);
+      }
+      if (pos[1] === "verify") {
+        const src = pos[2] ?? fail("BAD_ARGS", "missing <dir|url>", flags);
+        const roots = trustRoots();
+        const r = await verifyRegistry(/^https?:\/\//.test(src) ? src : resolve(src), { roots: roots.roots, rootsSource: roots.source });
+        out(r, () => [r.ok ? `✓ registry ok: ${r.agents.length} certificates` : `✗ ${r.problems.length} problems`, ...r.problems.map((p) => `  ${p}`), ...r.agents.map((a) => `  ${a.serial} ${a.status}`), ...r.warnings.map((w) => `  warning: ${w}`)].join("\n"), flags);
+        process.exitCode = r.ok ? 0 : 1;
+        return;
+      }
+      return fail("BAD_ARGS", "issuer registry build|verify", flags);
+    }
+    default:
+      fail("BAD_ARGS", "issuer commands: keygen, delegate, issue, revoke, revoke-key, registry build, registry verify. Run stet help.", flags);
   }
 }
 
