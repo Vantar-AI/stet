@@ -1,6 +1,6 @@
 # Plan: deals between certified agents, cancel and dispute, show only what is needed
 
-Status: DRAFT for Malte's review (05.12.2026). No code before approval.
+Status (05.12.2026): A, B in 0.10.1 (after an independent review fixed 7 findings). C in PR #24 for Malte's review. Open questions 1 and 2 answered: cancel policy per deal (mutual or window), payment ref in the terms.
 Rope-length: 1. This is signature and certificate code. `issuer.ts` and `keys.ts` changes are reviewed by a person.
 
 ## Why
@@ -107,3 +107,12 @@ Release: 0.10.0 after steps 1 to 3, 0.11.0 after step 4. Each release needs your
 
 1. Is "cancelled only when both sign, else disputed" right? The other option is a time window, for example 24 h in which one side alone may cancel.
 2. Should the deal format also carry a payment reference (Stripe PaymentIntent id, invoice number), so the insurer can match it to the money?
+
+## Part E: Stet Audit page (vantar.xyz/audit)
+
+Decision (05.12.2026): a separate page, not mandatory.
+- **Not mandatory.** No law requires a Stet audit, and claiming that would be false. Stet software and Verified work without it.
+- **Recommended** when the agent moves money alone, quotes prices or policies in finance, insurance or health, or an insurer or buyer asks how it was tested. The page has a "Which level you need" table with these cases.
+- **Later, a soft requirement inside Stet itself:** a `stet deal verify` option `--min-level audited` for buyers who want only audited counterparties above an amount. That makes the audit required by the market, not by us. Build it only when a buyer asks.
+- Page content comes from `REQUIRED_CHECKS.audited` and AGENT-CERT.md: every check id, how it runs (6 steps), what you get, price from USD 12,000 per agent per year.
+- Form: POST waitlist.vantar.xyz/audit. Stored in D1 `audit_requests`, then mailed by Cloudflare Email Routing to the secret `NOTIFY_TO`. PR 0xShortx/vantar#22. Needs Malte: migration, secret, worker deploy, then one test request.
