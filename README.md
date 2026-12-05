@@ -185,4 +185,4 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 ## Status
 
-v0.4. Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.5 (npm `@stetdev/stet` 0.5.0). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
