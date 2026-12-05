@@ -118,6 +118,50 @@ export async function startMcp(rootIn: string) {
     },
   );
 
+  // Deals with another agent (DEALS.md). JSON objects in and out; files are not read from paths here.
+  const ownCert = async () => {
+    const { existsSync, readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    for (const f of ["certificate.json", "self-declared.json"]) {
+      const p = join(root, ".stet", "agent", f);
+      if (existsSync(p)) return JSON.parse(readFileSync(p, "utf8"));
+    }
+    throw new Error("this folder has no agent certificate: run stet agent self-declare, or get one issued");
+  };
+  const D = () => import("./deal");
+  const termsSchema = z.object({
+    action: z.string(), amount: z.string(), currency: z.string(),
+    items: z.array(z.object({ ref: z.string(), qty: z.number().optional(), unit: z.string().optional() })).optional(),
+    facts: z.array(z.object({ origin: z.string().optional(), file: z.string(), sha256: z.string() })).optional(),
+    payment: z.object({ provider: z.string(), ref: z.string() }).optional(),
+    cancel: z.union([z.object({ mode: z.literal("mutual") }), z.object({ mode: z.literal("window"), hours: z.number().int() })]).optional(),
+    note: z.string().optional(),
+  });
+  server.registerTool(
+    "stet_deal_offer",
+    { description: "Sign deal terms as this agent and return the offer for the other agent. Check the other agent with stet_agent_verify first. Stay inside your mandate: a deal over your limit is invalid even when both sign.", inputSchema: { terms: termsSchema, role: z.string().optional() } },
+    async ({ terms, role }) => json((await D()).offerDeal(root, await ownCert(), terms as import("./deal").DealTerms, role ?? "buyer")),
+  );
+  server.registerTool(
+    "stet_deal_accept",
+    { description: "Add this agent's signature to another agent's offer. Read the terms and verify the other agent first.", inputSchema: { offer: z.record(z.string(), z.unknown()), role: z.string().optional() } },
+    async ({ offer, role }) => json((await D()).acceptDeal(root, await ownCert(), offer as unknown as import("./deal").Deal, role ?? "seller")),
+  );
+  server.registerTool(
+    "stet_deal_verify",
+    { description: "Check a signed deal or deal bundle: both signatures, both mandates and limits, and cancel records. Returns valid, cancelled, disputed or invalid. Read-only, no network.", inputSchema: { deal: z.record(z.string(), z.unknown()), certs: z.array(z.record(z.string(), z.unknown())).optional(), records: z.array(z.record(z.string(), z.unknown())).optional() } },
+    async ({ deal, certs, records }) => {
+      const doc = deal as Record<string, unknown>;
+      const isBundle = doc.type === "stet-deal-bundle";
+      return json(
+        (await D()).verifyDeal((isBundle ? doc.deal : doc) as import("./deal").Deal, {
+          certs: [...((isBundle ? doc.certificates : []) as never[]), ...((certs ?? []) as never[])],
+          records: [...((isBundle ? doc.records : []) as never[]), ...((records ?? []) as never[])],
+        }),
+      );
+    },
+  );
+
   server.registerTool(
     "stet_agent_verify",
     {

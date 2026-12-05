@@ -192,7 +192,7 @@ test("MCP smoke test: stet_agent_verify returns the same JSON as the CLI", async
   await client.connect(transport);
   try {
     const tools = await client.listTools();
-    expect(tools.tools.map((t) => t.name)).toContain("stet_agent_verify");
+    expect(tools.tools.map((t) => t.name)).toEqual(expect.arrayContaining(["stet_agent_verify", "stet_deal_offer", "stet_deal_accept", "stet_deal_verify"]));
     const res = (await client.callTool({ name: "stet_agent_verify", arguments: { target: join(VEC, "valid.json"), offline: true, issuer_file: join(VEC, "issuer.json") } })) as { content: { text: string }[] };
     const mcp = JSON.parse(res.content[0]!.text);
     expect(mcp).toEqual(JSON.parse(cli.out));

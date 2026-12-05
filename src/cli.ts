@@ -18,7 +18,7 @@ import { writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
-import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
@@ -69,6 +69,13 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   behave verify <report.json> [--key <public.pem>]   Check a report's signature and hashes; prints its evidence_sha256
   behave map                   Which MITRE ATLAS and AIUC-1 ids each case kind is evidence for
   behave card <report.json>    A dated source card for the AIUC catastrophe model (draft for review)
+  deal offer --terms <terms.json> [--role buyer] [--cert <cert.json>] [--out f]   Sign deal terms as this agent (DEALS.md)
+  deal accept <offer.json> [--role seller] [--cert f] [--out f]   Add this agent's signature to another agent's offer
+  deal cancel <deal.json> --reason "…" [--cert f] [--out f]       Ask to cancel. The deal stays; the record says who and why
+  deal accept-cancel <deal.json> <cancel.json> [--cert f] [--out f]   Agree to the other party's cancel
+  deal verify <deal.json|bundle.json> [records…] [--certs a.json,b.json] [--online] [--registry r]
+                               valid, cancelled, disputed or invalid, with reasons. Exit 1 unless valid or cancelled
+  deal bundle <deal.json> [records…] --certs a.json,b.json [--out f]   One file for an insurer or a payment provider
 
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
@@ -380,6 +387,8 @@ async function main() {
         process.exitCode = v.ok ? 0 : 1;
         return;
       }
+      case "deal":
+        return await dealCommand(root, pos, flags);
       case "behave":
         return await behaveCommand(root, pos, flags);
       case "pin": {
@@ -530,6 +539,98 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     }
     default:
       fail("BAD_ARGS", "behave commands: cases, run, import, verify, map, card. Run stet help.", flags);
+  }
+}
+
+async function dealCommand(root: string, pos: string[], flags: Flags) {
+  const D = await import("./deal");
+  const sub = pos[0];
+  const readJson = <T>(f: string | undefined, what: string): T => {
+    if (!f) fail("BAD_ARGS", `missing ${what}`, flags);
+    return JSON.parse(readFileSync(resolve(f!), "utf8")) as T;
+  };
+  // This agent's own certificate: --cert, else the issued one, else the self-declared one.
+  const ownCert = (): AgentCert => {
+    const c = str(flags, "cert");
+    if (c) return readJson<AgentCert>(c, "--cert");
+    for (const f of ["certificate.json", "self-declared.json"]) {
+      const p = join(stetDir(root), "agent", f);
+      if (existsSync(p)) return JSON.parse(readFileSync(p, "utf8")) as AgentCert;
+    }
+    return fail("NOT_FOUND", "no certificate: pass --cert <file>, or run stet agent self-declare", flags);
+  };
+  const save = (doc: object, fallback: string) => {
+    const file = resolve(str(flags, "out") ?? join(stetDir(root), "deals", fallback));
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(doc, null, 2) + "\n");
+    return file;
+  };
+  const certFiles = () => (str(flags, "certs") ?? "").split(",").filter(Boolean).map((f) => readJson<AgentCert>(f, "--certs"));
+  const records = (files: string[]) => files.map((f) => readJson<import("./deal").DealCancel>(f, "record"));
+  try {
+    switch (sub) {
+      case "offer": {
+        const deal = D.offerDeal(root, ownCert(), readJson<import("./deal").DealTerms>(str(flags, "terms"), "--terms <terms.json>"), str(flags, "role") ?? "buyer");
+        const file = save(deal, `${deal.id}.offer.json`);
+        return out({ ok: true, file, id: deal.id, deal_sha256: D.dealSha(deal) }, () => `Signed offer ${deal.id}: ${deal.terms.amount} ${deal.terms.currency} for ${deal.terms.action}\n  Wrote ${file}. Send it to the other agent: stet deal accept <file>`, flags);
+      }
+      case "accept": {
+        const deal = D.acceptDeal(root, ownCert(), readJson<import("./deal").Deal>(pos[1], "<offer.json>"), str(flags, "role") ?? "seller");
+        const file = save(deal, `${deal.id}.json`);
+        return out({ ok: true, file, id: deal.id, deal_sha256: D.dealSha(deal) }, () => `Signed deal ${deal.id} (both parties). Wrote ${file}`, flags);
+      }
+      case "cancel": {
+        const deal = readJson<import("./deal").Deal>(pos[1], "<deal.json>");
+        const reason = str(flags, "reason") ?? fail("BAD_ARGS", '--reason "…" is required', flags);
+        const rec = D.cancelDeal(root, ownCert(), deal, reason!);
+        const file = save(rec, `${deal.id}.cancel.json`);
+        return out({ ok: true, file, deal_sha256: rec.deal_sha256 }, () => `Wrote cancel record ${file}. The deal is disputed until the other party runs: stet deal accept-cancel <deal> <cancel>` , flags);
+      }
+      case "accept-cancel": {
+        const deal = readJson<import("./deal").Deal>(pos[1], "<deal.json>");
+        const rec = D.acceptCancel(root, ownCert(), deal, readJson<import("./deal").DealCancel>(pos[2], "<cancel.json>"));
+        const file = save(rec, `${deal.id}.accept-cancel.json`);
+        return out({ ok: true, file, deal_sha256: rec.deal_sha256 }, () => `Wrote ${file}. The deal is now cancelled by both parties.`, flags);
+      }
+      case "bundle": {
+        const deal = readJson<import("./deal").Deal>(pos[1], "<deal.json>");
+        const b = D.dealBundle(deal, certFiles(), records(pos.slice(2)));
+        if (b.certificates.length !== deal.parties.length) fail("BAD_ARGS", "--certs must include the certificate of every party (same serial and hash as in the deal)", flags);
+        const file = save(b, `${deal.id}.bundle.json`);
+        return out({ ok: true, file, deal_sha256: b.deal_sha256 }, () => `Wrote ${file} (deal, ${b.records.length} records, ${b.certificates.length} certificates)`, flags);
+      }
+      case "verify": {
+        const doc = readJson<Record<string, unknown>>(pos[1], "<deal.json|bundle.json>");
+        const isBundle = doc.type === "stet-deal-bundle";
+        const deal = (isBundle ? doc.deal : doc) as import("./deal").Deal;
+        const certs = [...((isBundle ? doc.certificates : []) as AgentCert[]), ...certFiles()];
+        const recs = [...((isBundle ? doc.records : []) as import("./deal").DealCancel[]), ...records(pos.slice(2))];
+        // Each certificate as it stood on the deal date. Self-declared ones are not in a registry.
+        let certChecks: Record<string, CertCheck> | undefined;
+        if (flags.online === true && Array.isArray(deal?.parties)) {
+          certChecks = {};
+          for (const p of deal.parties) {
+            const cert = certs.find((c) => c.serial === p.cert);
+            if (!cert) continue;
+            if (cert.level === "self_declared") {
+              certChecks[p.cert] = { valid: false, status: "self_declared", label: null, reasons: ["self_declared"], details: [], warnings: [] };
+              continue;
+            }
+            const rep = await verifyTarget(p.cert, { registry: str(flags, "registry"), on: p.ts.slice(0, 10) });
+            if (rep.results[0]) certChecks[p.cert] = rep.results[0];
+          }
+        }
+        const v = D.verifyDeal(deal, { certs, certChecks, records: recs });
+        out(v, () => [`${v.status === "valid" || v.status === "cancelled" ? "✓" : "✗"} ${v.status} · deal ${v.deal_sha256.slice(0, 16)}…`, ...v.parties.map((p) => `  ${p.role}: ${p.agent} (${p.level ?? "?"}${p.operator ? `, ${p.operator}` : ""})`), ...v.details.map((d) => `  ${d}`), ...v.warnings.map((w) => `  ! ${w}`)].join("\n"), flags);
+        process.exitCode = v.status === "valid" || v.status === "cancelled" ? 0 : 1;
+        return;
+      }
+      default:
+        return fail("BAD_ARGS", "deal commands: offer, accept, cancel, accept-cancel, verify, bundle. Run stet help.", flags);
+    }
+  } catch (e) {
+    if ((e as { code?: string }).code) throw e;
+    return fail("BAD_ARGS", (e as Error).message, flags);
   }
 }
 

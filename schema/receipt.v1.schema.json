@@ -10,8 +10,9 @@
     "v": { "const": 1 },
     "id": { "type": "string", "description": "Unique id (UUID)." },
     "ts": { "type": "string", "format": "date-time" },
-    "kind": { "enum": ["read", "attest", "sign"] },
+    "kind": { "enum": ["read", "attest", "sign", "deal"] },
     "agent": { "type": "string", "description": "Who acted: agent:<id> or person:<id>." },
+    "deal_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "kind deal: sha256 of the canonical stet-deal body (DEALS.md)." },
     "tool": { "type": "string", "description": "search, get, fetch, attest, sign, or the MCP tool name." },
     "query": { "type": "string" },
     "facts": {
