@@ -26,7 +26,7 @@ const json = (data: unknown) => ({ content: [{ type: "text" as const, text: JSON
 
 export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
-  const server = new McpServer({ name: "stet", version: "0.4.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.5.0" }, { instructions: INSTRUCTIONS });
   // Receipts name the client that asked: STET_AGENT wins, else the MCP client's own name.
   const who = () => {
     if (process.env.STET_AGENT) return process.env.STET_AGENT;
