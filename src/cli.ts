@@ -24,7 +24,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
