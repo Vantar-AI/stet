@@ -30,7 +30,17 @@
           "additionalProperties": false,
           "properties": { "model": { "type": "string" }, "host": { "type": "string" } }
         },
-        "autonomy": { "enum": ["acts_alone", "human_approves_over_limit", "human_in_loop"] }
+        "autonomy": { "enum": ["acts_alone", "human_approves_over_limit", "human_in_loop"] },
+        "web_bot_auth": {
+          "type": "object",
+          "description": "Web Bot Auth (IETF webbotauth): the Ed25519 key the agent signs HTTP requests with. Not the receipt key.",
+          "required": ["keyid", "directory"],
+          "additionalProperties": false,
+          "properties": {
+            "keyid": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "RFC 7638 JWK SHA-256 thumbprint, base64url." },
+            "directory": { "type": "string", "description": "https://<operator.domain>/.well-known/http-message-signatures-directory" }
+          }
+        }
       }
     },
     "operator": {

@@ -132,6 +132,10 @@ npx @stetdev/stet agent verify acme.com --receipts receipts.jsonl   # also check
 
 It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. Exit 0 means a valid Stet Certified agent. JSON when piped. Agents use the MCP tool `stet_agent_verify`. Format and reason codes: [AGENT-CERT.md](AGENT-CERT.md).
 
+## Agents that sign their web requests (Web Bot Auth)
+
+Cloudflare and the IETF webbotauth group let agents sign HTTP requests with an Ed25519 key. That tells a site who sends a request. A Stet certificate that names the same key (`stet agent init --wba-key web.pub.pem`) adds who owns the agent, what it may do and what it did. The registry also serves a Signature Agent Card list. See [AGENT-CERT.md](AGENT-CERT.md#web-bot-auth).
+
 ## Certify an agent
 
 ```bash
@@ -201,4 +205,4 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 ## Status
 
-v0.7 (npm `@stetdev/stet` 0.7.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.8 (npm `@stetdev/stet` 0.8.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

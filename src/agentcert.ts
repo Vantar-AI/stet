@@ -7,6 +7,7 @@ import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { addDays, today } from "./spec";
+import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import {
   loadIssuer,
   appendLog,
@@ -55,6 +56,8 @@ export interface AgentPart {
   receipt_key: string; // Ed25519 SPKI PEM that signs this agent's receipts
   runtime?: { model?: string; host?: string }; // declared
   autonomy: Autonomy;
+  // Web Bot Auth: the key this agent signs its HTTP requests with (RFC 7638 thumbprint) and where it is published.
+  web_bot_auth?: { keyid: string; directory: string };
 }
 
 export interface OperatorPart {
@@ -151,6 +154,7 @@ export interface RequestInput {
   model?: string;
   host?: string;
   receiptsUri?: string;
+  wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
 }
 
 function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
@@ -190,12 +194,17 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
   const receiptKey = publicKeyPem(root);
   const receipts = readReceipts(root);
   const head = receipts.length ? sha(receipts[receipts.length - 1]!.line) : undefined;
+  let web_bot_auth: AgentPart["web_bot_auth"];
+  if (input.wbaKey) {
+    if (samePublicKey(input.wbaKey, receiptKey)) throw new Error("--wba-key must be another key than the folder (receipt) key: a leaked web key must not sign receipts");
+    web_bot_auth = { keyid: jwkThumbprint(jwkFromPem(input.wbaKey)), directory: wbaDirectoryUrl(input.domain) };
+  }
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
   const body = {
     v: 1 as const,
     type: "stet-agent-request" as const,
     created,
-    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy },
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth },
     operator: {
       legal_name: input.operator.trim(),
       jurisdiction: input.jurisdiction,
@@ -372,6 +381,7 @@ export type Reason =
   | "domain_mismatch"
   | "bad_receipts"
   | "status_unchecked"
+  | "wba_key_missing"
   | "self_declared";
 
 export interface CertCheck {
@@ -415,6 +425,12 @@ export function certShapeProblems(c: unknown): string[] {
   if (!["self_declared", "verified", "audited"].includes(x.level as string)) p.push("bad level");
   const a = x.agent as AgentPart | undefined;
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
+  if (a?.web_bot_auth !== undefined) {
+    const w = a.web_bot_auth;
+    if (!w || typeof w.keyid !== "string" || !KEYID_RE.test(w.keyid)) p.push("agent.web_bot_auth.keyid must be a base64url SHA-256 JWK thumbprint");
+    const o2 = x.operator as OperatorPart | undefined;
+    if (!w || typeof w.directory !== "string" || w.directory !== wbaDirectoryUrl(String(o2?.domain))) p.push("agent.web_bot_auth.directory must be https://<operator.domain>/.well-known/http-message-signatures-directory");
+  }
   const o = x.operator as OperatorPart | undefined;
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
