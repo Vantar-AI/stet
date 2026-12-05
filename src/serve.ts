@@ -6,7 +6,7 @@ import { nextStep } from "./renew";
 import { loadConfig } from "./config";
 import { factRef, writeReceipt, type FactRef } from "./receipts";
 import { queryHmac } from "./privacy";
-import { readFact, scan, type FactFile } from "./scan";
+import { factPath, readFact, scan, type FactFile } from "./scan";
 import { search } from "./search";
 import { today, type Certificate } from "./spec";
 import { factValidity } from "./validity";
@@ -60,8 +60,8 @@ export interface ServeOptions {
 
 export function getFact(rootIn: string, rel: string, opts: ServeOptions = {}): ServeResult {
   const root = resolve(rootIn);
-  const abs = resolve(root, rel);
-  if (!abs.startsWith(root + "/") || !existsSync(abs)) throw new Error(`no such fact file: ${rel}`);
+  const abs = factPath(root, rel);
+  if (!abs) throw new Error(`no such fact file: ${rel} (only .md files inside the folder, not in .stet or other dot-folders)`);
   const mode = opts.mode ?? "verified";
   const on = today();
   const f = readFact(root, abs);
@@ -84,7 +84,8 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
   const withheld: { file: string; reason: string; next: string }[] = [];
   const refs: FactRef[] = [];
   for (const h of hits) {
-    const f = byPath.get(h.file) ?? (existsSync(join(root, h.file)) ? readFact(root, join(root, h.file)) : undefined);
+    const safe = byPath.has(h.file) ? undefined : factPath(root, h.file);
+    const f = byPath.get(h.file) ?? (safe ? readFact(root, safe) : undefined);
     if (!f) continue;
     const g = gate(f, mode, on, false, conflicted, h.snippet);
     if (g.served) facts.push(g.served);

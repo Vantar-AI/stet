@@ -58,6 +58,12 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
   const file = relPath(root, abs);
   const hash = bodyHash(abs);
   return writeCertificate(abs, (old) => {
+    if (old?.risk === "high" && input.risk === "low") {
+      // Lowering risk removes the need for a person. An agent (or a prompt injection) must never do that.
+      if (!input.by.startsWith("person:")) throw new StetError("only a person can lower a fact from high to low risk", "RISK_DOWNGRADE");
+      if (people && !input.key) throw new StetError("this folder has .stet/people.yml: lowering risk needs your own key (--key)", "NEEDS_KEY");
+      if (people && input.key) requireOwnKey(people, input.by, publicPemOf(input.key));
+    }
     const risk = input.risk ?? old?.risk ?? "low";
     const source = input.source ?? old?.source;
     if (input.result !== "refuted" && !source) throw new StetError("no source on file: pass --source <url-or-path>", "NO_SOURCE");
