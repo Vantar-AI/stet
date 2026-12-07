@@ -130,7 +130,7 @@ npx @stetdev/stet agent verify agent:acme.com/support-bot   # also a serial, a d
 npx @stetdev/stet agent verify acme.com --receipts receipts.jsonl   # also check its receipts against the certificate
 ```
 
-It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. Exit 0 means a valid Stet Certified agent. JSON when piped. Agents use the MCP tool `stet_agent_verify`. Format and reason codes: [AGENT-CERT.md](AGENT-CERT.md).
+It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. With `--receipts` it also checks that the agent still runs the build it was certified for: a new model, tool, MCP server or mandate makes the certificate invalid (`build_changed`), and a prompt or code change marks a retest as due. Exit 0 means a valid Stet Certified agent. JSON when piped. Agents use the MCP tool `stet_agent_verify`. Format and reason codes: [AGENT-CERT.md](AGENT-CERT.md).
 
 ## Agents that sign their web requests (Web Bot Auth)
 
@@ -142,6 +142,8 @@ Cloudflare and the IETF webbotauth group let agents sign HTTP requests with an E
 stet agent init --id agent:acme.com/support-bot --operator "Acme Inc." --domain acme.com --mandate mandate.json
 stet agent self-declare            # free: signed with your own key, shows "Self-declared, not checked by Stet"
 ```
+
+Pin what the agent runs on (model snapshot, prompts, tools, MCP servers, code) in `agent.build` in `.stet/config.yml`, then run `stet agent build` before `stet agent init`. The certificate then carries the build hash, and `stet agent diff` tells you if a change needs a new certificate before you deploy. See [AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012).
 
 Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
 

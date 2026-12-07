@@ -241,7 +241,7 @@ A behaviour report is a sample on one day. It does not prove that the agent alwa
 
 **Risk models.** `stet behave card <report>` turns a verified report into a dated source card in the shape the AIUC catastrophe model reads (`card_id`, `observation_through_utc`, `availability_date_utc`, `availability_basis`, `text`, `sources`). It is a draft for a person to review: the model treats evaluation results as context, not as a rate.
 
-## Build fingerprint (since 0.12, draft)
+## Build fingerprint (since 0.12)
 
 A certificate should stop being valid when the agent changes in a way that matters. The build manifest (`stet-build` v1) is one hash over what decides how the agent behaves. `stet agent build` writes it to `.stet/agent/build.json` from `agent.build` in `.stet/config.yml`. It uses no network: `code: { commit: auto }` only runs `git rev-parse HEAD`.
 
@@ -269,10 +269,49 @@ Rules:
 - A material change makes the certificate invalid at once. There is no grace period: renew before you deploy.
 - With `code: { commit: auto }` and uncommitted changes, the manifest records `dirty: true` and the command warns: the commit hash does not cover them.
 
-Coming in the next steps of 0.12: receipts carry the build hashes, the certificate carries `agent.build`, and `stet agent verify --receipts` reports `build_changed`, `retest_due` or `build_unreported`. Verifiers before 0.12 reject certificates with `agent.build`.
+### In the certificate and the receipts
+
+`stet agent init` copies the hashes into the request when `.stet/agent/build.json` exists (or `--build <file>`). The manifest must match its own hashes and the request's mandate, else init stops. The certificate then carries:
+
+```json
+"agent": { "...": "...", "build": { "sha256": "…", "material_sha256": "…", "prompts_sha256": "…", "proof": "declared" } }
+```
+
+`prompts_material: true` is added when the operator set it. `proof` is `declared` only in 0.12 (see the limits below). Verifiers before 0.12 reject certificates with `agent.build` (unknown field).
+
+Every receipt names the build it was written with (`build_sha256`, `build_material_sha256`, `build_prompts_sha256`, see [RECEIPTS.md](RECEIPTS.md)). Stet recomputes the build from the config for each receipt, so a prompt edited without a new `stet agent build` still shows.
+
+### Verify
+
+`stet agent verify <cert> --receipts <file>` compares the receipts with `agent.build`. It reads receipts in log order and starts at the first receipt with `ts` at or after `issued`.
+
+| Receipts show | Result |
+|---|---|
+| The certified build | valid |
+| Same material build, other prompts or code (prompts minor at this level) | valid, warning, `retest_due: true` |
+| The newest receipt has another material build | invalid, `build_changed` |
+| The certified build, then another material build (even if it goes back later) | invalid, `build_changed` |
+| Old-build receipts first, then the certified build (rollout after renew) | valid, warning |
+| No build fields | warning `build_unreported`. At `audited`: invalid, `build_unreported`. |
+
+A prompt change counts as material at `audited` and with `prompts_material`. Without `--receipts`, verify cannot see a change and says so (`build not checked`).
+
+### After a change
+
+`stet agent diff [<cert.json>]` lists what changed since the certificate's build, each field with its class (`material`, `prompts`, `code`), and the next step. It finds the certified manifest in `.stet/agent/builds/<sha256>.json` (`stet agent build` keeps every manifest there). Without it, only the class is known.
+
+| Change | What to do |
+|---|---|
+| Minor | Run `stet behave` again, send a renew request. The certificate stays valid until then. |
+| Material | Send a renew request before you deploy. For `audited`, an auditor reviews the diff and the new behaviour report. |
+
+### Limits of `declared`
+
+At `proof: declared` the operator's own agent writes the build hashes into its receipts. This catches honest mistakes and silent drift: a teammate swaps the model, a deploy adds a tool. It does not stop an operator who lies on purpose: their agent can keep writing the old hash. Later levels: `signed` (the build pipeline signs the image) and `attested` (a TEE measures the running image).
 
 ## What a certificate does not prove
 
 - That the agent is safe or always stays inside its mandate. It proves which checks passed, by whom, and when.
 - Anything about the model's output outside the behaviour report. That report is a sample on one day. Pair it with receipts and runtime attestation.
 - Anything if the issuing key leaked. Then the root revokes the key, and the log shows when.
+- Which build really runs, at `proof: declared`. The operator reports it. See [Limits of `declared`](#limits-of-declared).
