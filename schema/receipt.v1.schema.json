@@ -120,6 +120,10 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
       "description": "prompts_sha256 of that build."
+    },
+    "build_error": {
+      "type": "string",
+      "description": "agent.build is set but the build could not be computed (error code). Verifiers treat it as build_changed (since 0.12)."
     }
   }
 }

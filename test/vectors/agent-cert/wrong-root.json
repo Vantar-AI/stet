@@ -7,7 +7,7 @@
     "id": "agent:acme.example/support-bot",
     "name": "Acme support bot",
     "purpose": "declared: Answers customer questions and issues refunds",
-    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1eaXMLa50C4c77IpxVE1NAO+3HFxIKpogK49gQxrGA8=\n-----END PUBLIC KEY-----\n",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA9gbBTixwxWkgq1sLWWVvF1l9Nr9GbxkuP0YL/dqMPAs=\n-----END PUBLIC KEY-----\n",
     "autonomy": "human_approves_over_limit"
   },
   "operator": {
@@ -42,10 +42,10 @@
   },
   "facts": {
     "origin": "acme.example",
-    "key_sha256": "f73da5027f25cf1152adeef3d1e9e33befb182a4b4cd37252459a05a53fe5cdc"
+    "key_sha256": "f2278c95fa4b758ad22fb7e649450108f54fbeb7f71f9905b257da651a36b67a"
   },
   "receipts": {
-    "head_sha256": "d464b316d4815b2a7d5c4d7f1797c0d7f09c0a8311afe4829d79bbc295b88211"
+    "head_sha256": "95f306650e9975b0508cf14aaaa8412256d5cb0f866a01b4c982004f2ecf0705"
   },
   "checks": [
     {
@@ -95,5 +95,5 @@
     "name": "Vantar Group LLC (Stet)",
     "key_id": "rogue-issuing-1"
   },
-  "sig": "YWciXpCn7Y9+bFc4AxVjv5fmkw/nMC4gzmjU5Q53uQ4BlWdJIl2eymYLfrZ7kH9LMr/I0T10Fad1mfpvtjp8Dg=="
+  "sig": "xxjwMKHFTXzmoFgQGQiQFXMTkuyqsMukp/q1JHCJI1JaWaA5CfWc6LqIQhKwoEpJQ0KhcJVmCoYnXe1AAVMVBw=="
 }

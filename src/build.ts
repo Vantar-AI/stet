@@ -2,8 +2,8 @@
 // See plan-build-fingerprint.md and AGENT-CERT.md "Build fingerprint".
 // No network: the only outside call is `git rev-parse` for `code: { commit: auto }`.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { canonical, sha } from "./keys";
@@ -58,28 +58,53 @@ const ALIAS_SUFFIX = /(^|[-_.:/@])(latest|stable|current|default|preview|beta)$/
 const DATED = /(^|[^0-9])(20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})([^0-9]|$)/;
 
 /** Problems with a model reference; empty = pinned. */
+// Exact pins only (F-004): a release version, a hex digest or commit, or a date. Ranges and words are refused.
+const EXACT_VERSION = /^v?\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?(\+[0-9A-Za-z.-]+)?$/;
+const DIGEST = /^(sha256:[0-9a-f]{64}|[0-9a-f]{7,64})$/;
+const DATE_PIN = /^(20\d{2}-\d{2}-\d{2}|20\d{6})$/;
+export const exactPin = (v: string) => EXACT_VERSION.test(v) || DIGEST.test(v) || DATE_PIN.test(v);
+// YAML turns `1.10` into the number 1.1 (F-003): only quoted strings are accepted.
+const notString = (v: unknown) => v !== undefined && typeof v !== "string";
+
 export function modelProblems(m: BuildInput["model"]): string[] {
   const p: string[] = [];
+  for (const k of ["provider", "id", "revision"] as const) if (notString((m as Record<string, unknown> | undefined)?.[k])) p.push(`model.${k} must be a quoted string in .stet/config.yml (YAML reads 1.10 as 1.1)`);
+  if (p.length) return p;
   if (!m?.provider) p.push("model.provider is required");
   if (!m?.id) return [...p, "model.id is required"];
   if (/latest/i.test(m.id) || ALIAS_SUFFIX.test(m.id)) p.push(`model.id "${m.id}" is an alias: a provider can change what it points to. Use a dated snapshot id`);
   else if (!m.revision && !DATED.test(m.id)) p.push(`model.id "${m.id}" has no date or revision: add the snapshot id (for example …-20261001) or model.revision (a commit or digest)`);
-  if (m.revision !== undefined && (!m.revision || FLOATING.test(m.revision))) p.push(`model.revision "${m.revision}" is not pinned`);
+  if (m.revision !== undefined && (!m.revision || FLOATING.test(m.revision) || !(DIGEST.test(m.revision) || DATE_PIN.test(m.revision)))) p.push(`model.revision "${m.revision}" is not pinned: use a commit hash (7+ hex), sha256:<digest> or a date`);
   return p;
 }
 
 function items(kind: "tools" | "mcp", list: BuildInput["tools"]): BuildItem[] {
   const out: BuildItem[] = [];
   for (const [i, t] of (list ?? []).entries()) {
-    if (!t?.name) throw new BuildError("BAD_BUILD", `${kind}[${i}].name is required`);
-    const v = t.version === undefined ? "" : String(t.version);
-    if (!v || FLOATING.test(v) || /[*^~xX]|latest/.test(v)) throw new BuildError("BAD_BUILD", `${kind} "${t.name}": version "${v}" is not pinned (use an exact version)`);
+    if (!t?.name || typeof t.name !== "string") throw new BuildError("BAD_BUILD", `${kind}[${i}].name is required (a string)`);
+    if (notString(t.version)) throw new BuildError("BAD_BUILD", `${kind} "${t.name}": quote the version in .stet/config.yml ("${String(t.version)}"): YAML reads 1.10 as 1.1`);
+    const v = t.version ?? "";
+    if (!v || !exactPin(v)) throw new BuildError("BAD_BUILD", `${kind} "${t.name}": version "${v}" is not pinned (use an exact version like 2.3.1, a digest or a date; no ranges)`);
     out.push({ name: t.name, version: v });
   }
   const names = out.map((x) => x.name);
   const dup = names.find((n, i) => names.indexOf(n) !== i);
   if (dup) throw new BuildError("BAD_BUILD", `${kind} "${dup}" is listed twice`);
   return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+// Stet's own files (.stet: receipts, build.json) never make the tree dirty (F-006). A short cache keeps
+// receipts fast on the MCP path: two git calls at most every 2 seconds per folder.
+const gitCache = new Map<string, { at: number; v: BuildCode }>();
+export const clearGitCache = () => gitCache.clear();
+function gitState(root: string, commit: string): BuildCode {
+  const key = `${resolve(root)}\0${commit}`;
+  const hit = gitCache.get(key);
+  if (hit && Date.now() - hit.at < 2000) return hit.v;
+  const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude).stet"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+  const v: BuildCode = dirty ? { commit, dirty: true } : { commit };
+  gitCache.set(key, { at: Date.now(), v });
+  return v;
 }
 
 function code(root: string, c: BuildInput["code"]): BuildCode {
@@ -91,8 +116,7 @@ function code(root: string, c: BuildInput["code"]): BuildCode {
   if (c.commit === "auto") {
     try {
       const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
-      return dirty ? { commit, dirty: true } : { commit };
+      return gitState(root, commit);
     } catch {
       throw new BuildError("BAD_BUILD", "code.commit: auto needs a git repository with at least one commit");
     }
@@ -105,13 +129,21 @@ function code(root: string, c: BuildInput["code"]): BuildCode {
 }
 
 function prompts(root: string, list: BuildInput["prompts"]): BuildManifest["prompts"] {
-  const base = resolve(root);
+  const base = realpathSync(resolve(root));
+  const inside = (abs: string) => abs !== base && abs.startsWith(base + sep);
   const out = (list ?? []).map((rel) => {
+    if (typeof rel !== "string" || !rel) throw new BuildError("BAD_BUILD", "prompts must be a list of file paths");
     const abs = resolve(base, rel);
-    if (abs !== base && !abs.startsWith(base + sep)) throw new BuildError("BAD_BUILD", `prompt "${rel}" is outside the folder`);
+    if (!inside(abs)) throw new BuildError("BAD_BUILD", `prompt "${rel}" is outside the folder`);
     if (!existsSync(abs)) throw new BuildError("NOT_FOUND", `prompt file not found: ${rel}`);
-    return { path: rel.split(sep).join("/"), sha256: sha(readFileSync(abs)) };
+    if (!inside(realpathSync(abs))) throw new BuildError("BAD_BUILD", `prompt "${rel}" is a link to a file outside the folder`);
+    if (!statSync(abs).isFile()) throw new BuildError("BAD_BUILD", `prompt "${rel}" is not a file`);
+    // One spelling per file: ./a.md and a.md give the same path (F-010).
+    return { path: relative(base, abs).split(sep).join("/"), sha256: sha(readFileSync(abs)) };
   });
+  const paths = out.map((x) => x.path);
+  const dup = paths.find((x, i) => paths.indexOf(x) !== i);
+  if (dup) throw new BuildError("BAD_BUILD", `prompt "${dup}" is listed twice`);
   return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 

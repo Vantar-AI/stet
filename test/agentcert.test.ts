@@ -237,6 +237,7 @@ test("vectors: build-valid certificate passes the full check and each receipts f
   const unrep = v("build-unreported.jsonl");
   expect(unrep.valid).toBe(true);
   expect(unrep.warnings.join(" ")).toContain("build_unreported");
+  expect(v("build-error.jsonl").reasons).toEqual(["build_changed"]);
   // forging the build hash in a receipt breaks its signature
   const forged = lines("build-changed.jsonl").map((l) => l.replace(/"build_material_sha256":"[0-9a-f]{64}"/, `"build_material_sha256":"${c.agent.build!.material_sha256}"`));
   expect(full(c, { receipts: forged, domainSerials: ds }).reasons).toContain("bad_receipts");

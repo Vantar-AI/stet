@@ -5,7 +5,7 @@
   "level": "verified",
   "agent": {
     "id": "agent:acme.example/support-bot",
-    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA300SNNWuZpdtsWCNoEJyyxVCvfj3Vfa8MwlPZo8nxUQ=\n-----END PUBLIC KEY-----\n",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAi6CadDjQTbbccZJA/dL3U4CY1sfSNgA41QeboDWdsHw=\n-----END PUBLIC KEY-----\n",
     "autonomy": "human_approves_over_limit",
     "build": {
       "sha256": "cac99ec0603f34310a84fce1ab9a6e65c2d5b4937195d7d7e5d059133cfc32cd",
@@ -42,7 +42,7 @@
   },
   "facts": {
     "origin": "acme.example",
-    "key_sha256": "39b66a93d31232586f1a81b05f8d459536e597790c4978f6fbd3bfc33fbc27d6"
+    "key_sha256": "ed78aacce2a7cc021c0b6df5babef74fef61c2d9a0d409aeda3aef51c31727cd"
   },
   "checks": [
     {
@@ -92,5 +92,5 @@
     "name": "TEST issuer, not Stet",
     "key_id": "test-issuing-1"
   },
-  "sig": "kqa1kl2e55aOv0V6Q0YYEAaUGZxifeWjGr9+r4fzZOY/SvQV+NzNLmLueO28PE15nofP5O1BUtuTPKPlimEjDQ=="
+  "sig": "0t7Xtf0Hvj9i0P2MOEJcI9+aMTkKm7QthwyG3Btq8lHJE2Jmd1RP5LlQD/lfwBy3oNw5RZ/ZkMX8HWDNfFjqAA=="
 }

@@ -103,8 +103,10 @@ const bReceipts = (name: string, builds: (string | null)[]) => {
   mkdirSync(join(r, ".stet"), { recursive: true });
   Bun.spawnSync(["cp", "-R", join(buildRoot, ".stet", "keys"), join(r, ".stet", "keys")]);
   for (const b of builds) {
-    if (b) process.env.STET_BUILD = b;
-    else process.env.STET_BUILD = join(tmp, "no-such-build.json");
+    // null: no build at all (an agent without agent.build); "missing": STET_BUILD names a file that is gone (build_error)
+    if (b === "missing") process.env.STET_BUILD = join(tmp, "no-such-build.json");
+    else if (b) process.env.STET_BUILD = b;
+    else delete process.env.STET_BUILD;
     writeReceipt(r, { kind: "read", agent: "agent:acme.example/support-bot", tool: "get", facts: [fact] });
   }
   delete process.env.STET_BUILD;
@@ -115,6 +117,7 @@ const buildVectors = {
   "build-changed.jsonl": bReceipts("changed", [certified, otherModel]),
   "build-retest.jsonl": bReceipts("retest", [certified, otherCode]),
   "build-unreported.jsonl": bReceipts("unreported", [null]),
+  "build-error.jsonl": bReceipts("error", [certified, "missing"]),
 };
 
 const tampered: AgentCert = JSON.parse(JSON.stringify(valid));

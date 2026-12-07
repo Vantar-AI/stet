@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
-import { buildPath, manifestProblems, type BuildManifest } from "./build";
+import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
@@ -239,14 +239,26 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
 /** The build part of a request: from a stet-build manifest whose hashes match and whose mandate is this mandate. */
 function requestBuild(root: string, file: string | undefined, mandateSha: string): AgentBuild | undefined {
   const path = file ?? buildPath(root);
+  const input = loadBuildInput(root);
   if (!existsSync(path)) {
     if (file) throw new Error(`no such build file: ${file}`);
+    if (input) throw new Error("agent.build is set in .stet/config.yml but there is no build.json: run stet agent build --mandate <file> first");
     return undefined;
   }
   const m = JSON.parse(readFileSync(path, "utf8")) as BuildManifest;
   const p = manifestProblems(m);
   if (p.length) throw new Error(`the build manifest does not match its hashes (${p.join("; ")}): run stet agent build`);
   if (m.mandate_sha256 !== mandateSha) throw new Error("the build manifest was made for another mandate: run stet agent build after stet agent init");
+  // The certificate must name the build that runs, not an old build.json (review F-007).
+  if (input && !file) {
+    let now: BuildManifest;
+    try {
+      now = buildManifest(root, input, mandateSha);
+    } catch (e) {
+      throw new Error(`agent.build in .stet/config.yml does not compute: ${(e as Error).message}`);
+    }
+    if (now.sha256 !== m.sha256) throw new Error("build.json is older than agent.build in .stet/config.yml (or the files changed): run stet agent build again");
+  }
   return { sha256: m.sha256, material_sha256: m.material_sha256, prompts_sha256: m.prompts_sha256, ...(m.prompts_material ? { prompts_material: true } : {}), proof: "declared" };
 }
 
@@ -539,6 +551,7 @@ export interface VerifyOptions {
   on?: string;
 }
 
+const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "runtime", "autonomy", "web_bot_auth", "build"];
 const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
@@ -554,6 +567,8 @@ export function certShapeProblems(c: unknown): string[] {
   if (x._sd === undefined && x.sd_alg !== undefined) p.push("sd_alg without _sd");
   const a = x.agent as AgentPart | undefined;
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
+  // Unknown agent fields fail closed, so a future field is never silently ignored (review F-002).
+  if (a && typeof a === "object") for (const k of Object.keys(a)) if (!AGENT_KEYS.includes(k)) p.push(`unknown field agent.${k}`);
   if (a?.web_bot_auth !== undefined) {
     const w = a.web_bot_auth;
     if (!w || typeof w.keyid !== "string" || !KEYID_RE.test(w.keyid)) p.push("agent.web_bot_auth.keyid must be a base64url SHA-256 JWK thumbprint");
@@ -605,47 +620,73 @@ export interface BuildCheck {
 
 /**
  * Compare the builds named in receipts with the certificate's build (AGENT-CERT.md, Build fingerprint).
- * Only receipts from the first one at or after `issued` count, in log order (a back-dated line cannot hide).
- * The newest receipt must show the certified build. After the first matching receipt, any material change
- * is build_changed, even if the agent later went back. Receipts before the first match are the rollout of a
- * renewal and only warn. A prompt change is material at `audited` or with prompts_material, else minor.
+ * Only receipts that verified count (`skip`: ids with signature or chain problems), and only the agent's own
+ * receipts when any name the certificate's agent id. Receipts count from the first one at or after `issued`,
+ * in log order, so a back-dated line cannot hide. Then:
+ * - a receipt whose build could not be computed (`build_error`) is build_changed: the agent runs an unpinned build;
+ * - the newest receipt must show the certified build;
+ * - after the first certified receipt, any other build (or a receipt with no build) is build_changed;
+ * - before it, at most 24 h of one single previous build is a rollout warning; anything else is build_changed.
+ * A prompt change is material at `audited` or with prompts_material, else minor (retest_due).
  */
-export function checkBuild(cert: AgentCert, lines: string[]): BuildCheck {
+export const ROLLOUT_MS = 24 * 3600 * 1000;
+
+export function checkBuild(cert: AgentCert, lines: string[], skip: Set<string> = new Set()): BuildCheck {
   const out: BuildCheck = { reasons: [], warnings: [], retest_due: false };
-  const parsed: Receipt[] = [];
+  let parsed: Receipt[] = [];
   for (const line of lines) {
     try {
-      parsed.push(JSON.parse(line) as Receipt);
+      const r = JSON.parse(line) as Receipt;
+      if (r && typeof r === "object" && !skip.has(r.id)) parsed.push(r);
     } catch {}
   }
+  if (parsed.some((r) => r.agent === cert.agent.id)) parsed = parsed.filter((r) => r.agent === cert.agent.id);
   const b = cert.agent.build;
   if (!b) {
     if (parsed.some((r) => r.build_sha256)) out.warnings.push("the receipts name a build, but the certificate has no build fingerprint: changes to the agent are not detected");
     return out;
   }
-  const start = parsed.findIndex((r) => typeof r.ts === "string" && r.ts >= cert.issued);
+  const issuedMs = Date.parse(cert.issued);
+  const tsMs = (r: Receipt) => (typeof r.ts === "string" ? Date.parse(r.ts) : NaN);
+  const start = parsed.findIndex((r) => tsMs(r) >= issuedMs);
   if (start < 0) return out;
   const after = parsed.slice(start);
   const strictPrompts = cert.level === "audited" || b.prompts_material === true;
-  const material = (r: Receipt) => r.build_material_sha256 === b.material_sha256 && (!strictPrompts || r.build_prompts_sha256 === b.prompts_sha256);
-  const unreported = after.filter((r) => !r.build_material_sha256);
-  if (unreported.length) {
+  const material = (r: Receipt) => !r.build_error && r.build_material_sha256 === b.material_sha256 && (!strictPrompts || r.build_prompts_sha256 === b.prompts_sha256);
+  const reports = (r: Receipt) => !!r.build_error || !!r.build_material_sha256;
+  const changed = (d: string) => {
+    if (!out.reasons.some((x) => x.reason === "build_changed")) out.reasons.push({ reason: "build_changed", detail: d });
+  };
+  const first = after.findIndex(material);
+  // 1. Receipts with an uncomputable build.
+  const err = after.find((r) => r.build_error);
+  if (err) changed(`receipt ${err.id} (${err.ts}): the build could not be computed (${err.build_error}): the agent ran an unpinned or broken build`);
+  // 2. The newest receipt that reports anything must be the certified build.
+  const lastReported = [...after].reverse().find(reports);
+  if (lastReported && !material(lastReported)) changed(`the newest receipt ${lastReported.id} (${lastReported.ts}) shows another ${lastReported.build_material_sha256 !== b.material_sha256 ? "material build" : "prompt set"} than the certificate`);
+  // 3. After the first certified receipt: nothing else.
+  if (first >= 0) {
+    const drift = after.slice(first).find((r) => !material(r));
+    if (drift) changed(reports(drift) ? `receipt ${drift.id} (${drift.ts}) ran another build after the certified one` : `receipt ${drift.id} (${drift.ts}) names no build after the certified build was reported`);
+  } else if (lastReported) {
+    changed("no receipt since the certificate shows the certified build");
+  }
+  // 4. Before it: a short rollout of one previous build.
+  const pre = first > 0 ? after.slice(0, first) : [];
+  if (pre.length) {
+    const builds = new Set(pre.map((r) => r.build_material_sha256 ?? "none"));
+    const late = pre.find((r) => tsMs(r) - issuedMs > ROLLOUT_MS);
+    if (builds.size > 1 || builds.has("none") || late) changed(late ? `receipt ${late.id} (${late.ts}) still ran another build more than 24 h after the certificate` : "the receipts before the certified build show more than one other build");
+    else out.warnings.push(`${pre.length} receipt${pre.length === 1 ? "" : "s"} in the first 24 h after ${cert.issued} still show the previous build (rollout of this certificate)`);
+  }
+  // 5. Receipts without any build field and no build reported before them.
+  const unreported = first < 0 ? after.filter((r) => !reports(r)) : [];
+  if (unreported.length && !lastReported) {
     const d = `${unreported.length} receipt${unreported.length === 1 ? "" : "s"} since ${cert.issued} name no build (first ${unreported[0]!.id})`;
     if (cert.level === "audited") out.reasons.push({ reason: "build_unreported", detail: d });
     else out.warnings.push(`build_unreported: ${d}`);
   }
-  const reported = after.filter((r) => r.build_material_sha256);
-  if (!reported.length) return out;
-  const first = reported.findIndex(material);
-  const last = reported[reported.length - 1]!;
-  if (!material(last)) {
-    out.reasons.push({ reason: "build_changed", detail: `the newest receipt ${last.id} (${last.ts}) shows another ${last.build_material_sha256 !== b.material_sha256 ? "material build" : "prompt set"} than the certificate` });
-  } else {
-    const drift = reported.slice(first).find((r) => !material(r));
-    if (drift) out.reasons.push({ reason: "build_changed", detail: `receipt ${drift.id} (${drift.ts}) ran another build after the certified one` });
-  }
-  if (first > 0) out.warnings.push(`${first} receipt${first === 1 ? "" : "s"} after ${cert.issued} still show the previous build (rollout of this certificate)`);
-  const tail = first >= 0 ? reported.slice(first) : [];
+  const tail = first >= 0 ? after.slice(first) : [];
   if (tail.some((r) => material(r) && (r.build_prompts_sha256 !== b.prompts_sha256 || r.build_sha256 !== b.sha256))) {
     out.retest_due = true;
     out.warnings.push("retest_due: prompts or code changed since the certificate: run stet behave again and renew");
@@ -686,7 +727,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (o.receipts) {
     receipts = checkReceipts(cert, o.receipts);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
-    const bc = checkBuild(cert, o.receipts);
+    const bc = checkBuild(cert, o.receipts, new Set(receipts.problems.filter((x) => x.problem !== "mandate_mismatch").map((x) => x.id)));
     bc.reasons.forEach((r) => add(r.reason, r.detail));
     warnings.push(...bc.warnings);
     if (bc.retest_due) retest_due = true;

@@ -35,6 +35,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `build_sha256` | no | The agent build this receipt was made with (since 0.12): `sha256` of the `stet-build` manifest ([AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012-draft)) |
 | `build_material_sha256` | no | `material_sha256` of that build |
 | `build_prompts_sha256` | no | `prompts_sha256` of that build |
+| `build_error` | no | (0.12) `agent.build` is set, but the build could not be computed, for example an unpinned model or a missing prompt file. The value is the error code. The receipt is still written; a verifier treats it as `build_changed`. |
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 

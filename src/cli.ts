@@ -86,7 +86,8 @@ Certified agents (see AGENT-CERT.md):
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
-  agent diff [<cert.json>] [--mandate <file>]  What changed since the certificate's build (material / minor) and the next step
+  agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
+                               --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
   agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
@@ -719,10 +720,13 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
     }
     case "diff": {
       // What changed since the certificate's build, and what that means for the certificate (AGENT-CERT.md, Build fingerprint).
-      const certFile = pos[1] ?? requestPath(root);
-      if (!existsSync(certFile)) fail("NOT_FOUND", `no such certificate or request: ${certFile}`, flags);
-      const cert = JSON.parse(readFileSync(certFile, "utf8")) as { level?: AgentCert["level"]; agent?: { build?: AgentCert["agent"]["build"] } };
+      // The live certificate first (review F-008): certificate.json, then self-declared.json.
+      const certFile = pos[1] ?? ["certificate.json", "self-declared.json"].map((f) => join(stetDir(root), "agent", f)).find((f) => existsSync(f));
+      if (!certFile || !existsSync(certFile)) fail("NOT_FOUND", "no certificate: pass <cert.json>, or put it at .stet/agent/certificate.json", flags);
+      const cert = JSON.parse(readFileSync(certFile!, "utf8")) as { type?: string; level?: AgentCert["level"]; agent?: { build?: AgentCert["agent"]["build"] } };
+      if (cert.type !== "stet-agent-cert") fail("BAD_ARGS", `${certFile} is not a certificate (a request has no level): pass the certificate you deploy under`, flags);
       const cb = cert.agent?.build ?? fail("NOT_FOUND", `${certFile} has no agent.build: it was made without a build fingerprint`, flags);
+      if (!/^[0-9a-f]{64}$/.test(String(cb!.sha256))) fail("BAD_ARGS", `${certFile}: agent.build.sha256 is not a sha256 hex digest`, flags);
       const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml", flags);
       let now: BuildManifest;
       try {
@@ -731,7 +735,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         if (e instanceof BuildError) fail(e.code, e.message, flags);
         throw e;
       }
-      const level = cert.level ?? "verified";
+      const level = cert.level!;
       const archived = existsSync(archivePath(root, cb!.sha256)) ? (JSON.parse(readFileSync(archivePath(root, cb!.sha256), "utf8")) as BuildManifest) : undefined;
       const same = now!.sha256 === cb!.sha256;
       const changes = archived && manifestProblems(archived).length === 0 ? diffManifests(archived, now!) : undefined;
@@ -745,7 +749,11 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       const list = changes ?? coarse;
       const verdict = changeVerdict(list, level, cb!.prompts_material === true || now!.prompts_material);
       const next = verdict === "material" ? "the certificate is invalid for this build: send a renew request (stet agent init) and deploy only after the new certificate" : verdict === "minor" ? "the certificate stays valid, a retest is due: run stet behave, then renew" : "nothing to do";
-      return out({ certificate: certFile, level, verdict, changes: list, fields_known: !!changes, next }, () => [`${certFile} (${level}): ${verdict === "none" ? "same build" : `${verdict} change`}`, ...list.map((c) => `  ${c.class.padEnd(8)} ${c.field}${c.from !== undefined || c.to !== undefined ? `: ${c.from ?? "(none)"} -> ${c.to ?? "(removed)"}` : ""}`), ...(changes ? [] : list.length ? ["  (no archived manifest for the certified build: only the class is known)"] : []), `  next: ${next}`].join("\n"), flags);
+      const enforce = flags.enforce === true ? "material" : str(flags, "enforce");
+      if (enforce !== undefined && enforce !== "material" && enforce !== "minor") fail("BAD_ARGS", "--enforce takes no value (material) or minor", flags);
+      const stop = (enforce === "material" && verdict === "material") || (enforce === "minor" && verdict !== "none");
+      if (stop) process.exitCode = 3;
+      return out({ certificate: certFile, level, verdict, changes: list, fields_known: !!changes, next, ...(enforce ? { enforce, blocked: stop } : {}) }, () => [`${certFile} (${level}): ${verdict === "none" ? "same build" : `${verdict} change`}`, ...list.map((c) => `  ${c.class.padEnd(8)} ${c.field}${c.from !== undefined || c.to !== undefined ? `: ${c.from ?? "(none)"} -> ${c.to ?? "(removed)"}` : ""}`), ...(changes ? [] : list.length ? ["  (no archived manifest for the certified build: only the class is known)"] : []), `  next: ${next}`].join("\n"), flags);
     }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).

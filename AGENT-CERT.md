@@ -259,7 +259,8 @@ agent:
 
 Rules:
 
-- Everything must be pinned. A model id with `latest` or an alias suffix (`-stable`, `-preview`, …), or with no date and no `revision`, is refused (`MODEL_NOT_PINNED`). Tool and MCP versions must be exact (no `latest`, `^`, `~`, `*`, `x`). An image must name its `@sha256:` digest. Prompt files must exist inside the folder.
+- Write versions, ids and revisions as quoted strings: YAML reads `1.10` as the number 1.1.
+- Everything must be pinned. A model id with `latest` or an alias suffix (`-stable`, `-preview`, …), or with no date and no `revision`, is refused (`MODEL_NOT_PINNED`). Tool and MCP versions must be exact: a release version (`2.3.1`, `1.0.0-linux-x64`), a digest or commit (7+ hex, `sha256:…`) or a date. Ranges and words are refused. A model `revision` must be a digest, a commit or a date. An image must name its `@sha256:` digest. Prompt files must exist inside the folder.
 - The mandate hash comes from `.stet/agent/request.json`, or `--mandate <file>`.
 - Lists are sorted (tools and MCP by name, prompts by path), so their order in the config does not change a hash.
 - Three hashes, each sha256 over canonical JSON (same rules as [RECEIPTS.md](RECEIPTS.md#signature)):
@@ -268,7 +269,8 @@ Rules:
   - `sha256`: the whole manifest without the three hashes.
 - What counts as a material change: model, tools, MCP servers, mandate. A prompt change is minor at `verified` (a behaviour retest is due) and material at `audited`, or at any level with `prompts_material: true`.
 - A material change makes the certificate invalid at once. There is no grace period: renew before you deploy.
-- With `code: { commit: auto }` and uncommitted changes, the manifest records `dirty: true` and the command warns: the commit hash does not cover them.
+- With `code: { commit: auto }` and uncommitted changes, the manifest records `dirty: true` and the command warns: the commit hash does not cover them. Files under `.stet/` (receipts, `build.json`) do not count.
+- Prompt paths are stored relative to the folder (`./a.md` = `a.md`). A path twice, a folder, or a link to a file outside the folder is refused.
 
 ### In the certificate and the receipts
 
@@ -278,13 +280,17 @@ Rules:
 "agent": { "...": "...", "build": { "sha256": "…", "material_sha256": "…", "prompts_sha256": "…", "proof": "declared" } }
 ```
 
-`prompts_material: true` is added when the operator set it. `proof` is `declared` only in 0.12 (see the limits below). Verifiers before 0.12 reject certificates with `agent.build` (unknown field).
+`prompts_material: true` is added when the operator set it. `proof` is `declared` only in 0.12 (see the limits below).
+
+Verifiers before 0.12 do not know `agent.build`: they accept the certificate and do not check the build. Use 0.12 or later. Since 0.12, an unknown field inside `agent` makes the certificate `bad_format`, so later fields fail closed.
+
+If `agent.build` is set in `.stet/config.yml`, `stet agent init` recomputes the build and stops when `build.json` is older. `STET_BUILD` is a fixed snapshot: point it at the manifest of the image you deploy.
 
 Every receipt names the build it was written with (`build_sha256`, `build_material_sha256`, `build_prompts_sha256`, see [RECEIPTS.md](RECEIPTS.md)). Stet recomputes the build from the config for each receipt, so a prompt edited without a new `stet agent build` still shows.
 
 ### Verify
 
-`stet agent verify <cert> --receipts <file>` compares the receipts with `agent.build`. It reads receipts in log order and starts at the first receipt with `ts` at or after `issued`.
+`stet agent verify <cert> --receipts <file>` compares the receipts with `agent.build`. Only receipts that pass the signature and chain check count. If some receipts name the certificate's agent id, only those count. It reads receipts in log order and starts at the first receipt with `ts` at or after `issued` (compared as times).
 
 | Receipts show | Result |
 |---|---|
@@ -292,14 +298,17 @@ Every receipt names the build it was written with (`build_sha256`, `build_materi
 | Same material build, other prompts or code (prompts minor at this level) | valid, warning, `retest_due: true` |
 | The newest receipt has another material build | invalid, `build_changed` |
 | The certified build, then another material build (even if it goes back later) | invalid, `build_changed` |
-| Old-build receipts first, then the certified build (rollout after renew) | valid, warning |
-| No build fields | warning `build_unreported`. At `audited`: invalid, `build_unreported`. |
+| One previous build for at most 24 h after `issued`, then the certified build (rollout after renew) | valid, warning |
+| More than one other build, or an old build later than 24 h | invalid, `build_changed` |
+| No build fields, and no build reported before | warning `build_unreported`. At `audited`: invalid, `build_unreported`. |
+| `build_error` (the config is set but the build does not compute, for example an unpinned model) | invalid, `build_changed` |
+| No build fields after a reported build | invalid, `build_changed` |
 
 A prompt change counts as material at `audited` and with `prompts_material`. Without `--receipts`, verify cannot see a change and says so (`build not checked`).
 
 ### After a change
 
-`stet agent diff [<cert.json>]` lists what changed since the certificate's build, each field with its class (`material`, `prompts`, `code`), and the next step. It finds the certified manifest in `.stet/agent/builds/<sha256>.json` (`stet agent build` keeps every manifest there). Without it, only the class is known.
+`stet agent diff [<cert.json>]` (default: `.stet/agent/certificate.json`, then `self-declared.json`) lists what changed since the certificate's build, each field with its class (`material`, `prompts`, `code`), and the next step. It finds the certified manifest in `.stet/agent/builds/<sha256>.json` (`stet agent build` keeps every manifest there). Without it, only the class is known.
 
 | Change | What to do |
 |---|---|
