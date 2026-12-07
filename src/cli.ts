@@ -84,7 +84,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
-             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>]
+             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
   agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
@@ -480,6 +480,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   }
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
+  if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
   lines.push(...r.warnings.map((w) => `  warning: ${w}`));
   return lines.join("\n");
@@ -696,9 +697,10 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         host: str(flags, "host"),
         receiptsUri: str(flags, "receipts-uri"),
         wbaKey: str(flags, "wba-key") ? readFileSync(str(flags, "wba-key")!, "utf8") : undefined,
+        buildFile: str(flags, "build") ? resolve(str(flags, "build")!) : undefined,
       });
       const path = writeRequest(root, req);
-      return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+      return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256, build_material_sha256: req.agent.build?.material_sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…${req.agent.build ? `, build ${req.agent.build.material_sha256.slice(0, 12)}…` : "\n  no build fingerprint: run stet agent build, then agent init again, so the certificate notices when the agent changes"}\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
     }
     case "build": {
       const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml (model, prompts, tools, mcp, code): see AGENT-CERT.md, Build fingerprint", flags);

@@ -262,7 +262,7 @@ Rules:
 - The mandate hash comes from `.stet/agent/request.json`, or `--mandate <file>`.
 - Lists are sorted (tools and MCP by name, prompts by path), so their order in the config does not change a hash.
 - Three hashes, each sha256 over canonical JSON (same rules as [RECEIPTS.md](RECEIPTS.md#signature)):
-  - `material_sha256`: `model`, `tools`, `mcp`, `mandate_sha256`, plus `prompts` when `prompts_material` is true.
+  - `material_sha256`: `recipe` (the string `stet-build-material-v1`), `model`, `tools`, `mcp`, `mandate_sha256`, plus `prompts` when `prompts_material` is true.
   - `prompts_sha256`: the `prompts` list.
   - `sha256`: the whole manifest without the three hashes.
 - What counts as a material change: model, tools, MCP servers, mandate. A prompt change is minor at `verified` (a behaviour retest is due) and material at `audited`, or at any level with `prompts_material: true`.

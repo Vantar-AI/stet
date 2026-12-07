@@ -171,3 +171,107 @@ test("STET_BUILD wins, and a missing file gives no build fields", () => {
     delete process.env.STET_BUILD;
   }
 });
+
+// ---- tasks 3 + 4: certificate field and verify ----
+import { buildRequest, certShapeProblems, checkBuild, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
+
+const B = { sha256: "1".repeat(64), material_sha256: "2".repeat(64), prompts_sha256: "3".repeat(64), proof: "declared" as const };
+const cert = (level: AgentCert["level"], build: AgentCert["agent"]["build"] | null = B, issued = "2026-12-10T12:00:00Z") =>
+  ({ level, issued, agent: { id: "agent:acme.com/bot", receipt_key: "", autonomy: "acts_alone", ...(build ? { build } : {}) } }) as unknown as AgentCert;
+let n = 0;
+const rc = (ts: string, b?: Partial<{ s: string; m: string; p: string }>) =>
+  JSON.stringify({ v: 1, id: `r${++n}`, ts, kind: "read", agent: "agent:x", tool: "get", facts: [], prev: null, ...(b ? { build_sha256: b.s ?? B.sha256, build_material_sha256: b.m ?? B.material_sha256, build_prompts_sha256: b.p ?? B.prompts_sha256 } : {}) });
+const reasons = (c: ReturnType<typeof checkBuild>) => c.reasons.map((r) => r.reason);
+
+test("same build after issue: no reasons, no retest", () => {
+  const c = checkBuild(cert("verified"), [rc("2026-12-11T00:00:00Z", {}), rc("2026-12-12T00:00:00Z", {})]);
+  expect(reasons(c)).toEqual([]);
+  expect(c.retest_due).toBe(false);
+});
+
+test("material change after the certified build is build_changed", () => {
+  const c = checkBuild(cert("verified"), [rc("2026-12-11T00:00:00Z", {}), rc("2026-12-12T00:00:00Z", { m: "9".repeat(64) })]);
+  expect(reasons(c)).toEqual(["build_changed"]);
+});
+
+test("drift that switches back is still build_changed", () => {
+  const c = checkBuild(cert("verified"), [rc("2026-12-11T00:00:00Z", {}), rc("2026-12-12T00:00:00Z", { m: "9".repeat(64) }), rc("2026-12-13T00:00:00Z", {})]);
+  expect(reasons(c)).toEqual(["build_changed"]);
+});
+
+test("renew before deploy: old-build receipts right after issue only warn (rollout)", () => {
+  const c = checkBuild(cert("verified"), [rc("2026-12-10T13:00:00Z", { m: "8".repeat(64) }), rc("2026-12-11T00:00:00Z", {})]);
+  expect(reasons(c)).toEqual([]);
+  expect(c.warnings.join(" ")).toContain("rollout");
+});
+
+test("never deployed the certified build: build_changed", () => {
+  expect(reasons(checkBuild(cert("verified"), [rc("2026-12-11T00:00:00Z", { m: "8".repeat(64) })]))).toEqual(["build_changed"]);
+});
+
+test("receipts before issue are ignored, and a back-dated line after them cannot hide", () => {
+  const c = checkBuild(cert("verified"), [rc("2026-12-01T00:00:00Z", { m: "7".repeat(64) }), rc("2026-12-11T00:00:00Z", {}), rc("2026-12-01T00:00:00Z", { m: "9".repeat(64) })]);
+  expect(reasons(c)).toEqual(["build_changed"]);
+  expect(reasons(checkBuild(cert("verified"), [rc("2026-12-01T00:00:00Z", { m: "7".repeat(64) })]))).toEqual([]);
+});
+
+test("prompt change: retest_due at verified, build_changed at audited or with prompts_material", () => {
+  const lines = [rc("2026-12-11T00:00:00Z", {}), rc("2026-12-12T00:00:00Z", { p: "4".repeat(64), s: "5".repeat(64) })];
+  const v = checkBuild(cert("verified"), lines);
+  expect(reasons(v)).toEqual([]);
+  expect(v.retest_due).toBe(true);
+  expect(reasons(checkBuild(cert("audited"), lines))).toEqual(["build_changed"]);
+  expect(reasons(checkBuild(cert("verified", { ...B, prompts_material: true }), lines))).toEqual(["build_changed"]);
+});
+
+test("code-only change (sha256 differs, material and prompts same) is retest_due", () => {
+  const c = checkBuild(cert("audited"), [rc("2026-12-11T00:00:00Z", {}), rc("2026-12-12T00:00:00Z", { s: "6".repeat(64) })]);
+  expect(reasons(c)).toEqual([]);
+  expect(c.retest_due).toBe(true);
+});
+
+test("receipts without a build: warning at verified, build_unreported at audited", () => {
+  const lines = [rc("2026-12-11T00:00:00Z")];
+  expect(reasons(checkBuild(cert("verified"), lines))).toEqual([]);
+  expect(checkBuild(cert("verified"), lines).warnings[0]).toContain("build_unreported");
+  expect(reasons(checkBuild(cert("audited"), lines))).toEqual(["build_unreported"]);
+});
+
+test("a certificate without a build warns when receipts name one", () => {
+  expect(checkBuild(cert("verified", null), [rc("2026-12-11T00:00:00Z", {})]).warnings[0]).toContain("no build fingerprint");
+});
+
+test("bad agent.build shapes are refused", () => {
+  const shape = (b: unknown) => certShapeProblems({ v: 1, type: "stet-agent-cert", serial: "sac_2026_000001", level: "self_declared", agent: { id: "agent:acme.com/bot", receipt_key: "k", build: b }, operator: { legal_name: "A", domain: "acme.com" }, mandate: { sha256: "x" }, checks: [], auditor: {}, issued: "2026-12-10T00:00:00Z", not_before: "2026-12-10", expires: "2027-03-10", issuer: { key_id: "k" }, sig: "s" });
+  expect(shape(B)).toEqual([]);
+  expect(shape({ ...B, proof: "attested" }).join()).toContain("proof must be declared");
+  expect(shape({ ...B, sha256: "abc" }).join()).toContain("sha256 hex");
+  expect(shape({ ...B, extra: 1 }).join()).toContain("unknown field agent.build.extra");
+  expect(shape({ ...B, prompts_material: false }).join()).toContain("prompts_material");
+  expect(shape(null).join()).toContain("must be an object");
+});
+
+test("end to end: request takes build.json, self-declared cert carries it, verify sees a change", () => {
+  const mandate = join(tmp, "mandate.json");
+  writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.com/bot", actions: ["answer"] }));
+  const input = { id: "agent:acme.com/bot", operator: "Acme Inc.", domain: "acme.com", mandateFile: mandate };
+  const { sha: hash } = { sha: (s: Buffer) => require("node:crypto").createHash("sha256").update(s).digest("hex") as string };
+  writeManifest(tmp, buildManifest(tmp, base(), hash(readFileSync(mandate))));
+  const req = buildRequest(tmp, input);
+  expect(req.agent.build?.proof).toBe("declared");
+  const c = selfDeclare(tmp, req, { issued: "2026-12-10T12:00:00Z" });
+  expect(c.agent.build?.material_sha256).toBe(req.agent.build!.material_sha256);
+  // a manifest for another mandate is refused
+  writeManifest(tmp, buildManifest(tmp, base(), M));
+  expect(() => buildRequest(tmp, input)).toThrow("another mandate");
+  // a tampered manifest is refused
+  const m = buildManifest(tmp, base(), hash(readFileSync(mandate)));
+  writeFileSync(buildPath(tmp), JSON.stringify({ ...m, model: { ...m.model, id: "claude-opus-5-5-20261001" } }));
+  expect(() => buildRequest(tmp, input)).toThrow("does not match its hashes");
+  // a changed agent build makes verify fail: a self-declared cert is never valid, but the reason is listed
+  const r = verifyCert(c, { roots: [], on: "2026-12-11", receipts: [rc("2026-12-11T00:00:00Z", { m: "9".repeat(64) })] });
+  expect(r.reasons).toContain("build_changed");
+  expect(r.status).toBe("invalid");
+  const ok = verifyCert(c, { roots: [], on: "2026-12-11" });
+  expect(ok.warnings.join()).toContain("build not checked");
+});

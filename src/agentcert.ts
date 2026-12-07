@@ -6,6 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
+import { buildPath, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
@@ -59,6 +60,16 @@ export interface AgentPart {
   autonomy: Autonomy;
   // Web Bot Auth: the key this agent signs its HTTP requests with (RFC 7638 thumbprint) and where it is published.
   web_bot_auth?: { keyid: string; directory: string };
+  // Build fingerprint (AGENT-CERT.md): hashes of the stet-build manifest. proof says who vouches for it.
+  build?: AgentBuild;
+}
+
+export interface AgentBuild {
+  sha256: string;
+  material_sha256: string;
+  prompts_sha256: string;
+  prompts_material?: boolean;
+  proof: "declared";
 }
 
 export interface OperatorPart {
@@ -156,6 +167,7 @@ export interface RequestInput {
   host?: string;
   receiptsUri?: string;
   wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
+  buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
 }
 
 function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
@@ -200,12 +212,14 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     if (samePublicKey(input.wbaKey, receiptKey)) throw new Error("--wba-key must be another key than the folder (receipt) key: a leaked web key must not sign receipts");
     web_bot_auth = { keyid: jwkThumbprint(jwkFromPem(input.wbaKey)), directory: wbaDirectoryUrl(input.domain) };
   }
+  const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
+  const build = requestBuild(root, input.buildFile, mandate.sha256);
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
   const body = {
     v: 1 as const,
     type: "stet-agent-request" as const,
     created,
-    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth },
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth, build },
     operator: {
       legal_name: input.operator.trim(),
       jurisdiction: input.jurisdiction,
@@ -214,11 +228,25 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
       contact: input.contact,
       responsible_person: input.responsible,
     },
-    mandate: mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat),
+    mandate,
     facts: { origin: input.domain, key_sha256: keyFingerprint(receiptKey) },
     receipts: input.receiptsUri || head ? { uri: input.receiptsUri, head_sha256: head } : undefined,
   };
   return clean(sealWith(folderPrivateKey(root), body)) as AgentRequest;
+}
+
+/** The build part of a request: from a stet-build manifest whose hashes match and whose mandate is this mandate. */
+function requestBuild(root: string, file: string | undefined, mandateSha: string): AgentBuild | undefined {
+  const path = file ?? buildPath(root);
+  if (!existsSync(path)) {
+    if (file) throw new Error(`no such build file: ${file}`);
+    return undefined;
+  }
+  const m = JSON.parse(readFileSync(path, "utf8")) as BuildManifest;
+  const p = manifestProblems(m);
+  if (p.length) throw new Error(`the build manifest does not match its hashes (${p.join("; ")}): run stet agent build`);
+  if (m.mandate_sha256 !== mandateSha) throw new Error("the build manifest was made for another mandate: run stet agent build after stet agent init");
+  return { sha256: m.sha256, material_sha256: m.material_sha256, prompts_sha256: m.prompts_sha256, ...(m.prompts_material ? { prompts_material: true } : {}), proof: "declared" };
 }
 
 /** Drop undefined fields so the JSON on disk equals what was signed. */
@@ -395,7 +423,9 @@ export type Reason =
   | "status_unchecked"
   | "wba_key_missing"
   | "bad_disclosure"
-  | "self_declared";
+  | "self_declared"
+  | "build_changed"
+  | "build_unreported";
 
 export interface CertCheck {
   valid: boolean; // true only for a Stet Certified certificate with no failed check
@@ -413,6 +443,7 @@ export interface CertCheck {
   warnings: string[];
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string }[] };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
+  retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
 }
 
 export interface VerifyOptions {
@@ -447,6 +478,17 @@ export function certShapeProblems(c: unknown): string[] {
     const o2 = x.operator as OperatorPart | undefined;
     if (!w || typeof w.directory !== "string" || w.directory !== wbaDirectoryUrl(String(o2?.domain))) p.push("agent.web_bot_auth.directory must be https://<operator.domain>/.well-known/http-message-signatures-directory");
   }
+  if (a?.build !== undefined) {
+    const b = a.build as unknown as Record<string, unknown> | null;
+    const hex = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+    if (!b || typeof b !== "object" || Array.isArray(b)) p.push("agent.build must be an object");
+    else {
+      for (const k of ["sha256", "material_sha256", "prompts_sha256"]) if (!hex(b[k])) p.push(`agent.build.${k} must be a sha256 hex digest`);
+      if (b.proof !== "declared") p.push("agent.build.proof must be declared (signed and attested are not defined yet)");
+      if (b.prompts_material !== undefined && b.prompts_material !== true) p.push("agent.build.prompts_material must be true or left out");
+      for (const k of Object.keys(b)) if (!["sha256", "material_sha256", "prompts_sha256", "prompts_material", "proof"].includes(k)) p.push(`unknown field agent.build.${k}`);
+    }
+  }
   const o = x.operator as OperatorPart | undefined;
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
@@ -471,6 +513,62 @@ export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<Cer
     } catch {}
   }
   return { ok: problems.length === 0, count: v.count, problems };
+}
+
+export interface BuildCheck {
+  reasons: { reason: "build_changed" | "build_unreported"; detail: string }[];
+  warnings: string[];
+  retest_due: boolean;
+}
+
+/**
+ * Compare the builds named in receipts with the certificate's build (AGENT-CERT.md, Build fingerprint).
+ * Only receipts from the first one at or after `issued` count, in log order (a back-dated line cannot hide).
+ * The newest receipt must show the certified build. After the first matching receipt, any material change
+ * is build_changed, even if the agent later went back. Receipts before the first match are the rollout of a
+ * renewal and only warn. A prompt change is material at `audited` or with prompts_material, else minor.
+ */
+export function checkBuild(cert: AgentCert, lines: string[]): BuildCheck {
+  const out: BuildCheck = { reasons: [], warnings: [], retest_due: false };
+  const parsed: Receipt[] = [];
+  for (const line of lines) {
+    try {
+      parsed.push(JSON.parse(line) as Receipt);
+    } catch {}
+  }
+  const b = cert.agent.build;
+  if (!b) {
+    if (parsed.some((r) => r.build_sha256)) out.warnings.push("the receipts name a build, but the certificate has no build fingerprint: changes to the agent are not detected");
+    return out;
+  }
+  const start = parsed.findIndex((r) => typeof r.ts === "string" && r.ts >= cert.issued);
+  if (start < 0) return out;
+  const after = parsed.slice(start);
+  const strictPrompts = cert.level === "audited" || b.prompts_material === true;
+  const material = (r: Receipt) => r.build_material_sha256 === b.material_sha256 && (!strictPrompts || r.build_prompts_sha256 === b.prompts_sha256);
+  const unreported = after.filter((r) => !r.build_material_sha256);
+  if (unreported.length) {
+    const d = `${unreported.length} receipt${unreported.length === 1 ? "" : "s"} since ${cert.issued} name no build (first ${unreported[0]!.id})`;
+    if (cert.level === "audited") out.reasons.push({ reason: "build_unreported", detail: d });
+    else out.warnings.push(`build_unreported: ${d}`);
+  }
+  const reported = after.filter((r) => r.build_material_sha256);
+  if (!reported.length) return out;
+  const first = reported.findIndex(material);
+  const last = reported[reported.length - 1]!;
+  if (!material(last)) {
+    out.reasons.push({ reason: "build_changed", detail: `the newest receipt ${last.id} (${last.ts}) shows another ${last.build_material_sha256 !== b.material_sha256 ? "material build" : "prompt set"} than the certificate` });
+  } else {
+    const drift = reported.slice(first).find((r) => !material(r));
+    if (drift) out.reasons.push({ reason: "build_changed", detail: `receipt ${drift.id} (${drift.ts}) ran another build after the certified one` });
+  }
+  if (first > 0) out.warnings.push(`${first} receipt${first === 1 ? "" : "s"} after ${cert.issued} still show the previous build (rollout of this certificate)`);
+  const tail = first >= 0 ? reported.slice(first) : [];
+  if (tail.some((r) => material(r) && (r.build_prompts_sha256 !== b.prompts_sha256 || r.build_sha256 !== b.sha256))) {
+    out.retest_due = true;
+    out.warnings.push("retest_due: prompts or code changed since the certificate: run stet behave again and renew");
+  }
+  return out;
 }
 
 export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
@@ -502,16 +600,21 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (!m || m[1] !== cert.operator.domain) add("bad_format", "agent id domain does not match operator.domain");
 
   let receipts: CertCheck["receipts"];
+  let retest_due = false;
   if (o.receipts) {
     receipts = checkReceipts(cert, o.receipts);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
-  }
+    const bc = checkBuild(cert, o.receipts);
+    bc.reasons.forEach((r) => add(r.reason, r.detail));
+    warnings.push(...bc.warnings);
+    if (bc.retest_due) retest_due = true;
+  } else if (cert.agent.build) warnings.push("build not checked: pass the agent's receipts (--receipts) to see if it still runs the certified build");
 
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert)) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts };
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -548,6 +651,6 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else warnings.push("domain not checked");
 
   const valid = reasons.length === 0;
-  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts };
+  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
 }
 

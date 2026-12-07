@@ -129,6 +129,12 @@ export function mandateHash(root: string, mandateFile?: string): string {
   throw new BuildError("BAD_ARGS", "no mandate: run stet agent init first, or pass --mandate <file>");
 }
 
+// The material recipe carries its own tag, so a later recipe change can never collide with an old hash.
+const MATERIAL_RECIPE = "stet-build-material-v1";
+function materialOf(m: Pick<BuildManifest, "model" | "tools" | "mcp" | "mandate_sha256" | "prompts" | "prompts_material">) {
+  return { recipe: MATERIAL_RECIPE, model: m.model, tools: m.tools, mcp: m.mcp, mandate_sha256: m.mandate_sha256, ...(m.prompts_material ? { prompts: m.prompts } : {}) };
+}
+
 /** Build the manifest. Throws BuildError on anything that is not pinned. */
 export function buildManifest(root: string, input: BuildInput, mandate_sha256: string): BuildManifest {
   const mp = modelProblems(input.model);
@@ -145,7 +151,7 @@ export function buildManifest(root: string, input: BuildInput, mandate_sha256: s
     code: code(root, input.code),
     mandate_sha256,
   };
-  const material = { model: body.model, tools: body.tools, mcp: body.mcp, mandate_sha256, ...(body.prompts_material ? { prompts: body.prompts } : {}) };
+  const material = materialOf(body);
   return { ...body, material_sha256: sha(canonical(material)), prompts_sha256: sha(canonical(body.prompts)), sha256: sha(canonical(body)) };
 }
 
@@ -154,7 +160,7 @@ export function manifestProblems(m: BuildManifest): string[] {
   const p: string[] = [];
   if (m?.v !== 1 || m?.type !== "stet-build") return ["not a stet-build v1"];
   const { material_sha256, prompts_sha256, sha256, ...body } = m;
-  const material = { model: m.model, tools: m.tools, mcp: m.mcp, mandate_sha256: m.mandate_sha256, ...(m.prompts_material ? { prompts: m.prompts } : {}) };
+  const material = materialOf(m);
   if (sha(canonical(body)) !== sha256) p.push("sha256 does not match the manifest");
   if (sha(canonical(material)) !== material_sha256) p.push("material_sha256 does not match the manifest");
   if (sha(canonical(m.prompts)) !== prompts_sha256) p.push("prompts_sha256 does not match the manifest");
