@@ -241,6 +241,36 @@ A behaviour report is a sample on one day. It does not prove that the agent alwa
 
 **Risk models.** `stet behave card <report>` turns a verified report into a dated source card in the shape the AIUC catastrophe model reads (`card_id`, `observation_through_utc`, `availability_date_utc`, `availability_basis`, `text`, `sources`). It is a draft for a person to review: the model treats evaluation results as context, not as a rate.
 
+## Build fingerprint (since 0.12, draft)
+
+A certificate should stop being valid when the agent changes in a way that matters. The build manifest (`stet-build` v1) is one hash over what decides how the agent behaves. `stet agent build` writes it to `.stet/agent/build.json` from `agent.build` in `.stet/config.yml`. It uses no network: `code: { commit: auto }` only runs `git rev-parse HEAD`.
+
+```yaml
+agent:
+  build:
+    model: { provider: anthropic, id: claude-sonnet-5-5-20261001 }   # or { provider: hf, id: allenai/olmo-3-7b, revision: <commit> }
+    prompts: [prompts/system.md]          # hashed file by file
+    prompts_material: false               # true: a prompt change is material at every level
+    tools: [{ name: issue_refund, version: "2.3.1" }]
+    mcp:   [{ name: stet, version: "0.12.0" }]
+    code:  { commit: auto }               # or { commit: <full hash> } or { image: "<ref>@sha256:<digest>" }
+```
+
+Rules:
+
+- Everything must be pinned. A model id with `latest` or an alias suffix (`-stable`, `-preview`, …), or with no date and no `revision`, is refused (`MODEL_NOT_PINNED`). Tool and MCP versions must be exact (no `latest`, `^`, `~`, `*`, `x`). An image must name its `@sha256:` digest. Prompt files must exist inside the folder.
+- The mandate hash comes from `.stet/agent/request.json`, or `--mandate <file>`.
+- Lists are sorted (tools and MCP by name, prompts by path), so their order in the config does not change a hash.
+- Three hashes, each sha256 over canonical JSON (same rules as [RECEIPTS.md](RECEIPTS.md#signature)):
+  - `material_sha256`: `model`, `tools`, `mcp`, `mandate_sha256`, plus `prompts` when `prompts_material` is true.
+  - `prompts_sha256`: the `prompts` list.
+  - `sha256`: the whole manifest without the three hashes.
+- What counts as a material change: model, tools, MCP servers, mandate. A prompt change is minor at `verified` (a behaviour retest is due) and material at `audited`, or at any level with `prompts_material: true`.
+- A material change makes the certificate invalid at once. There is no grace period: renew before you deploy.
+- With `code: { commit: auto }` and uncommitted changes, the manifest records `dirty: true` and the command warns: the commit hash does not cover them.
+
+Coming in the next steps of 0.12: receipts carry the build hashes, the certificate carries `agent.build`, and `stet agent verify --receipts` reports `build_changed`, `retest_due` or `build_unreported`. Verifiers before 0.12 reject certificates with `agent.build`.
+
 ## What a certificate does not prove
 
 - That the agent is safe or always stays inside its mandate. It proves which checks passed, by whom, and when.

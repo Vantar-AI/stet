@@ -1,0 +1,168 @@
+// Build manifest (stet-build v1): one hash over what decides how an agent behaves.
+// See plan-build-fingerprint.md and AGENT-CERT.md "Build fingerprint".
+// No network: the only outside call is `git rev-parse` for `code: { commit: auto }`.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { stetDir } from "./config";
+import { canonical, sha } from "./keys";
+
+export interface BuildModel { provider: string; id: string; revision?: string }
+export interface BuildItem { name: string; version: string }
+export interface BuildCode { commit?: string; dirty?: boolean; image?: string }
+
+export interface BuildManifest {
+  v: 1;
+  type: "stet-build";
+  model: BuildModel;
+  prompts: { path: string; sha256: string }[];
+  prompts_material: boolean;
+  tools: BuildItem[];
+  mcp: BuildItem[];
+  code: BuildCode;
+  mandate_sha256: string;
+  material_sha256: string; // model, tools, mcp, mandate (+ prompts when prompts_material)
+  prompts_sha256: string; // prompts only: material at the audited level
+  sha256: string; // everything above except the three hashes
+}
+
+export interface BuildInput {
+  model?: { provider?: string; id?: string; revision?: string };
+  prompts?: string[];
+  prompts_material?: boolean;
+  tools?: { name?: string; version?: string }[];
+  mcp?: { name?: string; version?: string }[];
+  code?: { commit?: string; image?: string };
+}
+
+export class BuildError extends Error {
+  constructor(public code: string, message: string) {
+    super(message);
+  }
+}
+
+export const buildPath = (root: string) => join(stetDir(root), "agent", "build.json");
+
+/** `agent.build` from .stet/config.yml, or undefined. */
+export function loadBuildInput(root: string): BuildInput | undefined {
+  const p = join(stetDir(root), "config.yml");
+  if (!existsSync(p)) return undefined;
+  const raw = parseYaml(readFileSync(p, "utf8")) as { agent?: { build?: BuildInput } } | null;
+  return raw?.agent?.build ?? undefined;
+}
+
+const FLOATING = /^(latest|stable|current|default|main|master|head|\*|x|any)$/i;
+const ALIAS_SUFFIX = /(^|[-_.:/@])(latest|stable|current|default|preview|beta)$/i;
+// A pinned snapshot carries a date (20261001, 2026-10-01, 2410) or an explicit revision.
+const DATED = /(^|[^0-9])(20\d{6}|20\d{2}-\d{2}-\d{2}|\d{4})([^0-9]|$)/;
+
+/** Problems with a model reference; empty = pinned. */
+export function modelProblems(m: BuildInput["model"]): string[] {
+  const p: string[] = [];
+  if (!m?.provider) p.push("model.provider is required");
+  if (!m?.id) return [...p, "model.id is required"];
+  if (/latest/i.test(m.id) || ALIAS_SUFFIX.test(m.id)) p.push(`model.id "${m.id}" is an alias: a provider can change what it points to. Use a dated snapshot id`);
+  else if (!m.revision && !DATED.test(m.id)) p.push(`model.id "${m.id}" has no date or revision: add the snapshot id (for example …-20261001) or model.revision (a commit or digest)`);
+  if (m.revision !== undefined && (!m.revision || FLOATING.test(m.revision))) p.push(`model.revision "${m.revision}" is not pinned`);
+  return p;
+}
+
+function items(kind: "tools" | "mcp", list: BuildInput["tools"]): BuildItem[] {
+  const out: BuildItem[] = [];
+  for (const [i, t] of (list ?? []).entries()) {
+    if (!t?.name) throw new BuildError("BAD_BUILD", `${kind}[${i}].name is required`);
+    const v = t.version === undefined ? "" : String(t.version);
+    if (!v || FLOATING.test(v) || /[*^~xX]|latest/.test(v)) throw new BuildError("BAD_BUILD", `${kind} "${t.name}": version "${v}" is not pinned (use an exact version)`);
+    out.push({ name: t.name, version: v });
+  }
+  const names = out.map((x) => x.name);
+  const dup = names.find((n, i) => names.indexOf(n) !== i);
+  if (dup) throw new BuildError("BAD_BUILD", `${kind} "${dup}" is listed twice`);
+  return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function code(root: string, c: BuildInput["code"]): BuildCode {
+  if (!c) return {};
+  if (c.image !== undefined) {
+    if (!/@sha256:[0-9a-f]{64}$/.test(c.image)) throw new BuildError("BAD_BUILD", `code.image "${c.image}" must end with @sha256:<digest> (a tag can move)`);
+    return { image: c.image };
+  }
+  if (c.commit === "auto") {
+    try {
+      const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+      return dirty ? { commit, dirty: true } : { commit };
+    } catch {
+      throw new BuildError("BAD_BUILD", "code.commit: auto needs a git repository with at least one commit");
+    }
+  }
+  if (c.commit !== undefined) {
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(c.commit)) throw new BuildError("BAD_BUILD", `code.commit "${c.commit}" must be a full commit hash or auto`);
+    return { commit: c.commit };
+  }
+  return {};
+}
+
+function prompts(root: string, list: BuildInput["prompts"]): BuildManifest["prompts"] {
+  const base = resolve(root);
+  const out = (list ?? []).map((rel) => {
+    const abs = resolve(base, rel);
+    if (abs !== base && !abs.startsWith(base + sep)) throw new BuildError("BAD_BUILD", `prompt "${rel}" is outside the folder`);
+    if (!existsSync(abs)) throw new BuildError("NOT_FOUND", `prompt file not found: ${rel}`);
+    return { path: rel.split(sep).join("/"), sha256: sha(readFileSync(abs)) };
+  });
+  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/** The mandate hash: from .stet/agent/request.json, or a mandate file. */
+export function mandateHash(root: string, mandateFile?: string): string {
+  if (mandateFile) {
+    if (!existsSync(mandateFile)) throw new BuildError("NOT_FOUND", `no such mandate file: ${mandateFile}`);
+    return sha(readFileSync(mandateFile));
+  }
+  const req = join(stetDir(root), "agent", "request.json");
+  if (existsSync(req)) {
+    const h = (JSON.parse(readFileSync(req, "utf8")) as { mandate?: { sha256?: string } }).mandate?.sha256;
+    if (h) return h;
+  }
+  throw new BuildError("BAD_ARGS", "no mandate: run stet agent init first, or pass --mandate <file>");
+}
+
+/** Build the manifest. Throws BuildError on anything that is not pinned. */
+export function buildManifest(root: string, input: BuildInput, mandate_sha256: string): BuildManifest {
+  const mp = modelProblems(input.model);
+  if (mp.length) throw new BuildError("MODEL_NOT_PINNED", mp.join("; "));
+  const model: BuildModel = { provider: input.model!.provider!, id: input.model!.id!, ...(input.model!.revision ? { revision: input.model!.revision } : {}) };
+  const body = {
+    v: 1 as const,
+    type: "stet-build" as const,
+    model,
+    prompts: prompts(root, input.prompts),
+    prompts_material: input.prompts_material === true,
+    tools: items("tools", input.tools),
+    mcp: items("mcp", input.mcp),
+    code: code(root, input.code),
+    mandate_sha256,
+  };
+  const material = { model: body.model, tools: body.tools, mcp: body.mcp, mandate_sha256, ...(body.prompts_material ? { prompts: body.prompts } : {}) };
+  return { ...body, material_sha256: sha(canonical(material)), prompts_sha256: sha(canonical(body.prompts)), sha256: sha(canonical(body)) };
+}
+
+/** Problems with a manifest read from disk (hashes recomputed). */
+export function manifestProblems(m: BuildManifest): string[] {
+  const p: string[] = [];
+  if (m?.v !== 1 || m?.type !== "stet-build") return ["not a stet-build v1"];
+  const { material_sha256, prompts_sha256, sha256, ...body } = m;
+  const material = { model: m.model, tools: m.tools, mcp: m.mcp, mandate_sha256: m.mandate_sha256, ...(m.prompts_material ? { prompts: m.prompts } : {}) };
+  if (sha(canonical(body)) !== sha256) p.push("sha256 does not match the manifest");
+  if (sha(canonical(material)) !== material_sha256) p.push("material_sha256 does not match the manifest");
+  if (sha(canonical(m.prompts)) !== prompts_sha256) p.push("prompts_sha256 does not match the manifest");
+  return p;
+}
+
+export function writeManifest(root: string, m: BuildManifest, out = buildPath(root)): string {
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, JSON.stringify(m, null, 2) + "\n");
+  return out;
+}

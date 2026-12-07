@@ -16,6 +16,6 @@
 - Bun + TypeScript. `bun test`, `bunx tsc --noEmit`.
 - Core never calls an LLM. Only `stet fetch`, `stet agent verify` and `stet behave run` (it calls the agent under test, nothing else) use the network. Scoring stays deterministic.
 - Dependencies: `yaml`, `@modelcontextprotocol/sdk`, `zod`. Ask before adding more. qmd is used through its CLI only.
-- Read-only by default: only `init`, `attest`, `sign`, `publish`, receipts, `agent init|self-declare` and `issuer` commands write.
+- Read-only by default: only `init`, `attest`, `sign`, `publish`, receipts, `agent init|build|self-declare` and `issuer` commands write.
 - Spec changes go to SPEC.md (certificates, public facts), RECEIPTS.md (receipts) or AGENT-CERT.md (agent certificates) first. Receipt changes need new test vectors: `bun scripts/make-receipt-vectors.ts`. Agent certificate changes: `bun scripts/make-agent-cert-vectors.ts` (test root only).
 - `src/keys.ts`, `src/trust.ts` and `src/issuer.ts` are security code: a person reviews every change. Never commit a private key, never pin a root in a change that also does other work.

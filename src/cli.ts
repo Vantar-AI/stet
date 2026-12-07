@@ -20,6 +20,7 @@ import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
+import { BuildError, buildManifest, loadBuildInput, mandateHash, writeManifest } from "./build";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -85,6 +86,7 @@ Certified agents (see AGENT-CERT.md):
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
+  agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
@@ -697,6 +699,18 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       });
       const path = writeRequest(root, req);
       return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+    }
+    case "build": {
+      const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml (model, prompts, tools, mcp, code): see AGENT-CERT.md, Build fingerprint", flags);
+      try {
+        const m = buildManifest(root, input!, mandateHash(root, str(flags, "mandate") ? resolve(str(flags, "mandate")!) : undefined));
+        const path = writeManifest(root, m, str(flags, "out") ? resolve(str(flags, "out")!) : undefined);
+        const warn = m.code.dirty ? ["the git working tree has uncommitted changes: the commit hash does not cover them"] : [];
+        return out({ ok: true, build: path, sha256: m.sha256, material_sha256: m.material_sha256, prompts_sha256: m.prompts_sha256, warnings: warn }, () => [`Wrote ${path}`, `  build    ${m.sha256}`, `  material ${m.material_sha256} (model ${m.model.id}, ${m.tools.length} tools, ${m.mcp.length} MCP servers, mandate${m.prompts_material ? ", prompts" : ""})`, `  prompts  ${m.prompts_sha256} (${m.prompts.length} files)`, ...warn.map((w) => `  warning: ${w}`)].join("\n"), flags);
+      } catch (e) {
+        if (e instanceof BuildError) fail(e.code, e.message, flags);
+        throw e;
+      }
     }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).
