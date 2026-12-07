@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BuildError, buildManifest, manifestProblems, mandateHash, modelProblems, type BuildInput } from "../src/build";
+import { BuildError, buildManifest, buildPath, manifestProblems, mandateHash, modelProblems, writeManifest, type BuildInput } from "../src/build";
+import { currentBuild, readReceipts, verifyLines, writeReceipt } from "../src/receipts";
 
 let tmp: string;
 const M = "a".repeat(64);
@@ -110,4 +111,63 @@ test("mandate hash comes from request.json or a file", () => {
   writeFileSync(join(tmp, "mandate.json"), "{}");
   expect(mandateHash(tmp, join(tmp, "mandate.json"))).toHaveLength(64);
   expect(readFileSync(join(tmp, "mandate.json"), "utf8")).toBe("{}");
+});
+
+// ---- task 2: receipts carry the build ----
+
+const withConfig = (root: string, extra = "") => {
+  mkdirSync(join(root, ".stet", "agent"), { recursive: true });
+  writeFileSync(join(root, ".stet", "agent", "request.json"), JSON.stringify({ mandate: { sha256: M } }));
+  writeFileSync(join(root, ".stet", "config.yml"), `agent:\n  build:\n    model: { provider: anthropic, id: claude-sonnet-5-5-20261001 }\n    prompts: [prompts/system.md]\n    tools: [{ name: issue_refund, version: "2.3.1" }]\n${extra}`);
+};
+
+test("receipts carry the build hashes and stay signed", () => {
+  withConfig(tmp);
+  const m = buildManifest(tmp, { model: { provider: "anthropic", id: "claude-sonnet-5-5-20261001" }, prompts: ["prompts/system.md"], tools: [{ name: "issue_refund", version: "2.3.1" }] }, M);
+  const r = writeReceipt(tmp, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  expect(r.build_sha256).toBe(m.sha256);
+  expect(r.build_material_sha256).toBe(m.material_sha256);
+  expect(r.build_prompts_sha256).toBe(m.prompts_sha256);
+  const pub = readFileSync(join(tmp, ".stet", "keys", "public.pem"), "utf8");
+  expect(verifyLines(readReceipts(tmp).map((x) => x.line), pub).ok).toBe(true);
+  const forged = readReceipts(tmp)[0]!.line.replace(m.sha256, "f".repeat(64));
+  expect(verifyLines([forged], pub).problems[0]!.problem).toBe("bad_signature");
+});
+
+test("a prompt edited without stet agent build still shows in the next receipt", () => {
+  withConfig(tmp);
+  writeManifest(tmp, buildManifest(tmp, { model: { provider: "anthropic", id: "claude-sonnet-5-5-20261001" }, prompts: ["prompts/system.md"], tools: [{ name: "issue_refund", version: "2.3.1" }] }, M));
+  const a = writeReceipt(tmp, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  writeFileSync(join(tmp, "prompts", "system.md"), "new instructions\n");
+  const b = writeReceipt(tmp, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  expect(b.build_prompts_sha256).not.toBe(a.build_prompts_sha256);
+  expect(b.build_material_sha256).toBe(a.build_material_sha256);
+});
+
+test("a tampered build.json or a broken config gives no build fields, and receipts still work", () => {
+  mkdirSync(join(tmp, ".stet", "agent"), { recursive: true });
+  const m = buildManifest(tmp, base(), M);
+  writeFileSync(buildPath(tmp), JSON.stringify({ ...m, model: { ...m.model, id: "claude-opus-5-5-20261001" } }));
+  expect(currentBuild(tmp)).toEqual({});
+  writeFileSync(buildPath(tmp), JSON.stringify(m));
+  expect(currentBuild(tmp).build_sha256).toBe(m.sha256);
+  withConfig(tmp); // config with no mandate problem
+  writeFileSync(join(tmp, ".stet", "config.yml"), "agent:\n  build:\n    model: { provider: x, id: some-latest }\n");
+  expect(currentBuild(tmp)).toEqual({});
+  const r = writeReceipt(tmp, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  expect(r.build_sha256).toBeUndefined();
+});
+
+test("STET_BUILD wins, and a missing file gives no build fields", () => {
+  const m = buildManifest(tmp, base(), M);
+  const f = join(tmp, "elsewhere.json");
+  writeFileSync(f, JSON.stringify(m));
+  process.env.STET_BUILD = f;
+  try {
+    expect(currentBuild(tmp).build_sha256).toBe(m.sha256);
+    process.env.STET_BUILD = join(tmp, "nope.json");
+    expect(currentBuild(tmp)).toEqual({});
+  } finally {
+    delete process.env.STET_BUILD;
+  }
 });

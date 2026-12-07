@@ -4,36 +4,122 @@
   "title": "Stet receipt v1",
   "description": "One line of a Stet receipt log: what an agent read or changed, which facts, in which state, under which permission. See RECEIPTS.md.",
   "type": "object",
-  "required": ["v", "id", "ts", "kind", "agent", "tool", "facts", "prev", "sig"],
+  "required": [
+    "v",
+    "id",
+    "ts",
+    "kind",
+    "agent",
+    "tool",
+    "facts",
+    "prev",
+    "sig"
+  ],
   "additionalProperties": false,
   "properties": {
-    "v": { "const": 1 },
-    "id": { "type": "string", "description": "Unique id (UUID)." },
-    "ts": { "type": "string", "format": "date-time" },
-    "kind": { "enum": ["read", "attest", "sign", "deal"] },
-    "agent": { "type": "string", "description": "Who acted: agent:<id> or person:<id>." },
-    "deal_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "kind deal: sha256 of the canonical stet-deal body (DEALS.md)." },
-    "tool": { "type": "string", "description": "search, get, fetch, attest, sign, or the MCP tool name." },
-    "query": { "type": "string" },
+    "v": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "description": "Unique id (UUID)."
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "kind": {
+      "enum": [
+        "read",
+        "attest",
+        "sign",
+        "deal"
+      ]
+    },
+    "agent": {
+      "type": "string",
+      "description": "Who acted: agent:<id> or person:<id>."
+    },
+    "deal_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "kind deal: sha256 of the canonical stet-deal body (DEALS.md)."
+    },
+    "tool": {
+      "type": "string",
+      "description": "search, get, fetch, attest, sign, or the MCP tool name."
+    },
+    "query": {
+      "type": "string"
+    },
     "facts": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["file", "sha256", "valid"],
+        "required": [
+          "file",
+          "sha256",
+          "valid"
+        ],
         "additionalProperties": false,
         "properties": {
-          "file": { "type": "string", "description": "Path in the folder, or <origin>/<path> for fetched facts." },
-          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-          "valid": { "type": "boolean" },
-          "reason": { "type": "string" },
-          "expires": { "type": "string", "format": "date" },
-          "checked_by": { "type": "string" }
+          "file": {
+            "type": "string",
+            "description": "Path in the folder, or <origin>/<path> for fetched facts."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "valid": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "expires": {
+            "type": "string",
+            "format": "date"
+          },
+          "checked_by": {
+            "type": "string"
+          }
         }
       }
     },
-    "mandate": { "type": "string", "description": "Id or URI of the permission the agent acted under." },
-    "mandate_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-    "prev": { "type": ["string", "null"], "description": "sha256 (hex) of the previous line, exactly as written; null for the first line." },
-    "sig": { "type": "string", "description": "Ed25519 signature (base64) over the canonical JSON of all other fields." }
+    "mandate": {
+      "type": "string",
+      "description": "Id or URI of the permission the agent acted under."
+    },
+    "mandate_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "prev": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "sha256 (hex) of the previous line, exactly as written; null for the first line."
+    },
+    "sig": {
+      "type": "string",
+      "description": "Ed25519 signature (base64) over the canonical JSON of all other fields."
+    },
+    "build_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "sha256 of the whole stet-build manifest the agent ran with (AGENT-CERT.md, Build fingerprint). Since 0.12."
+    },
+    "build_material_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "material_sha256 of that build: model, tools, MCP servers, mandate."
+    },
+    "build_prompts_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "prompts_sha256 of that build."
+    }
   }
 }

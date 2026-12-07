@@ -10,6 +10,8 @@ Status: draft v1. Schema: [`schema/receipt.v1.schema.json`](schema/receipt.v1.sc
 
 JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `.stet/receipts/YYYY-MM-DD.jsonl`.
 
+Since 0.12 each receipt names the agent build it was made with, when there is one: from `STET_BUILD` (path to a `build.json`), else recomputed from `agent.build` in `.stet/config.yml`, else `.stet/agent/build.json`. A manifest whose hashes do not match its content is ignored, so the receipt has no build fields.
+
 ```json
 {"v":1,"id":"…","ts":"2026-12-01T10:00:00Z","kind":"read","agent":"agent:support-bot","tool":"search","query":"pro plan price",
  "facts":[{"file":"pricing/pro-plan.md","sha256":"…","valid":true,"expires":"2026-12-20","checked_by":"person:anna@acme.example"}],
@@ -30,10 +32,13 @@ JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `
 | `facts` | yes | Every fact served or changed: `file`, `sha256` of the file at that moment, `valid`, and `reason`, `expires`, `checked_by` when known |
 | `mandate` | no | Id or URI of the permission the agent acted under |
 | `mandate_sha256` | no | Hash of the mandate document, when it was a local file |
+| `build_sha256` | no | The agent build this receipt was made with (since 0.12): `sha256` of the `stet-build` manifest ([AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012-draft)) |
+| `build_material_sha256` | no | `material_sha256` of that build |
+| `build_prompts_sha256` | no | `prompts_sha256` of that build |
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10) and the three `build_*` fields (0.12). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Signature
 
