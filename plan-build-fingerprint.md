@@ -1,6 +1,6 @@
 # Plan: build fingerprint, so a certificate notices when the agent changes
 
-Status (07.12.2026): APPROVED by Malte (all 4 decisions below). Task 1 DONE on branch `build-fingerprint` (not committed). Next: task 2.
+Status (07.12.2026): APPROVED by Malte (all 4 decisions below). Tasks 1-6 DONE and committed on branch `build-fingerprint` (134 tests pass). Task 7: independent review running. Open: renew log reason `build_change` needs a change in `src/issuer.ts` (security code, Malte reviews), so it is not built yet.
 Rope-length: 1 for Parts A to C (certificate and receipt signing code, independent review before the release tag). Rope 2 for Part E.
 
 ## Why
