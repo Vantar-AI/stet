@@ -18,7 +18,7 @@ import { writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
-import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
@@ -100,6 +100,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
   issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
+  issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
+                               New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir>
   issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
@@ -845,6 +847,23 @@ async function issuerCommand(pos: string[], flags: Flags) {
         },
       });
       return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+    }
+    case "renew": {
+      const oldSerial = pos[1] ?? fail("BAD_ARGS", "missing <old-serial>", flags);
+      const reqFile = pos[2];
+      if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
+      const checksFile = need("checks");
+      if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
+      const { cert, change } = renewIntoState(state(), oldSerial!, JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest, {
+        reason: need("reason") as RenewReason,
+        level: str(flags, "level") as "verified" | "audited" | undefined,
+        checks: parseChecks(readFileSync(checksFile, "utf8")),
+        priv: loadPrivateKey(need("key")),
+        days: num(flags, "days"),
+        registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
+        license: str(flags, "license"),
+      });
+      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);

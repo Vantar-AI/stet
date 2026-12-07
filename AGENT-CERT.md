@@ -125,7 +125,8 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `ts` | ISO time |
 | `event` | `issue`, `renew`, `revoke` or `key` |
 | `serial`, `cert_sha256` | For certificate events. `cert_sha256` is the sha256 of the canonical JSON of the full certificate, `sig` included. |
-| `reason` | For `revoke` and key revocations |
+| `reason` | For `revoke` and key revocations. For `renew`: `build_change` or `scheduled`. |
+| `renews` | For `renew`: the serial of the certificate it replaces |
 | `key_ref` | For `key`: the key that was delegated or revoked |
 | `key_id` | The key that signed the line. `root` for `key` events. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
@@ -304,6 +305,21 @@ A prompt change counts as material at `audited` and with `prompts_material`. Wit
 |---|---|
 | Minor | Run `stet behave` again, send a renew request. The certificate stays valid until then. |
 | Material | Send a renew request before you deploy. For `audited`, an auditor reviews the diff and the new behaviour report. |
+
+In CI, `stet agent diff --enforce` exits 3 on a material change, so a deploy without a new certificate stops. `--enforce minor` also stops on a minor change. Without `--enforce` the command only reports (observe mode).
+
+### Renew
+
+The issuer runs `stet issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks <file> --key <key>`. Rules:
+
+- The request must name the same agent id, operator domain and receipt key as the old certificate. A new key needs a new certificate. The old certificate must not be revoked or superseded.
+- `build_change`: the request's `agent.build` must differ from the old one.
+  - Minor change: the checks are the old ones plus a passing `behavior_retest`. The new certificate keeps the old expiry.
+  - Material change: all checks of the level again. At `audited`, also a passing `build_review` (the auditor reviewed the diff). The new certificate gets a full term.
+- `scheduled`: a normal renewal with all checks of the level and a full term.
+- The log gets one line `{"event":"renew","serial":"<new>","renews":"<old>","reason":"<reason>","cert_sha256":"…"}`.
+- The old certificate is then superseded. `stet agent verify` with the log reports `superseded` for it. A renew line counts only when an `issuing` key or the key that issued the old certificate signed it, so an auditor cannot supersede another issuer's certificate.
+- The registry marks the old certificate `superseded`, points the agent id to the new one, and shows the date of the last build change.
 
 ### Limits of `declared`
 
