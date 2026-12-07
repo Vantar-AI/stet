@@ -132,6 +132,18 @@ npx @stetdev/stet agent verify acme.com --receipts receipts.jsonl   # also check
 
 It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. With `--receipts` it also checks that the agent still runs the build it was certified for: a new model, tool, MCP server or mandate makes the certificate invalid (`build_changed`), and a prompt or code change marks a retest as due. Exit 0 means a valid Stet Certified agent. JSON when piped. Agents use the MCP tool `stet_agent_verify`. Format and reason codes: [AGENT-CERT.md](AGENT-CERT.md).
 
+## Guard every tool call
+
+Check a tool call against the agent's mandate before it runs, and sign a receipt after it ran:
+
+```bash
+stet act check --action issue_refund --amount 150.00 --currency USD --mandate mandate.json   # exit 0 allow, 4 ask, 3 deny
+stet act record --action issue_refund --agent agent:acme.com/bot --decision ask --approved-by person:jane@acme.com \
+  --amount 150.00 --currency USD --args-file args.json --result-file result.json
+```
+
+The receipt keeps only hashes of the arguments and the result. `stet agent verify --receipts` then flags any call that ran outside the mandate, over a limit, or without the needed approval. `--observe` reports without blocking, so you can watch first and enforce later. Hooks for PraisonAI: [examples/praisonai](examples/praisonai/). Format: [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012).
+
 ## Agents that sign their web requests (Web Bot Auth)
 
 Cloudflare and the IETF webbotauth group let agents sign HTTP requests with an Ed25519 key. That tells a site who sends a request. A Stet certificate that names the same key (`stet agent init --wba-key web.pub.pem`) adds who owns the agent, what it may do and what it did. The registry also serves a Signature Agent Card list. See [AGENT-CERT.md](AGENT-CERT.md#web-bot-auth).

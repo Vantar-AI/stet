@@ -10,6 +10,7 @@ import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildM
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
+import { actProblems } from "./act";
 import {
   loadIssuer,
   loadRevocations,
@@ -607,6 +608,7 @@ export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<Cer
     try {
       const r = JSON.parse(line) as Receipt;
       if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
+      for (const ap of actProblems(cert.mandate.summary, r)) problems.push({ id: r.id, problem: ap });
     } catch {}
   }
   return { ok: problems.length === 0, count: v.count, problems };

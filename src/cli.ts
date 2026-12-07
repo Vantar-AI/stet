@@ -73,6 +73,11 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   behave verify <report.json> [--key <public.pem>]   Check a report's signature and hashes; prints its evidence_sha256
   behave map                   Which MITRE ATLAS and AIUC-1 ids each case kind is evidence for
   behave card <report.json>    A dated source card for the AIUC catastrophe model (draft for review)
+  act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe]
+                               Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny
+  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked]
+             [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--approved-by person:<email>] [--tool ..]
+                               Signed receipt for one tool call (hashes of arguments and result only)
   deal offer --terms <terms.json> [--role buyer] [--cert <cert.json>] [--out f]   Sign deal terms as this agent (DEALS.md)
   deal accept <offer.json> [--role seller] [--cert f] [--out f]   Add this agent's signature to another agent's offer
   deal cancel <deal.json> --reason "…" [--cert f] [--out f]       Ask to cancel. The deal stays; the record says who and why
@@ -422,6 +427,8 @@ async function main() {
       }
       case "deal":
         return await dealCommand(root, pos, flags);
+      case "act":
+        return await actCommand(root, pos, flags);
       case "behave":
         return await behaveCommand(root, pos, flags);
       case "pin": {
@@ -584,6 +591,45 @@ function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "
   const text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
   if (file.startsWith(stetDir(root)) && !text.split("\n").includes("agent/disclosures.json")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}agent/disclosures.json\n`);
   return file;
+}
+
+// Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
+async function actCommand(root: string, pos: string[], flags: Flags) {
+  const A = await import("./act");
+  const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
+  const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
+  const readArg = (k: string): string | Buffer | undefined => {
+    const f = str(flags, `${k}-file`);
+    if (f === "-") return readFileSync(0);
+    if (f) return readFileSync(resolve(f));
+    return str(flags, k);
+  };
+  try {
+    if (pos[0] === "check") {
+      const r = A.checkAction(root, input, str(flags, "mandate"));
+      // --observe: report the decision but never block (shadow mode before you enforce).
+      if (flags.observe !== true) process.exitCode = r.decision === "allow" ? 0 : r.decision === "ask" ? 4 : 3;
+      return out({ ...r, action, ...(flags.observe === true ? { mode: "observe" } : {}) }, () => `${r.decision.toUpperCase()} ${action}: ${r.why}${flags.observe === true ? " (observe mode: not blocked)" : ""}`, flags);
+    }
+    if (pos[0] === "record") {
+      const r = A.recordAction(root, {
+        ...input,
+        agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
+        tool: str(flags, "tool"),
+        args: readArg("args"),
+        result: readArg("result"),
+        argsSha256: str(flags, "args-sha256"),
+        resultSha256: str(flags, "result-sha256"),
+        outcome: (str(flags, "outcome") ?? "ok") as import("./act").Outcome,
+        decision: (str(flags, "decision") ?? fail("BAD_ARGS", "--decision allow|ask|deny is required (the result of stet act check)", flags)) as import("./act").Decision,
+        approvedBy: str(flags, "approved-by"),
+      });
+      return out({ ok: true, id: r.id, ts: r.ts }, () => `Receipt ${r.id} for ${action} (${r.outcome}, ${r.decision})`, flags);
+    }
+  } catch (e) {
+    fail("BAD_ARGS", (e as Error).message, flags);
+  }
+  fail("BAD_ARGS", "usage: stet act check|record --action <name> …", flags);
 }
 
 async function dealCommand(root: string, pos: string[], flags: Flags) {

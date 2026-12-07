@@ -21,7 +21,7 @@ export interface Receipt {
   v: 1;
   id: string;
   ts: string;
-  kind: "read" | "attest" | "sign" | "deal";
+  kind: "read" | "attest" | "sign" | "deal" | "act";
   agent: string;
   tool: string;
   query?: string;
@@ -33,6 +33,15 @@ export interface Receipt {
   build_material_sha256?: string;
   build_prompts_sha256?: string;
   build_error?: string; // agent.build is set but could not be computed (BuildError code)
+  // kind "act" (RECEIPTS.md, Actions): one tool call, hashes only
+  action?: string;
+  amount?: string;
+  currency?: string;
+  args_sha256?: string;
+  result_sha256?: string;
+  outcome?: "ok" | "error" | "blocked";
+  decision?: "allow" | "ask" | "deny";
+  approved_by?: string;
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }

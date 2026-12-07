@@ -10,7 +10,7 @@ Status: draft v1. Schema: [`schema/receipt.v1.schema.json`](schema/receipt.v1.sc
 
 JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `.stet/receipts/YYYY-MM-DD.jsonl`.
 
-Since 0.12 each receipt names the agent build it was made with, when there is one: from `STET_BUILD` (path to a `build.json`), else recomputed from `agent.build` in `.stet/config.yml`, else `.stet/agent/build.json`. A manifest whose hashes do not match its content is ignored, so the receipt has no build fields.
+Since 0.12 each receipt names the agent build it was made with, when there is one: from `STET_BUILD` (path to a `build.json`), else recomputed from `agent.build` in `.stet/config.yml`, else `.stet/agent/build.json`. When `agent.build` is set but the build does not compute, or a manifest does not match its hashes, the receipt carries `build_error` instead of the hashes.
 
 ```json
 {"v":1,"id":"…","ts":"2026-12-01T10:00:00Z","kind":"read","agent":"agent:support-bot","tool":"search","query":"pro plan price",
@@ -24,7 +24,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `v` | yes | Always `1` |
 | `id` | yes | Unique id |
 | `ts` | yes | ISO 8601 time |
-| `kind` | yes | `read`, `attest`, `sign` or `deal` (since 0.10) |
+| `kind` | yes | `read`, `attest`, `sign`, `deal` (since 0.10) or `act` (since 0.12) |
 | `deal_sha256` | for `deal` | the deal it offers, accepts or cancels ([DEALS.md](DEALS.md)) |
 | `agent` | yes | `agent:<id>` or `person:<id>` |
 | `tool` | yes | What was called: `search`, `get`, `fetch`, `attest`, `sign`, or an MCP tool |
@@ -32,14 +32,43 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `facts` | yes | Every fact served or changed: `file`, `sha256` of the file at that moment, `valid`, and `reason`, `expires`, `checked_by` when known |
 | `mandate` | no | Id or URI of the permission the agent acted under |
 | `mandate_sha256` | no | Hash of the mandate document, when it was a local file |
-| `build_sha256` | no | The agent build this receipt was made with (since 0.12): `sha256` of the `stet-build` manifest ([AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012-draft)) |
+| `build_sha256` | no | The agent build this receipt was made with (since 0.12): `sha256` of the `stet-build` manifest ([AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012)) |
 | `build_material_sha256` | no | `material_sha256` of that build |
 | `build_prompts_sha256` | no | `prompts_sha256` of that build |
 | `build_error` | no | (0.12) `agent.build` is set, but the build could not be computed, for example an unpinned model or a missing prompt file. The value is the error code. The receipt is still written; a verifier treats it as `build_changed`. |
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10) and the three `build_*` fields (0.12). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12) and the `act` fields below (0.12). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+
+## Actions (kind `act`, since 0.12)
+
+A receipt for one tool call of the agent, for example from a framework hook after the tool ran (`stet act record`). It stores hashes, never the arguments or the result.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `action` | yes | The action name, as in the mandate's `actions` |
+| `amount`, `currency` | no | A decimal string like `"480.00"` and an ISO 4217 code, when the action moves money |
+| `args_sha256` | no | sha256 of the tool arguments as the caller passed them |
+| `result_sha256` | no | sha256 of the tool result |
+| `outcome` | yes | `ok`, `error` or `blocked` (the call did not run) |
+| `decision` | yes | The mandate check before the call: `allow`, `ask` (a person had to approve) or `deny` |
+| `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
+
+`facts` is `[]`. `tool` is the framework's tool name.
+
+`stet act check` makes the decision from the local mandate (`stet-mandate` v1):
+
+1. The mandate has expired (`expires` before today): `deny`.
+2. The action is not in `actions`: `deny`.
+3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`.
+4. Today's `act` receipts for the action with outcome `ok`, plus this amount, are over `max_per_day`: `deny`.
+5. The amount is over `human_approval_over` (`"<amount> <currency>"`, same currency): `ask`.
+6. Else `allow`.
+
+An action that moves money under a limit needs `--amount` and `--currency`; without them the check gives `deny`.
+
+`stet agent verify --receipts` checks every `act` receipt that ran (outcome `ok` or `error`; `blocked` attempts are evidence that the check worked) against the certificate's mandate summary: an action outside `actions` (`action_outside_mandate`), an amount over `max_per_action` or in another currency (`over_limit`), and `outcome: ok` with `decision: deny` or with `ask` and no `approved_by` (`unapproved`). Each one is a receipt problem, so the result is `bad_receipts`.
 
 ## Signature
 
