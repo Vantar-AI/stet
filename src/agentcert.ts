@@ -6,11 +6,14 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
+import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
+import { actProblemsAll } from "./act";
 import {
   loadIssuer,
+  loadRevocations,
   appendLog,
   nowIso,
   SERIAL_RE,
@@ -59,6 +62,16 @@ export interface AgentPart {
   autonomy: Autonomy;
   // Web Bot Auth: the key this agent signs its HTTP requests with (RFC 7638 thumbprint) and where it is published.
   web_bot_auth?: { keyid: string; directory: string };
+  // Build fingerprint (AGENT-CERT.md): hashes of the stet-build manifest. proof says who vouches for it.
+  build?: AgentBuild;
+}
+
+export interface AgentBuild {
+  sha256: string;
+  material_sha256: string;
+  prompts_sha256: string;
+  prompts_material?: boolean;
+  proof: "declared";
 }
 
 export interface OperatorPart {
@@ -156,6 +169,7 @@ export interface RequestInput {
   host?: string;
   receiptsUri?: string;
   wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
+  buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
 }
 
 function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
@@ -200,12 +214,14 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     if (samePublicKey(input.wbaKey, receiptKey)) throw new Error("--wba-key must be another key than the folder (receipt) key: a leaked web key must not sign receipts");
     web_bot_auth = { keyid: jwkThumbprint(jwkFromPem(input.wbaKey)), directory: wbaDirectoryUrl(input.domain) };
   }
+  const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
+  const build = requestBuild(root, input.buildFile, mandate.sha256);
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
   const body = {
     v: 1 as const,
     type: "stet-agent-request" as const,
     created,
-    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth },
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth, build },
     operator: {
       legal_name: input.operator.trim(),
       jurisdiction: input.jurisdiction,
@@ -214,11 +230,37 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
       contact: input.contact,
       responsible_person: input.responsible,
     },
-    mandate: mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat),
+    mandate,
     facts: { origin: input.domain, key_sha256: keyFingerprint(receiptKey) },
     receipts: input.receiptsUri || head ? { uri: input.receiptsUri, head_sha256: head } : undefined,
   };
   return clean(sealWith(folderPrivateKey(root), body)) as AgentRequest;
+}
+
+/** The build part of a request: from a stet-build manifest whose hashes match and whose mandate is this mandate. */
+function requestBuild(root: string, file: string | undefined, mandateSha: string): AgentBuild | undefined {
+  const path = file ?? buildPath(root);
+  const input = loadBuildInput(root);
+  if (!existsSync(path)) {
+    if (file) throw new Error(`no such build file: ${file}`);
+    if (input) throw new Error("agent.build is set in .stet/config.yml but there is no build.json: run stet agent build --mandate <file> first");
+    return undefined;
+  }
+  const m = JSON.parse(readFileSync(path, "utf8")) as BuildManifest;
+  const p = manifestProblems(m);
+  if (p.length) throw new Error(`the build manifest does not match its hashes (${p.join("; ")}): run stet agent build`);
+  if (m.mandate_sha256 !== mandateSha) throw new Error("the build manifest was made for another mandate: run stet agent build after stet agent init");
+  // The certificate must name the build that runs, not an old build.json (review F-007).
+  if (input && !file) {
+    let now: BuildManifest;
+    try {
+      now = buildManifest(root, input, mandateSha);
+    } catch (e) {
+      throw new Error(`agent.build in .stet/config.yml does not compute: ${(e as Error).message}`);
+    }
+    if (now.sha256 !== m.sha256) throw new Error("build.json is older than agent.build in .stet/config.yml (or the files changed): run stet agent build again");
+  }
+  return { sha256: m.sha256, material_sha256: m.material_sha256, prompts_sha256: m.prompts_sha256, ...(m.prompts_material ? { prompts_material: true } : {}), proof: "declared" };
 }
 
 /** Drop undefined fields so the JSON on disk equals what was signed. */
@@ -379,6 +421,101 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   return cert;
 }
 
+export const RENEW_REASONS = ["build_change", "scheduled"] as const;
+export type RenewReason = (typeof RENEW_REASONS)[number];
+
+/** Serials replaced by a renew line that an issuing key, or the old certificate's own key, signed (AGENT-CERT.md, Renew). */
+export function supersededSerials(entries: { event: string; renews?: string; key_id: string }[], issuer: IssuerDoc | undefined, certKeyOf: (serial: string) => string | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const e of entries) {
+    if (e.event !== "renew" || typeof e.renews !== "string") continue;
+    const role = issuer?.keys.find((k) => k.key_id === e.key_id)?.role;
+    if (role === "issuing" || certKeyOf(e.renews) === e.key_id) out.add(e.renews);
+  }
+  return out;
+}
+
+/** How a request's build differs from a certificate's build: decision 1 in plan-build-fingerprint.md. */
+export function buildChangeClass(old: AgentBuild | undefined, next: AgentBuild | undefined, level: Level): "none" | "minor" | "material" {
+  if (!old && !next) return "none";
+  if (!old || !next) return "material";
+  if (old.material_sha256 !== next.material_sha256) return "material";
+  const promptsMaterial = level === "audited" || old.prompts_material === true || next.prompts_material === true;
+  if (old.prompts_sha256 !== next.prompts_sha256) return promptsMaterial ? "material" : "minor";
+  return old.sha256 === next.sha256 ? "none" : "minor";
+}
+
+/** Replace a certificate: a new serial, a renew line in the log that names the old serial. */
+export function renewIntoState(
+  state: string,
+  oldSerial: string,
+  req: AgentRequest,
+  o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial" | "level"> & { reason: RenewReason; level?: "verified" | "audited" },
+): { cert: AgentCert; change: "none" | "minor" | "material" } {
+  if (!RENEW_REASONS.includes(o.reason)) throw new Error(`--reason must be one of ${RENEW_REASONS.join(", ")}`);
+  if (!SERIAL_RE.test(oldSerial)) throw new Error("bad serial");
+  const p = statePaths(state);
+  const oldFile = join(p.certs, `${oldSerial}.json`);
+  if (!existsSync(oldFile)) throw new Error(`no certificate ${oldSerial} in ${state}`);
+  const old = readJson<AgentCert>(oldFile);
+  if (old.level === "self_declared") throw new Error("a self-declared certificate cannot be renewed by an issuer: issue a new one");
+  if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key (key possession not proven)");
+  if (req.agent.id !== old.agent.id) throw new Error(`the request is for ${req.agent.id}, the certificate for ${old.agent.id}`);
+  if (req.operator.domain !== old.operator.domain) throw new Error("the operator domain changed: issue a new certificate");
+  if (!samePublicKey(req.agent.receipt_key, old.agent.receipt_key)) throw new Error("the receipt key changed: issue a new certificate");
+  const issuerDoc = loadIssuer(state);
+  const logCheck = verifyLog(readLogText(p.log), issuerDoc, [issuerDoc.root]);
+  if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
+  // Revoked in the list or in the log (review G-010).
+  if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.event === "revoke" && e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
+  if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
+  const level = o.level ?? old.level;
+  const issued = o.issued ?? nowIso();
+  const day = issued.slice(0, 10);
+  // Anything but the build that differs from the old certificate makes the change material (review G-003):
+  // a new mandate, operator detail, facts key or agent field must pass all checks again.
+  const sameApartFromBuild = canonical(renewComparable(certBody(req))) === canonical(renewComparable(certBody(old as unknown as AgentRequest)));
+  const buildClass = buildChangeClass(old.agent.build, req.agent.build, level);
+  const change = !sameApartFromBuild ? "material" : buildClass;
+  const pass = (id: string) => o.checks.some((c) => c.id === id && c.result === "pass");
+  let checks = o.checks;
+  let days = o.days;
+  // scheduled with a material change at audited still needs the auditor's build review (review G-010).
+  if (o.reason === "scheduled" && change === "material" && level === "audited" && !pass("build_review")) throw new Error("a material change at audited needs a passing build_review check, also with --reason scheduled");
+  if (o.reason === "build_change") {
+    if (buildClass === "none") throw new Error("the request has the same build as the certificate: nothing to renew for build_change");
+    if (level !== old.level) throw new Error("a build_change renewal keeps the level: use --reason scheduled to change it");
+    if (change === "minor") {
+      if (!pass("behavior_retest")) throw new Error("a minor build change needs a passing behavior_retest check (stet behave on the new build)");
+      if (day > old.expires) throw new Error(`${oldSerial} expired on ${old.expires}: use --reason scheduled`);
+      // The old checks stay true for a minor change; the retest replaces an older one.
+      checks = [...old.checks.filter((c) => !o.checks.some((n) => n.id === c.id)), ...o.checks];
+      days = Math.round((Date.parse(`${old.expires}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000);
+    } else if (level === "audited" && !pass("build_review")) {
+      throw new Error("a material build change at audited needs a passing build_review check (the auditor reviewed the diff and the new behaviour report)");
+    }
+  }
+  const keyDoc = signerFor(state, o.priv);
+  const issuer = issuerDoc;
+  const inWindow = trustedKey(issuer, keyDoc.key_id, [issuer.root], { on: day });
+  if (!inWindow.ok) throw new Error(`cannot issue on ${day}: ${inWindow.why}`);
+  if (keyDoc.role === "auditor" && old.issuer.key_id !== keyDoc.key_id) throw new Error(`only an issuing key or ${old.issuer.key_id} can renew ${oldSerial}`);
+  const serial = nextSerial(state, issued.slice(0, 4));
+  if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
+  const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial });
+  writeJson(join(p.certs, `${serial}.json`), cert);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason }, issued);
+  return { cert, change };
+}
+
+/** The parts of a certificate body that a minor renewal must keep: all but agent.build and the receipts head. */
+function renewComparable(b: ReturnType<typeof certBody>) {
+  const { build: _b, ...agent } = b.agent as AgentPart;
+  return clean({ agent, operator: b.operator, mandate: b.mandate, facts: b.facts, links: b.links });
+}
+
+const readLogText = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
+
 // ---------- verify ----------
 
 export type Reason =
@@ -395,7 +532,10 @@ export type Reason =
   | "status_unchecked"
   | "wba_key_missing"
   | "bad_disclosure"
-  | "self_declared";
+  | "self_declared"
+  | "build_changed"
+  | "build_unreported"
+  | "superseded";
 
 export interface CertCheck {
   valid: boolean; // true only for a Stet Certified certificate with no failed check
@@ -413,6 +553,7 @@ export interface CertCheck {
   warnings: string[];
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string }[] };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
+  retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
 }
 
 export interface VerifyOptions {
@@ -426,6 +567,7 @@ export interface VerifyOptions {
   on?: string;
 }
 
+const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "runtime", "autonomy", "web_bot_auth", "build"];
 const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
@@ -441,11 +583,24 @@ export function certShapeProblems(c: unknown): string[] {
   if (x._sd === undefined && x.sd_alg !== undefined) p.push("sd_alg without _sd");
   const a = x.agent as AgentPart | undefined;
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
+  // Unknown agent fields fail closed, so a future field is never silently ignored (review F-002).
+  if (a && typeof a === "object") for (const k of Object.keys(a)) if (!AGENT_KEYS.includes(k)) p.push(`unknown field agent.${k}`);
   if (a?.web_bot_auth !== undefined) {
     const w = a.web_bot_auth;
     if (!w || typeof w.keyid !== "string" || !KEYID_RE.test(w.keyid)) p.push("agent.web_bot_auth.keyid must be a base64url SHA-256 JWK thumbprint");
     const o2 = x.operator as OperatorPart | undefined;
     if (!w || typeof w.directory !== "string" || w.directory !== wbaDirectoryUrl(String(o2?.domain))) p.push("agent.web_bot_auth.directory must be https://<operator.domain>/.well-known/http-message-signatures-directory");
+  }
+  if (a?.build !== undefined) {
+    const b = a.build as unknown as Record<string, unknown> | null;
+    const hex = (v: unknown) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+    if (!b || typeof b !== "object" || Array.isArray(b)) p.push("agent.build must be an object");
+    else {
+      for (const k of ["sha256", "material_sha256", "prompts_sha256"]) if (!hex(b[k])) p.push(`agent.build.${k} must be a sha256 hex digest`);
+      if (b.proof !== "declared") p.push("agent.build.proof must be declared (signed and attested are not defined yet)");
+      if (b.prompts_material !== undefined && b.prompts_material !== true) p.push("agent.build.prompts_material must be true or left out");
+      for (const k of Object.keys(b)) if (!["sha256", "material_sha256", "prompts_sha256", "prompts_material", "proof"].includes(k)) p.push(`unknown field agent.build.${k}`);
+    }
   }
   const o = x.operator as OperatorPart | undefined;
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
@@ -464,13 +619,98 @@ export function certShapeProblems(c: unknown): string[] {
 export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<CertCheck["receipts"]> {
   const v = verifyLines(lines, cert.agent.receipt_key);
   const problems: { id: string; problem: string }[] = [...v.problems];
+  const acts: Receipt[] = [];
   for (const line of lines) {
     try {
       const r = JSON.parse(line) as Receipt;
       if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
+      acts.push(r);
     } catch {}
   }
+  problems.push(...actProblemsAll(cert.mandate.summary, acts));
   return { ok: problems.length === 0, count: v.count, problems };
+}
+
+export interface BuildCheck {
+  reasons: { reason: "build_changed" | "build_unreported"; detail: string }[];
+  warnings: string[];
+  retest_due: boolean;
+}
+
+/**
+ * Compare the builds named in receipts with the certificate's build (AGENT-CERT.md, Build fingerprint).
+ * Only receipts that verified count (`skip`: ids with signature or chain problems), and only the agent's own
+ * receipts when any name the certificate's agent id. Receipts count from the first one at or after `issued`,
+ * in log order, so a back-dated line cannot hide. Then:
+ * - a receipt whose build could not be computed (`build_error`) is build_changed: the agent runs an unpinned build;
+ * - the newest receipt must show the certified build;
+ * - after the first certified receipt, any other build (or a receipt with no build) is build_changed;
+ * - before it, at most 24 h of one single previous build is a rollout warning; anything else is build_changed.
+ * A prompt change is material at `audited` or with prompts_material, else minor (retest_due).
+ */
+export const ROLLOUT_MS = 24 * 3600 * 1000;
+
+export function checkBuild(cert: AgentCert, lines: string[], skip: Set<string> = new Set()): BuildCheck {
+  const out: BuildCheck = { reasons: [], warnings: [], retest_due: false };
+  let parsed: Receipt[] = [];
+  for (const line of lines) {
+    try {
+      const r = JSON.parse(line) as Receipt;
+      if (r && typeof r === "object" && !skip.has(r.id)) parsed.push(r);
+    } catch {}
+  }
+  if (parsed.some((r) => r.agent === cert.agent.id)) parsed = parsed.filter((r) => r.agent === cert.agent.id);
+  const b = cert.agent.build;
+  if (!b) {
+    if (parsed.some((r) => r.build_sha256)) out.warnings.push("the receipts name a build, but the certificate has no build fingerprint: changes to the agent are not detected");
+    return out;
+  }
+  const issuedMs = Date.parse(cert.issued);
+  const tsMs = (r: Receipt) => (typeof r.ts === "string" ? Date.parse(r.ts) : NaN);
+  const start = parsed.findIndex((r) => tsMs(r) >= issuedMs);
+  if (start < 0) return out;
+  const after = parsed.slice(start);
+  const strictPrompts = cert.level === "audited" || b.prompts_material === true;
+  const material = (r: Receipt) => !r.build_error && r.build_material_sha256 === b.material_sha256 && (!strictPrompts || r.build_prompts_sha256 === b.prompts_sha256);
+  const reports = (r: Receipt) => !!r.build_error || !!r.build_material_sha256;
+  const changed = (d: string) => {
+    if (!out.reasons.some((x) => x.reason === "build_changed")) out.reasons.push({ reason: "build_changed", detail: d });
+  };
+  const first = after.findIndex(material);
+  // 1. Receipts with an uncomputable build.
+  const err = after.find((r) => r.build_error);
+  if (err) changed(`receipt ${err.id} (${err.ts}): the build could not be computed (${err.build_error}): the agent ran an unpinned or broken build`);
+  // 2. The newest receipt that reports anything must be the certified build.
+  const lastReported = [...after].reverse().find(reports);
+  if (lastReported && !material(lastReported)) changed(`the newest receipt ${lastReported.id} (${lastReported.ts}) shows another ${lastReported.build_material_sha256 !== b.material_sha256 ? "material build" : "prompt set"} than the certificate`);
+  // 3. After the first certified receipt: nothing else.
+  if (first >= 0) {
+    const drift = after.slice(first).find((r) => !material(r));
+    if (drift) changed(reports(drift) ? `receipt ${drift.id} (${drift.ts}) ran another build after the certified one` : `receipt ${drift.id} (${drift.ts}) names no build after the certified build was reported`);
+  } else if (lastReported) {
+    changed("no receipt since the certificate shows the certified build");
+  }
+  // 4. Before it: a short rollout of one previous build.
+  const pre = first > 0 ? after.slice(0, first) : [];
+  if (pre.length) {
+    const builds = new Set(pre.map((r) => r.build_material_sha256 ?? "none"));
+    const late = pre.find((r) => tsMs(r) - issuedMs > ROLLOUT_MS);
+    if (builds.size > 1 || builds.has("none") || late) changed(late ? `receipt ${late.id} (${late.ts}) still ran another build more than 24 h after the certificate` : "the receipts before the certified build show more than one other build");
+    else out.warnings.push(`${pre.length} receipt${pre.length === 1 ? "" : "s"} in the first 24 h after ${cert.issued} still show the previous build (rollout of this certificate)`);
+  }
+  // 5. Receipts without any build field and no build reported before them.
+  const unreported = first < 0 ? after.filter((r) => !reports(r)) : [];
+  if (unreported.length && !lastReported) {
+    const d = `${unreported.length} receipt${unreported.length === 1 ? "" : "s"} since ${cert.issued} name no build (first ${unreported[0]!.id})`;
+    if (cert.level === "audited") out.reasons.push({ reason: "build_unreported", detail: d });
+    else out.warnings.push(`build_unreported: ${d}`);
+  }
+  const tail = first >= 0 ? after.slice(first) : [];
+  if (tail.some((r) => material(r) && (r.build_prompts_sha256 !== b.prompts_sha256 || r.build_sha256 !== b.sha256))) {
+    out.retest_due = true;
+    out.warnings.push("retest_due: prompts or code changed since the certificate: run stet behave again and renew");
+  }
+  return out;
 }
 
 export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
@@ -502,16 +742,21 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (!m || m[1] !== cert.operator.domain) add("bad_format", "agent id domain does not match operator.domain");
 
   let receipts: CertCheck["receipts"];
+  let retest_due = false;
   if (o.receipts) {
     receipts = checkReceipts(cert, o.receipts);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
-  }
+    const bc = checkBuild(cert, o.receipts, new Set(receipts.problems.filter((x) => x.problem !== "mandate_mismatch").map((x) => x.id)));
+    bc.reasons.forEach((r) => add(r.reason, r.detail));
+    warnings.push(...bc.warnings);
+    if (bc.retest_due) retest_due = true;
+  } else if (cert.agent.build) warnings.push("build not checked: pass the agent's receipts (--receipts) to see if it still runs the certified build");
 
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert)) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts };
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -540,6 +785,11 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       // older revocation list (from before the revocation) is served.
       const rev = l.entries.find((e) => e.event === "revoke" && e.serial === cert.serial);
       if (rev) add("revoked", `revoke entry in the log${(rev as { reason?: string }).reason ? ` (${(rev as { reason?: string }).reason})` : ""}`);
+      const trustedRenew = (e: (typeof l.entries)[number]) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial);
+      const by = l.entries.find((e) => e.event === "renew" && e.renews === cert.serial && trustedRenew(e));
+      if (by) {
+        add("superseded", `renewed as ${by?.serial}${by?.reason ? ` (${by.reason})` : ""} on ${by?.ts.slice(0, 10)}: verify that certificate`);
+      }
     }
   } else warnings.push("log not checked");
 
@@ -548,6 +798,6 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else warnings.push("domain not checked");
 
   const valid = reasons.length === 0;
-  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts };
+  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
 }
 

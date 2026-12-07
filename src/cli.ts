@@ -18,8 +18,9 @@ import { writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
-import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
+import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -28,7 +29,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.11.0";
+const VERSION = "0.12.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -72,6 +73,11 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   behave verify <report.json> [--key <public.pem>]   Check a report's signature and hashes; prints its evidence_sha256
   behave map                   Which MITRE ATLAS and AIUC-1 ids each case kind is evidence for
   behave card <report.json>    A dated source card for the AIUC catastrophe model (draft for review)
+  act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe]
+                               Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny
+  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked]
+             [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--approved-by person:<email>] [--tool ..]
+                               Signed receipt for one tool call (hashes of arguments and result only)
   deal offer --terms <terms.json> [--role buyer] [--cert <cert.json>] [--out f]   Sign deal terms as this agent (DEALS.md)
   deal accept <offer.json> [--role seller] [--cert f] [--out f]   Add this agent's signature to another agent's offer
   deal cancel <deal.json> --reason "…" [--cert f] [--out f]       Ask to cancel. The deal stays; the record says who and why
@@ -83,8 +89,11 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
-             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>]
+             [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
+  agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
+                               --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
+  agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
@@ -97,6 +106,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
   issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
+  issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
+                               New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir>
   issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
@@ -109,19 +120,22 @@ Exit codes: 0 ok · 1 check found errors · 2 usage or input error`;
 
 type Flags = Record<string, string | boolean>;
 
-function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags } {
+function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags; repeated: string[] } {
   const pos: string[] = [];
   const flags: Flags = {};
+  const repeated: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith("--")) {
       const [k, inline] = a.slice(2).split("=", 2) as [string, string | undefined];
+      // A flag given twice is an error: a later copy must never override an earlier one (review G-001).
+      if (k in flags) repeated.push(k);
       if (inline !== undefined) flags[k] = inline;
       else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else pos.push(a);
   }
-  return { cmd: pos.shift(), pos, flags };
+  return { cmd: pos.shift(), pos, flags, repeated };
 }
 
 const str = (f: Flags, k: string) => (typeof f[k] === "string" ? (f[k] as string) : undefined);
@@ -192,7 +206,8 @@ function githubReport(root: string, findings: Finding[], s: ReturnType<typeof st
 }
 
 async function main() {
-  const { cmd, pos, flags } = parseArgs(process.argv.slice(2));
+  const { cmd, pos, flags, repeated } = parseArgs(process.argv.slice(2));
+  if (repeated.length) fail("BAD_ARGS", `flag given twice: --${repeated.join(", --")}`, flags);
   if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
   if (cmd === "version" || flags.version) return void process.stdout.write(VERSION + "\n");
   const root = resolve(str(flags, "root") ?? process.cwd());
@@ -416,6 +431,8 @@ async function main() {
       }
       case "deal":
         return await dealCommand(root, pos, flags);
+      case "act":
+        return await actCommand(root, pos, flags);
       case "behave":
         return await behaveCommand(root, pos, flags);
       case "pin": {
@@ -478,6 +495,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   }
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
+  if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
   lines.push(...r.warnings.map((w) => `  warning: ${w}`));
   return lines.join("\n");
@@ -577,6 +595,49 @@ function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "
   const text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
   if (file.startsWith(stetDir(root)) && !text.split("\n").includes("agent/disclosures.json")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}agent/disclosures.json\n`);
   return file;
+}
+
+// Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
+async function actCommand(root: string, pos: string[], flags: Flags) {
+  const A = await import("./act");
+  // A value flag without a value (--amount --observe) is an error, never a boolean (review G-001).
+  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result"]) {
+    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
+  const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
+  const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
+  const readArg = (k: string): string | Buffer | undefined => {
+    const f = str(flags, `${k}-file`);
+    if (f === "-") return readFileSync(0);
+    if (f) return readFileSync(resolve(f));
+    return str(flags, k);
+  };
+  try {
+    if (pos[0] === "check") {
+      const r = A.checkAction(root, input, str(flags, "mandate"));
+      // --observe: report the decision but never block (shadow mode before you enforce).
+      if (flags.observe !== true) process.exitCode = r.decision === "allow" ? 0 : r.decision === "ask" ? 4 : 3;
+      return out({ ...r, action, ...(flags.observe === true ? { mode: "observe" } : {}) }, () => `${r.decision.toUpperCase()} ${action}: ${r.why}${flags.observe === true ? " (observe mode: not blocked)" : ""}`, flags);
+    }
+    if (pos[0] === "record") {
+      const r = A.recordAction(root, {
+        ...input,
+        agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
+        tool: str(flags, "tool"),
+        args: readArg("args"),
+        result: readArg("result"),
+        argsSha256: str(flags, "args-sha256"),
+        resultSha256: str(flags, "result-sha256"),
+        outcome: (str(flags, "outcome") ?? "ok") as import("./act").Outcome,
+        decision: (str(flags, "decision") ?? fail("BAD_ARGS", "--decision allow|ask|deny is required (the result of stet act check)", flags)) as import("./act").Decision,
+        approvedBy: str(flags, "approved-by"),
+      });
+      return out({ ok: true, id: r.id, ts: r.ts }, () => `Receipt ${r.id} for ${action} (${r.outcome}, ${r.decision})`, flags);
+    }
+  } catch (e) {
+    fail("BAD_ARGS", (e as Error).message, flags);
+  }
+  fail("BAD_ARGS", "usage: stet act check|record --action <name> …", flags);
 }
 
 async function dealCommand(root: string, pos: string[], flags: Flags) {
@@ -694,9 +755,59 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         host: str(flags, "host"),
         receiptsUri: str(flags, "receipts-uri"),
         wbaKey: str(flags, "wba-key") ? readFileSync(str(flags, "wba-key")!, "utf8") : undefined,
+        buildFile: str(flags, "build") ? resolve(str(flags, "build")!) : undefined,
       });
       const path = writeRequest(root, req);
-      return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+      return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256, build_material_sha256: req.agent.build?.material_sha256 }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…${req.agent.build ? `, build ${req.agent.build.material_sha256.slice(0, 12)}…` : "\n  no build fingerprint: run stet agent build, then agent init again, so the certificate notices when the agent changes"}\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);
+    }
+    case "build": {
+      const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml (model, prompts, tools, mcp, code): see AGENT-CERT.md, Build fingerprint", flags);
+      try {
+        const m = buildManifest(root, input!, mandateHash(root, str(flags, "mandate") ? resolve(str(flags, "mandate")!) : undefined));
+        const path = writeManifest(root, m, str(flags, "out") ? resolve(str(flags, "out")!) : undefined);
+        const warn = m.code.dirty ? ["the git working tree has uncommitted changes: the commit hash does not cover them"] : [];
+        return out({ ok: true, build: path, sha256: m.sha256, material_sha256: m.material_sha256, prompts_sha256: m.prompts_sha256, warnings: warn }, () => [`Wrote ${path}`, `  build    ${m.sha256}`, `  material ${m.material_sha256} (model ${m.model.id}, ${m.tools.length} tools, ${m.mcp.length} MCP servers, mandate${m.prompts_material ? ", prompts" : ""})`, `  prompts  ${m.prompts_sha256} (${m.prompts.length} files)`, ...warn.map((w) => `  warning: ${w}`)].join("\n"), flags);
+      } catch (e) {
+        if (e instanceof BuildError) fail(e.code, e.message, flags);
+        throw e;
+      }
+    }
+    case "diff": {
+      // What changed since the certificate's build, and what that means for the certificate (AGENT-CERT.md, Build fingerprint).
+      // The live certificate first (review F-008): certificate.json, then self-declared.json.
+      const certFile = pos[1] ?? ["certificate.json", "self-declared.json"].map((f) => join(stetDir(root), "agent", f)).find((f) => existsSync(f));
+      if (!certFile || !existsSync(certFile)) fail("NOT_FOUND", "no certificate: pass <cert.json>, or put it at .stet/agent/certificate.json", flags);
+      const cert = JSON.parse(readFileSync(certFile!, "utf8")) as { type?: string; level?: AgentCert["level"]; agent?: { build?: AgentCert["agent"]["build"] } };
+      if (cert.type !== "stet-agent-cert") fail("BAD_ARGS", `${certFile} is not a certificate (a request has no level): pass the certificate you deploy under`, flags);
+      const cb = cert.agent?.build ?? fail("NOT_FOUND", `${certFile} has no agent.build: it was made without a build fingerprint`, flags);
+      if (!/^[0-9a-f]{64}$/.test(String(cb!.sha256))) fail("BAD_ARGS", `${certFile}: agent.build.sha256 is not a sha256 hex digest`, flags);
+      const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml", flags);
+      let now: BuildManifest;
+      try {
+        now = buildManifest(root, input!, mandateHash(root, str(flags, "mandate") ? resolve(str(flags, "mandate")!) : undefined));
+      } catch (e) {
+        if (e instanceof BuildError) fail(e.code, e.message, flags);
+        throw e;
+      }
+      const level = cert.level!;
+      const archived = existsSync(archivePath(root, cb!.sha256)) ? (JSON.parse(readFileSync(archivePath(root, cb!.sha256), "utf8")) as BuildManifest) : undefined;
+      const same = now!.sha256 === cb!.sha256;
+      const changes = archived && manifestProblems(archived).length === 0 ? diffManifests(archived, now!) : undefined;
+      // Without the archived manifest, the hashes still give the verdict, only not the field list.
+      const coarse: BuildChange[] = [];
+      if (!changes) {
+        if (now!.material_sha256 !== cb!.material_sha256) coarse.push({ field: "material (model, tools, MCP, mandate)", class: "material" });
+        if (now!.prompts_sha256 !== cb!.prompts_sha256) coarse.push({ field: "prompts", class: "prompts" });
+        if (!coarse.length && !same) coarse.push({ field: "code", class: "code" });
+      }
+      const list = changes ?? coarse;
+      const verdict = changeVerdict(list, level, cb!.prompts_material === true || now!.prompts_material);
+      const next = verdict === "material" ? "the certificate is invalid for this build: send a renew request (stet agent init) and deploy only after the new certificate" : verdict === "minor" ? "the certificate stays valid, a retest is due: run stet behave, then renew" : "nothing to do";
+      const enforce = flags.enforce === true ? "material" : str(flags, "enforce");
+      if (enforce !== undefined && enforce !== "material" && enforce !== "minor") fail("BAD_ARGS", "--enforce takes no value (material) or minor", flags);
+      const stop = (enforce === "material" && verdict === "material") || (enforce === "minor" && verdict !== "none");
+      if (stop) process.exitCode = 3;
+      return out({ certificate: certFile, level, verdict, changes: list, fields_known: !!changes, next, ...(enforce ? { enforce, blocked: stop } : {}) }, () => [`${certFile} (${level}): ${verdict === "none" ? "same build" : `${verdict} change`}`, ...list.map((c) => `  ${c.class.padEnd(8)} ${c.field}${c.from !== undefined || c.to !== undefined ? `: ${c.from ?? "(none)"} -> ${c.to ?? "(removed)"}` : ""}`), ...(changes ? [] : list.length ? ["  (no archived manifest for the certified build: only the class is known)"] : []), `  next: ${next}`].join("\n"), flags);
     }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).
@@ -798,6 +909,23 @@ async function issuerCommand(pos: string[], flags: Flags) {
         },
       });
       return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+    }
+    case "renew": {
+      const oldSerial = pos[1] ?? fail("BAD_ARGS", "missing <old-serial>", flags);
+      const reqFile = pos[2];
+      if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
+      const checksFile = need("checks");
+      if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
+      const { cert, change } = renewIntoState(state(), oldSerial!, JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest, {
+        reason: need("reason") as RenewReason,
+        level: str(flags, "level") as "verified" | "audited" | undefined,
+        checks: parseChecks(readFileSync(checksFile, "utf8")),
+        priv: loadPrivateKey(need("key")),
+        days: num(flags, "days"),
+        registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
+        license: str(flags, "license"),
+      });
+      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);

@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 test("receipt test vectors: valid passes, tampered and broken chain fail", () => {
-  expect(verifyLines(lines("valid.jsonl"), pub())).toEqual({ ok: true, count: 2, problems: [] });
+  expect(verifyLines(lines("valid.jsonl"), pub())).toEqual({ ok: true, count: 3, problems: [] });
   expect(verifyLines(lines("tampered.jsonl"), pub()).problems.map((p) => p.problem)).toEqual(["bad_signature"]);
   expect(verifyLines(lines("broken-chain.jsonl"), pub()).problems.map((p) => p.problem)).toEqual(["broken_chain"]);
   expect(verifyLines(["not json"], pub()).problems[0]!.problem).toBe("bad_json");

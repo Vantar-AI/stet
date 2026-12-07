@@ -78,7 +78,8 @@ export interface LogEntry {
   event: LogEvent;
   serial?: string; // issue, renew, revoke
   cert_sha256?: string; // issue, renew: sha256 of the canonical JSON of the full certificate
-  reason?: string; // revoke, key revocation
+  reason?: string; // revoke, key revocation; renew: build_change or scheduled
+  renews?: string; // renew: the serial this certificate replaces
   key_ref?: string; // key: the key_id that was delegated or revoked
   key_id: string; // key that signed this line ("root" for key events)
   prev: string | null; // sha256 of the previous raw line

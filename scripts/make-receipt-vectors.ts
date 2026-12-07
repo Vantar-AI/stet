@@ -3,6 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readReceipts, writeReceipt } from "../src/receipts";
+import { buildManifest } from "../src/build";
 
 const out = join(import.meta.dir, "..", "test", "vectors", "receipts");
 const root = mkdtempSync(join(tmpdir(), "stet-vec-"));
@@ -11,6 +12,12 @@ process.env.STET_MANDATE = "https://acme.example/mandates/support-bot-2026";
 writeReceipt(root, { kind: "read", agent: "agent:support-bot", tool: "search", query: "pro plan price", facts: [fact] });
 delete process.env.STET_MANDATE;
 writeReceipt(root, { kind: "read", agent: "agent:support-bot", tool: "get", facts: [{ ...fact, valid: false, reason: "expired" }] });
+// A third line made with a build (0.12): the three build_* fields.
+const buildFile = join(root, "build.json");
+writeFileSync(buildFile, JSON.stringify(buildManifest(root, { model: { provider: "anthropic", id: "claude-sonnet-5-5-20261001" }, tools: [{ name: "search_kb", version: "1.0.0" }] }, "b".repeat(64))));
+process.env.STET_BUILD = buildFile;
+writeReceipt(root, { kind: "read", agent: "agent:support-bot", tool: "get", facts: [fact] });
+delete process.env.STET_BUILD;
 const lines = readReceipts(root).map((r) => r.line);
 cpSync(join(root, ".stet", "keys", "public.pem"), join(out, "public.pem"));
 writeFileSync(join(out, "valid.jsonl"), lines.join("\n") + "\n");

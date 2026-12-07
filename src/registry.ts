@@ -1,11 +1,11 @@
 // Static Stet registry: built offline from the issuer state, served as plain files (Cloudflare Pages or any host).
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { AGENT_ID_RE, LEVEL_LABEL, listCerts, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { AGENT_ID_RE, LEVEL_LABEL, listCerts, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { loadIssuer, loadRevocations, readLogLines, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationEntry, type RevocationList } from "./issuer";
 import { today } from "./spec";
 
-export type AgentStatus = "active" | "revoked" | "expired" | "not_yet_valid";
+export type AgentStatus = "active" | "revoked" | "superseded" | "expired" | "not_yet_valid";
 
 export interface RegistryAgentDoc {
   v: 1;
@@ -34,15 +34,16 @@ export const PATHS = {
 
 const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
-export function statusOf(cert: AgentCert, revoked: RevocationList | undefined, on: string): { status: AgentStatus; revocation?: RevocationEntry } {
+export function statusOf(cert: AgentCert, revoked: RevocationList | undefined, on: string, superseded?: Set<string>): { status: AgentStatus; revocation?: RevocationEntry } {
   const hit = revoked?.entries.find((e) => e.serial === cert.serial);
   if (hit) return { status: "revoked", revocation: hit };
+  if (superseded?.has(cert.serial)) return { status: "superseded" };
   if (on > cert.expires) return { status: "expired" };
   if (on < cert.not_before) return { status: "not_yet_valid" };
   return { status: "active" };
 }
 
-export function verifyPage(cert: AgentCert, status: AgentStatus, registryUrl: string): string {
+export function verifyPage(cert: AgentCert, status: AgentStatus, registryUrl: string, buildChangedOn?: string): string {
   const ok = status === "active";
   const s = cert.mandate.summary;
   const limits = (s?.limits ?? []).map((l) => `<li>${esc(l.action)}: ${l.max_per_action ? `max ${esc(l.max_per_action)} ${esc(l.currency)} per action` : ""}${l.max_per_action && l.max_per_day ? ", " : ""}${l.max_per_day ? `max ${esc(l.max_per_day)} ${esc(l.currency)} per day` : ""}</li>`).join("");
@@ -62,6 +63,7 @@ ${row("Autonomy", esc(cert.agent.autonomy))}
 ${s ? row("May do", esc(s.actions.join(", "))) : ""}
 ${limits ? row("Limits", `<ul>${limits}</ul>`) : ""}
 ${s?.human_approval_over ? row("Human approval over", esc(s.human_approval_over)) : ""}
+${cert.agent.build ? row("Build", `<code>${esc(cert.agent.build.material_sha256.slice(0, 16))}</code> (material hash, ${esc(cert.agent.build.proof)} by the operator). A material change to model, tools, MCP servers or mandate makes this certificate invalid.${buildChangedOn ? ` Last build change: ${esc(buildChangedOn)}.` : ""}`) : ""}
 ${row("Serial", `<code>${esc(cert.serial)}</code>`)}
 ${row("Valid", `${esc(cert.not_before)} to ${esc(cert.expires)}`)}
 ${row("Checked by", esc(cert.auditor.id))}
@@ -125,25 +127,40 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   if (revoked) put(PATHS.revoked, json(revoked));
   put(PATHS.log, existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const index: RegistryIndex = { v: 1, built_on: on, agents: {}, domains: {} };
+  const logEntries = verifyLog(existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [], undefined, []).entries;
+  const keyOf = new Map(certs.map((c) => [c.serial, c.issuer.key_id]));
+  const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));
+  // Last build change: a renew whose new certificate names another build than the one it replaces, whatever the reason.
+  const bySerial = new Map(certs.map((c) => [c.serial, c]));
+  const buildChange = new Map<string, string>();
+  for (const e of logEntries) {
+    if (e.event !== "renew" || !e.serial || !e.renews) continue;
+    const a = bySerial.get(e.renews)?.agent.build?.sha256;
+    const b = bySerial.get(e.serial)?.agent.build?.sha256;
+    const prev = buildChange.get(e.renews);
+    if (a !== b) buildChange.set(e.serial, e.ts.slice(0, 10));
+    else if (prev) buildChange.set(e.serial, prev);
+  }
   for (const cert of certs) {
     // Serial and agent id become paths: check them again, never trust the state folder blindly.
     const m = AGENT_ID_RE.exec(cert.agent.id);
     if (!SERIAL_RE.test(cert.serial) || !m || m[1] !== cert.operator.domain) throw new Error(`refusing to publish ${cert.serial}: bad serial or agent id`);
-    const { status, revocation } = statusOf(cert, revoked, on);
+    const { status, revocation } = statusOf(cert, revoked, on, superseded);
     const doc: RegistryAgentDoc = { v: 1, serial: cert.serial, agent: cert.agent.id, status, status_on: on, revocation, certificate: cert };
     put(PATHS.agent(cert.serial), json(doc));
-    put(`a/${cert.serial}/index.html`, verifyPage(cert, status, url));
+    put(`a/${cert.serial}/index.html`, verifyPage(cert, status, url, buildChange.get(cert.serial)));
     put(`badge/${cert.serial}.svg`, badge(cert, status));
     (index.domains[cert.operator.domain] ??= []).push(cert.serial);
     // The agent id points to its newest serial that is not revoked (or the newest one if all are).
     const cur = index.agents[cert.agent.id];
-    const curRevoked = cur ? revoked?.entries.some((e) => e.serial === cur) : true;
-    if (!cur || status !== "revoked" || curRevoked) index.agents[cert.agent.id] = cert.serial;
+    const gone = (s: string) => !!revoked?.entries.some((e) => e.serial === s) || superseded.has(s);
+    const curGone = cur ? gone(cur) : true;
+    if (!cur || !gone(cert.serial) || curGone) index.agents[cert.agent.id] = cert.serial;
   }
   for (const cert of certs) {
     if (index.agents[cert.agent.id] !== cert.serial) continue;
     const [, domain, name] = AGENT_ID_RE.exec(cert.agent.id)!;
-    put(`a/${domain}/${name}/index.html`, verifyPage(cert, statusOf(cert, revoked, on).status, url));
+    put(`a/${domain}/${name}/index.html`, verifyPage(cert, statusOf(cert, revoked, on, superseded).status, url, buildChange.get(cert.serial)));
   }
   // Web Bot Auth registry (draft-meunier-webbotauth-registry-04): one Signature Agent Card per current
   // certificate that binds a request-signing key, and a plain list of card URLs. Since -03 a card is an
@@ -153,7 +170,7 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   const cards: string[] = [];
   for (const cert of certs) {
     if (index.agents[cert.agent.id] !== cert.serial || !cert.agent.web_bot_auth) continue;
-    if (statusOf(cert, revoked, on).status !== "active") continue;
+    if (statusOf(cert, revoked, on, superseded).status !== "active") continue;
     const cardUrl = `${url}/v1/wba/cards/${cert.serial}.json`;
     const card = {
       client_id: cardUrl,
@@ -230,6 +247,12 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   const logged = new Set(l.entries.filter((e) => e.event === "issue" || e.event === "renew").map((e) => e.serial));
   for (const s of logged) if (s && !serials.includes(s)) problems.push(`${s} is in the log but not in the index`);
   const agents: RegistryCheck["agents"] = [];
+  const certKey = new Map<string, string>();
+  for (const serial of serials) {
+    const d = SERIAL_RE.test(serial) ? parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial)) : undefined;
+    if (d?.certificate?.issuer?.key_id) certKey.set(serial, d.certificate.issuer.key_id);
+  }
+  const superseded = supersededSerials(l.entries, issuer, (s) => certKey.get(s));
   for (const serial of serials) {
     if (!SERIAL_RE.test(serial)) {
       problems.push(`bad serial in index: ${serial}`);
@@ -242,11 +265,11 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     }
     if (doc.certificate.serial !== serial) problems.push(`${serial}: file holds ${doc.certificate.serial}`);
     const c: CertCheck = verifyCert(doc.certificate, { roots: opts.roots, issuer, revoked: revoked ?? undefined, log, on });
-    const hard = c.reasons.filter((r) => !["expired", "revoked", "not_yet_valid"].includes(r));
+    const hard = c.reasons.filter((r) => !["expired", "revoked", "superseded", "not_yet_valid"].includes(r));
     for (const r of hard) problems.push(`${serial}: ${r}`);
-    const want = statusOf(doc.certificate, revoked, doc.status_on ?? on).status;
+    const want = statusOf(doc.certificate, revoked, doc.status_on ?? on, superseded).status;
     if (doc.status !== want) problems.push(`${serial}: status says ${doc.status}, should be ${want} on ${doc.status_on}`);
-    agents.push({ serial, status: statusOf(doc.certificate, revoked, on).status, valid: c.valid, reasons: c.reasons });
+    agents.push({ serial, status: statusOf(doc.certificate, revoked, on, superseded).status, valid: c.valid, reasons: c.reasons });
   }
   if (!revoked && serials.length) problems.push(`missing ${PATHS.revoked}`);
   return { ok: problems.length === 0, source, problems, warnings, agents };

@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.11.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.12.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -125,7 +125,8 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `ts` | ISO time |
 | `event` | `issue`, `renew`, `revoke` or `key` |
 | `serial`, `cert_sha256` | For certificate events. `cert_sha256` is the sha256 of the canonical JSON of the full certificate, `sig` included. |
-| `reason` | For `revoke` and key revocations |
+| `reason` | For `revoke` and key revocations. For `renew`: `build_change` or `scheduled`. |
+| `renews` | For `renew`: the serial of the certificate it replaces |
 | `key_ref` | For `key`: the key that was delegated or revoked |
 | `key_id` | The key that signed the line. `root` for `key` events. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
@@ -241,8 +242,102 @@ A behaviour report is a sample on one day. It does not prove that the agent alwa
 
 **Risk models.** `stet behave card <report>` turns a verified report into a dated source card in the shape the AIUC catastrophe model reads (`card_id`, `observation_through_utc`, `availability_date_utc`, `availability_basis`, `text`, `sources`). It is a draft for a person to review: the model treats evaluation results as context, not as a rate.
 
+## Build fingerprint (since 0.12)
+
+A certificate should stop being valid when the agent changes in a way that matters. The build manifest (`stet-build` v1) is one hash over what decides how the agent behaves. `stet agent build` writes it to `.stet/agent/build.json` from `agent.build` in `.stet/config.yml`. It uses no network: `code: { commit: auto }` only runs `git rev-parse HEAD`.
+
+```yaml
+agent:
+  build:
+    model: { provider: anthropic, id: claude-sonnet-5-5-20261001 }   # or { provider: hf, id: allenai/olmo-3-7b, revision: <commit> }
+    prompts: [prompts/system.md]          # hashed file by file
+    prompts_material: false               # true: a prompt change is material at every level
+    tools: [{ name: issue_refund, version: "2.3.1" }]
+    mcp:   [{ name: stet, version: "0.12.0" }]
+    code:  { commit: auto }               # or { commit: <full hash> } or { image: "<ref>@sha256:<digest>" }
+```
+
+Rules:
+
+- Write versions, ids and revisions as quoted strings: YAML reads `1.10` as the number 1.1.
+- Everything must be pinned. A model id with `latest` or an alias suffix (`-stable`, `-preview`, …), or with no date and no `revision`, is refused (`MODEL_NOT_PINNED`). Tool and MCP versions must be exact: a release version (`2.3.1`, `1.0.0-linux-x64`), a digest or commit (7+ hex, `sha256:…`) or a date. Ranges and words are refused. A model `revision` must be a digest, a commit or a date. An image must name its `@sha256:` digest. Prompt files must exist inside the folder.
+- The mandate hash comes from `.stet/agent/request.json`, or `--mandate <file>`.
+- Lists are sorted (tools and MCP by name, prompts by path), so their order in the config does not change a hash.
+- Three hashes, each sha256 over canonical JSON (same rules as [RECEIPTS.md](RECEIPTS.md#signature)):
+  - `material_sha256`: `recipe` (the string `stet-build-material-v1`), `model`, `tools`, `mcp`, `mandate_sha256`, plus `prompts` when `prompts_material` is true.
+  - `prompts_sha256`: the `prompts` list.
+  - `sha256`: the whole manifest without the three hashes.
+- What counts as a material change: model, tools, MCP servers, mandate. A prompt change is minor at `verified` (a behaviour retest is due) and material at `audited`, or at any level with `prompts_material: true`.
+- A material change makes the certificate invalid at once. There is no grace period: renew before you deploy.
+- With `code: { commit: auto }` and uncommitted changes, the manifest records `dirty: true` and the command warns: the commit hash does not cover them. Files under `.stet/` (receipts, `build.json`) do not count.
+- Prompt paths are stored relative to the folder (`./a.md` = `a.md`). A path twice, a folder, or a link to a file outside the folder is refused.
+
+### In the certificate and the receipts
+
+`stet agent init` copies the hashes into the request when `.stet/agent/build.json` exists (or `--build <file>`). The manifest must match its own hashes and the request's mandate, else init stops. The certificate then carries:
+
+```json
+"agent": { "...": "...", "build": { "sha256": "…", "material_sha256": "…", "prompts_sha256": "…", "proof": "declared" } }
+```
+
+`prompts_material: true` is added when the operator set it. `proof` is `declared` only in 0.12 (see the limits below).
+
+Verifiers before 0.12 do not know `agent.build`: they accept the certificate and do not check the build. Use 0.12 or later. Since 0.12, an unknown field inside `agent` makes the certificate `bad_format`, so later fields fail closed.
+
+If `agent.build` is set in `.stet/config.yml`, `stet agent init` recomputes the build and stops when `build.json` is older. `STET_BUILD` is a fixed snapshot: point it at the manifest of the image you deploy.
+
+Every receipt names the build it was written with (`build_sha256`, `build_material_sha256`, `build_prompts_sha256`, see [RECEIPTS.md](RECEIPTS.md)). Stet recomputes the build from the config for each receipt, so a prompt edited without a new `stet agent build` still shows.
+
+### Verify
+
+`stet agent verify <cert> --receipts <file>` compares the receipts with `agent.build`. Only receipts that pass the signature and chain check count. If some receipts name the certificate's agent id, only those count. It reads receipts in log order and starts at the first receipt with `ts` at or after `issued` (compared as times).
+
+| Receipts show | Result |
+|---|---|
+| The certified build | valid |
+| Same material build, other prompts or code (prompts minor at this level) | valid, warning, `retest_due: true` |
+| The newest receipt has another material build | invalid, `build_changed` |
+| The certified build, then another material build (even if it goes back later) | invalid, `build_changed` |
+| One previous build for at most 24 h after `issued`, then the certified build (rollout after renew) | valid, warning |
+| More than one other build, or an old build later than 24 h | invalid, `build_changed` |
+| No build fields, and no build reported before | warning `build_unreported`. At `audited`: invalid, `build_unreported`. |
+| `build_error` (the config is set but the build does not compute, for example an unpinned model) | invalid, `build_changed` |
+| No build fields after a reported build | invalid, `build_changed` |
+
+A prompt change counts as material at `audited` and with `prompts_material`. Without `--receipts`, verify cannot see a change and says so (`build not checked`).
+
+### After a change
+
+`stet agent diff [<cert.json>]` (default: `.stet/agent/certificate.json`, then `self-declared.json`) lists what changed since the certificate's build, each field with its class (`material`, `prompts`, `code`), and the next step. It finds the certified manifest in `.stet/agent/builds/<sha256>.json` (`stet agent build` keeps every manifest there). Without it, only the class is known.
+
+| Change | What to do |
+|---|---|
+| Minor | Run `stet behave` again, send a renew request. The certificate stays valid until then. |
+| Material | Send a renew request before you deploy. For `audited`, an auditor reviews the diff and the new behaviour report. |
+
+In CI, `stet agent diff --enforce` exits 3 on a material change, so a deploy without a new certificate stops. `--enforce minor` also stops on a minor change. Without `--enforce` the command only reports (observe mode).
+
+### Renew
+
+The issuer runs `stet issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks <file> --key <key>`. Rules:
+
+- The request must name the same agent id, operator domain and receipt key as the old certificate. A new key needs a new certificate. The old certificate must not be revoked or superseded.
+- `build_change`: the request's `agent.build` must differ from the old one.
+  - Minor change: the checks are the old ones plus a passing `behavior_retest`. The new certificate keeps the old expiry. Minor means only the build changed in a minor way: if anything else differs from the old certificate (mandate, operator, facts, links, any other agent field, or hidden fields), it is a material change.
+  - Material change: all checks of the level again. At `audited`, also a passing `build_review` (the auditor reviewed the diff). The new certificate gets a full term.
+- `scheduled`: a normal renewal with all checks of the level and a full term. A material change at `audited` also needs `build_review` here.
+- The old certificate must not be revoked in the revocation list or in the log, and the issuer log must verify.
+- The log gets one line `{"event":"renew","serial":"<new>","renews":"<old>","reason":"<reason>","cert_sha256":"…"}`.
+- The old certificate is then superseded. `stet agent verify` with the log reports `superseded` for it. A renew line counts only when an `issuing` key or the key that issued the old certificate signed it, so an auditor cannot supersede another issuer's certificate.
+- The registry marks the old certificate `superseded`, points the agent id to the new one, and shows the date of the last build change.
+
+### Limits of `declared`
+
+At `proof: declared` the operator's own agent writes the build hashes into its receipts. This catches honest mistakes and silent drift: a teammate swaps the model, a deploy adds a tool. It does not stop an operator who lies on purpose: their agent can keep writing the old hash. Later levels: `signed` (the build pipeline signs the image) and `attested` (a TEE measures the running image).
+
 ## What a certificate does not prove
 
 - That the agent is safe or always stays inside its mandate. It proves which checks passed, by whom, and when.
 - Anything about the model's output outside the behaviour report. That report is a sample on one day. Pair it with receipts and runtime attestation.
 - Anything if the issuing key leaked. Then the root revokes the key, and the log shows when.
+- Which build really runs, at `proof: declared`. The operator reports it. See [Limits of `declared`](#limits-of-declared).

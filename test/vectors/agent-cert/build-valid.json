@@ -1,0 +1,96 @@
+{
+  "v": 1,
+  "type": "stet-agent-cert",
+  "serial": "sac_2026_000004",
+  "level": "verified",
+  "agent": {
+    "id": "agent:acme.example/support-bot",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAi6CadDjQTbbccZJA/dL3U4CY1sfSNgA41QeboDWdsHw=\n-----END PUBLIC KEY-----\n",
+    "autonomy": "human_approves_over_limit",
+    "build": {
+      "sha256": "cac99ec0603f34310a84fce1ab9a6e65c2d5b4937195d7d7e5d059133cfc32cd",
+      "material_sha256": "c3b6bcc315112392bcb70bd15bdba10fbfb0e3308fb1953def67bd2395bafa43",
+      "prompts_sha256": "a201d6fab1e7e156d389f4574abeb76e115949de44673887a4b6329e196721d0",
+      "proof": "declared"
+    }
+  },
+  "operator": {
+    "legal_name": "Acme Example Inc.",
+    "domain": "acme.example",
+    "responsible_person": "person:jane@acme.example"
+  },
+  "mandate": {
+    "summary": {
+      "actions": [
+        "answer_questions",
+        "issue_refund"
+      ],
+      "limits": [
+        {
+          "action": "issue_refund",
+          "max_per_action": "250.00",
+          "max_per_day": "2000.00",
+          "currency": "USD"
+        }
+      ],
+      "counterparties": "customers of acme.example",
+      "human_approval_over": "250.00 USD"
+    },
+    "sha256": "30df44cec7b7ba86f75f643fb71b7caf6bdba5f98a42b170b1b7a9e43843b894",
+    "format": "stet-mandate-v1",
+    "signed_by": "person:jane@acme.example"
+  },
+  "facts": {
+    "origin": "acme.example",
+    "key_sha256": "ed78aacce2a7cc021c0b6df5babef74fef61c2d9a0d409aeda3aef51c31727cd"
+  },
+  "checks": [
+    {
+      "id": "entity",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "responsible_person",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "domain",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "mandate_signed",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "receipts_chain",
+      "result": "pass",
+      "on": "2026-11-30",
+      "by": "auditor:stet"
+    },
+    {
+      "id": "key_possession",
+      "result": "pass",
+      "method": "request signed with agent.receipt_key"
+    }
+  ],
+  "auditor": {
+    "id": "auditor:stet",
+    "license": null
+  },
+  "issued": "2026-12-01T14:00:00.000Z",
+  "not_before": "2026-12-01",
+  "expires": "2027-03-01",
+  "issuer": {
+    "name": "TEST issuer, not Stet",
+    "key_id": "test-issuing-1"
+  },
+  "sig": "0t7Xtf0Hvj9i0P2MOEJcI9+aMTkKm7QthwyG3Btq8lHJE2Jmd1RP5LlQD/lfwBy3oNw5RZ/ZkMX8HWDNfFjqAA=="
+}

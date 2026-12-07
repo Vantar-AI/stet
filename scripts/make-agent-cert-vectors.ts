@@ -7,6 +7,7 @@ import { buildRequest, issueIntoState, type AgentCert } from "../src/agentcert";
 import { delegate, revokeCert, statePaths, type IssuerDoc } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { readReceipts, writeReceipt } from "../src/receipts";
+import { buildManifest, writeManifest, type BuildInput } from "../src/build";
 
 process.env.STET_TEST = "1";
 process.env.STET_TODAY = "2026-12-01";
@@ -82,6 +83,43 @@ const issuer = JSON.parse(readFileSync(statePaths(state).issuer, "utf8")) as Iss
 const rogueIssuer = JSON.parse(readFileSync(statePaths(rogueState).issuer, "utf8")) as IssuerDoc;
 issuer.keys.push(rogueIssuer.keys[0]!);
 
+// Build fingerprint (0.12): a certificate with agent.build, and receipts for each verify row.
+const buildRoot = join(tmp, "build-op");
+mkdirSync(join(buildRoot, "prompts"), { recursive: true });
+writeFileSync(join(buildRoot, "prompts", "system.md"), "You answer refund questions for Acme.\n");
+const bInput = (o: Partial<BuildInput> = {}): BuildInput => ({ model: { provider: "anthropic", id: "claude-sonnet-5-5-20261001" }, prompts: ["prompts/system.md"], tools: [{ name: "issue_refund", version: "2.3.1" }], code: { commit: "5".repeat(40) }, ...o });
+const bReqInput = { id: "agent:acme.example/support-bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile, responsible: "person:jane@acme.example" };
+const mandateSha = buildRequest(buildRoot, bReqInput, "2026-11-30T09:00:00.000Z").mandate.sha256;
+const bFile = (name: string, i: BuildInput) => writeManifest(buildRoot, buildManifest(buildRoot, i, mandateSha), join(tmp, `${name}.build.json`));
+const certified = bFile("certified", bInput());
+const otherModel = bFile("other-model", bInput({ model: { provider: "anthropic", id: "claude-opus-5-5-20261001" } }));
+const otherCode = bFile("other-code", bInput({ code: { commit: "6".repeat(40) } }));
+const bReq = buildRequest(buildRoot, { ...bReqInput, buildFile: certified }, "2026-11-30T09:00:00.000Z");
+const withBuild = issueIntoState(state, bReq, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T14:00:00.000Z" });
+const bReceipts = (name: string, builds: (string | null)[]) => {
+  const r = join(tmp, `rc-${name}`);
+  mkdirSync(r);
+  // the same receipt key as the certificate: copy the operator keys
+  mkdirSync(join(r, ".stet"), { recursive: true });
+  Bun.spawnSync(["cp", "-R", join(buildRoot, ".stet", "keys"), join(r, ".stet", "keys")]);
+  for (const b of builds) {
+    // null: no build at all (an agent without agent.build); "missing": STET_BUILD names a file that is gone (build_error)
+    if (b === "missing") process.env.STET_BUILD = join(tmp, "no-such-build.json");
+    else if (b) process.env.STET_BUILD = b;
+    else delete process.env.STET_BUILD;
+    writeReceipt(r, { kind: "read", agent: "agent:acme.example/support-bot", tool: "get", facts: [fact] });
+  }
+  delete process.env.STET_BUILD;
+  return readReceipts(r).map((x) => x.line).join("\n") + "\n";
+};
+const buildVectors = {
+  "build-same.jsonl": bReceipts("same", [certified, certified]),
+  "build-changed.jsonl": bReceipts("changed", [certified, otherModel]),
+  "build-retest.jsonl": bReceipts("retest", [certified, otherCode]),
+  "build-unreported.jsonl": bReceipts("unreported", [null]),
+  "build-error.jsonl": bReceipts("error", [certified, "missing"]),
+};
+
 const tampered: AgentCert = JSON.parse(JSON.stringify(valid));
 tampered.mandate.summary!.limits![0]!.max_per_action = "25000.00";
 
@@ -99,6 +137,8 @@ w("wrong-root.json", wrong);
 w("log.jsonl", readFileSync(statePaths(state).log, "utf8"));
 w("receipts.jsonl", readReceipts(opRoot).map((r) => r.line).join("\n") + "\n");
 w("receipts-other-key.jsonl", readReceipts(otherRoot).map((r) => r.line).join("\n") + "\n");
+w("build-valid.json", withBuild);
+for (const [name, lines] of Object.entries(buildVectors)) w(name, lines);
 w("stet-agent.json", { v: 1, type: "stet-agent-list", domain: "acme.example", agents: [{ id: valid.agent.id, serial: valid.serial }] });
 w("checks.yml", "# checks.yml for stet issuer issue (evidence stays private, only its hash goes in)\n" + checks.map((c) => `- id: ${c.id}\n  result: pass\n  on: ${c.on}\n  by: ${c.by}`).join("\n") + "\n");
 rmSync(tmp, { recursive: true, force: true });

@@ -6,6 +6,7 @@ import { advanceHead, readHead } from "./anchor";
 import { stetDir } from "./config";
 import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
+import { BuildError, buildManifest, buildPath, loadBuildInput, mandateHash, manifestProblems, type BuildManifest } from "./build";
 
 export interface FactRef {
   file: string;
@@ -20,7 +21,7 @@ export interface Receipt {
   v: 1;
   id: string;
   ts: string;
-  kind: "read" | "attest" | "sign" | "deal";
+  kind: "read" | "attest" | "sign" | "deal" | "act";
   agent: string;
   tool: string;
   query?: string;
@@ -28,6 +29,19 @@ export interface Receipt {
   mandate?: string; // id or URI of the permission the agent acted under (VISION.md level 4)
   mandate_sha256?: string; // hash of the mandate document, when it is a local file
   deal_sha256?: string; // kind "deal": the stet-deal it offers, accepts or cancels (DEALS.md)
+  build_sha256?: string; // the agent build this receipt was made with (AGENT-CERT.md, Build fingerprint)
+  build_material_sha256?: string;
+  build_prompts_sha256?: string;
+  build_error?: string; // agent.build is set but could not be computed (BuildError code)
+  // kind "act" (RECEIPTS.md, Actions): one tool call, hashes only
+  action?: string;
+  amount?: string;
+  currency?: string;
+  args_sha256?: string;
+  result_sha256?: string;
+  outcome?: "ok" | "error" | "blocked";
+  decision?: "allow" | "ask" | "deny";
+  approved_by?: string;
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }
@@ -108,10 +122,50 @@ export function currentMandate(): Pick<Receipt, "mandate" | "mandate_sha256"> {
   return { mandate: ref };
 }
 
+const buildFields = (m: BuildManifest): Pick<Receipt, "build_sha256" | "build_material_sha256" | "build_prompts_sha256"> => ({
+  build_sha256: m.sha256,
+  build_material_sha256: m.material_sha256,
+  build_prompts_sha256: m.prompts_sha256,
+});
+
+/**
+ * The build a receipt is made with. Order: STET_BUILD (a build.json path), else recomputed from agent.build in
+ * .stet/config.yml (so a prompt edited without `stet agent build` still shows up), else .stet/agent/build.json.
+ * A manifest whose hashes do not match its content, or a build that cannot be computed, gives no build fields:
+ * the verifier then reports build_unreported instead of trusting a wrong hash. Never throws.
+ */
+export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "build_material_sha256" | "build_prompts_sha256" | "build_error"> {
+  const fromFile = (p: string) => {
+    try {
+      const m = JSON.parse(readFileSync(p, "utf8")) as BuildManifest;
+      return manifestProblems(m).length ? { build_error: "BAD_MANIFEST" } : buildFields(m);
+    } catch {
+      return { build_error: existsSync(p) ? "BAD_MANIFEST" : "NO_MANIFEST" };
+    }
+  };
+  const env = process.env.STET_BUILD?.trim();
+  if (env) return fromFile(resolve(env));
+  let input: ReturnType<typeof loadBuildInput>;
+  try {
+    input = loadBuildInput(root);
+  } catch {
+    return { build_error: "BAD_CONFIG" };
+  }
+  if (input) {
+    try {
+      return buildFields(buildManifest(root, input, mandateHash(root)));
+    } catch (e) {
+      // Never block a receipt, but never stay silent: the verifier treats this as build_changed (review F-001).
+      return { build_error: e instanceof BuildError ? e.code : "BUILD_FAILED" };
+    }
+  }
+  return existsSync(buildPath(root)) ? fromFile(buildPath(root)) : {};
+}
+
 export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "sig">): Receipt {
   ensureKeys(root);
   const prevLine = lastLine(root);
-  const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...currentMandate(), ...r };
+  const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...currentMandate(), ...currentBuild(root), ...r };
   body.sig = signCanonical(root, body);
   const dir = receiptDir(root);
   mkdirSync(dir, { recursive: true });
