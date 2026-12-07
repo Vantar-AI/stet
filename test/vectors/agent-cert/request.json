@@ -6,7 +6,7 @@
     "id": "agent:acme.example/support-bot",
     "name": "Acme support bot",
     "purpose": "declared: Answers customer questions and issues refunds",
-    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAU/YM6PsgnguIRgxJYM19cMUzVy7f68VnkMHD5WXfeC4=\n-----END PUBLIC KEY-----\n",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1eaXMLa50C4c77IpxVE1NAO+3HFxIKpogK49gQxrGA8=\n-----END PUBLIC KEY-----\n",
     "autonomy": "human_approves_over_limit"
   },
   "operator": {
@@ -41,10 +41,10 @@
   },
   "facts": {
     "origin": "acme.example",
-    "key_sha256": "2797bdd2c654cf14ab15143712949ec917e5b2e72c9f5e50c198ba6c3dc7d968"
+    "key_sha256": "f73da5027f25cf1152adeef3d1e9e33befb182a4b4cd37252459a05a53fe5cdc"
   },
   "receipts": {
-    "head_sha256": "58dd9245d22239f3df174add72e8217a3d3c4fa3992fd69df48f303805b46c92"
+    "head_sha256": "d464b316d4815b2a7d5c4d7f1797c0d7f09c0a8311afe4829d79bbc295b88211"
   },
-  "sig": "uTNw0CR+yO8XcuXiLFdWIRegTKwXoETHgWmkVrvXbxk4JLAcE2RVF6IbTaC6rx8fE5SOP5S0MEDhdo7X5gCeDQ=="
+  "sig": "MiiC3X66d/CdWXfoUr0GluJosHGpluiK92uSQukCN7IuVA1RHRjYUp4/EXf50S+9m7VtEPKX3bCyXOEux/rfBg=="
 }

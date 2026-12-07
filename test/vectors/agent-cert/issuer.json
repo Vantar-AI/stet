@@ -2,29 +2,29 @@
   "v": 1,
   "type": "stet-issuer",
   "name": "TEST issuer, not Stet",
-  "root": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAOXO8OgEmQ9cV82YNtqzKK+ikxPxACQtGQupP2MK6tD8=\n-----END PUBLIC KEY-----\n",
+  "root": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAbHltd2bGbjLCjc/DucNjfIBgi7zghMNdusc69GcouS0=\n-----END PUBLIC KEY-----\n",
   "keys": [
     {
       "v": 1,
       "type": "stet-key",
       "key_id": "test-issuing-1",
       "role": "issuing",
-      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEADuZbGu9ABrRPg0sthL9jK7ACSWOX3ua/OIdKVIm6eGc=\n-----END PUBLIC KEY-----\n",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAtOCpTQWfyrcAi/7THh1P5ZS9NZqRfcVdQ8RV3elSYdM=\n-----END PUBLIC KEY-----\n",
       "not_before": "2026-01-01",
       "not_after": "2027-12-31",
-      "root_sha256": "653e9d7cd69359e1ea751e3d0df9a32b2a991b1b6f76886ed521e68c576fe291",
-      "sig": "Npk8T3yvzuCLz5ua82e6s2CQYCv8Enr8q5OWHv3VveEnD4OBeggbBRztRGA5ekLiyLDIyIOvHuGyoeqTNlUlDg=="
+      "root_sha256": "fccaa4de9958fbc1e0c5d2ec7b46b743369944668dc331a4e16bf2324dbd515e",
+      "sig": "qknQ4D3h1REN/g98MwrWcAsUOvWtlLDTU5B/LiyjWqtPdbUszP09ArOdh66ynGYyTyyLYNr4Z81BlcWm9ceUDg=="
     },
     {
       "v": 1,
       "type": "stet-key",
       "key_id": "rogue-issuing-1",
       "role": "issuing",
-      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAkj9/1SJz2peGMtGjzXZqJ/wHXhkL7toM1MGqmDjvXLs=\n-----END PUBLIC KEY-----\n",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAE8/goj4Lce3kMhxZMFzOB6lrw2gLRhk0pBsHlwL0H88=\n-----END PUBLIC KEY-----\n",
       "not_before": "2026-01-01",
       "not_after": "2027-12-31",
-      "root_sha256": "bf72dd4a24411bdd589ec42f409ceee8561201b08dea994fd545ce8990efea95",
-      "sig": "JUH0cCEBhRqBPfQ06mj7ckiiFd0c1PGVtr0wP2Uy3alx20GCLviBnjIZWujz0pe38ui309DAKBBl8Nbd6PV9AA=="
+      "root_sha256": "a3963860d006324abff74e3a45eaaae05229b2d65240044d93a71fc07a314da4",
+      "sig": "o8Ny2DO7t4btBgCCLmlXuZcd8+Z63NcDdR0jGBu9qK+ELQHK/5O6XaRPO1wvMeOO5LAvKiCcrLYk+LpCM5yaCw=="
     }
   ],
   "revoked_keys": []

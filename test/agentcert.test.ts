@@ -218,3 +218,26 @@ test("vectors match the JSON schemas' field lists", () => {
   fields(schema("issuer.v1.schema.json"), vec("issuer.json") as unknown as Record<string, unknown>);
   fields(schema("mandate.v1.schema.json"), vec("mandate.json") as unknown as Record<string, unknown>);
 });
+
+// Build fingerprint vectors (0.12): one certificate with agent.build, receipts for each verify row.
+test("vectors: build-valid certificate passes the full check and each receipts file gives its row", () => {
+  const c = vec("build-valid.json");
+  expect(c.agent.build?.proof).toBe("declared");
+  expect(certShapeProblems(c)).toEqual([]);
+  const ds = [...domainSerials(), c.serial];
+  const v = (file: string) => full(c, { receipts: lines(file), domainSerials: ds });
+  expect(v("build-same.jsonl").valid).toBe(true);
+  expect(v("build-same.jsonl").retest_due).toBeUndefined();
+  const changed = v("build-changed.jsonl");
+  expect(changed.valid).toBe(false);
+  expect(changed.reasons).toEqual(["build_changed"]);
+  const retest = v("build-retest.jsonl");
+  expect(retest.valid).toBe(true);
+  expect(retest.retest_due).toBe(true);
+  const unrep = v("build-unreported.jsonl");
+  expect(unrep.valid).toBe(true);
+  expect(unrep.warnings.join(" ")).toContain("build_unreported");
+  // forging the build hash in a receipt breaks its signature
+  const forged = lines("build-changed.jsonl").map((l) => l.replace(/"build_material_sha256":"[0-9a-f]{64}"/, `"build_material_sha256":"${c.agent.build!.material_sha256}"`));
+  expect(full(c, { receipts: forged, domainSerials: ds }).reasons).toContain("bad_receipts");
+});
