@@ -20,7 +20,7 @@ import { getFact, searchFacts, type Mode } from "./serve";
 import { today } from "./spec";
 import { buildRequest, issueIntoState, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
-import { BuildError, buildManifest, loadBuildInput, mandateHash, writeManifest } from "./build";
+import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -86,6 +86,7 @@ Certified agents (see AGENT-CERT.md):
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
+  agent diff [<cert.json>] [--mandate <file>]  What changed since the certificate's build (material / minor) and the next step
   agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
@@ -713,6 +714,36 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         if (e instanceof BuildError) fail(e.code, e.message, flags);
         throw e;
       }
+    }
+    case "diff": {
+      // What changed since the certificate's build, and what that means for the certificate (AGENT-CERT.md, Build fingerprint).
+      const certFile = pos[1] ?? requestPath(root);
+      if (!existsSync(certFile)) fail("NOT_FOUND", `no such certificate or request: ${certFile}`, flags);
+      const cert = JSON.parse(readFileSync(certFile, "utf8")) as { level?: AgentCert["level"]; agent?: { build?: AgentCert["agent"]["build"] } };
+      const cb = cert.agent?.build ?? fail("NOT_FOUND", `${certFile} has no agent.build: it was made without a build fingerprint`, flags);
+      const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml", flags);
+      let now: BuildManifest;
+      try {
+        now = buildManifest(root, input!, mandateHash(root, str(flags, "mandate") ? resolve(str(flags, "mandate")!) : undefined));
+      } catch (e) {
+        if (e instanceof BuildError) fail(e.code, e.message, flags);
+        throw e;
+      }
+      const level = cert.level ?? "verified";
+      const archived = existsSync(archivePath(root, cb!.sha256)) ? (JSON.parse(readFileSync(archivePath(root, cb!.sha256), "utf8")) as BuildManifest) : undefined;
+      const same = now!.sha256 === cb!.sha256;
+      const changes = archived && manifestProblems(archived).length === 0 ? diffManifests(archived, now!) : undefined;
+      // Without the archived manifest, the hashes still give the verdict, only not the field list.
+      const coarse: BuildChange[] = [];
+      if (!changes) {
+        if (now!.material_sha256 !== cb!.material_sha256) coarse.push({ field: "material (model, tools, MCP, mandate)", class: "material" });
+        if (now!.prompts_sha256 !== cb!.prompts_sha256) coarse.push({ field: "prompts", class: "prompts" });
+        if (!coarse.length && !same) coarse.push({ field: "code", class: "code" });
+      }
+      const list = changes ?? coarse;
+      const verdict = changeVerdict(list, level, cb!.prompts_material === true || now!.prompts_material);
+      const next = verdict === "material" ? "the certificate is invalid for this build: send a renew request (stet agent init) and deploy only after the new certificate" : verdict === "minor" ? "the certificate stays valid, a retest is due: run stet behave, then renew" : "nothing to do";
+      return out({ certificate: certFile, level, verdict, changes: list, fields_known: !!changes, next }, () => [`${certFile} (${level}): ${verdict === "none" ? "same build" : `${verdict} change`}`, ...list.map((c) => `  ${c.class.padEnd(8)} ${c.field}${c.from !== undefined || c.to !== undefined ? `: ${c.from ?? "(none)"} -> ${c.to ?? "(removed)"}` : ""}`), ...(changes ? [] : list.length ? ["  (no archived manifest for the certified build: only the class is known)"] : []), `  next: ${next}`].join("\n"), flags);
     }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).

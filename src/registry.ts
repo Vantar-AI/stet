@@ -62,6 +62,7 @@ ${row("Autonomy", esc(cert.agent.autonomy))}
 ${s ? row("May do", esc(s.actions.join(", "))) : ""}
 ${limits ? row("Limits", `<ul>${limits}</ul>`) : ""}
 ${s?.human_approval_over ? row("Human approval over", esc(s.human_approval_over)) : ""}
+${cert.agent.build ? row("Build", `<code>${esc(cert.agent.build.material_sha256.slice(0, 16))}</code> (material hash, ${esc(cert.agent.build.proof)} by the operator). A material change to model, tools, MCP servers or mandate makes this certificate invalid.`) : ""}
 ${row("Serial", `<code>${esc(cert.serial)}</code>`)}
 ${row("Valid", `${esc(cert.not_before)} to ${esc(cert.expires)}`)}
 ${row("Checked by", esc(cert.auditor.id))}

@@ -275,3 +275,32 @@ test("end to end: request takes build.json, self-declared cert carries it, verif
   const ok = verifyCert(c, { roots: [], on: "2026-12-11" });
   expect(ok.warnings.join()).toContain("build not checked");
 });
+
+// ---- task 5: diff ----
+import { changeVerdict, diffManifests } from "../src/build";
+
+test("diffManifests names each changed field with its class", () => {
+  const a = buildManifest(tmp, base(), M);
+  writeFileSync(join(tmp, "prompts/system.md"), "changed prompt\n");
+  const b = buildManifest(tmp, { ...base(), model: { provider: "anthropic", id: "claude-opus-5-5-20261001" }, tools: [{ name: "issue_refund", version: "2.4.0" }, { name: "pay", version: "1.0.0" }] }, M);
+  const d = diffManifests(a, b);
+  const f = Object.fromEntries(d.map((c) => [c.field, c.class]));
+  expect(f.model).toBe("material");
+  expect(f["tools.issue_refund"]).toBe("material");
+  expect(f["tools.pay"]).toBe("material");
+  expect(f["prompts.prompts/system.md"]).toBe("prompts");
+  expect(diffManifests(a, a)).toEqual([]);
+  const removed = diffManifests(b, { ...b, tools: b.tools.filter((t) => t.name !== "pay") });
+  expect(removed).toEqual([{ field: "tools.pay", from: "1.0.0", class: "material" }]);
+});
+
+test("changeVerdict follows decision 1", () => {
+  const p = [{ field: "prompts.x", class: "prompts" as const }];
+  const c = [{ field: "code", class: "code" as const }];
+  expect(changeVerdict([], "verified", false)).toBe("none");
+  expect(changeVerdict(p, "verified", false)).toBe("minor");
+  expect(changeVerdict(p, "verified", true)).toBe("material");
+  expect(changeVerdict(p, "audited", false)).toBe("material");
+  expect(changeVerdict(c, "audited", false)).toBe("minor");
+  expect(changeVerdict([{ field: "model", class: "material" }], "self_declared", false)).toBe("material");
+});
