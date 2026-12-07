@@ -10,7 +10,7 @@ import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildM
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
-import { actProblems } from "./act";
+import { actProblemsAll } from "./act";
 import {
   loadIssuer,
   loadRevocations,
@@ -463,18 +463,27 @@ export function renewIntoState(
   if (req.agent.id !== old.agent.id) throw new Error(`the request is for ${req.agent.id}, the certificate for ${old.agent.id}`);
   if (req.operator.domain !== old.operator.domain) throw new Error("the operator domain changed: issue a new certificate");
   if (!samePublicKey(req.agent.receipt_key, old.agent.receipt_key)) throw new Error("the receipt key changed: issue a new certificate");
-  if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
-  const logEntries = verifyLog(readLogText(p.log), undefined, []).entries;
-  if (logEntries.some((e) => e.event === "renew" && e.renews === oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
+  const issuerDoc = loadIssuer(state);
+  const logCheck = verifyLog(readLogText(p.log), issuerDoc, [issuerDoc.root]);
+  if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
+  // Revoked in the list or in the log (review G-010).
+  if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.event === "revoke" && e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
+  if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
   const level = o.level ?? old.level;
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
-  const change = buildChangeClass(old.agent.build, req.agent.build, level);
+  // Anything but the build that differs from the old certificate makes the change material (review G-003):
+  // a new mandate, operator detail, facts key or agent field must pass all checks again.
+  const sameApartFromBuild = canonical(renewComparable(certBody(req))) === canonical(renewComparable(certBody(old as unknown as AgentRequest)));
+  const buildClass = buildChangeClass(old.agent.build, req.agent.build, level);
+  const change = !sameApartFromBuild ? "material" : buildClass;
   const pass = (id: string) => o.checks.some((c) => c.id === id && c.result === "pass");
   let checks = o.checks;
   let days = o.days;
+  // scheduled with a material change at audited still needs the auditor's build review (review G-010).
+  if (o.reason === "scheduled" && change === "material" && level === "audited" && !pass("build_review")) throw new Error("a material change at audited needs a passing build_review check, also with --reason scheduled");
   if (o.reason === "build_change") {
-    if (change === "none") throw new Error("the request has the same build as the certificate: nothing to renew for build_change");
+    if (buildClass === "none") throw new Error("the request has the same build as the certificate: nothing to renew for build_change");
     if (level !== old.level) throw new Error("a build_change renewal keeps the level: use --reason scheduled to change it");
     if (change === "minor") {
       if (!pass("behavior_retest")) throw new Error("a minor build change needs a passing behavior_retest check (stet behave on the new build)");
@@ -487,7 +496,7 @@ export function renewIntoState(
     }
   }
   const keyDoc = signerFor(state, o.priv);
-  const issuer = loadIssuer(state);
+  const issuer = issuerDoc;
   const inWindow = trustedKey(issuer, keyDoc.key_id, [issuer.root], { on: day });
   if (!inWindow.ok) throw new Error(`cannot issue on ${day}: ${inWindow.why}`);
   if (keyDoc.role === "auditor" && old.issuer.key_id !== keyDoc.key_id) throw new Error(`only an issuing key or ${old.issuer.key_id} can renew ${oldSerial}`);
@@ -497,6 +506,12 @@ export function renewIntoState(
   writeJson(join(p.certs, `${serial}.json`), cert);
   appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason }, issued);
   return { cert, change };
+}
+
+/** The parts of a certificate body that a minor renewal must keep: all but agent.build and the receipts head. */
+function renewComparable(b: ReturnType<typeof certBody>) {
+  const { build: _b, ...agent } = b.agent as AgentPart;
+  return clean({ agent, operator: b.operator, mandate: b.mandate, facts: b.facts, links: b.links });
 }
 
 const readLogText = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
@@ -604,13 +619,15 @@ export function certShapeProblems(c: unknown): string[] {
 export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<CertCheck["receipts"]> {
   const v = verifyLines(lines, cert.agent.receipt_key);
   const problems: { id: string; problem: string }[] = [...v.problems];
+  const acts: Receipt[] = [];
   for (const line of lines) {
     try {
       const r = JSON.parse(line) as Receipt;
       if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
-      for (const ap of actProblems(cert.mandate.summary, r)) problems.push({ id: r.id, problem: ap });
+      acts.push(r);
     } catch {}
   }
+  problems.push(...actProblemsAll(cert.mandate.summary, acts));
   return { ok: problems.length === 0, count: v.count, problems };
 }
 
@@ -768,8 +785,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       // older revocation list (from before the revocation) is served.
       const rev = l.entries.find((e) => e.event === "revoke" && e.serial === cert.serial);
       if (rev) add("revoked", `revoke entry in the log${(rev as { reason?: string }).reason ? ` (${(rev as { reason?: string }).reason})` : ""}`);
-      if (supersededSerials(l.entries, o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial)) {
-        const by = l.entries.find((e) => e.event === "renew" && e.renews === cert.serial);
+      const trustedRenew = (e: (typeof l.entries)[number]) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial);
+      const by = l.entries.find((e) => e.event === "renew" && e.renews === cert.serial && trustedRenew(e));
+      if (by) {
         add("superseded", `renewed as ${by?.serial}${by?.reason ? ` (${by.reason})` : ""} on ${by?.ts.slice(0, 10)}: verify that certificate`);
       }
     }

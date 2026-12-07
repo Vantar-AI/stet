@@ -63,12 +63,26 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 2. The action is not in `actions`: `deny`.
 3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`.
 4. Today's `act` receipts for the action with outcome `ok`, plus this amount, are over `max_per_day`: `deny`.
-5. The amount is over `human_approval_over` (`"<amount> <currency>"`, same currency): `ask`.
+5. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse gives `deny`.
 6. Else `allow`.
 
 An action that moves money under a limit needs `--amount` and `--currency`; without them the check gives `deny`.
 
-`stet agent verify --receipts` checks every `act` receipt that ran (outcome `ok` or `error`; `blocked` attempts are evidence that the check worked) against the certificate's mandate summary: an action outside `actions` (`action_outside_mandate`), an amount over `max_per_action` or in another currency (`over_limit`), and `outcome: ok` with `decision: deny` or with `ask` and no `approved_by` (`unapproved`). Each one is a receipt problem, so the result is `bad_receipts`.
+`stet agent verify --receipts` checks every `act` receipt against the certificate's mandate summary. A `blocked` receipt only needs a valid shape: the call did not run, so it is evidence that the check worked. For calls that ran (`ok` or `error`):
+
+| Problem | When |
+|---|---|
+| `bad_act` | No `action`, an unknown `outcome` or `decision`, or an amount that is not a decimal with a currency |
+| `action_outside_mandate` | The action is not in `actions` |
+| `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency |
+| `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
+
+Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
+
+Limits:
+- `stet act record` writes what the caller says. It does not run the check again. Verify finds a wrong `decision` only through the rules above.
+- The daily limit in `stet act check` is not atomic: two calls checked at the same moment both see the old sum. Verify still finds the overrun afterwards.
+- In observe mode the hook lets every call run and records the real decision, so verify shows each call that enforcing would have stopped.
 
 ## Signature
 

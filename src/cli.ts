@@ -120,19 +120,22 @@ Exit codes: 0 ok · 1 check found errors · 2 usage or input error`;
 
 type Flags = Record<string, string | boolean>;
 
-function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags } {
+function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags; repeated: string[] } {
   const pos: string[] = [];
   const flags: Flags = {};
+  const repeated: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith("--")) {
       const [k, inline] = a.slice(2).split("=", 2) as [string, string | undefined];
+      // A flag given twice is an error: a later copy must never override an earlier one (review G-001).
+      if (k in flags) repeated.push(k);
       if (inline !== undefined) flags[k] = inline;
       else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[k] = argv[++i]!;
       else flags[k] = true;
     } else pos.push(a);
   }
-  return { cmd: pos.shift(), pos, flags };
+  return { cmd: pos.shift(), pos, flags, repeated };
 }
 
 const str = (f: Flags, k: string) => (typeof f[k] === "string" ? (f[k] as string) : undefined);
@@ -203,7 +206,8 @@ function githubReport(root: string, findings: Finding[], s: ReturnType<typeof st
 }
 
 async function main() {
-  const { cmd, pos, flags } = parseArgs(process.argv.slice(2));
+  const { cmd, pos, flags, repeated } = parseArgs(process.argv.slice(2));
+  if (repeated.length) fail("BAD_ARGS", `flag given twice: --${repeated.join(", --")}`, flags);
   if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
   if (cmd === "version" || flags.version) return void process.stdout.write(VERSION + "\n");
   const root = resolve(str(flags, "root") ?? process.cwd());
@@ -596,6 +600,10 @@ function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "
 // Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
 async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
+  // A value flag without a value (--amount --observe) is an error, never a boolean (review G-001).
+  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result"]) {
+    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
   const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
   const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
   const readArg = (k: string): string | Buffer | undefined => {

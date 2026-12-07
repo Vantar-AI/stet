@@ -92,3 +92,25 @@ test("a renew line signed by an auditor key cannot supersede another key's certi
   const old = issueIntoState(state, req(), { level: "verified", checks: CHECKS, priv: priv() });
   expect(() => renewIntoState(state, old.serial, req({ code: { commit: "b".repeat(40) } }), { reason: "build_change", checks: [{ id: "behavior_retest", result: "pass" }], priv: privateKeyFromPem(aud.privatePem) })).toThrow("only an issuing key");
 });
+
+test("G-003: a minor renewal that also changes the mandate needs all checks", () => {
+  const { sealWith } = require("../src/keys");
+  const { folderPrivateKey } = require("../src/receipts");
+  const old = issueIntoState(state, req(), { level: "verified", checks: CHECKS, priv: priv(), issued: "2026-12-01T10:00:00.000Z" });
+  writeFileSync(join(op, "mandate.json"), JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.com/bot", actions: ["answer", "pay"], limits: [{ action: "pay", max_per_action: "1000000.00", currency: "USD" }], signed_by: "person:a@acme.com" }));
+  const fresh = buildRequest(op, RI());
+  const { sig: _s, ...body } = fresh;
+  // the operator keeps the old material hash by hand and changes only build.sha256
+  const forged = sealWith(folderPrivateKey(op), { ...body, agent: { ...body.agent, build: { ...old.agent.build!, sha256: "f".repeat(64) } } });
+  expect(() => renewIntoState(state, old.serial, forged, { reason: "build_change", checks: [{ id: "behavior_retest", result: "pass" }], priv: priv(), issued: "2026-12-05T10:00:00.000Z" })).toThrow("missing checks");
+  expect(renewIntoState(state, old.serial, forged, { reason: "build_change", checks: CHECKS, priv: priv(), issued: "2026-12-05T10:00:00.000Z" }).change).toBe("material");
+});
+
+test("G-010: scheduled with a material change at audited needs build_review; a revoke in the log blocks renew", () => {
+  const a = issueIntoState(state, req(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: priv() });
+  const next = req({ tools: [{ name: "refund", version: "2.0.0" }] });
+  expect(() => renewIntoState(state, a.serial, next, { reason: "scheduled", checks: [...CHECKS, ...AUDIT], priv: priv() })).toThrow("build_review");
+  const { appendLog } = require("../src/issuer");
+  appendLog(state, priv(), "iss-1", { event: "revoke", serial: a.serial, reason: "operator_request" });
+  expect(() => renewIntoState(state, a.serial, next, { reason: "scheduled", checks: [...CHECKS, ...AUDIT, { id: "build_review", result: "pass" }], priv: priv() })).toThrow("revoked");
+});

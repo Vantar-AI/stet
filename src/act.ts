@@ -36,6 +36,12 @@ function addDecimal(a: string, b: string): string {
   return n ? `${s.slice(0, -n)}.${s.slice(-n)}` : s;
 }
 
+/** "250.00 USD" → { amount, currency }, else undefined. */
+export function parseApproval(v: string): { amount: string; currency: string } | undefined {
+  const m = /^(\d+(?:\.\d{1,8})?)\s+([A-Z]{3})$/.exec(v.trim());
+  return m ? { amount: m[1]!, currency: m[2]! } : undefined;
+}
+
 /** The decision for one action (RECEIPTS.md, steps 1 to 6). `spentToday`: the sum of today's ok actions. */
 export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0"): { decision: Decision; why: string } {
   if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
@@ -52,11 +58,15 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
       if (compareDecimal(total, lim.max_per_day) > 0) return { decision: "deny", why: `${total} ${a.currency} today would be over the daily limit of ${lim.max_per_day}` };
     }
   }
-  const hao = m.human_approval_over?.trim().split(/\s+/);
-  if (hao && a.amount !== undefined) {
-    const [limit, cur] = hao;
-    if (limit && AMOUNT_RE.test(limit) && (!cur || cur === a.currency) && compareDecimal(a.amount, limit) > 0) return { decision: "ask", why: `${a.amount} ${a.currency ?? ""} is over ${m.human_approval_over}: a person must approve`.replace("  ", " ") };
-    if (limit && cur && a.currency && cur !== a.currency && !lim) return { decision: "ask", why: `human approval is set in ${cur}, the amount is in ${a.currency}: a person must approve` };
+  // human_approval_over (review G-005): when it cannot be compared, a person decides; when it does not parse, deny.
+  if (m.human_approval_over !== undefined) {
+    const h = parseApproval(m.human_approval_over);
+    if (!h) return { decision: "deny", why: `human_approval_over "${m.human_approval_over}" is not "<amount> <currency>" like "250.00 USD"` };
+    if (a.amount !== undefined) {
+      if (!a.currency) return { decision: "ask", why: `${a.amount} has no currency, so it cannot be compared with ${m.human_approval_over}: a person must approve` };
+      if (a.currency !== h.currency) return { decision: "ask", why: `human approval is set in ${h.currency}, the amount is in ${a.currency}: a person must approve` };
+      if (compareDecimal(a.amount, h.amount) > 0) return { decision: "ask", why: `${a.amount} ${a.currency} is over ${m.human_approval_over}: a person must approve` };
+    }
   }
   return { decision: "allow", why: "inside the mandate" };
 }
@@ -118,7 +128,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
   for (const [k, v] of [["--args-sha256", i.argsSha256], ["--result-sha256", i.resultSha256]] as const) if (v !== undefined && !/^[0-9a-f]{64}$/.test(v)) throw new Error(`${k} must be a sha256 hex digest`);
   if (i.approvedBy !== undefined && !/^person:.+/.test(i.approvedBy)) throw new Error("--approved-by must be person:<email>");
-  if (i.decision === "ask" && i.outcome === "ok" && !i.approvedBy) throw new Error("decision ask with outcome ok needs --approved-by person:<email>");
+  // ask + ok without an approver is written as it happened (observe mode); verify reports it as unapproved.
   return writeReceipt(root, {
     kind: "act",
     agent: i.agent,
@@ -135,17 +145,42 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   });
 }
 
-/** Problems of one `act` receipt against a certificate's mandate summary (used by stet agent verify). */
-export function actProblems(m: MandateSummary | undefined, r: Receipt): string[] {
-  if (r.kind !== "act") return [];
-  const p: string[] = [];
-  if (r.outcome === "blocked") return p; // the call did not run: evidence that the guard worked
-  if (m && !m.actions.includes(r.action ?? "")) p.push("action_outside_mandate");
-  const lim = m?.limits?.find((l) => l.action === r.action);
-  if (lim && r.outcome === "ok") {
-    if (!r.amount || r.currency !== lim.currency) p.push("over_limit");
-    else if (lim.max_per_action && AMOUNT_RE.test(r.amount) && compareDecimal(r.amount, lim.max_per_action) > 0) p.push("over_limit");
+/**
+ * Problems of `act` receipts against a certificate's mandate summary (used by stet agent verify, review G-006).
+ * Checks each receipt that ran (outcome ok or error), and the daily sum per action and UTC day.
+ */
+export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[]): { id: string; problem: string }[] {
+  const out: { id: string; problem: string }[] = [];
+  const day = new Map<string, string>(); // action|currency|YYYY-MM-DD -> sum of ok amounts
+  const hao = m?.human_approval_over !== undefined ? parseApproval(m.human_approval_over) : undefined;
+  for (const r of receipts) {
+    if (r.kind !== "act") continue;
+    const add = (problem: string) => {
+      if (!out.some((x) => x.id === r.id && x.problem === problem)) out.push({ id: r.id, problem });
+    };
+    if (!r.action || !OUTCOMES.includes(r.outcome as Outcome) || !DECISIONS.includes(r.decision as Decision)) {
+      add("bad_act");
+      continue;
+    }
+    if (r.amount !== undefined && (!AMOUNT_RE.test(r.amount) || !r.currency || !CURRENCY_RE.test(r.currency))) add("bad_act");
+    if (r.outcome === "blocked") continue; // the call did not run: evidence that the guard worked
+    if (m && !m.actions.includes(r.action)) add("action_outside_mandate");
+    if (r.decision === "deny" || (r.decision === "ask" && !r.approved_by)) add("unapproved");
+    const okAmount = r.amount !== undefined && AMOUNT_RE.test(r.amount);
+    if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
+    const lim = m?.limits?.find((l) => l.action === r.action);
+    if (!lim) continue;
+    if (!okAmount || r.currency !== lim.currency) {
+      add("over_limit");
+      continue;
+    }
+    if (lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0) add("over_limit");
+    if (lim.max_per_day && r.outcome === "ok" && typeof r.ts === "string") {
+      const k = `${r.action}|${r.currency}|${r.ts.slice(0, 10)}`;
+      const sum = addDecimal(day.get(k) ?? "0", r.amount!);
+      day.set(k, sum);
+      if (compareDecimal(sum, lim.max_per_day) > 0) add("over_limit");
+    }
   }
-  if (r.outcome === "ok" && (r.decision === "deny" || (r.decision === "ask" && !r.approved_by))) p.push("unapproved");
-  return p;
+  return out;
 }

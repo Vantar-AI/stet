@@ -101,7 +101,12 @@ function gitState(root: string, commit: string): BuildCode {
   const key = `${resolve(root)}\0${commit}`;
   const hit = gitCache.get(key);
   if (hit && Date.now() - hit.at < 2000) return hit.v;
-  const dirty = execFileSync("git", ["status", "--porcelain", "--untracked-files=no", "--", ".", ":(exclude).stet"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+  // The whole repository counts, also when the Stet folder is a subfolder of it (review G-004).
+  const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const top = realpathSync(git(["rev-parse", "--show-toplevel"], root));
+  const rel = relative(top, realpathSync(resolve(root))).split(sep).join("/");
+  const own = rel ? `${rel}/.stet` : ".stet";
+  const dirty = git(["status", "--porcelain", "--untracked-files=no", "--", ".", `:(exclude)${own}`], top) !== "";
   const v: BuildCode = dirty ? { commit, dirty: true } : { commit };
   gitCache.set(key, { at: Date.now(), v });
   return v;

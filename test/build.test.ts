@@ -388,3 +388,20 @@ test("F-007: agent init refuses a build.json older than the config, or a config 
   writeFileSync(join(tmp, "prompts", "system.md"), "new prompt\n");
   expect(() => buildRequest(tmp, input)).toThrow("older than agent.build");
 });
+
+test("G-004: an edit elsewhere in the repo makes a Stet subfolder's build dirty", () => {
+  const git = (...a: string[]) => execFileSync("git", a, { cwd: tmp, stdio: "ignore" });
+  const sub = join(tmp, "agent");
+  mkdirSync(join(sub, "prompts"), { recursive: true });
+  writeFileSync(join(sub, "prompts", "system.md"), "p\n");
+  mkdirSync(join(tmp, "src"));
+  writeFileSync(join(tmp, "src", "tool.py"), "a = 1\n");
+  git("init", "-q");
+  git("add", ".");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "x");
+  clearGitCache();
+  expect(buildManifest(sub, { ...base(), code: { commit: "auto" } }, M).code.dirty).toBeUndefined();
+  writeFileSync(join(tmp, "src", "tool.py"), "a = 2\n");
+  clearGitCache();
+  expect(buildManifest(sub, { ...base(), code: { commit: "auto" } }, M).code.dirty).toBe(true);
+});

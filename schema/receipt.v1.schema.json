@@ -164,5 +164,26 @@
       "type": "string",
       "pattern": "^person:.+"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "act"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "action",
+          "outcome",
+          "decision"
+        ]
+      }
+    }
+  ]
 }

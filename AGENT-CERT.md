@@ -323,9 +323,10 @@ The issuer runs `stet issuer renew <old-serial> <request.json> --reason build_ch
 
 - The request must name the same agent id, operator domain and receipt key as the old certificate. A new key needs a new certificate. The old certificate must not be revoked or superseded.
 - `build_change`: the request's `agent.build` must differ from the old one.
-  - Minor change: the checks are the old ones plus a passing `behavior_retest`. The new certificate keeps the old expiry.
+  - Minor change: the checks are the old ones plus a passing `behavior_retest`. The new certificate keeps the old expiry. Minor means only the build changed in a minor way: if anything else differs from the old certificate (mandate, operator, facts, links, any other agent field, or hidden fields), it is a material change.
   - Material change: all checks of the level again. At `audited`, also a passing `build_review` (the auditor reviewed the diff). The new certificate gets a full term.
-- `scheduled`: a normal renewal with all checks of the level and a full term.
+- `scheduled`: a normal renewal with all checks of the level and a full term. A material change at `audited` also needs `build_review` here.
+- The old certificate must not be revoked in the revocation list or in the log, and the issuer log must verify.
 - The log gets one line `{"event":"renew","serial":"<new>","renews":"<old>","reason":"<reason>","cert_sha256":"…"}`.
 - The old certificate is then superseded. `stet agent verify` with the log reports `superseded` for it. A renew line counts only when an `issuing` key or the key that issued the old certificate signed it, so an auditor cannot supersede another issuer's certificate.
 - The registry marks the old certificate `superseded`, points the agent id to the new one, and shows the date of the last build change.

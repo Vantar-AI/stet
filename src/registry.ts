@@ -130,7 +130,17 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   const logEntries = verifyLog(existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [], undefined, []).entries;
   const keyOf = new Map(certs.map((c) => [c.serial, c.issuer.key_id]));
   const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));
-  const buildChange = new Map(logEntries.filter((e) => e.event === "renew" && e.reason === "build_change" && e.serial).map((e) => [e.serial!, e.ts.slice(0, 10)]));
+  // Last build change: a renew whose new certificate names another build than the one it replaces, whatever the reason.
+  const bySerial = new Map(certs.map((c) => [c.serial, c]));
+  const buildChange = new Map<string, string>();
+  for (const e of logEntries) {
+    if (e.event !== "renew" || !e.serial || !e.renews) continue;
+    const a = bySerial.get(e.renews)?.agent.build?.sha256;
+    const b = bySerial.get(e.serial)?.agent.build?.sha256;
+    const prev = buildChange.get(e.renews);
+    if (a !== b) buildChange.set(e.serial, e.ts.slice(0, 10));
+    else if (prev) buildChange.set(e.serial, prev);
+  }
   for (const cert of certs) {
     // Serial and agent id become paths: check them again, never trust the state folder blindly.
     const m = AGENT_ID_RE.exec(cert.agent.id);
