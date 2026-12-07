@@ -1,6 +1,6 @@
 # Plan: build fingerprint, so a certificate notices when the agent changes
 
-Status (07.12.2026): APPROVED by Malte (all 4 decisions below). Tasks 1-6 DONE and committed on branch `build-fingerprint` (134 tests pass). Task 7: independent review running. Open: renew log reason `build_change` needs a change in `src/issuer.ts` (security code, Malte reviews), so it is not built yet.
+Status (07.12.2026): Tasks 1-7 DONE on branch `build-fingerprint`, plus renew (`stet issuer renew`, reason build_change|scheduled, `superseded`) and `stet act check|record` with PraisonAI hooks (Malte 07.12.: build everything, nothing left out). Review 1 (F-001..F-011) fixed. Review 2 on renew + act running. Then: Malte reviews `src/issuer.ts` and `src/agentcert.ts` renew code, tags 0.12.0.
 Rope-length: 1 for Parts A to C (certificate and receipt signing code, independent review before the release tag). Rope 2 for Part E.
 
 ## Why
