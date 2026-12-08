@@ -80,7 +80,7 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `approval_bad` | (0.13) The `approval` does not verify: see [Signed approvals](#signed-approvals-since-013) |
 | `approval_reused` | (0.13) An earlier receipt carries an approval with the same `nonce` |
 | `ts_backwards` | (0.13) The receipt's `ts` is earlier than the `ts` of a receipt before it in the chain |
-| `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; `stet act record` refuses such a `--started-at`) |
+| `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, is more than 24 hours before `ts` (a call may run at most 24 hours), or is before the `ts` of the previous receipt in the chain (so an approval cannot be used after its expiry by back-dating the start). `stet act record` refuses such a `--started-at`. Record calls that overlap in time one after the other, or give the later one no `--started-at`. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
 

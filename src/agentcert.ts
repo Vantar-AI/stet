@@ -427,7 +427,10 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   const serial = o.serial ?? nextSerial(state, issued.slice(0, 4));
   const p = statePaths(state);
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
-  const logEntries = verifyLog(readLogText(p.log), issuer, [issuer.root]).entries;
+  // Accreditation reads the log: fail closed when it does not verify (review N-1).
+  const logCheck = verifyLog(readLogText(p.log), issuer, [issuer.root]);
+  if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
+  const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   mkdirSync(p.certs, { recursive: true });

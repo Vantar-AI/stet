@@ -8,7 +8,7 @@ import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval,
 import { compareDecimal } from "./deal";
 import { sha } from "./keys";
 import { loadPeople } from "./people";
-import { readReceipts, writeReceipt, type Receipt } from "./receipts";
+import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
 export type Decision = "allow" | "ask" | "deny";
@@ -209,6 +209,12 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)) || Date.parse(i.startedAt) > now + SKEW_MS)) throw new Error("--started-at must be an ISO time in UTC, not in the future");
   // A call may run at most 24 h: an older started_at would move an approval check far back in time.
   if (i.startedAt !== undefined && now - Date.parse(i.startedAt) > MAX_CALL_MS) throw new Error("--started-at is more than 24 h ago: a call may run at most 24 h");
+  // The call started after the previous receipt in the chain: a call cannot reach back past it (approval expiry).
+  if (i.startedAt !== undefined) {
+    const prev = lastLine(root);
+    const prevTs = prev ? (JSON.parse(prev) as Receipt).ts : undefined;
+    if (prevTs && Date.parse(i.startedAt) < Date.parse(prevTs)) throw new Error(`--started-at is before the previous receipt (${prevTs}): a call starts after the last receipt`);
+  }
   const args_sha256 = i.args !== undefined ? sha(i.args) : i.argsSha256;
   // The call ran (or was blocked): its receipt is always written. An approval that does not hold is kept as
   // evidence but does not count: approved_by stays empty, so verify reports the call as unapproved.
@@ -263,8 +269,11 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
   let nameOnly = 0;
   let unchecked = 0;
   let latest = -Infinity; // the latest ts so far in log order
+  let prevTs: string | undefined; // ts of the previous receipt in the chain
   for (const r of receipts) {
     const t = typeof r?.ts === "string" ? Date.parse(r.ts) : NaN;
+    const before = prevTs;
+    prevTs = typeof r?.ts === "string" ? r.ts : prevTs;
     const backwards = !Number.isNaN(t) && t < latest;
     if (!Number.isNaN(t)) latest = Math.max(latest, t);
     if (r.kind !== "act") continue;
@@ -275,6 +284,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     if (backwards) add("ts_backwards", `${r.ts} is before an earlier receipt in the chain`);
     if (r.started_at !== undefined && (typeof r.started_at !== "string" || !ISO_UTC.test(r.started_at) || Number.isNaN(Date.parse(r.started_at)) || Number.isNaN(t) || Date.parse(r.started_at) > t)) add("bad_act", "started_at must be an ISO time in UTC, not after ts");
     else if (typeof r.started_at === "string" && t - Date.parse(r.started_at) > MAX_CALL_MS) add("bad_act", "started_at is more than 24 h before ts");
+    else if (typeof r.started_at === "string" && before && Date.parse(r.started_at) < Date.parse(before)) add("bad_act", "started_at is before the previous receipt's ts");
     if (!r.action || !OUTCOMES.includes(r.outcome as Outcome) || !DECISIONS.includes(r.decision as Decision)) {
       add("bad_act");
       continue;

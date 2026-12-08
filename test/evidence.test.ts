@@ -1,12 +1,12 @@
 // 0.13 part B: signed evidence from testers (EVIDENCE.md).
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, certShapeProblems, issueIntoState, selfDeclare, writeRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { buildManifest, writeManifest } from "../src/build";
-import { addTester, delegate, removeTester, statePaths } from "../src/issuer";
+import { addTester, appendLog, delegate, readLogLines, removeTester, statePaths, testerAccredited, verifyLog } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, signWith } from "../src/keys";
 import { folderPrivateKey } from "../src/receipts";
 import {
@@ -636,4 +636,45 @@ test("F-7: keys documents reject unknown fields, duplicate keys and non-Ed25519 
   const { generateKeyPairSync } = require("node:crypto");
   const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" }).toString();
   expect(keysDocProblems({ ...d, keys: [{ key_sha256: keyFingerprint(rsa), public_key: rsa, not_after: "2030-01-01" }] }).join()).toContain("Ed25519");
+});
+
+// ---------- review fixes 2 (N-1 to N-3; N-4 in runtime-trust.test.ts) ----------
+
+test("N-1: only the root may write tester and key log lines; issuance fails closed on a bad log", async () => {
+  const s = statement();
+  const { file } = issued("audited", [s]);
+  const oldDoc = join(tmp, "issuer-old.json");
+  copyFileSync(p().issuer, oldDoc);
+  removeTester(state, privateKeyFromPem(root.privatePem), "redteam.example", "2026-12-05T00:00:00.000Z");
+  // an issuing key appends a re-accreditation after the root's removal
+  appendLog(state, privateKeyFromPem(issuing.privatePem), "iss-1", { event: "tester", key_ref: "redteam.example", reason: "accredited: redteam until 2030-01-01" }, "2026-12-06T00:00:00.000Z");
+  const old = JSON.parse(readFileSync(oldDoc, "utf8"));
+  const lc = verifyLog(readLogLines(state), old, [root.publicPem]);
+  expect(lc.ok).toBe(false);
+  expect(lc.problems.map((x) => x.problem).join()).toContain("must be signed by the root");
+  // even given the raw entries, the issuing-key line is ignored: the root's removal stands
+  expect(testerAccredited(old, [root.publicPem], "redteam.example", "redteam", "2026-12-10", lc.entries).ok).toBe(false);
+  // with the stale document the certificate does not pass
+  expect((await verify(file, { issuerFile: oldDoc })).valid).toBe(false);
+  // the issuer refuses to issue on a log that does not verify
+  expect(() => issueIntoState(state, request(), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s]) })).toThrow("log does not verify");
+});
+
+test("N-2: a narrower re-accreditation by the root wins over a stale issuer document", () => {
+  const old = JSON.parse(readFileSync(p().issuer, "utf8"));
+  const entries = () => verifyLog(readLogLines(state), old, [root.publicPem]).entries;
+  expect(testerAccredited(old, [root.publicPem], "redteam.example", "redteam", "2026-12-10", entries()).ok).toBe(true);
+  addTester(state, privateKeyFromPem(root.privatePem), { domain: "redteam.example", kinds: ["guardrail"], notAfter: "2030-01-01", ts: "2026-12-02T00:00:00.000Z" });
+  expect(readLogLines(state).at(-1)).toContain("tester_sha256");
+  const stale = testerAccredited(old, [root.publicPem], "redteam.example", "redteam", "2026-12-10", entries());
+  expect(stale).toMatchObject({ ok: false });
+  expect(stale.why).toContain("out of date");
+  const cur = JSON.parse(readFileSync(p().issuer, "utf8"));
+  expect(testerAccredited(cur, [root.publicPem], "redteam.example", "guardrail", "2026-12-10", entries()).ok).toBe(true);
+  expect(testerAccredited(cur, [root.publicPem], "redteam.example", "redteam", "2026-12-10", entries()).ok).toBe(false);
+});
+
+test("N-3: private address forms: hex-mapped, compatible, 6to4, Teredo, site-local, discard, documentation", () => {
+  for (const a of ["::ffff:7f00:1", "0:0:0:0:0:ffff:7f00:0001", "::127.0.0.1", "2002:7f00:1::1", "2002:c0a8:101::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "fec0::1", "100::1", "64:ff9b::a00:1", "198.51.100.1", "203.0.113.5", "192.0.2.1", "fe80::1%en0", "1:2:3:4:5:6:7:8:9", "not-an-ip"]) expect([a, privateAddress(a)]).toEqual([a, true]);
+  for (const a of ["8.8.8.8", "::ffff:8.8.8.8", "2002:0808:0808::1", "2606:4700::1111", "2a00:1450:4001:80b::200e"]) expect([a, privateAddress(a)]).toEqual([a, false]);
 });

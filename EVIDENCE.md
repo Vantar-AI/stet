@@ -95,7 +95,7 @@ Before it signs a certificate (`stet issuer issue` and `stet issuer renew`, code
 
 `stet agent verify` reads each listed statement from `--evidence <dir>`, else from the operator's `.well-known` (online only). It reads tester keys from `--evidence-keys`, else from the tester's `.well-known`.
 
-The evidence step runs only when the certificate's signature and issuer are trusted (no `bad_format`, `bad_signature` or `untrusted_issuer`), so a forged file makes no requests. Fetches use HTTPS, no redirects, at most 256 KB each, 10 s per request, and run in parallel under one deadline of 20 s for all of them. Before a fetch, the host name is resolved: a name that resolves to a loopback, private, link-local, CGNAT, multicast or reserved address is not fetched, and internal names (`localhost`, `.local`, `.internal`, `.corp`, `.lan`, `.home`, `.arpa` and similar) are refused as issuers.
+The evidence step runs only when the certificate's signature and issuer are trusted (no `bad_format`, `bad_signature` or `untrusted_issuer`), so a forged file makes no requests. Fetches use HTTPS, no redirects, at most 256 KB each, 10 s per request, and run in parallel under one deadline of 20 s for all of them. Before a fetch, the host name is resolved: a name that resolves to a loopback, private, link-local, site-local, CGNAT, documentation, benchmark, discard, multicast or reserved address is not fetched. IPv4 inside IPv6 is checked too (mapped, compatible, NAT64, 6to4), and Teredo addresses are refused, and internal names (`localhost`, `.local`, `.internal`, `.corp`, `.lan`, `.home`, `.arpa` and similar) are refused as issuers.
 
 | Statement | Result per entry | Reason |
 |---|---|---|

@@ -741,3 +741,15 @@ test("N1: a call may run at most 24 h: record refuses an older --started-at, ver
   const stretched = { ...r, started_at: new Date(Date.parse(r.ts) - 24 * 3600 * 1000 - 1000).toISOString() };
   expect(actProblemsAll({ actions: ["lookup"] }, [stretched])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "started_at is more than 24 h before ts" }));
 });
+
+test("N-4: started_at may not reach back before the previous receipt (approval expiry)", () => {
+  const first = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow" });
+  const earlier = new Date(Date.parse(first.ts) - 60_000).toISOString();
+  expect(() => recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: earlier })).toThrow("previous receipt");
+  const r = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: first.ts });
+  expect(actProblemsAll({ actions: ["lookup"] }, [first, r]).map((x) => x.problem)).not.toContain("bad_act");
+  const back = { ...r, started_at: earlier };
+  expect(actProblemsAll({ actions: ["lookup"] }, [first, back])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "started_at is before the previous receipt's ts" }));
+  // the first receipt in a chain has no previous one: only the 24 h cap applies
+  expect(actProblemsAll({ actions: ["lookup"] }, [back]).map((x) => x.problem)).not.toContain("bad_act");
+});

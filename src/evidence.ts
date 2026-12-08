@@ -364,20 +364,65 @@ export function checkStatement(stmt: unknown, c: CheckContext): StatementCheck {
 const OVERALL_DEADLINE_MS = 20_000;
 const PER_REQUEST_MS = 10_000;
 
-/** Loopback, private, link-local, CGNAT, multicast and reserved addresses (IPv4, IPv6, IPv4-mapped). */
+/** IPv4 bytes that are not public: this network, private, loopback, link-local, CGNAT, documentation, benchmark, multicast, reserved. */
+function private4(a: number, b: number, c: number): boolean {
+  return (
+    a === 0 || a === 10 || a === 127 || a >= 224 ||
+    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)
+  );
+}
+
+/** Parse an IPv6 address (with "::" and a trailing dotted IPv4) into 16 bytes; undefined when it is not one. */
+export function ipv6Bytes(addr: string): number[] | undefined {
+  let x = addr.toLowerCase().split("%")[0]!;
+  let tail: number[] = [];
+  const v4 = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(x);
+  if (v4) {
+    if (isIP(v4[2]!) !== 4) return undefined;
+    const q = v4[2]!.split(".").map(Number);
+    tail = [(q[0]! << 8) | q[1]!, (q[2]! << 8) | q[3]!];
+    x = v4[1]!.endsWith("::") ? v4[1]! : v4[1]!.slice(0, -1);
+  }
+  const halves = x.split("::");
+  if (halves.length > 2) return undefined;
+  const part = (h: string) => (h === "" ? [] : h.split(":"));
+  const head = part(halves[0]!);
+  const rest = halves.length === 2 ? part(halves[1]!) : [];
+  const groups = [...head, ...rest].map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
+  if (groups.some(Number.isNaN)) return undefined;
+  const total = groups.length + tail.length;
+  if (halves.length === 1 ? total !== 8 : total > 7) return undefined;
+  const words = [...groups.slice(0, head.length), ...Array(8 - total).fill(0), ...groups.slice(head.length), ...tail];
+  return words.flatMap((w) => [w >> 8, w & 255]);
+}
+
+/**
+ * Loopback, private, link-local, CGNAT, documentation, multicast and reserved addresses, for IPv4 and IPv6,
+ * including IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4) and Teredo. Anything that does not parse is private.
+ */
 export function privateAddress(addr: string): boolean {
-  const v = isIP(addr);
+  const v = isIP(addr.split("%")[0]!);
   if (v === 4) {
-    const [a, b] = addr.split(".").map(Number) as [number, number];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+    const [a, b, c] = addr.split(".").map(Number) as [number, number, number];
+    return private4(a, b, c);
   }
-  if (v === 6) {
-    const x = addr.toLowerCase();
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(x);
-    if (mapped) return privateAddress(mapped[1]!);
-    return x === "::" || x === "::1" || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || /^ff/.test(x) || x.startsWith("64:ff9b:") || x.startsWith("2001:db8");
-  }
-  return true;
+  if (v !== 6) return true;
+  const b = ipv6Bytes(addr);
+  if (!b) return true;
+  const zero = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
+  const emb = (i: number) => private4(b[i]!, b[i + 1]!, b[i + 2]!);
+  if (zero(0, 10) && b[10] === 0xff && b[11] === 0xff) return emb(12); // ::ffff:a.b.c.d (mapped)
+  if (zero(0, 12)) return true; // ::, ::1, ::a.b.c.d (compatible, deprecated)
+  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) return true; // 64:ff9b::/96 NAT64 and 64:ff9b:1::/48 local
+  if (b[0] === 0x01 && b[1] === 0x00 && zero(2, 8)) return true; // 100::/64 discard
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return true; // 2001::/32 Teredo
+  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true; // 2001:db8::/32 documentation
+  if (b[0] === 0x20 && b[1] === 0x02) return emb(2); // 2002::/16 6to4: the IPv4 address in bytes 2-5
+  if ((b[0]! & 0xfe) === 0xfc) return true; // fc00::/7 unique local
+  if (b[0] === 0xfe && (b[1]! & 0xc0) >= 0x80) return true; // fe80::/10 link-local, fec0::/10 site-local
+  if (b[0] === 0xff) return true; // multicast
+  return false;
 }
 
 /** Refuse a host that is an internal name or resolves to a non-public address (review F-6). */

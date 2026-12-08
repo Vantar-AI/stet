@@ -105,8 +105,10 @@ The Stet root decides whose evidence counts for the audited level. The issuer do
 ```
 
 - `kinds`: the evidence kinds the tester is accredited for (`redteam`, `guardrail`, `sandbox`, `monitoring`, `other`). `not_after`: the last day of the accreditation.
-- Change the list only with the root key: `stet issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>` and `stet issuer tester remove <domain> --root-key - --state <dir>`. Each change writes a root-signed `tester` line to the log. Then rebuild and publish the registry.
-- At audited, the issuer requires at least one valid `redteam` statement from a tester accredited for `redteam` on the issue day. `stet agent verify` checks the accreditation again on the check day: when the tester was removed, its accreditation ended, or the last `tester` log line for the domain says `removed`, the statement no longer counts, and an audited certificate without another counting red-team statement fails with `evidence_bad`.
+- Change the list only with the root key: `stet issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>` and `stet issuer tester remove <domain> --root-key - --state <dir>`. Each change writes a root-signed `tester` line to the log. An accreditation line carries `tester_sha256`, the sha256 of the canonical JSON of the signed entry. Then rebuild and publish the registry.
+- `tester` and `key` log lines must be signed by the root (`key_id: root`). A line of these events signed by an issuing or auditor key makes the log fail to verify. The issuer refuses to issue or renew on a log that does not verify.
+- At audited, the issuer requires at least one valid `redteam` statement from a tester accredited for `redteam` on the issue day. `stet agent verify` checks the accreditation again on the check day, with the issuer document and (when it verifies) the log. The newest root-signed `tester` line for the domain decides: after `removed`, the tester does not count; after an accreditation, the issuer document's entry counts only when its hash equals that line's `tester_sha256`. So an older issuer document cannot bring back a removed tester or a wider list of kinds, as long as the verifier reads the newer log. When the tester no longer counts, an audited certificate without another counting red-team statement fails with `evidence_bad`.
+- Limit: the log has no signed head. Someone who serves an old issuer document together with an older log prefix (one that still verifies and has the certificate's line) can show an accreditation that the root has since removed. The online check of `revoked.json` and the newest log narrows this; a signed log head is planned.
 - A tester domain equal to or under the operator's registrable domain never counts, even when accredited. "Registrable domain" is the last two labels, or the last three under common two-label public suffixes (`co.uk`, `com.au` and others); see the limits in [EVIDENCE.md](EVIDENCE.md#limits).
 - Statements by other testers are still shown, with the label "not accredited, does not count for audited". At verified they count as before.
 - Accreditation is the basis of the paid Stet tester and auditor licence: a tester pays to be listed, and the root removes it when the licence ends or the tester breaks the rules.
@@ -161,7 +163,8 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `reason` | For `revoke` and key revocations. For `renew`: `build_change` or `scheduled`. |
 | `renews` | For `renew`: the serial of the certificate it replaces |
 | `key_ref` | For `key`: the key that was delegated or revoked. For `tester`: the tester's domain. |
-| `key_id` | The key that signed the line. `root` for `key` events. |
+| `tester_sha256` | For a `tester` accreditation (since 0.13): sha256 of the canonical JSON of the root-signed tester entry |
+| `key_id` | The key that signed the line. `root` for `key` and `tester` events; other keys may not write them. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
 
 ## Registry
