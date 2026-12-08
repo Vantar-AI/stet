@@ -22,7 +22,9 @@ import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_L
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { attestPolicyProblems, minTcbWarning } from "./tee";
+import { X509Certificate } from "node:crypto";
+import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
+import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
@@ -167,9 +169,11 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--evidence <dir>] [--evidence-keys a.json,b.json --trust-local-keys] [--offline]   Statements the request lists
                                must verify; audited needs an accredited tester's red-team statement for the request's build,
                                with keys fetched from the tester's domain (local key files only with --trust-local-keys, logged)
-             [--attest-policy policy.json]   Verify the request's attestation (stet-attest-policy: vendor roots, allowed
-                               measurements) and add hardware (attested) to the certificate; fails when it does not verify,
-                               or when the evidence or nonce is already in the state. Warns when the policy has no min_tcb
+             [--attest-policy policy.json]   Verify the request's attestation (stet-attest-policy: allowed measurements;
+                               ark_sha256 can only narrow the pinned AMD roots) and add hardware (attested) to the certificate;
+                               fails when it does not verify, or when the evidence or nonce is already in the state. Warns
+                               when the policy has no min_tcb
+             [--trust-extra-root root.pem]   Also trust this vendor root (not pinned): warns, logged as extra_root_sha256
   issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
                                (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
   issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>   Accredit a tester
@@ -1481,7 +1485,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         days: num(flags, "days"),
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
-        attestPolicy: attestPolicy(flags),
+        ...attestTrust(flags),
         hide: (str(flags, "hide") ?? "").split(",").map((x) => x.trim()).filter(Boolean),
         onDisclosures: (d) => {
           const f = resolve(str(flags, "disclosures-out") ?? fail("BAD_ARGS", "--hide needs --disclosures-out <file> (send that file to the operator, never publish it)", flags));
@@ -1506,7 +1510,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         days: num(flags, "days"),
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
-        attestPolicy: attestPolicy(flags),
+        ...attestTrust(flags),
       });
       return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
@@ -1703,8 +1707,38 @@ main();
 
 const publicKeyPemOfFolder = (root: string) => readFileSync(join(stetDir(root), "keys", "public.pem"), "utf8");
 
+/**
+ * --attest-policy and --trust-extra-root for stet issuer issue|renew. The extra root (a PEM certificate or public key)
+ * adds one vendor root beyond the pinned AMD roots: it prints a warning, and the log line of a certificate whose chain
+ * ends in it records extra_root_sha256 (AGENT-CERT.md, Pinned roots).
+ */
+function attestTrust(flags: Flags): { attestPolicy?: import("./tee").AttestPolicy; extraRoot?: string } {
+  const extraRoot = trustExtraRoot(flags);
+  const policy = attestPolicy(flags, extraRoot);
+  if (extraRoot && !policy) fail("BAD_ARGS", "--trust-extra-root needs --attest-policy", flags);
+  return { ...(policy ? { attestPolicy: policy } : {}), ...(extraRoot ? { extraRoot } : {}) };
+}
+
+function trustExtraRoot(flags: Flags): string | undefined {
+  if (flags["trust-extra-root"] === undefined) return undefined;
+  const f = str(flags, "trust-extra-root") ?? fail("BAD_ARGS", "--trust-extra-root needs a PEM file (certificate or public key)", flags);
+  if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
+  const text = readFileSync(f!, "utf8");
+  let sha256: string;
+  try {
+    const cert = splitPem(text);
+    if (cert.length > 1) throw new Error("one root per --trust-extra-root");
+    sha256 = keyFingerprint(cert.length ? new X509Certificate(cert[0]!).publicKey.export({ type: "spki", format: "pem" }).toString() : text);
+  } catch (e) {
+    return fail("BAD_ARGS", `${f} is not a PEM certificate or public key: ${(e as Error).message}`, flags);
+  }
+  if (isPinnedArk(sha256)) fail("BAD_ARGS", `${f} is a pinned AMD root already (${sha256}): leave out --trust-extra-root`, flags);
+  process.stderr.write(`stet: warning: --trust-extra-root: trusting vendor root ${sha256} from ${f} besides the pinned AMD roots. A certificate whose chain ends in it records extra_root_sha256 in the log, and verifiers do not show it as attested.\n`);
+  return sha256;
+}
+
 /** --attest-policy <file>: the issuer's attestation policy (stet-attest-policy, AGENT-CERT.md). */
-function attestPolicy(flags: Flags): import("./tee").AttestPolicy | undefined {
+function attestPolicy(flags: Flags, extraRoot?: string): import("./tee").AttestPolicy | undefined {
   const f = str(flags, "attest-policy");
   if (!f) return undefined;
   if (!existsSync(f)) fail("NOT_FOUND", `no such file: ${f}`, flags);
@@ -1714,7 +1748,7 @@ function attestPolicy(flags: Flags): import("./tee").AttestPolicy | undefined {
   } catch (e) {
     return fail("BAD_ARGS", `${f}: ${(e as Error).message}`, flags);
   }
-  const problems = attestPolicyProblems(p);
+  const problems = attestPolicyProblems(p, extraRoot ? [extraRoot] : []);
   if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-attest-policy: ${problems.join("; ")}`, flags);
   const policy = p as import("./tee").AttestPolicy;
   // min_tcb stays optional, but an issuer must see that it accepts any firmware (review of PR #36).

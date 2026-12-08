@@ -2,11 +2,13 @@
 // confidential VM, bound to the receipt key and the build. Format and limits: AGENT-CERT.md, Hardware keys and attestation.
 // SECURITY CODE (rope 1): the issuer sets `hardware` in a certificate only when verifyAttestation passes.
 //
-// Verified here: AMD SEV-SNP (attestation report v2+, VCEK chain ARK -> ASK -> VCEK, VCEK only).
+// Verified here: AMD SEV-SNP (attestation report v2+, VCEK chain ARK -> ASK -> VCEK, VCEK only). Since 0.14 the ARK
+// must be a pinned AMD root (tee-roots.ts) or an extra root the issuer named with --trust-extra-root.
 // Carried but not verified (never "attested"): Intel TDX, NVIDIA confidential computing, TPM 2.0 quotes.
 import { createPublicKey, verify, X509Certificate } from "node:crypto";
 import { certExtensions, intValue, readTlv } from "./der";
 import { canonical, keyFingerprint, sha } from "./keys";
+import { PINNED_ARK_SHA256 } from "./tee-roots";
 
 export const TEE_PLATFORMS = ["sev-snp", "tdx", "nvidia-cc", "tpm"] as const;
 export type TeePlatform = (typeof TEE_PLATFORMS)[number];
@@ -81,7 +83,7 @@ export interface SnpTcb {
 }
 
 export interface SnpPolicy {
-  ark_sha256: string[]; // sha256 hex of the AMD ARK keys (SPKI DER) the issuer trusts
+  ark_sha256?: string[]; // since 0.14 optional: narrows the pinned AMD ARK keys (SPKI DER sha256); default all pinned
   measurements: string[]; // 96 hex: the launch measurements the issuer accepts
   vmpl?: number; // the VMPL the report must come from; default 0 (the most privileged level)
   min_tcb?: SnpTcb; // the oldest firmware the issuer accepts (strongly recommended)
@@ -102,18 +104,38 @@ export interface AttestPolicy {
 const isHexList = (v: unknown, len: number) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.length === len && /^[0-9a-f]+$/.test(x));
 const isByte = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
 
-/** Strict check of a stet-attest-policy (schema/attest-policy.v1.schema.json). Empty list = valid. */
-export function attestPolicyProblems(p: unknown): string[] {
+/**
+ * The ARK keys a check may end in: the pinned AMD roots, plus `extraRoots` (sha256 hex) that the issuer named with
+ * --trust-extra-root. Throws on an extra root that is not 64 lowercase hex.
+ */
+export function trustedArks(extraRoots: readonly string[] = []): string[] {
+  for (const r of extraRoots) if (!HEX64.test(r)) throw new Error(`an extra root must be the sha256 of an SPKI key (64 lowercase hex), got ${JSON.stringify(r)}`);
+  return [...new Set([...PINNED_ARK_SHA256, ...extraRoots])];
+}
+
+/**
+ * Strict check of a stet-attest-policy (schema/attest-policy.v1.schema.json). Empty list = valid. Since 0.14 the
+ * policy can only narrow trust: each ark_sha256 must be a pinned AMD root or one of `extraRoots`.
+ */
+export function attestPolicyProblems(p: unknown, extraRoots: readonly string[] = []): string[] {
   const x = p as Record<string, unknown> | null;
   if (!x || typeof x !== "object" || Array.isArray(x)) return ["the policy must be a JSON object"];
   const out: string[] = [];
+  for (const r of extraRoots) if (!HEX64.test(r)) out.push(`an extra root must be the sha256 of an SPKI key (64 lowercase hex), got ${JSON.stringify(r)}`);
+  if (out.length) return out;
   for (const k of Object.keys(x)) if (!["v", "type", "sev-snp"].includes(k)) out.push(`unknown field ${k}`);
   if (x.v !== 1 || x.type !== "stet-attest-policy") out.push("not a stet-attest-policy v1");
   const s = x["sev-snp"] as Record<string, unknown> | undefined;
   if (s === undefined) return out;
   if (!s || typeof s !== "object" || Array.isArray(s)) return [...out, "sev-snp must be an object"];
   for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce", "max_age_days"].includes(k)) out.push(`unknown field sev-snp.${k}`);
-  if (!isHexList(s.ark_sha256, 64)) out.push("sev-snp.ark_sha256 must be a non-empty list of 64 lowercase hex characters");
+  if (s.ark_sha256 !== undefined) {
+    if (!isHexList(s.ark_sha256, 64)) out.push("sev-snp.ark_sha256 must be a non-empty list of 64 lowercase hex characters");
+    else {
+      const trusted = trustedArks(extraRoots);
+      for (const r of s.ark_sha256 as string[]) if (!trusted.includes(r)) out.push(`sev-snp.ark_sha256 ${r} is not a pinned AMD root: the policy can only narrow the pinned roots (another root needs --trust-extra-root)`);
+    }
+  }
   if (!isHexList(s.measurements, 96)) out.push("sev-snp.measurements must be a non-empty list of 96 lowercase hex characters");
   if (s.vmpl !== undefined && !(Number.isInteger(s.vmpl) && (s.vmpl as number) >= 0 && (s.vmpl as number) <= 3)) out.push("sev-snp.vmpl must be 0, 1, 2 or 3");
   if (s.max_age_days !== undefined) {
@@ -249,15 +271,15 @@ export function splitPem(text: string): string[] {
  * Verify an attestation for a receipt key and build, under the issuer's policy, at time `at`.
  * Unsupported platforms never pass. Never throws: anything unexpected is bad_evidence.
  */
-export function verifyAttestation(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date): AttestResult {
+export function verifyAttestation(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date, extraRoots: readonly string[] = []): AttestResult {
   try {
-    return verifyAttestationInner(a, receiptKeyPem, buildSha256, policy, at);
+    return verifyAttestationInner(a, receiptKeyPem, buildSha256, policy, at, extraRoots);
   } catch (e) {
     return { ok: false, platform: String((a as Partial<Attestation> | undefined)?.platform), problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
   }
 }
 
-function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date): AttestResult {
+function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date, extraRoots: readonly string[]): AttestResult {
   const platform = String((a as Partial<Attestation>)?.platform);
   const fail = (problem: AttestProblem, detail: string): AttestResult => ({ ok: false, platform, problems: [{ problem, detail }] });
   const shape = attestationShapeProblems(a);
@@ -272,12 +294,12 @@ function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha2
   if (a.binding_sha256 !== binding.toString("hex")) return fail("binding_mismatch", "binding_sha256 is not the binding of agent.receipt_key and agent.build.sha256");
   if (!VERIFIED_PLATFORMS.includes(a.platform)) return fail("unsupported_platform", `${a.platform} evidence is carried but not verified by this Stet version`);
   if (!policy) return fail("no_policy", "no attestation policy");
-  const pp = attestPolicyProblems(policy);
+  const pp = attestPolicyProblems(policy, extraRoots);
   if (pp.length) return fail("no_policy", `the attestation policy is not valid: ${pp.join("; ")}`);
   if (!policy["sev-snp"]) return fail("no_policy", "no sev-snp entry in the issuer's attestation policy");
   // The signature, age and single use of the nonce are checked by the issuer against its state (agentcert.ts).
   if (policy["sev-snp"].requires_nonce && !a.nonce) return fail("nonce_missing", "the policy requires an issuer nonce: get one with stet issuer attest-nonce, then attest with --nonce");
-  return verifySevSnp(Buffer.from(a.evidence, "base64"), a.certs ?? [], binding, policy["sev-snp"], at);
+  return verifySevSnp(Buffer.from(a.evidence, "base64"), a.certs ?? [], binding, policy["sev-snp"], at, extraRoots);
 }
 
 // ---------- AMD SEV-SNP ----------
@@ -326,18 +348,21 @@ function extInt(ext: Map<string, Buffer>, oid: string): number {
   return intValue(t.value);
 }
 
-/** Verify one SEV-SNP report under a policy entry. Never throws: anything unexpected is bad_evidence. */
-export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date): AttestResult {
-  const pp = attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": policy });
+/**
+ * Verify one SEV-SNP report under a policy entry. The ARK must be in the policy's ark_sha256, or (without it) a pinned
+ * AMD root or one of `extraRoots`. Never throws: anything unexpected is bad_evidence.
+ */
+export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date, extraRoots: readonly string[] = []): AttestResult {
+  const pp = attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": policy }, extraRoots);
   if (pp.length) return { ok: false, platform: "sev-snp", problems: [{ problem: "no_policy", detail: `the attestation policy is not valid: ${pp.join("; ")}` }] };
   try {
-    return verifySevSnpInner(report, certPems, binding, policy, at);
+    return verifySevSnpInner(report, certPems, binding, policy, at, trustedArks(extraRoots));
   } catch (e) {
     return { ok: false, platform: "sev-snp", problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
   }
 }
 
-function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date): AttestResult {
+function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date, trusted: string[]): AttestResult {
   const problems: AttestResult["problems"] = [];
   const add = (problem: AttestProblem, detail: string) => problems.push({ problem, detail });
   const done = (extra: Partial<AttestResult> = {}): AttestResult => ({ ok: problems.length === 0, platform: "sev-snp", ...extra, problems });
@@ -351,7 +376,7 @@ function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, 
   if (((report.readUInt32LE(SNP.signingKey) >> 2) & 0x7) !== 0) add("unsupported_product", "the report is signed by a VLEK or no key: only VCEK is supported");
   if (problems.length) return done();
 
-  // 1. The chain: VCEK <- ASK <- ARK, ARK pinned by the issuer's policy.
+  // 1. The chain: VCEK <- ASK <- ARK. The ARK is a pinned AMD root (or an extra root), narrowed by the policy.
   if (certPems.length !== 3) {
     add("bad_chain", "need 3 certificates: VCEK, ASK, ARK");
     return done();
@@ -364,7 +389,8 @@ function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, 
     return done();
   }
   const rootSha = keyFingerprint(ark.publicKey.export({ type: "spki", format: "pem" }).toString());
-  if (!policy.ark_sha256.includes(rootSha)) add("untrusted_root", `ARK key ${rootSha} is not in the issuer's policy`);
+  const allowedRoots = policy.ark_sha256 ?? trusted;
+  if (!allowedRoots.includes(rootSha) || !trusted.includes(rootSha)) add("untrusted_root", `ARK key ${rootSha} is not ${policy.ark_sha256 ? "in the policy's ark_sha256" : "a pinned AMD root"}`);
   if (!ark.ca || !ask.ca) add("bad_chain", "ARK and ASK must be CA certificates");
   if (!ark.checkIssued(ark) || !ark.verify(ark.publicKey)) add("bad_chain", "ARK is not self-signed");
   if (!ask.checkIssued(ark) || !ask.verify(ark.publicKey)) add("bad_chain", "ASK is not signed by ARK");

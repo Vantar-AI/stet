@@ -19,7 +19,6 @@
     "sev-snp": {
       "type": "object",
       "required": [
-        "ark_sha256",
         "measurements"
       ],
       "additionalProperties": false,
@@ -31,7 +30,7 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
           },
-          "description": "sha256 of the trusted AMD ARK keys (SPKI DER)."
+          "description": "Since 0.14 optional. sha256 of AMD ARK keys (SPKI DER) to accept: a subset of the roots pinned in Stet (src/tee-roots.ts), or a root named with --trust-extra-root. It can only narrow trust. Default: all pinned roots."
         },
         "measurements": {
           "type": "array",

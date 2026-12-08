@@ -13,6 +13,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
+import { isPinnedArk } from "./tee-roots";
 import { hardwareShapeProblems, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
@@ -380,6 +381,7 @@ export interface IssueOptions {
   evidence?: IssueEvidence; // the statements the request lists and the testers' keys (EVIDENCE.md)
   accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
   attestPolicy?: AttestPolicy; // since 0.13: verify the request's attestation under this policy and set `hardware`
+  extraRoot?: string; // since 0.14: sha256 of a vendor root key the issuer trusts beyond the pinned ones (--trust-extra-root, logged)
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -404,7 +406,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   let hardware: HardwarePart | undefined;
   if (o.attestPolicy) {
     if (!req.attestation) throw new Error("--attest-policy was given, but the request has no attestation (stet agent attest)");
-    const a = verifyAttestation(req.attestation, req.agent.receipt_key, req.agent.build?.sha256, o.attestPolicy, new Date(issued));
+    const a = verifyAttestation(req.attestation, req.agent.receipt_key, req.agent.build?.sha256, o.attestPolicy, new Date(issued), o.extraRoot ? [o.extraRoot] : []);
     if (!a.ok) throw new Error(`the attestation does not verify: ${a.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
     hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256! };
     checks.push({ id: "attestation", result: "pass", on: day, method: `${req.attestation.platform} report, chain to vendor root ${a.root_sha256!.slice(0, 16)}…, report data = receipt key + build`, evidence_sha256: req.attestation.evidence_sha256 });
@@ -464,7 +466,7 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
     writeJson(p.revoked, signRevocations(o.priv, keyDoc.key_id, [], issued));
   }
-  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot) }, issued);
   return cert;
 }
 
@@ -532,6 +534,12 @@ export function makeAttestNonce(state: string, priv: KeyObject, issued = nowIso(
   return sealWith(priv, { v: 1 as const, type: "stet-attest-nonce" as const, nonce: randomBytes(32).toString("hex"), issued, key_id: keyDoc.key_id }) as AttestNonce;
 }
 
+/** The log field for a certificate whose attestation chain ends in an extra root (--trust-extra-root), not a pinned one. */
+function extraRootField(cert: AgentCert, extraRoot: string | undefined): Pick<LogEntry, "extra_root_sha256"> {
+  const r = cert.hardware?.root_sha256;
+  return r && extraRoot && r === extraRoot && !isPinnedArk(r) ? { extra_root_sha256: r } : {};
+}
+
 /** Replace a certificate: a new serial, a renew line in the log that names the old serial. */
 export function renewIntoState(
   state: string,
@@ -594,7 +602,7 @@ export function renewIntoState(
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logCheck.entries, issued);
   const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
-  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot) }, issued);
   return { cert, change };
 }
 
@@ -664,6 +672,7 @@ export interface VerifyOptions {
   on?: string;
   now?: Date; // for next_update of the revocation list; default the clock
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
+  extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
 }
 
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build"];
@@ -979,7 +988,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else warnings.push("domain not checked");
 
   const valid = reasons.length === 0;
-  const attested = valid && !!cert.hardware;
+  // Since 0.14: attested only when the chain ended in a pinned AMD root (or a root this verifier names itself).
+  const rootOk = !!cert.hardware && (isPinnedArk(cert.hardware.root_sha256) || (o.extraTeeRoots ?? []).includes(cert.hardware.root_sha256));
+  if (valid && cert.hardware && !rootOk) warnings.push(`hardware.root_sha256 ${cert.hardware.root_sha256} is not a pinned AMD root (the issuer used --trust-extra-root): not shown as attested`);
+  const attested = valid && rootOk;
   const label = valid ? (attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]) : null;
   return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}) };
 }

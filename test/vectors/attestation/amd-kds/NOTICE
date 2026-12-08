@@ -1,0 +1,10 @@
+AMD SEV-SNP certificate chains (ASK first, ARK second), fetched 2026-12-08 from the AMD Key Distribution Service:
+
+Milan.pem  https://kdsintf.amd.com/vcek/v1/Milan/cert_chain  file sha256 22e62f8d2c21a156470145fc75f7b5a377cb053ced3e97f0bd3f8d8ca5941ce6
+Genoa.pem  https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain  file sha256 e6ecc853fa56d3170a624d40851f98a1036f974b50204ea69e6aec91d777aca3
+Turin.pem  https://kdsintf.amd.com/vcek/v1/Turin/cert_chain  file sha256 cc9a52fbed3fbc6e4a0a50149a541a75938f975658909c2a6084767829b36e85
+
+The files are unchanged. ARK key sha256 (SPKI DER), pinned in src/tee-roots.ts:
+ARK-Milan 9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9
+ARK-Genoa 429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831
+ARK-Turin 4f125410563a2ab9a50356f9243f6fe0b6f73de98603f53f90339c70e9d7ad08
