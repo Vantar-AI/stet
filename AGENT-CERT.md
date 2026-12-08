@@ -393,7 +393,9 @@ stet keys                                  # algorithm, storage, key sha256
 ```
 
 - The key is ECDSA P-256 (most chips do not do Ed25519). Receipts then carry ES256 signatures ([RECEIPTS.md](RECEIPTS.md#signature)). SCITT statements use COSE alg -7.
-- Stet keeps `.stet/keys/hardware.json` (kind, public key, a handle) and `public.pem`. There is no `private.pem`. For `secure-enclave` the handle is the CryptoKit key blob: only this Mac's Secure Enclave can use it. Stet compiles a small Swift helper with `swiftc` on first use (Xcode command line tools) into `~/.cache/stet/bin/`.
+- Stet keeps `.stet/keys/hardware.json` (kind, public key, a handle) and `public.pem`. There is no `private.pem`. For `secure-enclave` the handle is the CryptoKit key blob: only this Mac's Secure Enclave can use it. The key may only sign (`.privateKeyUsage`); `--require-presence` also asks for Touch ID or the password at every signature.
+- With `hardware.json` the folder key is always the hardware key. A `private.pem` next to it is an error (Stet never signs with it), a missing `public.pem` is restored from `hardware.json`, and a `public.pem` that is not the hardware key is an error.
+- The Swift helper: Stet compiles it on first use with `/usr/bin/xcrun swiftc` (Xcode command line tools) in a new private temp folder, then moves it to `~/.cache/stet/bin/` (or `$STET_CACHE_DIR/bin`) with its sha256 in a `.sha256` file (0600). Before each run Stet checks that the cache folder, the helper folder, the helper and the hash file are not symlinks, belong to this user and are not writable by group or others, and that the helper matches its sha256. Otherwise it refuses.
 - Search-text hashes need a secret that a hardware key cannot give out: such a folder keeps a random `keys/hmac.key` (gitignored).
 - `--kind tpm` (Linux, tpm2-tools) and `--kind pkcs11` are reserved and not implemented yet.
 - Make the hardware key before the first receipt. Stet refuses a new key in a folder that has receipts.
@@ -425,25 +427,33 @@ stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem
 
 ```json
 { "v": 1, "type": "stet-attest-policy",
-  "sev-snp": { "ark_sha256": ["<sha256 of the AMD ARK key, SPKI DER>"], "measurements": ["<96 hex: allowed launch measurements>"] } }
+  "sev-snp": { "ark_sha256": ["<sha256 of the AMD ARK key, SPKI DER>"], "measurements": ["<96 hex: allowed launch measurements>"],
+               "min_tcb": { "bl": 3, "tee": 0, "snp": 8, "ucode": 115 } } }
 ```
 
-1. The report is 1184 bytes, version 2 or later, `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
+The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
+
+1. The report is 1184 bytes, version 2, 3 or 5 (the versions whose field offsets Stet checked), `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
 2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be in `ark_sha256`. Stet does not pin AMD keys in code. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`; ARK-Milan is `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9`, ARK-Genoa `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` (fetched 2026-12-08; check them yourself).
 3. The ECDSA P-384 / SHA-384 report signature verifies with the VCEK (r and s little-endian, high bytes zero).
 4. The VCEK is for this chip and TCB: its hwID extension equals `CHIP_ID`, its TCB extensions equal `REPORTED_TCB`. Turin reports are not supported yet.
-5. The guest policy does not allow debugging (bit 19), unless the policy sets `allow_debug: true` (tests only: a debuggable guest's host can read its keys).
-6. `REPORT_DATA` is the binding of this request's `receipt_key` and `build.sha256`.
-7. `MEASUREMENT` is in `measurements`. An empty list fails.
+5. The guest policy does not allow debugging (bit 19), unless the policy sets `allow_debug: true` (tests only: a debuggable guest's host can read its keys). It does not allow a migration agent (`MIGRATE_MA`, bit 18), unless `allow_migrate_ma: true`.
+6. `VMPL` is the policy's `vmpl` (default 0): a report from a less privileged VMPL is refused. With `min_tcb`, each part of `REPORTED_TCB` (boot loader, TEE, SNP, microcode) must be at least its value.
+7. `REPORT_DATA` is the binding of this request's `receipt_key` and `build.sha256`.
+8. `MEASUREMENT` is in `measurements`. An empty list is not a valid policy.
 
-Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `debug_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`.
+`evidence_sha256`: the bytes after the signature (0x330 to 0x49f) are not signed, and `(r, s)` and `(r, n - s)` are both valid, so a report has many byte forms. For SEV-SNP the hash is over a normal form: `sha256(bytes 0x000..0x29f || r || low s)`, r and s as 48-byte big-endian. Other platforms: sha256 of the raw bytes.
+
+Renew: with `--attest-policy`, a renewal must bring a new report. The same `evidence_sha256` as the old certificate is refused, unless the policy sets `allow_evidence_reuse`. There is no issuer nonce yet: a report the operator made earlier is accepted once.
+
+Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`.
 
 ### Limits
 
 - Attestation proves which code ran with the key, not that the decisions were right. A measured VM can run a bad prompt or a wrong guardrail.
 - It is true on `verified_on`. The VM can restart with other code later; the measurement then changes only if the operator attests again. Renew needs `--attest-policy` again, else the new certificate has no `hardware`.
 - It proves the key was in a VM with an allowed measurement. That the measurement is the image of `agent.build` is the issuer's decision when it fills `measurements`. `agent.build.proof` stays `declared`.
-- No revocation of AMD keys (CRL) and no minimum TCB yet.
+- No revocation of AMD keys (CRL) yet. Without `min_tcb` any firmware version passes.
 
 ## What a certificate does not prove
 

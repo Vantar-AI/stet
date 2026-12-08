@@ -105,6 +105,8 @@ export interface ReportInput {
   policy?: bigint; // default 0x30000 (SMT allowed, reserved bit 17, no debug)
   signingKey?: number; // SIGNING_KEY field, 0 = VCEK
   version?: number;
+  vmpl?: number;
+  tail?: Buffer; // bytes after the signature (0x330..), not signed
 }
 
 export const MEASUREMENT = Buffer.alloc(48, 0x5a);
@@ -114,6 +116,7 @@ export function makeReport(r: ReportInput, vcek: KeyObject): Buffer {
   const b = Buffer.alloc(0x4a0);
   b.writeUInt32LE(r.version ?? 3, 0);
   b.writeBigUInt64LE(r.policy ?? 0x30000n, 0x08);
+  b.writeUInt32LE(r.vmpl ?? 0, 0x30);
   b.writeUInt32LE(1, 0x34);
   b.writeUInt32LE((r.signingKey ?? 0) << 2, 0x48);
   r.reportData.copy(b, 0x50);
@@ -127,6 +130,7 @@ export function makeReport(r: ReportInput, vcek: KeyObject): Buffer {
   const le = (x: Buffer) => Buffer.concat([Buffer.from(x).reverse(), Buffer.alloc(24)]);
   le(sig.subarray(0, 48)).copy(b, 0x2a0);
   le(sig.subarray(48)).copy(b, 0x2a0 + 72);
+  r.tail?.copy(b, 0x330);
   return b;
 }
 

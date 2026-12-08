@@ -4,19 +4,21 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as nodeSig
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { buildManifest } from "../src/build";
 import { ALG_EDDSA, ALG_ES256, H, parseSign1, signSign1, verifySign1 } from "../src/cose";
 import { createHardwareKey, HARDWARE_BACKENDS, HardwareUnavailable, loadHardwareSigner } from "../src/hwkeys";
-import { delegate, loadIssuer, loadRevocations, readLogLines } from "../src/issuer";
-import { generateEd25519, generateP256, keyFingerprint, sha, lowS, P256_N, privateKeyFromPem, publicKeyAlg, publicPemOf, sealWith, signBytes, signWith, strictP256, verifyBytes, verifyWith } from "../src/keys";
+import { addTester, delegate, loadIssuer, loadRevocations, readLogLines, testerAccredited, trustedKey } from "../src/issuer";
+import { addPerson, loadPeople } from "../src/people";
+import { generateEd25519, generateP256, isSigner as isSignerKey, keyFingerprint, sha, verifySealed, lowS, P256_N, privateKeyFromPem, publicKeyAlg, publicPemOf, sealWith, signBytes, signWith, strictP256, verifyBytes, verifyWith } from "../src/keys";
 import { queryHmac } from "../src/privacy";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, verifyReceipts, writeReceipt } from "../src/receipts";
 import { exportStatements, verifyStatements } from "../src/scitt";
-import { attestBinding, makeAttestation, splitPem, verifyAttestation, verifySevSnp, type Attestation, type AttestPolicy } from "../src/tee";
+import { attestBinding, attestPolicyProblems, evidenceDigest, makeAttestation, splitPem, verifyAttestation, verifySevSnp, type Attestation, type AttestPolicy } from "../src/tee";
 import { makeChain, makeReport, MEASUREMENT } from "./helpers/snp";
 
 const VEC = join(import.meta.dir, "vectors");
+const P256 = { allowP256: true };
 const lines = (f: string) => readFileSync(join(VEC, f), "utf8").split("\n").filter(Boolean);
 
 let tmp: string;
@@ -56,14 +58,16 @@ test("P-256: canonical sign and verify, always low S, one 64-byte encoding; Ed25
     const sig = signWith(priv, { n: i });
     expect(sig).toMatch(/^[A-Za-z0-9+/]{86}==$/);
     expect(strictP256(Buffer.from(sig, "base64"))).toBe(true);
-    expect(verifyWith(k.publicPem, { n: i }, sig)).toBe(true);
-    expect(verifyWith(k.publicPem, { n: i + 1 }, sig)).toBe(false);
+    expect(verifyWith(k.publicPem, { n: i }, sig, P256)).toBe(true);
+    // Ed25519 only unless the caller opts in (receipt and gateway keys).
+    expect(verifyWith(k.publicPem, { n: i }, sig)).toBe(false);
+    expect(verifyWith(k.publicPem, { n: i + 1 }, sig, P256)).toBe(false);
     // The same signature with s' = n - s is valid ECDSA, but has a second encoding: refused.
-    expect(verifyWith(k.publicPem, { n: i }, highS(Buffer.from(sig, "base64")).toString("base64"))).toBe(false);
+    expect(verifyWith(k.publicPem, { n: i }, highS(Buffer.from(sig, "base64")).toString("base64"), P256)).toBe(false);
   }
   // DER-encoded ECDSA (another encoding) is refused.
   const der = nodeSign("sha256", Buffer.from('{"n":1}'), createPrivateKey(k.privatePem)).toString("base64");
-  expect(verifyWith(k.publicPem, { n: 1 }, der)).toBe(false);
+  expect(verifyWith(k.publicPem, { n: 1 }, der, P256)).toBe(false);
   // r = 0 or s = 0 never verifies.
   expect(strictP256(Buffer.alloc(64))).toBe(false);
   // Ed25519 keeps working and a P-256 signature does not verify under an Ed25519 key.
@@ -76,7 +80,7 @@ test("P-256: canonical sign and verify, always low S, one 64-byte encoding; Ed25
   const p384 = generateKeyPairSync("ec", { namedCurve: "secp384r1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   expect(() => privateKeyFromPem(p384, { allowP256: true })).toThrow(/P-256/);
   const p384pub = createPublicKey(p384).export({ type: "spki", format: "pem" }).toString();
-  expect(verifyWith(p384pub, { a: 1 }, signWith(priv, { a: 1 }))).toBe(false);
+  expect(verifyWith(p384pub, { a: 1 }, signWith(priv, { a: 1 }), P256)).toBe(false);
 });
 
 test("P-256: lowS turns a high S into n - s and keeps the signature valid", () => {
@@ -251,7 +255,7 @@ test("sev-snp, real Milan report: reject cases", () => {
   expect(run(t)).toEqual(["bad_signature"]);
   // Measurement not in the allowed list, or an empty list (fail closed).
   expect(run(m.report, m.certs, { ...pol, measurements: ["00".repeat(48)] })).toContain("measurement_not_allowed");
-  expect(run(m.report, m.certs, { ...pol, measurements: [] })).toContain("measurement_not_allowed");
+  expect(run(m.report, m.certs, { ...pol, measurements: [] })).toEqual(["no_policy"]); // an empty list is not a valid policy
   // Not a report.
   expect(run(m.report.subarray(0, 100))).toEqual(["bad_evidence"]);
 });
@@ -327,7 +331,7 @@ test("attested: reject cases on the fake chain (binding, chip, TCB, VLEK, measur
   expect(problems(verifyAttestation(att, a.req.agent.receipt_key, undefined, a.policy, AT))).toEqual(["binding_mismatch"]);
   // The report carries another binding, but binding_sha256 claims ours: report_data_mismatch.
   const other = makeReport({ reportData: Buffer.alloc(64, 7), chipId: a.chain.chipId, tcb: a.chain.tcb }, a.chain.vcek.privateKey);
-  expect(v({ ...att, evidence: other.toString("base64"), evidence_sha256: sha(other) })).toEqual(["report_data_mismatch"]);
+  expect(v({ ...att, evidence: other.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", other) })).toEqual(["report_data_mismatch"]);
   // evidence_sha256 that does not match the evidence.
   expect(v({ ...att, evidence_sha256: "0".repeat(64) })).toEqual(["bad_evidence"]);
   // A VCEK for another chip or another TCB.
@@ -338,7 +342,7 @@ test("attested: reject cases on the fake chain (binding, chip, TCB, VLEK, measur
     const b = attestBinding(req.agent.receipt_key, req.agent.build!.sha256);
     const rep = makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: chip, tcb, ...extra }, c.vcek.privateKey);
     const arkSha = keyFingerprint(new X509Certificate(c.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
-    return { att: { ...att, evidence: rep.toString("base64"), evidence_sha256: sha(rep), certs: c.pems }, pol: { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, ark_sha256: [arkSha] } } as AttestPolicy };
+    return { att: { ...att, evidence: rep.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", rep), certs: c.pems }, pol: { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, ark_sha256: [arkSha] } } as AttestPolicy };
   };
   let x = rep2(wrongChip, a.chain.chipId);
   expect(v(x.att, x.pol)).toEqual(["chip_mismatch"]);
@@ -366,7 +370,7 @@ test("attested: reject cases on the fake chain (binding, chip, TCB, VLEK, measur
   expect(problems(verifyAttestation(att, a.req.agent.receipt_key, a.req.agent.build!.sha256, undefined, AT))).toEqual(["no_policy"]);
   expect(v(att, { v: 1, type: "stet-attest-policy" })).toEqual(["no_policy"]);
   // Platforms Stet does not verify yet: carried, never attested.
-  for (const platform of ["tdx", "nvidia-cc", "tpm"] as const) expect(v({ ...att, platform })).toEqual(["unsupported_platform"]);
+  for (const platform of ["tdx", "nvidia-cc", "tpm"] as const) expect(v({ ...att, platform, evidence_sha256: evidenceDigest(platform, Buffer.from(att.evidence, "base64")) })).toEqual(["unsupported_platform"]);
   // Unknown fields in the attestation.
   expect(v({ ...att, extra: 1 } as unknown as Attestation)).toEqual(["bad_evidence"]);
 });
@@ -378,11 +382,11 @@ test("attested: the issuer refuses on a failed attestation, a missing one, or an
   const a = attested(op);
   const is = issuerState();
   const issue = (req: AgentRequest, policy: AttestPolicy | undefined = a.policy) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-10T00:00:00.000Z" });
-  expect(() => issue(a.req, { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, measurements: [] } })).toThrow(/measurement_not_allowed/);
+  expect(() => issue(a.req, { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, measurements: ["11".repeat(48)] } })).toThrow(/measurement_not_allowed/);
   const { attestation: _a, ...noAtt } = a.req;
   const bare = sealWith(folderPrivateKey(op), (({ sig: _s, ...b }) => b)(noAtt as AgentRequest)) as AgentRequest;
   expect(() => issue(bare)).toThrow(/no attestation/);
-  const tdx = sealWith(folderPrivateKey(op), (({ sig: _s, ...b }) => b)({ ...a.req, attestation: { ...a.req.attestation!, platform: "tdx" } } as AgentRequest)) as AgentRequest;
+  const tdx = sealWith(folderPrivateKey(op), (({ sig: _s, ...b }) => b)({ ...a.req, attestation: { ...a.req.attestation!, platform: "tdx", evidence_sha256: evidenceDigest("tdx", Buffer.from(a.req.attestation!.evidence, "base64")) } } as AgentRequest)) as AgentRequest;
   expect(() => issue(tdx)).toThrow(/unsupported_platform/);
   // The attestation is covered by the request signature: changing it breaks key possession.
   expect(() => issue({ ...a.req, attestation: { ...a.req.attestation!, platform: "tdx" } })).toThrow(/key possession/);
@@ -436,4 +440,203 @@ test("P-256 gateway key: allowed in a certificate, its act receipts verify, othe
   // A gateway-signed receipt of another kind is not accepted.
   writeReceipt(folder, { kind: "read", agent: "agent:x", tool: "get", facts: [] }, gk);
   expect(verifyLines(readReceipts(folder).map((r) => r.line), publicKeyPem(folder), gw.publicPem).problems.map((p) => p.problem)).toEqual(["bad_signature"]);
+});
+
+// ---------- review fixes (F-1 … F-7) ----------
+
+test("F-1: a hardware folder never falls back to a file key", () => {
+  fakeBackend();
+  const dir = join(tmp, ".stet", "keys");
+  const doc = createHardwareKey(dir, "test-fake", { hasReceipts: false });
+  // A private.pem next to hardware.json (left over, restored, planted): refuse, never sign with it.
+  writeFileSync(join(dir, "private.pem"), generateEd25519().privatePem);
+  expect(() => folderPrivateKey(tmp)).toThrow(/hardware.json and private.pem/);
+  expect(() => writeReceipt(tmp, { kind: "read", agent: "agent:x", tool: "get", facts: [] })).toThrow(/hardware.json and private.pem/);
+  rmSync(join(dir, "private.pem"));
+  // public.pem missing: restored from hardware.json, no new key is made.
+  rmSync(join(dir, "public.pem"));
+  const k = folderPrivateKey(tmp);
+  expect(isSignerKey(k)).toBe(true);
+  expect(keyFingerprint(publicKeyPem(tmp))).toBe(doc.key_sha256);
+  expect(existsSync(join(dir, "private.pem"))).toBe(false);
+  // public.pem swapped for another key: refuse (verifiers would trust the wrong key).
+  writeFileSync(join(dir, "public.pem"), generateP256().publicPem);
+  expect(() => folderPrivateKey(tmp)).toThrow(/not the public key in/);
+  // A file key whose public.pem is missing keeps its key (public.pem is derived).
+  const other = join(tmp, "f");
+  const fk = generateEd25519();
+  folderWith(fk, other);
+  rmSync(join(other, ".stet", "keys", "public.pem"));
+  expect(keyFingerprint(publicKeyPem(other))).toBe(keyFingerprint(fk.publicPem));
+});
+
+test("F-3: P-256 keys are refused for issuer, root, auditor, person, tester and witness roles", async () => {
+  const p = generateP256();
+  const pk = privateKeyFromPem(p.privatePem, { allowP256: true });
+  // Default verification is Ed25519 only.
+  expect(verifySealed(p.publicPem, sealWith(pk, { a: 1 }))).toBe(false);
+  expect(verifySealed(p.publicPem, sealWith(pk, { a: 1 }), P256)).toBe(true);
+  // Issuer: a P-256 issuing key cannot be delegated, and a root-signed P-256 key document is not trusted.
+  const state = join(tmp, "iss");
+  const root = generateEd25519();
+  const rootKey = privateKeyFromPem(root.privatePem);
+  expect(() => delegate(state, rootKey, { publicPem: p.publicPem, role: "issuing", keyId: "p-1", validUntil: "2027-12-31" })).toThrow(/Ed25519/);
+  delegate(state, rootKey, { publicPem: generateEd25519().publicPem, role: "issuing", keyId: "e-1", validUntil: "2027-12-31" });
+  const iss = loadIssuer(state);
+  const forged = sealWith(rootKey, { v: 1 as const, type: "stet-key" as const, key_id: "p-2", role: "issuing" as const, public_key: p.publicPem, not_before: "2026-01-01", not_after: "2027-12-31", root_sha256: keyFingerprint(root.publicPem) });
+  const withP = { ...iss, keys: [...iss.keys, forged] };
+  expect(trustedKey(withP, "p-2", [root.publicPem]).ok).toBe(false);
+  expect(trustedKey(withP, "e-1", [root.publicPem]).ok).toBe(true);
+  // A P-256 root: its key documents never verify.
+  const proot = join(tmp, "iss-p");
+  delegate(proot, pk as never, { publicPem: generateEd25519().publicPem, role: "auditor", keyId: "a-1", validUntil: "2027-12-31", auditor: "auditor:x" });
+  expect(trustedKey(loadIssuer(proot), "a-1", [p.publicPem]).ok).toBe(false);
+  // Tester accreditation signed by a P-256 root does not count.
+  addTester(proot, pk as never, { domain: "redteam.example", kinds: ["redteam"], notAfter: "2027-12-31" });
+  expect(testerAccredited(loadIssuer(proot), [p.publicPem], "redteam.example", "redteam", "2026-12-10").ok).toBe(false);
+  // People: a P-256 person key is refused when added and when loaded.
+  const folder = folderWith(generateEd25519(), join(tmp, "people"));
+  expect(() => addPerson(folder, "person:a@x.example", p.publicPem)).toThrow(/Ed25519/);
+  writeFileSync(join(folder, ".stet", "people.yml"), `people:\n  - id: person:a@x.example\n    key: |\n${p.publicPem.trim().split("\n").map((l) => `      ${l}`).join("\n")}\n`);
+  expect(() => loadPeople(folder)).toThrow(/Ed25519/);
+  // Witness: entries signed by a P-256 witness key never verify.
+  const W = await import("../src/witness");
+  const { writeCheckpoint } = await import("../src/proofs");
+  const rf = folderWith(generateEd25519(), join(tmp, "wit"));
+  writeReceipt(rf, { kind: "read", agent: "agent:x", tool: "get", facts: [] });
+  const wfile = join(tmp, "witness.jsonl");
+  W.appendWitness(wfile, { v: 1, type: "stet-witness-request", agent: "agent:acme.example/bot", key: publicKeyPem(rf), checkpoint: writeCheckpoint(rf) }, pk as never);
+  expect(W.checkWitnessLog(W.witnessLines(readFileSync(wfile, "utf8")), p.publicPem).problems.length).toBeGreaterThan(0);
+});
+
+test("F-3: stet publish refuses a P-256 folder key", async () => {
+  const { buildFactsDoc } = await import("../src/publish");
+  const root = folderWith(generateP256());
+  expect(() => buildFactsDoc(root, "acme.example")).toThrow(/Ed25519 folder key/);
+  expect(buildFactsDoc(folderWith(generateEd25519(), join(tmp, "ed")), "acme.example").doc.sig).toBeDefined();
+});
+
+test("F-2/F-5: VMPL, MIGRATE_MA, min_tcb and report versions", () => {
+  const ch = makeChain();
+  const arkSha = keyFingerprint(new X509Certificate(ch.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
+  const b = Buffer.alloc(32, 9);
+  const pol = { ark_sha256: [arkSha], measurements: [MEASUREMENT.toString("hex")] };
+  const run = (over: Partial<Parameters<typeof makeReport>[0]> = {}, p: Record<string, unknown> = {}) =>
+    problems(verifySevSnp(makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: ch.chipId, tcb: ch.tcb, ...over }, ch.vcek.privateKey), ch.pems, b, { ...pol, ...p } as never, AT));
+  expect(run()).toEqual([]);
+  expect(run({ vmpl: 1 })).toEqual(["vmpl_mismatch"]);
+  expect(run({ vmpl: 3 })).toEqual(["vmpl_mismatch"]);
+  expect(run({ vmpl: 1 }, { vmpl: 1 })).toEqual([]);
+  expect(run({}, { vmpl: 2 })).toEqual(["vmpl_mismatch"]);
+  expect(run({ policy: 0x30000n | (1n << 18n) })).toEqual(["migration_agent_allowed"]);
+  expect(run({ policy: 0x30000n | (1n << 18n) }, { allow_migrate_ma: true })).toEqual([]);
+  expect(run({}, { min_tcb: { bl: 3, tee: 0, snp: 8, ucode: 115 } })).toEqual([]);
+  expect(run({}, { min_tcb: { bl: 3, tee: 0, snp: 9, ucode: 115 } })).toEqual(["tcb_too_old"]);
+  for (const version of [2, 3, 5]) expect(run({ version })).toEqual([]);
+  for (const version of [1, 4, 6]) expect(run({ version })).toEqual(["bad_evidence"]);
+});
+
+test("F-5: a renewal needs fresh attestation evidence unless the policy allows reuse", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  const is = issuerState();
+  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, issued: "2026-12-10T00:00:00.000Z" });
+  const renew = (policy: AttestPolicy) => renewIntoState(is.state, cert.serial, a.req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-11T00:00:00.000Z" });
+  expect(() => renew(a.policy)).toThrow(/same attestation evidence/);
+  // The same report with s replaced by n - s and other unsigned bytes has the same evidence_sha256.
+  const raw = Buffer.from(a.req.attestation!.evidence, "base64");
+  const mal = Buffer.from(raw);
+  const N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+  const s = BigInt(`0x${Buffer.from(raw.subarray(0x2a0 + 72, 0x2a0 + 144)).reverse().toString("hex")}`);
+  Buffer.from((N - s).toString(16).padStart(144, "0"), "hex").reverse().copy(mal, 0x2a0 + 72);
+  mal.fill(0x77, 0x330);
+  expect(evidenceDigest("sev-snp", mal)).toBe(evidenceDigest("sev-snp", raw));
+  expect(sha(mal)).not.toBe(sha(raw));
+  // With allow_evidence_reuse the old report may be used again.
+  const ok = renew({ ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, allow_evidence_reuse: true } });
+  expect(ok.cert.hardware?.evidence_sha256).toBe(cert.hardware!.evidence_sha256);
+});
+
+test("F-6: the attest policy is checked strictly", () => {
+  const ok = { v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)] } };
+  expect(attestPolicyProblems(ok)).toEqual([]);
+  const bad = (sn: Record<string, unknown>, top: Record<string, unknown> = {}) => attestPolicyProblems({ ...ok, ...top, "sev-snp": { ...ok["sev-snp"], ...sn } });
+  expect(bad({ ark_sha256: "a".repeat(64) }).join()).toContain("ark_sha256"); // a string matched by substring before
+  expect(bad({ ark_sha256: ["a".repeat(63)] }).join()).toContain("ark_sha256");
+  expect(bad({ ark_sha256: ["A".repeat(64)] }).join()).toContain("ark_sha256");
+  expect(bad({ measurements: ["b".repeat(64)] }).join()).toContain("measurements");
+  expect(bad({ measurements: [] }).join()).toContain("measurements");
+  expect(bad({ allow_debug: "yes" }).join()).toContain("allow_debug");
+  expect(bad({ vmpl: 4 }).join()).toContain("vmpl");
+  expect(bad({ min_tcb: { bl: 1, tee: 1, snp: 1 } }).join()).toContain("min_tcb");
+  expect(bad({ extra: 1 }).join()).toContain("unknown field sev-snp.extra");
+  expect(bad({}, { tdx: {} }).join()).toContain("unknown field tdx");
+  expect(bad({}, { v: 2 }).join()).toContain("v1");
+  // verifyAttestation and verifySevSnp refuse an invalid policy instead of matching it loosely.
+  const m = milan();
+  expect(problems(verifySevSnp(m.report, m.certs, Buffer.alloc(32), { ark_sha256: MILAN_ARK as never, measurements: [MILAN_MEASUREMENT], allow_debug: true }, AT))).toEqual(["no_policy"]);
+});
+
+test("F-7: DER reader refuses non-minimal and truncated encodings", async () => {
+  const D = await import("../src/der");
+  expect(D.oidText(Buffer.from([0x2b, 6, 1]))).toBe("1.3.6.1");
+  expect(() => D.oidText(Buffer.from([0x2b, 0x80, 6, 1]))).toThrow(/non-minimal/);
+  expect(() => D.oidText(Buffer.from([0x2b, 6, 1, 0x81]))).toThrow(/truncated/);
+  expect(() => D.oidText(Buffer.from([0x2b, ...Array(10).fill(0xff), 0x7f]))).toThrow(/too large/);
+  expect(() => D.intValue(Buffer.from([0, 5]))).toThrow(/non-minimal/);
+  expect(D.intValue(Buffer.from([0, 0x80]))).toBe(128);
+  expect(() => D.readTlv(Buffer.from([0x04, 0x81, 5, 1, 2, 3, 4, 5]))).toThrow(/non-minimal/);
+  // verifySevSnp never throws, also on broken certificates.
+  const m = milan();
+  const der = Buffer.from(new X509Certificate(m.certs[0]!).raw);
+  for (let i = 0; i < der.length; i += 7) {
+    const d = Buffer.from(der);
+    d[i] = d[i]! ^ 1;
+    const pem = `-----BEGIN CERTIFICATE-----\n${d.toString("base64").replace(/.{64}/g, "$&\n")}\n-----END CERTIFICATE-----\n`;
+    expect(() => verifySevSnp(m.report, [pem, m.certs[1]!, m.certs[2]!], Buffer.alloc(32), { ark_sha256: [MILAN_ARK], measurements: [MILAN_MEASUREMENT], allow_debug: true }, AT)).not.toThrow();
+  }
+});
+
+// F-4: the Secure Enclave helper cache must be private (no compile needed for these checks).
+test.skipIf(process.platform !== "darwin")("F-4: a shared, planted or changed helper is never run", async () => {
+  const H = await import("../src/hwkeys");
+  const { chmodSync, symlinkSync } = await import("node:fs");
+  const hash = (await import("node:crypto")).createHash("sha256").update(H.SE_HELPER_SOURCE).digest("hex").slice(0, 16);
+  const old = process.env.STET_CACHE_DIR;
+  try {
+    // World-writable cache folder.
+    const shared = join(tmp, "shared");
+    mkdirSync(join(shared, "bin"), { recursive: true });
+    chmodSync(shared, 0o777);
+    process.env.STET_CACHE_DIR = shared;
+    expect(() => H.seHelperPath()).toThrow(/writable by group or others/);
+    // Symlinked helper folder.
+    const link = join(tmp, "link");
+    mkdirSync(link, { mode: 0o700 });
+    mkdirSync(join(tmp, "elsewhere"), { mode: 0o700 });
+    symlinkSync(join(tmp, "elsewhere"), join(link, "bin"));
+    process.env.STET_CACHE_DIR = link;
+    expect(() => H.seHelperPath()).toThrow(/symlink/);
+    // A planted helper without, or with a wrong, sha256 file.
+    const priv = join(tmp, "priv");
+    mkdirSync(join(priv, "bin"), { recursive: true, mode: 0o700 });
+    chmodSync(priv, 0o700);
+    process.env.STET_CACHE_DIR = priv;
+    const bin = join(priv, "bin", `stet-se-${hash}`);
+    writeFileSync(bin, "#!/bin/sh\ntouch planted\n", { mode: 0o700 });
+    expect(() => H.seHelperPath()).toThrow(/missing/);
+    writeFileSync(`${bin}.sha256`, "0".repeat(64) + "\n", { mode: 0o600 });
+    expect(() => H.seHelperPath()).toThrow(/does not match/);
+    expect(() => HARDWARE_BACKENDS["secure-enclave"]!.sign("aGFuZGxl", Buffer.from("x"))).toThrow(/does not match/);
+    // A helper writable by others, even with a matching hash.
+    writeFileSync(`${bin}.sha256`, sha(readFileSync(bin)) + "\n", { mode: 0o600 });
+    chmodSync(bin, 0o777);
+    expect(() => H.seHelperPath()).toThrow(/writable by group or others/);
+    expect(existsSync(join(process.cwd(), "planted"))).toBe(false);
+  } finally {
+    if (old === undefined) delete process.env.STET_CACHE_DIR;
+    else process.env.STET_CACHE_DIR = old;
+  }
 });

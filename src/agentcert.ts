@@ -301,7 +301,7 @@ function withHidden<T extends object>(body: T, o: { hide?: string[]; onDisclosur
 }
 
 export function verifyRequest(req: AgentRequest): boolean {
-  return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req);
+  return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req, { allowP256: true });
 }
 
 export const requestPath = (root: string) => join(stetDir(root), "agent", "request.json");
@@ -513,6 +513,10 @@ export function renewIntoState(
   // Revoked in the list or in the log (review G-010).
   if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.event === "revoke" && e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
   if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
+  // A renewal with attestation needs a fresh report, not the one the old certificate was issued on (review F-5).
+  if (o.attestPolicy && req.attestation && old.hardware?.evidence_sha256 === req.attestation.evidence_sha256 && o.attestPolicy["sev-snp"]?.allow_evidence_reuse !== true) {
+    throw new Error("the request has the same attestation evidence as the old certificate: attest again (stet agent attest) for the renewal");
+  }
   const level = o.level ?? old.level;
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
@@ -748,8 +752,8 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
 /** Which certificate key signed a receipt: "agent" (receipt_key), "gateway" (gateway_key, since 0.13) or undefined. */
 export function receiptSigner(cert: AgentCert, r: Receipt): "agent" | "gateway" | undefined {
   const { sig, ...rest } = r;
-  if (verifyWith(cert.agent.receipt_key, rest, sig)) return "agent";
-  if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig)) return "gateway";
+  if (verifyWith(cert.agent.receipt_key, rest, sig, { allowP256: true })) return "agent";
+  if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig, { allowP256: true })) return "gateway";
   return undefined;
 }
 
@@ -886,7 +890,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else if (cert.agent.build) warnings.push("build not checked: pass the agent's receipts (--receipts) to see if it still runs the certified build");
 
   if (cert.level === "self_declared") {
-    if (!verifySealed(cert.agent.receipt_key, cert)) add("bad_signature", "not signed by agent.receipt_key");
+    if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
     return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };

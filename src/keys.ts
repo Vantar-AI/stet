@@ -158,13 +158,24 @@ export function signWith(priv: SigningKey, body: object): string {
   return signBytes(priv, Buffer.from(canonical(body))).toString("base64");
 }
 
-/** Check a base64 Ed25519 or ES256 signature over the canonical JSON of `body`. Never throws. */
-export function verifyWith(publicPem: string, body: object, sig: string | undefined): boolean {
+/** Who may use P-256: only the receipt key and the gateway key, and what they sign (RECEIPTS.md, Signature). */
+export interface AlgOpts {
+  allowP256?: boolean;
+}
+
+/**
+ * Check a base64 signature over the canonical JSON of `body`. Never throws.
+ * Ed25519 only, unless `allowP256` (receipt key, gateway key): then also ES256.
+ */
+export function verifyWith(publicPem: string, body: object, sig: string | undefined, opts: AlgOpts = {}): boolean {
   // Exactly one encoding per signature: 64 bytes, canonical base64. Spare bits or extra text make it invalid.
   if (typeof sig !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(sig)) return false;
   if (Buffer.from(sig, "base64").toString("base64") !== sig) return false;
   try {
-    return verifyBytes(createPublicKey(publicPem), Buffer.from(canonical(body)), Buffer.from(sig, "base64"));
+    const key = createPublicKey(publicPem);
+    const alg = keyAlgOf(key);
+    if (alg !== "ed25519" && !(alg === "p256" && opts.allowP256)) return false;
+    return verifyBytes(key, Buffer.from(canonical(body)), Buffer.from(sig, "base64"));
   } catch {
     return false;
   }
@@ -176,11 +187,11 @@ export function sealWith<T extends object>(priv: SigningKey, body: T): T & { sig
   return { ...(rest as T), sig: signWith(priv, rest) };
 }
 
-/** Check the `sig` field of an object against all its other fields. */
-export function verifySealed(publicPem: string, doc: { sig?: unknown }): boolean {
+/** Check the `sig` field of an object against all its other fields. Ed25519 only unless `allowP256`. */
+export function verifySealed(publicPem: string, doc: { sig?: unknown }, opts: AlgOpts = {}): boolean {
   if (!doc || typeof doc !== "object") return false;
   const { sig, ...rest } = doc;
-  return verifyWith(publicPem, rest, typeof sig === "string" ? sig : undefined);
+  return verifyWith(publicPem, rest, typeof sig === "string" ? sig : undefined, opts);
 }
 
 export function generateEd25519(): { privatePem: string; publicPem: string } {

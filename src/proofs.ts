@@ -71,12 +71,12 @@ export function verifyProof(p: ReceiptProof, publicPem: string): ProofCheck {
   const problems: string[] = [];
   if (p?.type !== "stet-receipt-proof" || p.v !== 1 || typeof p.receipt !== "string" || !Array.isArray(p.path)) return { valid: false, problems: ["not a stet-receipt-proof v1"] };
   const { sig: cpSig, ...cpBody } = p.checkpoint ?? ({} as Checkpoint);
-  if (p.checkpoint?.type !== "stet-receipt-checkpoint" || !verifyCanonical(cpBody, cpSig, publicPem)) problems.push("checkpoint signature does not match the key");
+  if (p.checkpoint?.type !== "stet-receipt-checkpoint" || !verifyCanonical(cpBody, cpSig, publicPem, { allowP256: true })) problems.push("checkpoint signature does not match the key");
   let receipt: Receipt | undefined;
   try {
     receipt = JSON.parse(p.receipt) as Receipt;
     const { sig, ...body } = receipt;
-    if (!verifyCanonical(body, sig, publicPem)) problems.push("receipt signature does not match the key");
+    if (!verifyCanonical(body, sig, publicPem, { allowP256: true })) problems.push("receipt signature does not match the key");
   } catch {
     problems.push("receipt is not JSON");
   }

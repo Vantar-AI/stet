@@ -8,7 +8,7 @@ import type { KeyObject } from "node:crypto";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { writePin } from "./anchor";
 import { stetDir } from "./config";
-import { keyFingerprint, samePublicKey, signWith, verifyWith } from "./keys";
+import { keyFingerprint, publicKeyAlg, samePublicKey, signWith, verifyWith } from "./keys";
 import type { Certificate } from "./spec";
 
 export interface Person {
@@ -34,6 +34,7 @@ export function loadPeople(root: string): Map<string, string> | null {
     if (typeof x?.id !== "string" || typeof x?.key !== "string") throw new Error(`${p}: each entry needs id and key`);
     if (!x.id.startsWith("person:")) throw new Error(`${p}: id must start with person: (${x.id})`);
     keyFingerprint(x.key); // throws on a bad key
+    if (publicKeyAlg(x.key) !== "ed25519") throw new Error(`${p}: the key of ${x.id} must be Ed25519`);
     people.set(x.id.toLowerCase(), x.key);
   }
   cache.set(p, { mtime, people });
@@ -43,6 +44,7 @@ export function loadPeople(root: string): Map<string, string> | null {
 export function addPerson(root: string, id: string, publicPem: string): { path: string; fingerprint: string } {
   if (!id.startsWith("person:")) throw new Error("id must start with person:");
   const fingerprint = keyFingerprint(publicPem);
+  if (publicKeyAlg(publicPem) !== "ed25519") throw new Error("a person's key must be Ed25519");
   const p = peoplePath(root);
   const raw = existsSync(p) ? ((parseYaml(readFileSync(p, "utf8")) ?? {}) as { people?: Person[] }) : {};
   const list = (raw.people ?? []).filter((x) => x.id.toLowerCase() !== id.toLowerCase());

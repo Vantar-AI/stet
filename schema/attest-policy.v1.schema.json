@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/schema/attest-policy.v1.schema.json",
+  "title": "stet-attest-policy v1",
+  "description": "Since 0.13: the issuer's attestation policy for stet issuer issue|renew --attest-policy (AGENT-CERT.md, Hardware keys and attestation). Fail closed: unknown fields are refused.",
+  "type": "object",
+  "required": ["v", "type"],
+  "additionalProperties": false,
+  "properties": {
+    "v": { "const": 1 },
+    "type": { "const": "stet-attest-policy" },
+    "sev-snp": {
+      "type": "object",
+      "required": ["ark_sha256", "measurements"],
+      "additionalProperties": false,
+      "properties": {
+        "ark_sha256": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "description": "sha256 of the trusted AMD ARK keys (SPKI DER)." },
+        "measurements": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[0-9a-f]{96}$" }, "description": "Allowed launch measurements." },
+        "vmpl": { "type": "integer", "minimum": 0, "maximum": 3, "description": "Required VMPL of the report. Default 0." },
+        "min_tcb": {
+          "type": "object",
+          "required": ["bl", "tee", "snp", "ucode"],
+          "additionalProperties": false,
+          "description": "Oldest accepted REPORTED_TCB, per component. Strongly recommended.",
+          "properties": {
+            "bl": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "tee": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "snp": { "type": "integer", "minimum": 0, "maximum": 255 },
+            "ucode": { "type": "integer", "minimum": 0, "maximum": 255 }
+          }
+        },
+        "allow_debug": { "type": "boolean", "description": "Tests only. Default false." },
+        "allow_migrate_ma": { "type": "boolean", "description": "Accept MIGRATE_MA (guest policy bit 18). Default false." },
+        "allow_evidence_reuse": { "type": "boolean", "description": "A renewal may reuse the old certificate's report. Default false." }
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
-import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
+import { createPublicKey, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import type { Approval } from "./approval";
-import { canonical, privateKeyFromPem, sha, signWith, verifyWith, type SigningKey } from "./keys";
-import { hardwarePath, loadHardwareSigner } from "./hwkeys";
+import { canonical, privateKeyFromPem, sha, signWith, verifyWith, type AlgOpts, type SigningKey } from "./keys";
+import { hardwarePath, loadHardwareSigner, readHardwareKeyFile } from "./hwkeys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { advanceHead, readHead } from "./anchor";
@@ -61,9 +61,19 @@ function keyPaths(root: string) {
 
 export function ensureKeys(root: string): { created: boolean; pub: string } {
   const k = keyPaths(root);
+  // Since 0.13 the folder key may be a hardware key (hwkeys.ts). Then never use or make a file key next to it
+  // (review F-1): a private.pem next to hardware.json is an error, and a missing public.pem comes back from hardware.json.
+  if (existsSync(hardwarePath(k.dir))) {
+    if (existsSync(k.priv)) throw new Error(`${k.dir} has both hardware.json and private.pem: the folder key is the hardware key; move private.pem away`);
+    if (!existsSync(k.pub)) writeFileSync(k.pub, readHardwareKeyFile(k.dir).public_key);
+    return { created: false, pub: k.pub };
+  }
   if (existsSync(k.priv) && existsSync(k.pub)) return { created: false, pub: k.pub };
-  // Since 0.13 the folder key may be a hardware key (hwkeys.ts): never make a file key next to it.
-  if (existsSync(hardwarePath(k.dir)) && existsSync(k.pub)) return { created: false, pub: k.pub };
+  // A file key without public.pem: derive it, never replace the key.
+  if (existsSync(k.priv)) {
+    writeFileSync(k.pub, createPublicKey(privateKeyFromPem(readFileSync(k.priv, "utf8"), { allowP256: true })).export({ type: "spki", format: "pem" }));
+    return { created: false, pub: k.pub };
+  }
   mkdirSync(k.dir, { recursive: true });
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   writeFileSync(k.priv, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
@@ -104,8 +114,9 @@ export function signCanonical(root: string, body: object): string {
   return signWith(folderPrivateKey(root), body);
 }
 
-export function verifyCanonical(body: object, sig: string | undefined, publicPem: string): boolean {
-  return verifyWith(publicPem, body, sig);
+/** Ed25519 by default; `allowP256` for what the receipt key or the gateway key signs (receipts, checkpoints, reports). */
+export function verifyCanonical(body: object, sig: string | undefined, publicPem: string, opts: AlgOpts = {}): boolean {
+  return verifyWith(publicPem, body, sig, opts);
 }
 
 /**
@@ -115,7 +126,7 @@ export function verifyCanonical(body: object, sig: string | undefined, publicPem
 export function folderPrivateKey(root: string): SigningKey {
   ensureKeys(root);
   const k = keyPaths(root);
-  if (!existsSync(k.priv) && existsSync(hardwarePath(k.dir))) return loadHardwareSigner(k.dir);
+  if (existsSync(hardwarePath(k.dir))) return loadHardwareSigner(k.dir);
   return privateKeyFromPem(readFileSync(k.priv, "utf8"), { allowP256: true });
 }
 
@@ -224,8 +235,8 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
       continue;
     }
     const { sig, ...rest } = receipt;
-    const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem);
-    if (!verifyCanonical(rest, sig, publicPem) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
+    const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem, { allowP256: true });
+    if (!verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     prevLine = line;
   }

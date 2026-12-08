@@ -44,13 +44,19 @@ export function oidText(v: Buffer): string {
   if (!v.length) throw new Error("DER: empty OID");
   const parts: number[] = [];
   let n = 0;
+  let start = true;
   for (const byte of v) {
+    // A subidentifier never starts with 0x80 (non-minimal), and stays below 2^53.
+    if (start && byte === 0x80) throw new Error("DER: non-minimal OID arc");
     n = n * 128 + (byte & 0x7f);
-    if (!(byte & 0x80)) {
+    if (n > Number.MAX_SAFE_INTEGER) throw new Error("DER: OID arc too large");
+    start = !(byte & 0x80);
+    if (start) {
       parts.push(n);
       n = 0;
     }
   }
+  if (!start) throw new Error("DER: truncated OID");
   const first = parts.shift()!;
   const a = first < 40 ? 0 : first < 80 ? 1 : 2;
   return [a, first - a * 40, ...parts].join(".");
@@ -59,6 +65,7 @@ export function oidText(v: Buffer): string {
 /** Unsigned value of a DER INTEGER's content octets (up to 2^53). */
 export function intValue(v: Buffer): number {
   if (!v.length || v.length > 7 || v[0]! & 0x80) throw new Error("DER: bad or negative INTEGER");
+  if (v.length > 1 && v[0] === 0 && !(v[1]! & 0x80)) throw new Error("DER: non-minimal INTEGER");
   let n = 0;
   for (const byte of v) n = n * 256 + byte;
   return n;

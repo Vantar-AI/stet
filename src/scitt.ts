@@ -45,7 +45,7 @@ export function statementFor(line: string, priv: SigningKey, issuer: string): Bu
   const r = JSON.parse(line) as Receipt;
   const pub = publicPemOf(priv);
   const { sig, ...body } = r;
-  if (!verifyWith(pub, body, sig)) throw new Error(`receipt ${r.id ?? "?"} is not signed by this key: only the key that wrote a receipt may export it`);
+  if (!verifyWith(pub, body, sig, { allowP256: true })) throw new Error(`receipt ${r.id ?? "?"} is not signed by this key: only the key that wrote a receipt may export it`);
   if (typeof r.agent !== "string" || !r.agent) throw new Error(`receipt ${r.id ?? "?"} has no agent`);
   const claims = new Map<CborValue, CborValue>([
     [CWT.iss, issuer],
@@ -152,7 +152,7 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
       line = new TextDecoder("utf-8", { fatal: true }).decode(s.payload);
       r = JSON.parse(line) as Receipt;
       const { sig, ...body } = r;
-      if (!verifyWith(publicPem, body, sig)) throw new Error("receipt signature does not verify with this key");
+      if (!verifyWith(publicPem, body, sig, { allowP256: true })) throw new Error("receipt signature does not verify with this key");
     } catch (e) {
       bad("scitt_bad_receipt", (e as Error).message);
       continue;

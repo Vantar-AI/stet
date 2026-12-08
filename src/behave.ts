@@ -516,7 +516,7 @@ export function verifyReport(r: BehaviorReport, publicPem?: string): { valid: bo
   const reasons: string[] = [];
   if (r?.type !== "stet-behavior-report" || r.v !== 1) reasons.push("bad_format");
   const { sig, ...rest } = r;
-  if (!verifyCanonical(rest, sig, r.receipt_key)) reasons.push("bad_signature");
+  if (!verifyCanonical(rest, sig, r.receipt_key, { allowP256: true })) reasons.push("bad_signature");
   if (publicPem && publicPem.trim() !== r.receipt_key.trim()) reasons.push("wrong_key");
   for (const x of r.results ?? []) if (sha(x.reply) !== x.reply_sha256) reasons.push(`reply_changed:${x.id}`);
   const tally = (o: Outcome) => (r.results ?? []).filter((x) => x.result === o).length;

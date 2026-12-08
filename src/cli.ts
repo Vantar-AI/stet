@@ -22,6 +22,7 @@ import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_L
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
+import { attestPolicyProblems } from "./tee";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
@@ -65,7 +66,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   witness keygen --out <dir>       Key for a file-based witness log (run by the witness, not the operator)
   keys [show]                      The folder (receipt) key: algorithm, storage, sha256
   keys new --alg ed25519|p256 [--replace]   A new file key (P-256 since 0.13). Refused when receipts exist
-  keys hardware --kind secure-enclave|tpm|pkcs11 [--replace]   Make the folder key in hardware (P-256; it never leaves
+  keys hardware --kind secure-enclave|tpm|pkcs11 [--replace] [--require-presence]   Make the folder key in hardware (P-256; it never leaves
                                the chip). secure-enclave: macOS, compiles a small Swift helper once. tpm, pkcs11: not yet
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
@@ -1610,22 +1611,35 @@ function attestPolicy(flags: Flags): import("./tee").AttestPolicy | undefined {
   const f = str(flags, "attest-policy");
   if (!f) return undefined;
   if (!existsSync(f)) fail("NOT_FOUND", `no such file: ${f}`, flags);
-  const p = JSON.parse(readFileSync(f, "utf8")) as import("./tee").AttestPolicy;
-  if (p?.v !== 1 || p.type !== "stet-attest-policy") fail("BAD_ARGS", `${f} is not a stet-attest-policy v1`, flags);
-  return p;
+  let p: unknown;
+  try {
+    p = JSON.parse(readFileSync(f, "utf8"));
+  } catch (e) {
+    return fail("BAD_ARGS", `${f}: ${(e as Error).message}`, flags);
+  }
+  const problems = attestPolicyProblems(p);
+  if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-attest-policy: ${problems.join("; ")}`, flags);
+  return p as import("./tee").AttestPolicy;
 }
 
 /** stet keys show | new --alg ed25519|p256 | hardware --kind secure-enclave|tpm|pkcs11 (since 0.13). */
 async function keysCommand(root: string, pos: string[], flags: Flags) {
   const H = await import("./hwkeys");
+  const { folderPrivateKey } = await import("./receipts");
   const K = await import("./keys");
   const dir = join(stetDir(root), "keys");
   const hasReceipts = readReceipts(root).length > 0;
   const show = () => {
+    if (!existsSync(join(dir, "public.pem")) && !existsSync(H.hardwarePath(dir))) return fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
+    try {
+      folderPrivateKey(root); // the same checks as signing: hardware.json and private.pem never together
+    } catch (e) {
+      return fail("BAD_KEYS", (e as Error).message, flags);
+    }
     const pub = join(dir, "public.pem");
     if (!existsSync(pub)) return fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
     const pem = readFileSync(pub, "utf8");
-    const hw = existsSync(H.hardwarePath(dir)) && !existsSync(join(dir, "private.pem")) ? (JSON.parse(readFileSync(H.hardwarePath(dir), "utf8")) as import("./hwkeys").HardwareKeyFile) : undefined;
+    const hw = existsSync(H.hardwarePath(dir)) ? H.readHardwareKeyFile(dir) : undefined;
     const info = { alg: K.publicKeyAlg(pem), storage: hw ? hw.kind : "file", key_sha256: K.keyFingerprint(pem), public_key: pub };
     return out(info, () => `${info.alg} ${info.storage} key ${info.key_sha256}\n  ${pub}`, flags);
   };
@@ -1661,7 +1675,7 @@ async function keysCommand(root: string, pos: string[], flags: Flags) {
       const kind = str(flags, "kind") ?? fail("BAD_ARGS", `--kind ${H.HARDWARE_KINDS.join("|")} is required`, flags);
       ignoreKeys();
       try {
-        H.createHardwareKey(dir, kind!, { hasReceipts, replace: flags.replace === true });
+        H.createHardwareKey(dir, kind!, { hasReceipts, replace: flags.replace === true, requirePresence: flags["require-presence"] === true });
       } catch (e) {
         return fail(e instanceof H.HardwareUnavailable ? "UNSUPPORTED" : "BAD_ARGS", (e as Error).message, flags);
       }

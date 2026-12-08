@@ -103,7 +103,7 @@ export function requestProblems(r: WitnessRequest): string[] {
   if (typeof r.agent !== "string" || !r.agent) p.push("agent missing");
   if (!fingerprintOrNull(r.key)) p.push("key is not a public key PEM");
   if (!checkpointShape(r.checkpoint)) p.push("checkpoint has a bad shape or unknown fields");
-  else if (!verifySealed(r.key, r.checkpoint)) p.push("checkpoint signature does not verify with key");
+  else if (!verifySealed(r.key, r.checkpoint, { allowP256: true })) p.push("checkpoint signature does not verify with key");
   if (r.consistency !== undefined) {
     const c = r.consistency;
     if (!c || typeof c !== "object" || !sameKeys(c, ["from_size", "path"]) || !Number.isSafeInteger(c.from_size) || c.from_size < 1 || !Array.isArray(c.path)) p.push("consistency has a bad shape");
@@ -147,7 +147,7 @@ export function checkWitnessLog(lines: string[], witnessPublicPem: string): { en
       problems.push({ id, problem: "witness_bad", detail: "witness signature does not verify with the witness key" });
       continue;
     }
-    if (typeof e.agent !== "string" || fingerprintOrNull(e.key) !== e.key_sha256 || !checkpointShape(e.checkpoint) || !verifySealed(e.key, e.checkpoint)) {
+    if (typeof e.agent !== "string" || fingerprintOrNull(e.key) !== e.key_sha256 || !checkpointShape(e.checkpoint) || !verifySealed(e.key, e.checkpoint, { allowP256: true })) {
       problems.push({ id, problem: "witness_bad", detail: "the operator checkpoint does not verify with its key" });
       continue;
     }

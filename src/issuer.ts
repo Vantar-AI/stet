@@ -3,7 +3,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
-import { canonical, generateEd25519, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { today } from "./spec";
 
 export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
@@ -152,6 +152,8 @@ export function trustedKey(issuer: IssuerDoc | undefined, keyId: string, roots: 
   const key = matches[0]!;
   if (key.type !== "stet-key" || key.root_sha256 !== rootFp(issuer) || !verifySealed(issuer.root, key)) return { ok: false, why: `key ${keyId} is not signed by the issuer root`, key };
   if (!KEY_ROLES.includes(key.role)) return { ok: false, why: `key ${keyId} has an unknown role`, key };
+  // Issuer and auditor keys are Ed25519 only (P-256 is for receipt and gateway keys, since 0.13).
+  if (publicKeyAlg(key.public_key) !== "ed25519") return { ok: false, why: `key ${keyId} is not an Ed25519 key`, key };
   if (opts.roles && !opts.roles.includes(key.role)) return { ok: false, why: `key ${keyId} has role ${key.role}`, key };
   const rev = keyRevoked(issuer, keyId);
   if (rev) return { ok: false, why: `key ${keyId} was revoked on ${rev.revoked_on} (${rev.reason})`, key };
@@ -280,6 +282,7 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
   if (!DATE_RE.test(from) || !DATE_RE.test(input.validUntil) || input.validUntil < from) throw new Error("--valid-from / --valid-until must be YYYY-MM-DD, until after from");
   if (input.role === "auditor" && !/^auditor:[a-z0-9][a-z0-9._-]*$/.test(input.auditor ?? "")) throw new Error("an auditor key needs --auditor auditor:<id>");
   keyFingerprint(input.publicPem); // throws on a bad key
+  if (publicKeyAlg(input.publicPem) !== "ed25519") throw new Error("issuing and auditor keys must be Ed25519");
   const rootPub = publicPemOf(rootPriv);
   const p = statePaths(state);
   mkdirSync(state, { recursive: true });

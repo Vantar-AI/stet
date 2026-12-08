@@ -9,10 +9,10 @@
 // - tpm, pkcs11: not implemented yet. The kinds are reserved so the file format does not change later.
 import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir, platform } from "node:os";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, platform, tmpdir } from "node:os";
 import { join } from "node:path";
-import { keyAlgOf, keyFingerprint, type KeyAlg, type Signer } from "./keys";
+import { keyAlgOf, keyFingerprint, samePublicKey, type KeyAlg, type Signer } from "./keys";
 
 export const HARDWARE_KINDS = ["secure-enclave", "tpm", "pkcs11"] as const;
 export type HardwareKind = (typeof HARDWARE_KINDS)[number];
@@ -30,8 +30,12 @@ export interface HardwareKeyFile {
 }
 
 /** A backend makes keys and signs with them. Tests register a fake one; real ones need the hardware. */
+export interface CreateOptions {
+  requirePresence?: boolean; // secure-enclave: every signature needs Touch ID or the password
+}
+
 export interface HardwareBackend {
-  create(): { publicPem: string; handle: string };
+  create(o?: CreateOptions): { publicPem: string; handle: string };
   sign(handle: string, data: Buffer): Buffer; // 64 bytes, raw r||s for P-256
 }
 
@@ -49,7 +53,7 @@ const notImplemented = (kind: string, how: string): HardwareBackend => ({
 /** Registered backends. Tests may add one ("test-fake"); never in production code. */
 export const HARDWARE_BACKENDS: Record<string, HardwareBackend> = {
   "secure-enclave": {
-    create: () => seCreate(),
+    create: (o) => seCreate(o),
     sign: (handle, data) => seSign(handle, data),
   },
   tpm: notImplemented("tpm", "planned: tpm2-tools, a persistent ECC NIST P-256 key, TPM2_Sign with SHA-256"),
@@ -78,12 +82,29 @@ function shapeProblems(h: unknown): string[] {
   return p;
 }
 
-/** Read hardware.json and give a Signer for it. Throws when the file is bad or the backend is missing. */
-export function loadHardwareSigner(keysDir: string): Signer {
+/** Read and check hardware.json. Throws on a bad file. */
+export function readHardwareKeyFile(keysDir: string): HardwareKeyFile {
   const file = hardwarePath(keysDir);
-  const h = JSON.parse(readFileSync(file, "utf8")) as HardwareKeyFile;
+  let h: HardwareKeyFile;
+  try {
+    h = JSON.parse(readFileSync(file, "utf8")) as HardwareKeyFile;
+  } catch (e) {
+    throw new Error(`${file}: ${(e as Error).message}`);
+  }
   const p = shapeProblems(h);
   if (p.length) throw new Error(`${file}: ${p.join("; ")}`);
+  return h;
+}
+
+/**
+ * Read hardware.json and give a Signer for it. Throws when the file is bad, the backend is missing, or
+ * public.pem is not the hardware key (a swapped public.pem would make verifiers trust another key).
+ */
+export function loadHardwareSigner(keysDir: string): Signer {
+  const file = hardwarePath(keysDir);
+  const h = readHardwareKeyFile(keysDir);
+  const pub = join(keysDir, "public.pem");
+  if (!existsSync(pub) || !samePublicKey(readFileSync(pub, "utf8"), h.public_key)) throw new Error(`${pub} is not the public key in ${file}: restore it from hardware.json, never make a new key`);
   const backend = HARDWARE_BACKENDS[h.kind];
   if (!backend) throw new Error(`${file}: unknown hardware kind ${h.kind}`);
   return { alg: "p256", kind: h.kind, publicPem: h.public_key, signRaw: (data) => backend.sign(h.handle, data) };
@@ -93,7 +114,7 @@ export function loadHardwareSigner(keysDir: string): Signer {
  * Make a hardware key and write hardware.json and public.pem. Refuses when the folder has a key and receipts
  * (a new key would break the receipt chain's signer). With `replace`, an old file key is renamed, not deleted.
  */
-export function createHardwareKey(keysDir: string, kind: string, o: { hasReceipts: boolean; replace?: boolean; now?: string }): HardwareKeyFile {
+export function createHardwareKey(keysDir: string, kind: string, o: { hasReceipts: boolean; replace?: boolean; now?: string; requirePresence?: boolean }): HardwareKeyFile {
   const backend = HARDWARE_BACKENDS[kind];
   if (!backend) throw new Error(`--kind must be one of ${HARDWARE_KINDS.join(", ")}`);
   const priv = join(keysDir, "private.pem");
@@ -102,7 +123,8 @@ export function createHardwareKey(keysDir: string, kind: string, o: { hasReceipt
   const has = existsSync(priv) || existsSync(hw);
   if (has && o.hasReceipts) throw new Error("this folder has a key and receipts: a new key would not match the old receipts. Use a new folder for the hardware key");
   if (has && !o.replace) throw new Error("this folder has a key already: pass --replace to move it aside (no receipts were signed with it)");
-  const made = backend.create();
+  if (o.requirePresence && kind !== "secure-enclave" && kind !== "test-fake") throw new Error("--require-presence works with --kind secure-enclave only");
+  const made = backend.create({ requirePresence: o.requirePresence });
   const pem = createPublicKey(made.publicPem).export({ type: "spki", format: "pem" }).toString();
   const doc: HardwareKeyFile = { v: 1, type: "stet-hardware-key", kind, alg: "p256", public_key: pem, key_sha256: keyFingerprint(pem), handle: made.handle, created: o.now ?? new Date().toISOString() };
   const p = shapeProblems(doc);
@@ -117,17 +139,25 @@ export function createHardwareKey(keysDir: string, kind: string, o: { hasReceipt
 
 // ---------- macOS Secure Enclave (CryptoKit through a Swift helper) ----------
 
-/** The helper. stdin/stdout only; the handle never goes on the command line. Exit 3: no Secure Enclave. */
-export const SE_HELPER_SOURCE = `// stet Secure Enclave helper (compiled by stet with swiftc). create | sign
+/**
+ * The helper. stdin/stdout only; the handle never goes on the command line. Exit 3: no Secure Enclave.
+ * `create [presence]`: the key may only sign (.privateKeyUsage), with `presence` only after Touch ID or the password.
+ */
+export const SE_HELPER_SOURCE = `// stet Secure Enclave helper (compiled by stet with swiftc). create [presence] | sign
 import CryptoKit
 import Foundation
+import Security
 func fail(_ m: String, _ code: Int32) -> Never { FileHandle.standardError.write((m + "\\n").data(using: .utf8)!); exit(code) }
 guard SecureEnclave.isAvailable else { fail("no Secure Enclave on this machine", 3) }
 let args = CommandLine.arguments
-guard args.count == 2 else { fail("usage: stet-se create|sign", 2) }
+guard args.count == 2 || (args.count == 3 && args[1] == "create" && args[2] == "presence") else { fail("usage: stet-se create [presence] | sign", 2) }
 do {
   if args[1] == "create" {
-    let k = try SecureEnclave.P256.Signing.PrivateKey()
+    var flags: SecAccessControlCreateFlags = [.privateKeyUsage]
+    if args.count == 3 { flags.insert(.userPresence) }
+    var err: Unmanaged<CFError>?
+    guard let ac = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &err) else { fail("access control: \\(String(describing: err))", 1) }
+    let k = try SecureEnclave.P256.Signing.PrivateKey(accessControl: ac)
     print(k.dataRepresentation.base64EncodedString())
     print(k.publicKey.derRepresentation.base64EncodedString())
   } else if args[1] == "sign" {
@@ -140,41 +170,80 @@ do {
 `;
 
 const cacheDir = () => process.env.STET_CACHE_DIR ?? join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), "stet");
+const SWIFTC = ["/usr/bin/xcrun", "swiftc"] as const;
 
-/** The compiled helper, built on first use. The file name carries the source hash, so a changed source rebuilds. */
+/**
+ * Refuse a path another user could change (review F-4): it must not be a symlink, must be owned by this user,
+ * and must not be writable by group or others.
+ */
+export function assertPrivatePath(path: string, what: string): void {
+  const st = lstatSync(path);
+  const uid = process.getuid?.();
+  if (st.isSymbolicLink()) throw new HardwareUnavailable(`${what} ${path} is a symlink: refusing to use it`);
+  if (uid !== undefined && st.uid !== uid) throw new HardwareUnavailable(`${what} ${path} is owned by another user: refusing to use it (set STET_CACHE_DIR to a private folder)`);
+  if (st.mode & 0o022) throw new HardwareUnavailable(`${what} ${path} is writable by group or others: refusing to use it (set STET_CACHE_DIR to a private folder)`);
+}
+
+const fileSha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+
+/**
+ * The compiled helper, built on first use in a fresh private temp folder with /usr/bin/xcrun swiftc, then moved
+ * into the cache. The cache folders and the binary must be private to this user, and the binary must match the
+ * sha256 in its 0600 sidecar file, checked before every run. The file name carries the source hash.
+ */
 export function seHelperPath(): string {
   if (platform() !== "darwin") throw new HardwareUnavailable("--kind secure-enclave needs macOS");
   const hash = createHash("sha256").update(SE_HELPER_SOURCE).digest("hex").slice(0, 16);
-  const dir = join(cacheDir(), "bin");
-  const bin = join(dir, `stet-se-${hash}`);
-  if (existsSync(bin)) return bin;
+  const base = cacheDir();
+  const dir = join(base, "bin");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const src = join(dir, `stet-se-${hash}.swift`);
-  writeFileSync(src, SE_HELPER_SOURCE, { mode: 0o600 });
-  const r = spawnSync("swiftc", ["-O", src, "-o", `${bin}.tmp`], { encoding: "utf8", timeout: 180_000 });
-  if (r.error || r.status !== 0) throw new HardwareUnavailable(`cannot compile the Secure Enclave helper with swiftc (install the Xcode command line tools: xcode-select --install): ${r.error?.message ?? r.stderr.trim()}`);
-  chmodSync(`${bin}.tmp`, 0o700);
-  renameSync(`${bin}.tmp`, bin);
-  return bin;
+  assertPrivatePath(base, "the Stet cache folder");
+  assertPrivatePath(dir, "the Stet helper folder");
+  const bin = join(dir, `stet-se-${hash}`);
+  const sidecar = `${bin}.sha256`;
+  if (existsSync(bin) || existsSync(sidecar)) {
+    if (!existsSync(bin) || !existsSync(sidecar)) throw new HardwareUnavailable(`${bin}: the helper or its .sha256 file is missing: delete both to rebuild`);
+    assertPrivatePath(bin, "the Secure Enclave helper");
+    assertPrivatePath(sidecar, "the helper hash file");
+    if (fileSha(bin) !== readFileSync(sidecar, "utf8").trim()) throw new HardwareUnavailable(`${bin} does not match its sha256 file: refusing to run it (delete both to rebuild)`);
+    return bin;
+  }
+  const work = mkdtempSync(join(tmpdir(), "stet-se-build-"));
+  try {
+    const src = join(work, "stet-se.swift");
+    const out = join(work, "stet-se");
+    writeFileSync(src, SE_HELPER_SOURCE, { mode: 0o600 });
+    const r = spawnSync(SWIFTC[0], [SWIFTC[1], "-O", src, "-o", out], { encoding: "utf8", timeout: 180_000, cwd: work });
+    if (r.error || r.status !== 0) throw new HardwareUnavailable(`cannot compile the Secure Enclave helper with /usr/bin/xcrun swiftc (install the Xcode command line tools: xcode-select --install): ${r.error?.message ?? r.stderr.trim()}`);
+    const bytes = readFileSync(out);
+    const tmp = `${bin}.tmp-${process.pid}`;
+    writeFileSync(tmp, bytes, { mode: 0o700, flag: "wx" });
+    writeFileSync(`${sidecar}.tmp-${process.pid}`, createHash("sha256").update(bytes).digest("hex") + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(tmp, bin);
+    renameSync(`${sidecar}.tmp-${process.pid}`, sidecar);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  return seHelperPath();
 }
 
-function runHelper(cmd: "create" | "sign", input?: string): string {
-  const r = spawnSync(seHelperPath(), [cmd], { input, encoding: "utf8", timeout: 60_000 });
+function runHelper(args: string[], input?: string): string {
+  const r = spawnSync(seHelperPath(), args, { input, encoding: "utf8", timeout: 120_000 });
   if (r.error) throw new HardwareUnavailable(`Secure Enclave helper: ${r.error.message}`);
   if (r.status === 3) throw new HardwareUnavailable("this Mac has no Secure Enclave");
   if (r.status !== 0) throw new Error(`Secure Enclave helper failed: ${r.stderr.trim()}`);
   return r.stdout;
 }
 
-function seCreate(): { publicPem: string; handle: string } {
-  const [handle, der] = runHelper("create").trim().split("\n");
+function seCreate(o: CreateOptions = {}): { publicPem: string; handle: string } {
+  const [handle, der] = runHelper(o.requirePresence ? ["create", "presence"] : ["create"]).trim().split("\n");
   if (!handle || !der) throw new Error("Secure Enclave helper: bad output");
   const publicPem = createPublicKey({ key: Buffer.from(der, "base64"), format: "der", type: "spki" }).export({ type: "spki", format: "pem" }).toString();
   return { publicPem, handle };
 }
 
 function seSign(handle: string, data: Buffer): Buffer {
-  const sig = Buffer.from(runHelper("sign", `${handle}\n${data.toString("base64")}\n`).trim(), "base64");
+  const sig = Buffer.from(runHelper(["sign"], `${handle}\n${data.toString("base64")}\n`).trim(), "base64");
   if (sig.length !== 64) throw new Error("Secure Enclave helper: the signature is not 64 bytes");
   return sig;
 }

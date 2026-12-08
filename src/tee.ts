@@ -39,11 +39,53 @@ export interface HardwarePart {
   root_sha256: string; // sha256 of the vendor root key (SPKI DER) the chain ends in
 }
 
+export interface SnpTcb {
+  bl: number;
+  tee: number;
+  snp: number;
+  ucode: number;
+}
+
+export interface SnpPolicy {
+  ark_sha256: string[]; // sha256 hex of the AMD ARK keys (SPKI DER) the issuer trusts
+  measurements: string[]; // 96 hex: the launch measurements the issuer accepts
+  vmpl?: number; // the VMPL the report must come from; default 0 (the most privileged level)
+  min_tcb?: SnpTcb; // the oldest firmware the issuer accepts (strongly recommended)
+  allow_debug?: boolean; // tests only
+  allow_migrate_ma?: boolean; // accept a guest policy with MIGRATE_MA (bit 18)
+  allow_evidence_reuse?: boolean; // renew may take the same report again
+}
+
 /** The issuer's attestation policy: vendor roots it trusts and the measurements it accepts. Fail closed. */
 export interface AttestPolicy {
   v: 1;
   type: "stet-attest-policy";
-  "sev-snp"?: { ark_sha256: string[]; measurements: string[]; allow_debug?: boolean };
+  "sev-snp"?: SnpPolicy;
+}
+
+const isHexList = (v: unknown, len: number) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x.length === len && /^[0-9a-f]+$/.test(x));
+const isByte = (v: unknown) => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
+
+/** Strict check of a stet-attest-policy (schema/attest-policy.v1.schema.json). Empty list = valid. */
+export function attestPolicyProblems(p: unknown): string[] {
+  const x = p as Record<string, unknown> | null;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return ["the policy must be a JSON object"];
+  const out: string[] = [];
+  for (const k of Object.keys(x)) if (!["v", "type", "sev-snp"].includes(k)) out.push(`unknown field ${k}`);
+  if (x.v !== 1 || x.type !== "stet-attest-policy") out.push("not a stet-attest-policy v1");
+  const s = x["sev-snp"] as Record<string, unknown> | undefined;
+  if (s === undefined) return out;
+  if (!s || typeof s !== "object" || Array.isArray(s)) return [...out, "sev-snp must be an object"];
+  for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse"].includes(k)) out.push(`unknown field sev-snp.${k}`);
+  if (!isHexList(s.ark_sha256, 64)) out.push("sev-snp.ark_sha256 must be a non-empty list of 64 lowercase hex characters");
+  if (!isHexList(s.measurements, 96)) out.push("sev-snp.measurements must be a non-empty list of 96 lowercase hex characters");
+  if (s.vmpl !== undefined && !(Number.isInteger(s.vmpl) && (s.vmpl as number) >= 0 && (s.vmpl as number) <= 3)) out.push("sev-snp.vmpl must be 0, 1, 2 or 3");
+  for (const k of ["allow_debug", "allow_migrate_ma", "allow_evidence_reuse"]) if (s[k] !== undefined && typeof s[k] !== "boolean") out.push(`sev-snp.${k} must be true or false`);
+  if (s.min_tcb !== undefined) {
+    const t = s.min_tcb as Record<string, unknown> | null;
+    if (!t || typeof t !== "object" || Array.isArray(t) || Object.keys(t).sort().join(",") !== "bl,snp,tee,ucode" || !["bl", "tee", "snp", "ucode"].every((k) => isByte(t[k]))) out.push("sev-snp.min_tcb must be {bl, tee, snp, ucode}, each 0..255");
+  }
+  return out;
 }
 
 export type AttestProblem =
@@ -60,6 +102,10 @@ export type AttestProblem =
   | "debug_allowed"
   | "measurement_not_allowed"
   | "unsupported_product"
+  | "vmpl_mismatch"
+  | "tcb_too_old"
+  | "migration_agent_allowed"
+  | "evidence_reused"
   | "no_policy";
 
 export interface AttestResult {
@@ -89,7 +135,7 @@ export function attestationShapeProblems(a: unknown): string[] {
   if (x.certs !== undefined && (!Array.isArray(x.certs) || !x.certs.every((c) => typeof c === "string"))) p.push("attestation.certs must be a list of PEM strings");
   if (!HEX64.test(String(x.binding_sha256))) p.push("attestation.binding_sha256 must be 64 hex characters");
   if (!HEX64.test(String(x.evidence_sha256))) p.push("attestation.evidence_sha256 must be 64 hex characters");
-  else if (typeof x.evidence === "string" && sha(Buffer.from(x.evidence, "base64")) !== x.evidence_sha256) p.push("attestation.evidence_sha256 does not match the evidence");
+  else if (typeof x.evidence === "string" && TEE_PLATFORMS.includes(x.platform as TeePlatform) && evidenceDigest(x.platform as TeePlatform, Buffer.from(x.evidence, "base64")) !== x.evidence_sha256) p.push("attestation.evidence_sha256 does not match the evidence");
   return p;
 }
 
@@ -117,7 +163,25 @@ export function makeAttestation(platform: TeePlatform, evidence: Buffer, certs: 
     if (!evidence.subarray(SNP.reportData, SNP.reportData + 64).equals(reportData64(binding))) throw new Error(`REPORT_DATA is not the binding of this receipt key and build: put ${reportData64(binding).toString("hex")} into REPORT_DATA (stet agent attest --binding)`);
     if (!certs || certs.length !== 3) throw new Error("sev-snp needs --certs with 3 PEM certificates: VCEK, ASK, ARK (from the AMD KDS)");
   }
-  return { platform, evidence: evidence.toString("base64"), ...(certs?.length ? { certs } : {}), binding_sha256: binding.toString("hex"), evidence_sha256: sha(evidence) };
+  return { platform, evidence: evidence.toString("base64"), ...(certs?.length ? { certs } : {}), binding_sha256: binding.toString("hex"), evidence_sha256: evidenceDigest(platform, evidence) };
+}
+
+const P384_N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+
+/**
+ * evidence_sha256. The raw bytes are not unique for SEV-SNP: bytes after the signature (0x330..0x49f) are not
+ * signed, and (r, s) and (r, n - s) are both valid. So for a 1184-byte SNP report the digest is
+ * sha256(signed part 0x000..0x29f || r || low s), r and s as 48-byte big-endian; reports that differ only there
+ * get the same digest (review F-7). Other platforms: sha256 of the raw bytes.
+ */
+export function evidenceDigest(platform: TeePlatform, evidence: Buffer): string {
+  if (platform !== "sev-snp" || evidence.length !== SNP_REPORT_LEN) return sha(evidence);
+  const be = (le: Buffer) => BigInt(`0x${Buffer.from(le).reverse().toString("hex") || "0"}`);
+  const r = be(evidence.subarray(SNP.signature, SNP.signature + 72));
+  let s = be(evidence.subarray(SNP.signature + 72, SNP.signature + 144));
+  if (s > P384_N >> 1n) s = P384_N - s;
+  const hex = (n: bigint) => Buffer.from(n.toString(16).padStart(144, "0"), "hex");
+  return sha(Buffer.concat([evidence.subarray(0, SNP.signature), hex(r), hex(s)]));
 }
 
 const reportData64 = (binding: Buffer) => Buffer.concat([binding, Buffer.alloc(32)]);
@@ -129,9 +193,17 @@ export function splitPem(text: string): string[] {
 
 /**
  * Verify an attestation for a receipt key and build, under the issuer's policy, at time `at`.
- * Unsupported platforms never pass. Never throws.
+ * Unsupported platforms never pass. Never throws: anything unexpected is bad_evidence.
  */
 export function verifyAttestation(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date): AttestResult {
+  try {
+    return verifyAttestationInner(a, receiptKeyPem, buildSha256, policy, at);
+  } catch (e) {
+    return { ok: false, platform: String((a as Partial<Attestation> | undefined)?.platform), problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
+  }
+}
+
+function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha256: string | undefined, policy: AttestPolicy | undefined, at: Date): AttestResult {
   const platform = String((a as Partial<Attestation>)?.platform);
   const fail = (problem: AttestProblem, detail: string): AttestResult => ({ ok: false, platform, problems: [{ problem, detail }] });
   const shape = attestationShapeProblems(a);
@@ -145,12 +217,11 @@ export function verifyAttestation(a: Attestation, receiptKeyPem: string, buildSh
   }
   if (a.binding_sha256 !== binding.toString("hex")) return fail("binding_mismatch", "binding_sha256 is not the binding of agent.receipt_key and agent.build.sha256");
   if (!VERIFIED_PLATFORMS.includes(a.platform)) return fail("unsupported_platform", `${a.platform} evidence is carried but not verified by this Stet version`);
-  if (!policy || policy.type !== "stet-attest-policy" || policy.v !== 1 || !policy["sev-snp"]) return fail("no_policy", "no sev-snp entry in the issuer's attestation policy");
-  try {
-    return verifySevSnp(Buffer.from(a.evidence, "base64"), a.certs ?? [], binding, policy["sev-snp"], at);
-  } catch (e) {
-    return fail("bad_evidence", (e as Error).message);
-  }
+  if (!policy) return fail("no_policy", "no attestation policy");
+  const pp = attestPolicyProblems(policy);
+  if (pp.length) return fail("no_policy", `the attestation policy is not valid: ${pp.join("; ")}`);
+  if (!policy["sev-snp"]) return fail("no_policy", "no sev-snp entry in the issuer's attestation policy");
+  return verifySevSnp(Buffer.from(a.evidence, "base64"), a.certs ?? [], binding, policy["sev-snp"], at);
 }
 
 // ---------- AMD SEV-SNP ----------
@@ -159,6 +230,7 @@ export const SNP_REPORT_LEN = 0x4a0; // 1184
 const SNP = {
   version: 0x00,
   policy: 0x08,
+  vmpl: 0x30,
   signingKey: 0x48, // bits 4:2 SIGNING_KEY: 0 VCEK, 1 VLEK
   sigAlgo: 0x34, // 1 = ECDSA P-384 with SHA-384
   reportData: 0x50,
@@ -168,6 +240,11 @@ const SNP = {
   signature: 0x2a0, // r (72 bytes LE), s (72 bytes LE), over bytes 0..0x29f
 } as const;
 const POLICY_DEBUG = 1n << 19n;
+const POLICY_MIGRATE_MA = 1n << 18n;
+// Report versions whose offsets used here (0x00-0x50 header, REPORT_DATA, MEASUREMENT, REPORTED_TCB 0x180,
+// CHIP_ID 0x1A0, SIGNATURE 0x2A0) were checked against the ABI spec: 2 (Milan), 3 (adds CPUID at 0x188),
+// 5 (adds launch mitigation fields after 0x1E0). Others are refused.
+export const SNP_VERSIONS = [2, 3, 5];
 // VCEK extensions (AMD "Versioned Chip Endorsement Key (VCEK) Certificate and KDS Interface Specification", 57230).
 const OID = { product: "1.3.6.1.4.1.3704.1.2", bl: "1.3.6.1.4.1.3704.1.3.1", tee: "1.3.6.1.4.1.3704.1.3.2", snp: "1.3.6.1.4.1.3704.1.3.3", ucode: "1.3.6.1.4.1.3704.1.3.8", hwid: "1.3.6.1.4.1.3704.1.4" } as const;
 
@@ -193,7 +270,18 @@ function extInt(ext: Map<string, Buffer>, oid: string): number {
   return intValue(t.value);
 }
 
-export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer, policy: NonNullable<AttestPolicy["sev-snp"]>, at: Date): AttestResult {
+/** Verify one SEV-SNP report under a policy entry. Never throws: anything unexpected is bad_evidence. */
+export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date): AttestResult {
+  const pp = attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": policy });
+  if (pp.length) return { ok: false, platform: "sev-snp", problems: [{ problem: "no_policy", detail: `the attestation policy is not valid: ${pp.join("; ")}` }] };
+  try {
+    return verifySevSnpInner(report, certPems, binding, policy, at);
+  } catch (e) {
+    return { ok: false, platform: "sev-snp", problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
+  }
+}
+
+function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date): AttestResult {
   const problems: AttestResult["problems"] = [];
   const add = (problem: AttestProblem, detail: string) => problems.push({ problem, detail });
   const done = (extra: Partial<AttestResult> = {}): AttestResult => ({ ok: problems.length === 0, platform: "sev-snp", ...extra, problems });
@@ -202,7 +290,7 @@ export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer
     return done();
   }
   const version = report.readUInt32LE(SNP.version);
-  if (version < 2) add("bad_evidence", `report version ${version}: 2 or later needed`);
+  if (!SNP_VERSIONS.includes(version)) add("bad_evidence", `report version ${version}: only ${SNP_VERSIONS.join(", ")} are supported`);
   if (report.readUInt32LE(SNP.sigAlgo) !== 1) add("bad_evidence", "SIGNATURE_ALGO must be 1 (ECDSA P-384 with SHA-384)");
   if (((report.readUInt32LE(SNP.signingKey) >> 2) & 0x7) !== 0) add("unsupported_product", "the report is signed by a VLEK or no key: only VCEK is supported");
   if (problems.length) return done();
@@ -257,7 +345,19 @@ export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer
   }
 
   // 4. Guest policy, binding, measurement.
-  if ((report.readBigUInt64LE(SNP.policy) & POLICY_DEBUG) !== 0n && policy.allow_debug !== true) add("debug_allowed", "the guest policy allows debugging: the host can read the guest's memory and keys");
+  const guestPolicy = report.readBigUInt64LE(SNP.policy);
+  if ((guestPolicy & POLICY_DEBUG) !== 0n && policy.allow_debug !== true) add("debug_allowed", "the guest policy allows debugging: the host can read the guest's memory and keys");
+  if ((guestPolicy & POLICY_MIGRATE_MA) !== 0n && policy.allow_migrate_ma !== true) add("migration_agent_allowed", "the guest policy allows a migration agent (MIGRATE_MA): the guest can move to a host the report does not name");
+  // VMPL (review F-2): a report from a less privileged VMPL can come from code below the guest kernel's control.
+  const vmpl = report.readUInt32LE(SNP.vmpl);
+  const wantVmpl = policy.vmpl ?? 0;
+  if (vmpl !== wantVmpl) add("vmpl_mismatch", `the report comes from VMPL ${vmpl}, the policy needs VMPL ${wantVmpl}`);
+  if (policy.min_tcb) {
+    const t = report.subarray(SNP.reportedTcb, SNP.reportedTcb + 8);
+    const got = { bl: t[0]!, tee: t[1]!, snp: t[6]!, ucode: t[7]! };
+    const low = (["bl", "tee", "snp", "ucode"] as const).filter((k) => got[k] < policy.min_tcb![k]);
+    if (low.length) add("tcb_too_old", `REPORTED_TCB ${low.map((k) => `${k} ${got[k]} < ${policy.min_tcb![k]}`).join(", ")}`);
+  }
   const rd = report.subarray(SNP.reportData, SNP.reportData + 64);
   if (!rd.equals(reportData64(binding))) add("report_data_mismatch", "REPORT_DATA is not binding || 32 zero bytes for this receipt key and build");
   const measurement = report.subarray(SNP.measurement, SNP.measurement + 48).toString("hex");
