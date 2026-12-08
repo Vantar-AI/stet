@@ -103,6 +103,51 @@ async def main():
     check("verify flags the over-limit call", "bad_receipts" in r["reasons"] and {"over_limit", "unapproved"} <= {p["problem"] for p in probs})
     check("verify flags only that call", len({p["id"] for p in probs}) == 1)
 
+    # 3. Signed approvals (the mandate lists approvers) and the kill switch (STET_CERT, stet act stop).
+    d3, run3 = stet_folder()
+    keydir = tempfile.mkdtemp(prefix="stet-jane-")
+    run3("person", "keygen", "--out", keydir)
+    m = dict(MANDATE, approvers=[{"id": "person:jane@acme.com", "key": open(os.path.join(keydir, "person.pub.pem")).read()}])
+    json.dump(m, open(os.path.join(d3, "mandate.json"), "w"))
+    run3("agent", "init", "--id", AGENT, "--operator", "Acme", "--domain", "acme.com", "--mandate", "mandate.json")
+    assert run3("agent", "self-declare").returncode == 0
+    os.environ["STET_CERT"] = ".stet/agent/self-declared.json"
+    guard_ref = {}
+
+    async def approve_signed(action, args, why):
+        g = guard_ref["g"]
+        if args.get("order") == "C-2":   # the person signs exactly this call
+            return await g.sign_approval(action, args, "person:jane@acme.com", os.path.join(keydir, "person.pem"))
+        if args.get("order") == "C-3":   # signed for another amount: must not run
+            return await g.sign_approval(action, dict(args, amount="101.00"), "person:jane@acme.com", os.path.join(keydir, "person.pem"))
+        return "person:jane@acme.com"    # a name only: runs, but verify says unapproved (the mandate lists approvers)
+
+    from stet_hooks import StetGuard
+    guard_ref["g"] = StetGuard(AGENT, "mandate.json", stet=" ".join(CLI), cwd=d3)
+    hooks = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, approve=approve_signed, matcher="mcp__shop__.*")
+    print("signed approvals + kill switch:")
+    check("STET_CERT: allowed call runs with the certificate checked", await call(hooks, 1, "search_kb", {"q": "x"}) == "allow")
+    check("signed approval -> runs", await call(hooks, 2, "issue_refund", {"order": "C-2", "amount": "150.00", "currency": "USD"}) == "allow")
+    check("approval for another amount -> blocked", await call(hooks, 3, "issue_refund", {"order": "C-3", "amount": "150.00", "currency": "USD"}) == "deny")
+    check("name-only approval still runs (old path)", await call(hooks, 4, "issue_refund", {"order": "C-4", "amount": "150.00", "currency": "USD"}) == "allow")
+    run3("act", "stop", "--reason", "incident")
+    observe = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, observe=True)
+    check("stopped -> denied, even in observe mode", await call(observe, 5, "search_kb", {"q": "y"}) == "deny")
+    run3("act", "resume")
+    check("resumed -> runs", await call(hooks, 6, "search_kb", {"q": "z"}) == "allow")
+    os.environ["STET_CERT"] = os.path.join(d3, "missing.json")
+    hooks = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, matcher="mcp__shop__.*")
+    check("unreadable certificate -> denied", await call(hooks, 7, "search_kb", {"q": "w"}) == "deny")
+    del os.environ["STET_CERT"]
+    lines = [json.loads(l) for l in receipts(d3).splitlines()]
+    signed = [l for l in lines if l.get("approval")]
+    check("one receipt carries the signed approval", len(signed) == 1 and signed[0]["approved_by"] == "person:jane@acme.com")
+    r = verify(d3, run3)
+    probs = r.get("receipts", {}).get("problems", [])
+    print("  verify:", r["status"], r["reasons"], probs)
+    name_only = [l["id"] for l in lines if l.get("approved_by") and not l.get("approval") and l["outcome"] == "ok"]
+    check("verify: only the name-only approval is unapproved", [(p["id"], p["problem"]) for p in probs] == [(name_only[0], "unapproved")])
+
     print(f"\n{'OK' if not fails else 'FAILED'}: {len(fails)} failed")
     sys.exit(1 if fails else 0)
 

@@ -39,7 +39,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12) and the `act` fields below (0.12). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12) and `approval` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -54,6 +54,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `outcome` | yes | `ok`, `error` or `blocked` (the call did not run) |
 | `decision` | yes | The mandate check before the call: `allow`, `ask` (a person had to approve) or `deny` |
 | `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
+| `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. `approved_by` then equals its `approver`. See [Signed approvals](#signed-approvals-since-013). |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -74,7 +75,9 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 |---|---|
 | `bad_act` | No `action`, an unknown `outcome` or `decision`, or an amount that is not a decimal with a currency |
 | `action_outside_mandate` | The action is not in `actions` |
-| `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency |
+| `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency. When the mandate lists `approvers` (0.13): `ask` without a valid `approval` |
+| `approval_bad` | (0.13) The `approval` does not verify: see [Signed approvals](#signed-approvals-since-013) |
+| `approval_reused` | (0.13) An earlier receipt carries an approval with the same `nonce` |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
 
 Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
@@ -83,6 +86,75 @@ Limits:
 - `stet act record` writes what the caller says. It does not run the check again. Verify finds a wrong `decision` only through the rules above.
 - The daily limit in `stet act check` is not atomic: two calls checked at the same moment both see the old sum. Verify still finds the overrun afterwards.
 - In observe mode the hook lets every call run and records the real decision, so verify shows each call that enforcing would have stopped.
+
+## Signed approvals (since 0.13)
+
+`approved_by` alone is a name. Anyone who can run `stet act record` can type any name. A signed approval binds one call to a person's own key (`stet person keygen`).
+
+```bash
+stet act approve --agent agent:acme.com/bot --action issue_refund --amount 150.00 --currency USD \
+  --args-sha256 <sha256 of the arguments> --by person:jane@acme.com --key ~/.stet-person/person.pem --ttl 15m --out approval.json
+stet act record --action issue_refund --agent agent:acme.com/bot --decision ask --amount 150.00 --currency USD \
+  --args-sha256 <same hash> --approval approval.json --mandate mandate.json
+```
+
+The approval (`stet-approval` v1):
+
+| Field | Required | Meaning |
+|---|---|---|
+| `type`, `v` | yes | `stet-approval`, `1` |
+| `agent` | yes | The agent that may make the call |
+| `action` | yes | The action name |
+| `amount`, `currency` | no | Both or neither. Compared as exact strings: `150.00` is not `150` |
+| `args_sha256` | no | sha256 of the arguments. When set, the call must have the same hash. When left out, the approval covers any arguments for this action and amount |
+| `approver` | yes | `person:<email>` |
+| `approved_at`, `expires_at` | yes | ISO times in UTC. At most 24 h apart. Default `--ttl` is 15 minutes |
+| `nonce` | yes | 32 hex characters, random. An approval is good for one call |
+| `key_sha256` | yes | sha256 of the approver's public key (SPKI DER) |
+| `sig` | yes | Ed25519 by the approver's key over the canonical JSON of all other fields (same rules as [Signature](#signature)) |
+
+Unknown fields are not allowed.
+
+Who may approve: the mandate field `approvers: [{ "id": "person:jane@acme.com", "key": "<Ed25519 SPKI PEM>" }]` (`stet-mandate` v1, since 0.13). `stet agent init` copies it into the certificate's mandate summary, so the issuer signs it. Without `approvers`, `stet act record` takes the keys from `.stet/people.yml`.
+
+`stet act record --approval` and `stet act check --approval` accept an approval only when:
+
+1. Its fields are valid (see the table) and `expires_at` is after `approved_at`, at most 24 h later.
+2. `agent`, `action`, `amount`, `currency` match the call, and `args_sha256` matches when the approval has it.
+3. The call is not later than `expires_at`, and not more than 60 s before `approved_at` (clock skew).
+4. `approver` is listed, a listed key for that person has the fingerprint `key_sha256`, and `sig` verifies with that key.
+5. No receipt in the folder has an approval with the same `nonce`.
+
+`--approval` needs `--decision ask`. If a check fails, `stet act record` writes nothing and exits 2. `stet act check --approval` exits 0 for an `ask` with a valid approval (the decision stays `ask`), else 4.
+
+`stet agent verify --receipts` checks every receipt with an `approval` against the certificate's mandate summary, with the receipt `ts` as the time of the call (rules 1 to 4). It also reports `approval_bad` when `approved_by` is not the `approver` or the decision is not `ask`, and `approval_reused` for the second and later use of a `nonce`.
+
+| The mandate summary | An `ask` call that ran counts as approved when |
+|---|---|
+| lists `approvers` | it has a valid `approval` that was not used before. A bare `approved_by` is `unapproved`. |
+| has no `approvers` | it has `approved_by` (as in 0.12). Warning `approval_unsigned`: names are not checked. An `approval` is still checked (rules 1 to 3, and the nonce), but its signature is not. |
+
+Verifiers before 0.13 ignore `approval` and `approvers`: they check the signature and chain of the receipt and use `approved_by` as before.
+
+## Kill switch (since 0.13)
+
+`stet act check` denies (exit 3, `kill_switch: true` in the JSON) before the mandate decision when:
+
+1. `.stet/agent/STOP` exists (`stet act stop [--reason ..]`; `stet act resume` removes it), or `STET_STOP` is set to anything but `0`.
+2. `--cert <file | serial | agent id>` (or `STET_CERT`) is given, and the certificate is not good: revoked, expired, not yet valid, bad signature, untrusted issuer, not in the log, superseded, another receipt key than this folder's key, or, with `--receipts <file>`, `build_changed`. Earlier mandate problems in those receipts are a warning, not a deny.
+3. The status is unknown: the registry cannot be read and there is no fresh cached status.
+
+These denies apply with `--observe` too.
+
+Status: the issuer document, the signed revocation list and the issuance log from the registry (`--registry`, `STET_REGISTRY`, the certificate's `status_uri`, else the Stet registry). The check is the one `stet agent verify` does. Online, a missing list or log is a deny, and a `revoke` line in the log counts even when the list does not show it.
+
+Cache: `.stet/cache/status.json` keeps the three files as fetched, plus certificates looked up by serial or agent id. Within `--status-max-age` seconds (default 300) the cache is used without reading the registry. Signatures are checked again every time the cache is read, so an edited list or log gives a deny. When the registry later serves an older signed list or a shorter log than the cache holds, the newer ones stay. `--offline` uses the cache only: no cache, or a cache older than `--status-max-age`, is a deny.
+
+A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
+
+Limits:
+- A revocation takes up to `--status-max-age` seconds to stop the agent.
+- `fetched_at` in the cache is not signed. Someone who can write to `.stet/` can keep an old cache fresh, or delete the STOP file. They cannot remove a revocation from a list or log the cache has seen. The kill switch stops an agent that runs its hooks. It does not stop someone who can change the hooks or the folder.
 
 ## Signature
 
@@ -105,7 +177,7 @@ For each line, in order:
 stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
-The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`).
+The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).
 
 A signature has exactly one encoding: 86 base64 characters plus `==`, and it must decode and encode back to the same text. Other forms fail.
 

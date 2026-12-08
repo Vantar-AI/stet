@@ -32,6 +32,23 @@ stet agent verify .stet/agent/certificate.json --receipts .stet/receipts/2026-12
 
 In observe mode every call runs and the receipt keeps the real decision, so verify lists what enforcing would stop (`over_limit`, `unapproved`).
 
+## Signed approvals
+
+A name returned by `approve` is a claim. For a real approval, list the people in the mandate (`approvers`, with their public keys from `stet person keygen`) and let `approve` return the signed approval:
+
+```python
+async def approve(action, args, why):
+    # The person runs this on their machine with their own key. guard.approval_flags(action, args)
+    # gives the matching flags: stet act approve --agent .. --action .. --amount .. --args-sha256 ..
+    return await guard.sign_approval(action, args, "person:jane@acme.com", "/path/to/jane/person.pem")
+```
+
+`approve` may return the approval as a dict or as the path of its file. The hook checks it with `stet act check --approval` before the tool runs: another amount, other arguments, an expired or reused approval, or an unlisted key blocks the call. The receipt then carries the approval. A name (`"person:…"`) still works, but with `approvers` in the mandate verify reports that call as `unapproved`.
+
+## Kill switch
+
+Set `STET_CERT` (or pass `cert=`) to the agent's certificate. Every check then also checks the certificate: revoked, expired or status unknown means deny. `stet act stop` (or `STET_STOP=1`) denies every call until `stet act resume`. Both deny in observe mode too.
+
 ## Test
 
 Tested with `openai-agents` 0.26.2, Python 3.12. The test uses the SDK's own `agents.testing.ScriptedModel`, so it makes no model call and needs no API key.
@@ -41,4 +58,4 @@ pip install openai-agents
 python examples/openai-agents-sdk/test_guardrails.py
 ```
 
-Each case is a real `Runner.run` with one scripted tool call: allow, approved and refused asks, over limit, an action outside the mandate, a failed call, argument injection (`amount="--observe"`). `stet agent verify --receipts` passes the enforced receipts. A second run in observe mode lets the 900.00 USD refund run, and verify flags that one call as `over_limit` and `unapproved`.
+Each case is a real `Runner.run` with one scripted tool call: allow, approved and refused asks, over limit, an action outside the mandate, a failed call, argument injection (`amount="--observe"`). A third run with `approvers` in the mandate: a signed approval runs, an approval for another amount is rejected, `stet act stop` rejects in observe mode, a missing `STET_CERT` file rejects, and verify flags only the name-only approval. `stet agent verify --receipts` passes the enforced receipts. A second run in observe mode lets the 900.00 USD refund run, and verify flags that one call as `over_limit` and `unapproved`.

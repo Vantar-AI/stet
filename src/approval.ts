@@ -1,0 +1,193 @@
+// Signed approvals (RECEIPTS.md, "Signed approvals"): a person signs one tool call with their own key
+// before it runs. The `act` receipt carries the full approval, so a verifier checks who approved, not a typed name.
+// SECURITY CODE: the checks here decide whether an `ask` action counts as approved.
+import { randomBytes, createPublicKey, type KeyObject } from "node:crypto";
+import { keyFingerprint, publicPemOf, signWith, verifyWith } from "./keys";
+
+export interface Approver {
+  id: string; // person:<email>
+  key: string; // Ed25519 SPKI PEM
+}
+
+export interface Approval {
+  type: "stet-approval";
+  v: 1;
+  agent: string;
+  action: string;
+  amount?: string;
+  currency?: string;
+  args_sha256?: string;
+  approver: string;
+  approved_at: string;
+  expires_at: string;
+  nonce: string;
+  key_sha256: string;
+  sig: string;
+}
+
+export interface ApprovalInput {
+  agent: string;
+  action: string;
+  amount?: string;
+  currency?: string;
+  argsSha256?: string;
+  by: string;
+  ttl?: string; // 30s, 15m, 2h; default 15m, at most 24h
+}
+
+/** What a receipt (or a call about to be recorded) says. An approval must match it field by field. */
+export interface ApprovalExpect {
+  agent: string;
+  action: string;
+  amount?: string;
+  currency?: string;
+  args_sha256?: string;
+  at: string; // ISO time of the action (the receipt ts)
+}
+
+export const DEFAULT_TTL = "15m";
+export const MAX_TTL_MS = 24 * 3600 * 1000;
+export const CLOCK_SKEW_MS = 60 * 1000; // approved_at may be this much after the action (clocks differ)
+const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
+const CURRENCY_RE = /^[A-Z]{3}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const NONCE_RE = /^[0-9a-f]{32}$/;
+const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
+
+/** "15m" → milliseconds. Throws outside 1 s to 24 h. */
+export function parseTtl(ttl: string): number {
+  const m = /^(\d{1,6})(s|m|h)$/.exec(ttl.trim());
+  if (!m) throw new Error(`--ttl must look like 30s, 15m or 2h, not "${ttl}"`);
+  const ms = Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2] as "s" | "m" | "h"];
+  if (ms < 1000 || ms > MAX_TTL_MS) throw new Error("--ttl must be between 1s and 24h");
+  return ms;
+}
+
+/** The approvers list of a mandate. undefined when the field is absent; throws when it is malformed. */
+export function parseApprovers(v: unknown, where = "mandate"): Approver[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v)) throw new Error(`${where}: approvers must be a list of { id, key }`);
+  return v.map((x, i) => {
+    const p = approverProblem(x);
+    if (p) throw new Error(`${where}: approvers[${i}]: ${p}`);
+    return { id: (x as Approver).id, key: (x as Approver).key };
+  });
+}
+
+function approverProblem(x: unknown): string | undefined {
+  if (!x || typeof x !== "object" || Array.isArray(x)) return "must be an object { id, key }";
+  const a = x as Record<string, unknown>;
+  for (const k of Object.keys(a)) if (k !== "id" && k !== "key") return `unknown field ${k}`;
+  if (typeof a.id !== "string" || !/^person:.+/.test(a.id)) return "id must be person:<email>";
+  if (typeof a.key !== "string") return "key must be an Ed25519 public key (SPKI PEM)";
+  try {
+    if (createPublicKey(a.key).asymmetricKeyType !== "ed25519") return "key must be Ed25519";
+  } catch {
+    return "key is not a valid public key PEM";
+  }
+  return undefined;
+}
+
+/** Shape problems of a mandate summary's approvers (for certificate checks). Never throws. */
+export function approversShapeProblems(v: unknown): string[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) return ["mandate.summary.approvers must be a list"];
+  return v.flatMap((x, i) => {
+    const p = approverProblem(x);
+    return p ? [`mandate.summary.approvers[${i}]: ${p}`] : [];
+  });
+}
+
+/** Sign an approval with the person's key. Checks the input; does not check that the key is listed anywhere. */
+export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()): Approval {
+  if (!i.agent?.startsWith("agent:")) throw new Error("--agent must be agent:<id>");
+  if (!i.action) throw new Error("--action is required");
+  if (!/^person:.+/.test(i.by ?? "")) throw new Error("--by must be person:<email>");
+  if (i.amount !== undefined && !AMOUNT_RE.test(i.amount)) throw new Error("--amount must be a decimal like 480.00");
+  if (i.currency !== undefined && !CURRENCY_RE.test(i.currency)) throw new Error("--currency must be an ISO 4217 code like USD");
+  if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
+  if (i.argsSha256 !== undefined && !HEX64.test(i.argsSha256)) throw new Error("--args-sha256 must be a sha256 hex digest");
+  const ttl = parseTtl(i.ttl ?? DEFAULT_TTL);
+  const body: Omit<Approval, "sig"> = {
+    type: "stet-approval",
+    v: 1,
+    agent: i.agent,
+    action: i.action,
+    amount: i.amount,
+    currency: i.currency,
+    args_sha256: i.argsSha256,
+    approver: i.by,
+    approved_at: now.toISOString(),
+    expires_at: new Date(now.getTime() + ttl).toISOString(),
+    nonce: randomBytes(16).toString("hex"),
+    key_sha256: keyFingerprint(publicPemOf(priv)),
+  };
+  const clean = JSON.parse(JSON.stringify(body)) as Omit<Approval, "sig">; // no undefined fields on disk
+  return { ...clean, sig: signWith(priv, clean) };
+}
+
+/** Problems with the approval's own fields. Never throws. */
+export function approvalShapeProblems(a: unknown): string[] {
+  if (!a || typeof a !== "object" || Array.isArray(a)) return ["not a JSON object"];
+  const x = a as Record<string, unknown>;
+  const p: string[] = [];
+  for (const k of Object.keys(x)) if (!KEYS.includes(k)) p.push(`unknown field ${k}`);
+  if (x.type !== "stet-approval" || x.v !== 1) p.push("not a stet-approval v1");
+  for (const k of ["agent", "action", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"]) if (typeof x[k] !== "string") p.push(`missing ${k}`);
+  if (typeof x.approver === "string" && !/^person:.+/.test(x.approver)) p.push("approver must be person:<email>");
+  if (typeof x.nonce === "string" && !NONCE_RE.test(x.nonce)) p.push("nonce must be 32 hex characters");
+  if (typeof x.key_sha256 === "string" && !HEX64.test(x.key_sha256)) p.push("key_sha256 must be a sha256 hex digest");
+  if (x.amount !== undefined && (typeof x.amount !== "string" || !AMOUNT_RE.test(x.amount))) p.push("amount must be a decimal string");
+  if (x.currency !== undefined && (typeof x.currency !== "string" || !CURRENCY_RE.test(x.currency))) p.push("currency must be an ISO 4217 code");
+  if ((x.amount === undefined) !== (x.currency === undefined)) p.push("amount and currency go together");
+  if (x.args_sha256 !== undefined && (typeof x.args_sha256 !== "string" || !HEX64.test(x.args_sha256))) p.push("args_sha256 must be a sha256 hex digest");
+  for (const k of ["approved_at", "expires_at"]) if (typeof x[k] === "string" && (!ISO_RE.test(x[k] as string) || Number.isNaN(Date.parse(x[k] as string)))) p.push(`${k} must be an ISO time in UTC`);
+  if (!p.length) {
+    const life = Date.parse(x.expires_at as string) - Date.parse(x.approved_at as string);
+    if (life <= 0) p.push("expires_at must be after approved_at");
+    else if (life > MAX_TTL_MS) p.push("an approval may live at most 24 h");
+  }
+  return p;
+}
+
+/**
+ * All reasons why `a` does not approve the action `exp`. Empty means approved.
+ * `approvers` undefined: the signer cannot be checked (no list), only the fields and times are.
+ */
+export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: Approver[] | undefined): string[] {
+  const p = approvalShapeProblems(a);
+  if (p.length) return p;
+  const x = a as Approval;
+  if (x.agent !== exp.agent) p.push(`agent: the approval is for ${x.agent}, the call is by ${exp.agent}`);
+  if (x.action !== exp.action) p.push(`action: the approval is for ${x.action}, the call is ${exp.action}`);
+  // Exact strings: "150.00" and "150" are different approvals. The approver signs what the hook will record.
+  const money = (amount?: string, currency?: string) => (amount === undefined && currency === undefined ? "no amount" : `${amount ?? "?"} ${currency ?? "?"}`);
+  if (x.amount !== exp.amount || x.currency !== exp.currency) p.push(`amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}`);
+  if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push("args_sha256: the approval is for other arguments");
+  const at = Date.parse(exp.at);
+  if (Number.isNaN(at)) p.push("the call has no valid time");
+  else {
+    if (at > Date.parse(x.expires_at)) p.push(`expired: the approval was valid until ${x.expires_at}, the call is at ${exp.at}`);
+    if (at + CLOCK_SKEW_MS < Date.parse(x.approved_at)) p.push(`the approval (${x.approved_at}) is later than the call (${exp.at})`);
+  }
+  if (approvers) {
+    const listed = approvers.filter((y) => y.id.toLowerCase() === x.approver.toLowerCase());
+    if (!listed.length) p.push(`${x.approver} is not in the mandate's approvers`);
+    else {
+      const key = listed.find((y) => {
+        try {
+          return keyFingerprint(y.key) === x.key_sha256;
+        } catch {
+          return false;
+        }
+      });
+      if (!key) p.push(`the approval is signed with a key that is not listed for ${x.approver}`);
+      else {
+        const { sig, ...body } = x;
+        if (!verifyWith(key.key, body, sig)) p.push("bad signature");
+      }
+    }
+  }
+  return p;
+}

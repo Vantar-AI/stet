@@ -163,6 +163,74 @@
     "approved_by": {
       "type": "string",
       "pattern": "^person:.+"
+    },
+    "approval": {
+      "type": "object",
+      "description": "Since 0.13, kind act with decision ask: the signed stet-approval (RECEIPTS.md, Signed approvals).",
+      "required": [
+        "type",
+        "v",
+        "agent",
+        "action",
+        "approver",
+        "approved_at",
+        "expires_at",
+        "nonce",
+        "key_sha256",
+        "sig"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "stet-approval"
+        },
+        "v": {
+          "const": 1
+        },
+        "agent": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string"
+        },
+        "amount": {
+          "type": "string",
+          "pattern": "^[0-9]+(\\.[0-9]{1,8})?$"
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        },
+        "args_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "approver": {
+          "type": "string",
+          "pattern": "^person:.+"
+        },
+        "approved_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "key_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "sha256 of the approver's public key (SPKI DER)"
+        },
+        "sig": {
+          "type": "string",
+          "description": "Ed25519 by the approver's key over the canonical JSON of all other fields, base64"
+        }
+      }
     }
   },
   "allOf": [

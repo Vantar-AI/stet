@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/support-bot",
+  "actions": [
+    "issue_refund"
+  ],
+  "limits": [
+    {
+      "action": "issue_refund",
+      "max_per_action": "250.00",
+      "currency": "USD"
+    }
+  ],
+  "human_approval_over": "100.00 USD",
+  "approvers": [
+    {
+      "id": "person:anna@acme.example",
+      "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEARCxnrM7HxZqHPLf+37Tg6aJtZzaeM0VMZ0qtrC4PO6U=\n-----END PUBLIC KEY-----\n"
+    }
+  ],
+  "signed_by": "person:anna@acme.example"
+}

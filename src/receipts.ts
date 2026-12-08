@@ -1,4 +1,5 @@
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import type { Approval } from "./approval";
 import { canonical, privateKeyFromPem, sha, signWith, verifyWith } from "./keys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -42,6 +43,7 @@ export interface Receipt {
   outcome?: "ok" | "error" | "blocked";
   decision?: "allow" | "ask" | "deny";
   approved_by?: string;
+  approval?: Approval; // since 0.13: the signed approval for an ask (RECEIPTS.md, Signed approvals)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }

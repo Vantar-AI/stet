@@ -231,6 +231,28 @@
             },
             "human_approval_over": {
               "type": "string"
+            },
+            "approvers": {
+              "type": "array",
+              "description": "Since 0.13: copied from the mandate. Who may sign approvals.",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "key"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^person:.+"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "Ed25519 public key, SPKI PEM"
+                  }
+                }
+              }
             }
           }
         },
