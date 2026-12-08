@@ -18,10 +18,12 @@ import { today } from "./spec";
 
 const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
 const CURRENCY_RE = /^[A-Z]{3}$/;
-const MAX_APPROVAL_FILES = 1000;
+const MAX_APPROVAL_FILES = 10_000;
 const MAX_APPROVAL_BYTES = 64 * 1024;
 const PREVIEW_CHARS = 4000;
 const CALL_TIMEOUT_MS = 23 * 3600 * 1000;
+/** Argument names that look like money: a call to a tool without amount_arg that has one is denied (GATEWAY.md). */
+export const MONEY_KEY = /amount|currency|price|total|cost|fee|cents/i;
 
 /** Reason codes of a blocked call (GATEWAY.md). */
 export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed";
@@ -30,7 +32,11 @@ export interface ToolMapEntry {
   action: string;
   amount_arg?: string;
   currency_arg?: string;
+  strict_args?: boolean; // only allowed_args (plus amount_arg and currency_arg) may be passed (review F-5)
+  allowed_args?: string[];
 }
+
+const ENTRY_KEYS = ["action", "amount_arg", "currency_arg", "strict_args", "allowed_args"];
 
 /** The mandate's optional tool_map. undefined when absent; throws when it is malformed (never a silent fallback). */
 export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMapEntry> | undefined {
@@ -40,11 +46,21 @@ export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMap
   for (const [tool, e] of Object.entries(v as Record<string, unknown>)) {
     if (!e || typeof e !== "object" || Array.isArray(e)) throw new Error(`${where}: tool_map.${tool} must be an object`);
     const x = e as Record<string, unknown>;
-    for (const k of Object.keys(x)) if (!["action", "amount_arg", "currency_arg"].includes(k)) throw new Error(`${where}: tool_map.${tool}: unknown field ${k}`);
+    for (const k of Object.keys(x)) if (!ENTRY_KEYS.includes(k)) throw new Error(`${where}: tool_map.${tool}: unknown field ${k}`);
     if (typeof x.action !== "string" || !x.action) throw new Error(`${where}: tool_map.${tool}.action must be a non-empty string`);
     for (const k of ["amount_arg", "currency_arg"]) if (x[k] !== undefined && (typeof x[k] !== "string" || !x[k])) throw new Error(`${where}: tool_map.${tool}.${k} must be a non-empty string`);
     if ((x.amount_arg === undefined) !== (x.currency_arg === undefined)) throw new Error(`${where}: tool_map.${tool}: amount_arg and currency_arg go together`);
-    out.set(tool, { action: x.action, amount_arg: x.amount_arg as string | undefined, currency_arg: x.currency_arg as string | undefined });
+    if (x.strict_args !== undefined && x.strict_args !== true) throw new Error(`${where}: tool_map.${tool}.strict_args must be true or left out`);
+    if (x.allowed_args !== undefined && (!Array.isArray(x.allowed_args) || !x.allowed_args.every((a) => typeof a === "string" && a))) throw new Error(`${where}: tool_map.${tool}.allowed_args must be a list of argument names`);
+    if ((x.strict_args === true) !== (x.allowed_args !== undefined)) throw new Error(`${where}: tool_map.${tool}: strict_args and allowed_args go together`);
+    out.set(tool, { action: x.action, amount_arg: x.amount_arg as string | undefined, currency_arg: x.currency_arg as string | undefined, ...(x.strict_args ? { strict_args: true, allowed_args: x.allowed_args as string[] } : {}) });
+  }
+  // One action, two tools, one with an amount and one without: the second would skip the amount check (review F-4).
+  const withAmount = new Map<string, boolean>();
+  for (const [tool, e] of out) {
+    const has = e.amount_arg !== undefined;
+    if (withAmount.has(e.action) && withAmount.get(e.action) !== has) throw new Error(`${where}: tool_map maps ${e.action} with and without amount_arg (${tool}): every tool of a money action needs amount_arg and currency_arg`);
+    withAmount.set(e.action, has);
   }
   return out;
 }
@@ -61,6 +77,11 @@ export function mapTool(toolMap: Map<string, ToolMapEntry> | undefined, tool: st
   if (!e) {
     if (toolMap && [...toolMap.values()].some((x) => x.action === tool)) return { ok: false, reason: "mapped_action", action: tool, why: `the action ${tool} is reached only through the tools in the mandate's tool_map` };
     return { ok: true, action: tool };
+  }
+  if (e.strict_args) {
+    const allowed = new Set([...(e.allowed_args ?? []), ...(e.amount_arg ? [e.amount_arg, e.currency_arg!] : [])]);
+    const extra = Object.keys(args).filter((k) => !allowed.has(k));
+    if (extra.length) return { ok: false, reason: "bad_arguments", action: e.action, why: `argument${extra.length === 1 ? "" : "s"} ${extra.map((k) => JSON.stringify(k)).join(", ")} not in allowed_args (strict_args)` };
   }
   if (!e.amount_arg) return { ok: true, action: e.action };
   const read = (k: string, what: "amount" | "currency"): { v?: string; why?: string } => {
@@ -126,6 +147,7 @@ export interface GatewayOptions {
   agent?: string; // default: the certificate's agent id
   status?: Omit<CertStatusOptions, "gatewayKey">;
   log?: (line: string) => void;
+  cancelGraceMs?: number; // a cancelled call waits this long for the upstream's answer (default 30 s)
 }
 
 /** A tool result or a JSON-RPC error from upstream, as one response message. */
@@ -222,6 +244,12 @@ export class Gateway {
       if (now !== this.mandateSha) return block("deny", "mandate_changed", "the mandate file changed since the gateway started: restart the gateway");
       // 2. Mapping and arguments. In observe mode a deny is recorded, not enforced.
       if (!mapped.ok) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", mapped.reason, mapped.why);
+      // A call without a mapped amount that carries a money argument, under a mandate with approval or limits:
+      // the amount would never be checked, so deny (review F-4).
+      if (mapped.amount === undefined && (this.mandate.human_approval_over !== undefined || this.mandate.limits?.length)) {
+        const money = Object.keys(args).filter((k) => MONEY_KEY.test(k));
+        if (money.length) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "bad_arguments", `argument ${JSON.stringify(money[0])} looks like money, but ${tool} has no amount_arg in the mandate's tool_map: map it with amount_arg and currency_arg`);
+      }
       // 3. Decide, with the same code as stet act check.
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
       const spent = input.amount !== undefined ? spentToday(this.root, input.action, input.currency) : "0";
@@ -257,7 +285,20 @@ export class Gateway {
     const problems: string[] = [];
     let files: string[] = [];
     try {
-      files = readdirSync(this.approvalsDir).filter((f) => f.endsWith(".json")).sort().slice(0, MAX_APPROVAL_FILES);
+      // Newest first; every file is looked at up to the cap (review F-7).
+      const all = readdirSync(this.approvalsDir).filter((f) => f.endsWith(".json"));
+      const mtime = (f: string) => {
+        try {
+          return statSync(join(this.approvalsDir, f)).mtimeMs;
+        } catch {
+          return 0;
+        }
+      };
+      files = all.map((f) => [f, mtime(f)] as const).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).map((x) => x[0]);
+      if (files.length > MAX_APPROVAL_FILES) {
+        this.log(`warning: ${files.length} files in ${this.approvalsDir}: only the newest ${MAX_APPROVAL_FILES} are read; remove used approvals`);
+        files = files.slice(0, MAX_APPROVAL_FILES);
+      }
     } catch {
       return { problems };
     }
@@ -350,24 +391,44 @@ const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replac
 
 // ---------- the proxy ----------
 
+type Id = string | number;
 const isRequest = (m: Record<string, unknown>) => typeof m.method === "string" && m.id !== undefined;
 const isNotification = (m: Record<string, unknown>) => typeof m.method === "string" && m.id === undefined;
+const validId = (id: unknown): id is Id => (typeof id === "string" && id !== "") || (typeof id === "number" && Number.isSafeInteger(id));
+
+/** A method name as a server might read it: NFKC, slash lookalikes as "/", no spaces or invisible characters, lowercase. */
+export function looseMethod(m: string): string {
+  return m
+    .normalize("NFKC")
+    .replace(/[\u2044\u2215\u29F8\u2571\u27CB\u3033\u30FB\uFF0F\u2E4A]/g, "/")
+    .replace(/[\s\u200B-\u200F\u2060\uFEFF\u00AD]/g, "")
+    .toLowerCase();
+}
+
+/** How long a cancelled call waits for the upstream's answer before it ends as an error (the lock is held meanwhile). */
+export const CANCEL_GRACE_MS = 30_000;
 
 /**
  * One client session: messages from the client go upstream unchanged, except tools/call (checked by the gateway)
  * and tools/list results (filtered with --hide-unmapped). Messages from upstream go to the client unchanged.
+ * A checked call goes upstream under its own id (stet-gw-<uuid>), so no client message can end it (review F-2).
  */
 export class ProxySession {
-  private pending = new Map<string | number, (m: Response) => void>();
-  private calls = new Set<string | number>(); // tools/call ids in the gateway now
-  private lists = new Set<string | number>();
+  private byUp = new Map<string, { client: Id; done: (m: Response) => void; cancelled?: ReturnType<typeof setTimeout> }>();
+  private calls = new Map<Id, string | undefined>(); // client id of a running tools/call -> its upstream id once sent
+  private lists = new Set<Id>();
+  private forwarded = new Set<string>(); // client request ids in the gateway's id form (a chained gateway), answered raw
   private closed = false;
+  lastSeen = Date.now();
 
-  constructor(private g: Gateway, private down: Transport, private up: Transport, private onClosed?: () => void) {}
+  constructor(private g: Gateway, private down: Transport, private up: Transport, private onClosed?: () => void, private cancelGraceMs = g.o.cancelGraceMs ?? CANCEL_GRACE_MS) {}
 
   async start() {
     this.up.onmessage = (m) => this.fromUp(m as unknown as Record<string, unknown>);
-    this.down.onmessage = (m) => this.fromDown(m as unknown as Record<string, unknown>);
+    this.down.onmessage = (m) => {
+      this.lastSeen = Date.now();
+      this.fromDown(m as unknown as Record<string, unknown>);
+    };
     this.up.onclose = () => this.close("upstream closed");
     this.down.onclose = () => this.close();
     this.up.onerror = (e) => process.stderr.write(`stet gateway: upstream: ${e.message}\n`);
@@ -378,54 +439,79 @@ export class ProxySession {
   private close(why?: string) {
     if (this.closed) return;
     this.closed = true;
-    for (const [id, done] of this.pending) done({ jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: ${why ?? "closed"}` } });
-    this.pending.clear();
+    for (const [, p] of this.byUp) p.done({ jsonrpc: "2.0", id: p.client, error: { code: -32603, message: `stet gateway: ${why ?? "closed"}` } });
+    this.byUp.clear();
     void this.up.close().catch(() => {});
     void this.down.close().catch(() => {});
     this.onClosed?.();
   }
 
-  /** End the session (the client went away). */
-  end() {
-    this.close("client closed");
+  /** End the session (the client went away, or it was idle too long). */
+  end(why = "client closed") {
+    this.close(why);
+  }
+
+  get busy() {
+    return this.calls.size > 0;
   }
 
   private send(to: Transport, m: unknown) {
     to.send(m as JSONRPCMessage).catch((e) => process.stderr.write(`stet gateway: send failed: ${(e as Error).message}\n`));
   }
 
+  private refuse(id: unknown, code: number, message: string) {
+    if (validId(id)) this.send(this.down, { jsonrpc: "2.0", id, error: { code, message } });
+  }
+
   private fromDown(m: Record<string, unknown>) {
-    if (isRequest(m) && m.method === "tools/call") {
-      const id = m.id as string | number;
-      if (this.calls.has(id) || this.pending.has(id)) return this.send(this.down, { jsonrpc: "2.0", id, error: { code: -32600, message: "stet gateway: a tools/call with this id is still running" } });
-      return void this.toolCall(m);
-    }
-    // Never let anything else named like tools/call reach the server unchecked: another case, or a notification.
-    if (typeof m.method === "string" && m.method.toLowerCase() === "tools/call") {
-      if (isRequest(m)) this.send(this.down, { jsonrpc: "2.0", id: m.id, error: { code: -32601, message: `method not found: ${m.method}` } });
+    const method = typeof m.method === "string" ? m.method : undefined;
+    // Never let anything that may read as tools/call reach the server unchecked (review F-7).
+    if (method !== undefined && looseMethod(method) === "tools/call" && !(isRequest(m) && method === "tools/call")) {
+      if (isRequest(m)) this.refuse(m.id, -32601, `method not found: ${method}`);
       return;
     }
-    if (isRequest(m) && m.method === "tools/list" && this.g.o.hideUnmapped) this.lists.add(m.id as string | number);
-    // The client cancels a checked call: forward, and end the call with an error (its receipt says error).
-    if (isNotification(m) && m.method === "notifications/cancelled") {
-      const rid = (m.params as { requestId?: string | number } | undefined)?.requestId;
-      const done = rid !== undefined ? this.pending.get(rid) : undefined;
-      if (done) {
-        this.pending.delete(rid!);
-        done({ jsonrpc: "2.0", id: rid!, error: { code: -32800, message: "cancelled by the client" } });
+    if (isRequest(m)) {
+      // A request with the id of a running checked call (any method), or an id from the gateway's own space.
+      if (this.calls.has(m.id as Id) || (typeof m.id === "string" && this.byUp.has(m.id))) return this.refuse(m.id, -32600, "stet gateway: a tools/call with this id is still running");
+      if (method === "tools/call") {
+        if (!validId(m.id)) return; // not a request the gateway can answer: never forward it
+        return void this.toolCall(m);
+      }
+      if (method === "tools/list" && this.g.o.hideUnmapped) this.lists.add(m.id as Id);
+      if (typeof m.id === "string" && m.id.startsWith("stet-gw-")) this.forwarded.add(m.id);
+    }
+    if (isNotification(m) && method === "notifications/cancelled") {
+      const params = (m.params ?? {}) as { requestId?: Id };
+      if (params.requestId !== undefined && this.calls.has(params.requestId)) {
+        // The call stays open: the upstream may still do it. Its answer (or the grace time) ends it (review F-1).
+        const upId = this.calls.get(params.requestId);
+        if (upId === undefined) return; // not sent upstream yet: the check finishes and decides
+        const p = this.byUp.get(upId);
+        if (p && !p.cancelled) {
+          p.cancelled = setTimeout(() => {
+            if (this.byUp.get(upId) !== p) return;
+            this.byUp.delete(upId);
+            p.done({ jsonrpc: "2.0", id: p.client, error: { code: -32800, message: `cancelled by the client; the upstream did not answer within ${Math.round(this.cancelGraceMs / 1000)} s` } });
+          }, this.cancelGraceMs);
+          p.cancelled.unref?.();
+        }
+        return this.send(this.up, { ...m, params: { ...params, requestId: upId } });
       }
     }
     this.send(this.up, m);
   }
 
   private fromUp(m: Record<string, unknown>) {
-    const id = m.id as string | number | undefined;
+    const id = m.id as Id | undefined;
     if (!isRequest(m) && !isNotification(m) && id !== undefined) {
-      const done = this.pending.get(id);
-      if (done) {
-        this.pending.delete(id);
-        return done(m as unknown as Response);
+      if (typeof id === "string" && id.startsWith("stet-gw-") && !this.forwarded.has(id)) {
+        const p = this.byUp.get(id);
+        if (!p) return; // a late answer to a call that already ended: never to the client raw
+        this.byUp.delete(id);
+        if (p.cancelled) clearTimeout(p.cancelled);
+        return p.done({ ...(m as unknown as Response), id: p.client });
       }
+      if (typeof id === "string") this.forwarded.delete(id);
       if (this.lists.delete(id)) {
         const r = m.result as { tools?: { name?: unknown }[] } | undefined;
         if (r && Array.isArray(r.tools)) m = { ...m, result: { ...r, tools: r.tools.filter((t) => typeof t?.name === "string" && this.g.listed(t.name)) } };
@@ -435,15 +521,16 @@ export class ProxySession {
   }
 
   private async toolCall(m: Record<string, unknown>) {
-    const id = m.id as string | number;
-    this.calls.add(id);
+    const id = m.id as Id;
+    this.calls.set(id, undefined);
     const forward = () =>
       new Promise<Response>((resolve_) => {
         if (this.closed) return resolve_({ jsonrpc: "2.0", id, error: { code: -32603, message: "stet gateway: upstream closed" } });
+        const upId = `stet-gw-${randomUUID()}`;
         // A call may run at most 24 h (RECEIPTS.md): end it before, so its receipt can still be written.
         const timer = setTimeout(() => {
-          if (this.pending.get(id) !== done) return;
-          this.pending.delete(id);
+          if (this.byUp.get(upId)?.done !== done) return;
+          this.byUp.delete(upId);
           done({ jsonrpc: "2.0", id, error: { code: -32001, message: "stet gateway: the upstream did not answer within 23 h" } });
         }, CALL_TIMEOUT_MS);
         timer.unref?.();
@@ -451,9 +538,10 @@ export class ProxySession {
           clearTimeout(timer);
           resolve_(r);
         };
-        this.pending.set(id, done);
-        this.up.send(m as unknown as JSONRPCMessage).catch((e) => {
-          this.pending.delete(id);
+        this.byUp.set(upId, { client: id, done });
+        this.calls.set(id, upId);
+        this.up.send({ ...m, id: upId } as unknown as JSONRPCMessage).catch((e) => {
+          this.byUp.delete(upId);
           done({ jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: upstream send failed: ${(e as Error).message}` } });
         });
       });
@@ -505,6 +593,24 @@ export interface ServeOptions {
   upstreamCmd?: string;
   upstreamUrl?: string;
   listen?: string; // "stdio" (default) or http://127.0.0.1:PORT
+  maxSessions?: number; // http: at most this many sessions (each has its own upstream); default 8
+  sessionIdleMs?: number; // http: close a session without messages for this long; default 30 min
+}
+
+export const MAX_SESSIONS = 8;
+export const SESSION_IDLE_MS = 30 * 60 * 1000;
+const MAX_BODY = 4 * 1024 * 1024;
+
+/** Read a request body (at most 4 MiB). */
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > MAX_BODY) throw Object.assign(new Error("request body too large"), { status: 413 });
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 /** The upstream transport: a child process (stdio) or a Streamable HTTP endpoint. */
@@ -541,7 +647,21 @@ export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
   if (u.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) || !u.port) throw new Error("--listen must be stdio or http://127.0.0.1:<port> (loopback only)");
   const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
   const hosts = [`127.0.0.1:${u.port}`, `localhost:${u.port}`, `[::1]:${u.port}`];
-  const sessions = new Map<string, InstanceType<typeof StreamableHTTPServerTransport>>();
+  type Live = { t: InstanceType<typeof StreamableHTTPServerTransport>; s: ProxySession };
+  const sessions = new Map<string, Live>();
+  let starting = 0;
+  const maxSessions = o.maxSessions ?? MAX_SESSIONS;
+  const idleMs = o.sessionIdleMs ?? SESSION_IDLE_MS;
+  // Idle sessions end, and so do their upstream processes (review F-3).
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [id, l] of sessions) if (!l.s.busy && now - l.s.lastSeen > idleMs) {
+      sessions.delete(id);
+      l.s.end("idle");
+    }
+  }, Math.max(50, Math.min(60_000, Math.floor(idleMs / 2))));
+  sweep.unref?.();
+  const json = (res: ServerResponse, status: number, message: string) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message } }));
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       // DNS rebinding: only loopback Host headers, and no foreign Origin.
@@ -551,18 +671,31 @@ export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
         return;
       }
       const sid = req.headers["mcp-session-id"];
-      let t = typeof sid === "string" ? sessions.get(sid) : undefined;
-      if (!t) {
-        if (sid !== undefined || req.method !== "POST") {
-          res.writeHead(404, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "session not found" } }));
-          return;
-        }
-        const nt = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => void sessions.set(id, nt) });
-        t = nt;
-        const up = await upstreamTransport(o);
-        await new ProxySession(g, nt, up, () => nt.sessionId && sessions.delete(nt.sessionId)).start();
+      const live = typeof sid === "string" ? sessions.get(sid) : undefined;
+      if (live) return void (await live.t.handleRequest(req, res));
+      if (sid !== undefined || req.method !== "POST") return json(res, 404, "session not found");
+      // A new session only for an initialize request: no upstream process for anything else (review F-3).
+      let body: unknown;
+      try {
+        body = JSON.parse(await readBody(req));
+      } catch (e) {
+        return json(res, (e as { status?: number }).status ?? 400, "the body is not a JSON-RPC initialize request");
       }
-      await t.handleRequest(req, res);
+      if (!body || typeof body !== "object" || Array.isArray(body) || (body as { method?: unknown }).method !== "initialize") return json(res, 400, "no session: send an initialize request first");
+      if (sessions.size + starting >= maxSessions) return json(res, 503, `too many sessions (at most ${maxSessions})`);
+      starting++;
+      let s: ProxySession | undefined;
+      const nt = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => void sessions.set(id, { t: nt, s: s! }) });
+      try {
+        const up = await upstreamTransport(o);
+        s = new ProxySession(g, nt, up, () => nt.sessionId && sessions.delete(nt.sessionId));
+        await s.start();
+        await nt.handleRequest(req, res, body);
+      } finally {
+        starting--;
+      }
+      // The transport refused the initialize: no session, so the upstream goes too.
+      if (!nt.sessionId || !sessions.has(nt.sessionId)) s?.end("initialize refused");
     } catch (e) {
       if (!res.headersSent) res.writeHead(500).end(`stet gateway: ${(e as Error).message}`);
     }

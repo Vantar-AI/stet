@@ -9,9 +9,9 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
-import { argsHash, mapTool, parseToolMap, splitCommand } from "../src/gateway";
+import { argsHash, looseMethod, mapTool, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
-import { generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
+import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
 import { certStatus, stopAgent } from "../src/killswitch";
 import { readReceipts, verifyReceipts, writeReceipt, type Receipt } from "../src/receipts";
 import { buildRegistry } from "../src/registry";
@@ -458,8 +458,248 @@ test("vector: a chain with a receipt-key line and a gateway-key act line (test/v
   const rk = readFileSync(join(VEC, "receipt.pub.pem"), "utf8");
   const gk2 = readFileSync(join(VEC, "gateway.pub.pem"), "utf8");
   expect(verifyLines(lines, rk).problems).toEqual([{ id: JSON.parse(lines[1]!).id, problem: "bad_signature" }]);
-  expect(verifyLines(lines, [rk, gk2])).toMatchObject({ ok: true, count: 2 });
+  expect(verifyLines(lines, rk, gk2)).toMatchObject({ ok: true, count: 2 });
   expect(JSON.parse(lines[1]!)).toMatchObject({ kind: "act", checked_by: "gateway", decision: "allow", outcome: "ok" });
   const cert = { agent: { id: "agent:acme.example/support-bot", receipt_key: rk, gateway_key: gk2 }, mandate: { sha256: "x" }, level: "verified" } as unknown as AgentCert;
   expect(checkReceipts(cert, lines)).toMatchObject({ ok: true, checked_by: { gateway: 1, agent: 0 } });
+});
+
+// ---------- review fixes (attack scripts a1, a2, a5, a6, a7 as regression tests) ----------
+
+/** Raw JSON-RPC lines to a gateway over stdio. */
+function raw(extra: string[] = [], env: Record<string, string> = {}) {
+  const { spawn } = require("node:child_process") as typeof import("node:child_process");
+  const p = spawn("bun", [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), ...extra], {
+    env: { ...process.env, FAKE_UPSTREAM_LOG: upstreamLog, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const msgs: any[] = [];
+  let buf = "";
+  p.stdout.on("data", (d: Buffer) => {
+    buf += d;
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const l = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      if (l.trim()) msgs.push(JSON.parse(l));
+    }
+  });
+  p.stderr.on("data", () => {});
+  const send = (m: unknown) => p.stdin.write(JSON.stringify(m) + "\n");
+  const wait = async (pred: () => boolean, ms = 10_000) => {
+    const t = Date.now();
+    while (!pred()) {
+      if (Date.now() - t > ms) throw new Error(`timeout; msgs=${JSON.stringify(msgs).slice(0, 2000)}`);
+      await Bun.sleep(20);
+    }
+  };
+  const init = async () => {
+    send({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "raw", version: "1" } } });
+    await wait(() => msgs.some((m) => m.id === "init"));
+    send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  };
+  return { p, msgs, send, wait, init, kill: () => p.kill() };
+}
+const dailyMandate = () => {
+  const { human_approval_over: _h, ...m } = mandate();
+  writeFileSync(join(tmp, "mandate.json"), JSON.stringify({ ...m, limits: [{ action: "refund", max_per_action: "250.00", max_per_day: "300.00", currency: "USD" }] }));
+};
+const call = (id: unknown, name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+
+test("F-1 (a1): a cancelled refund keeps the lock until the upstream ends, and counts toward the daily limit", async () => {
+  dailyMandate();
+  const g = raw(["--cancel-grace", "1"], { FAKE_SLOW_MS: "300" });
+  try {
+    await g.init();
+    for (const i of [1, 2, 3]) {
+      g.send(call(i, "issue_refund", refund({ order: `O-${i}`, amount: "200.00" })));
+      await Bun.sleep(100);
+      g.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: i, reason: "x" } });
+    }
+    await g.wait(() => [1, 2, 3].every((i) => g.msgs.some((m) => m.id === i)), 15_000);
+    await Bun.sleep(500);
+    // The upstream did the first refund. The second and third were checked after it ended: over 300/day.
+    expect(reached().map((x) => x.args.order)).toEqual(["O-1"]);
+    const rs = receipts().map((r) => `${r.amount} ${r.decision} ${r.outcome}`);
+    expect(rs).toEqual(["200.00 allow error", "200.00 deny blocked", "200.00 deny blocked"]);
+    expect(detailOf(g.msgs.find((m) => m.id === 2).result).why).toContain("over the daily limit");
+  } finally {
+    g.kill();
+  }
+}, 30_000);
+
+test("F-1: verify counts error receipts toward the daily limit", () => {
+  const { actProblemsAll } = require("../src/act");
+  const day = new Date().toISOString();
+  const r = (id: string, outcome: string) => ({ v: 1, id, ts: day, kind: "act", agent: AGENT, tool: "t", facts: [], action: "refund", amount: "200.00", currency: "USD", outcome, decision: "allow", prev: null });
+  const m = { actions: ["refund"], limits: [{ action: "refund", max_per_day: "300.00", currency: "USD" }] };
+  expect(actProblemsAll(m, [r("a", "error"), r("b", "ok")])).toEqual([{ id: "b", problem: "over_limit" }]);
+  expect(actProblemsAll(m, [r("a", "blocked"), r("b", "ok")])).toEqual([]);
+});
+
+test("F-2 (a2): a request reusing a running call's id is refused; the call keeps its own upstream answer", async () => {
+  dailyMandate();
+  const g = raw([], { FAKE_SLOW_MS: "300" });
+  try {
+    await g.init();
+    g.send(call(7, "issue_refund", refund({ order: "O-7", amount: "200.00" })));
+    await Bun.sleep(120);
+    g.send({ jsonrpc: "2.0", id: 7, method: "no/such/method" });
+    g.send({ jsonrpc: "2.0", id: 7, method: "tools/list" });
+    await g.wait(() => g.msgs.filter((m) => m.id === 7).length >= 3);
+    await Bun.sleep(300);
+    const sevens = g.msgs.filter((m) => m.id === 7);
+    expect(sevens.filter((m) => m.error?.message?.includes("still running")).length).toBe(2);
+    const real = sevens.find((m) => m.result);
+    expect(real.result.content[0].text).toBe("refunded 200.00 USD for O-7");
+    expect(sevens.length).toBe(3); // nothing raw afterwards
+    const rec = lastReceipt();
+    expect(rec).toMatchObject({ outcome: "ok", amount: "200.00" });
+    expect(rec.result_sha256).toBe(sha(canonical(real.result)));
+    // The upstream saw a gateway id, never the client's.
+    g.send(call(8, "issue_refund", refund({ order: "O-8", amount: "200.00" })));
+    await g.wait(() => g.msgs.some((m) => m.id === 8));
+    expect(detailOf(g.msgs.find((m) => m.id === 8).result).reason).toBe("mandate_deny");
+    expect(reached().length).toBe(1);
+  } finally {
+    g.kill();
+  }
+}, 30_000);
+
+test("F-7: method lookalikes, bad ids and tools/call notifications never reach the upstream", async () => {
+  expect(looseMethod("TOOLS／CALL")).toBe("tools/call");
+  expect(looseMethod(" tools∕call​")).toBe("tools/call");
+  expect(looseMethod("tools⁄call")).toBe("tools/call");
+  const g = raw();
+  try {
+    await g.init();
+    const P = { name: "delete_customer", arguments: { id: "1" } };
+    const bad: unknown[] = [
+      { jsonrpc: "2.0", id: 2, method: "TOOLS/CALL", params: P },
+      { jsonrpc: "2.0", id: 3, method: "tools/call ", params: P },
+      { jsonrpc: "2.0", id: 4, method: "tools∕call", params: P },
+      { jsonrpc: "2.0", id: 5, method: "tools／call", params: P },
+      { jsonrpc: "2.0", id: 6, method: "tools/​call", params: P },
+      { jsonrpc: "2.0", method: "tools/call", params: P },
+      { jsonrpc: "2.0", id: 1.5, method: "tools/call", params: P },
+      { jsonrpc: "2.0", id: "", method: "tools/call", params: P },
+    ];
+    for (const b of bad) g.send(b);
+    g.send(call(99, "answer", { question: "q" }));
+    await g.wait(() => g.msgs.some((m) => m.id === 99));
+    await Bun.sleep(200);
+    expect(reached().map((x) => x.tool)).toEqual(["answer"]);
+    for (const id of [2, 3, 4, 5, 6]) expect(g.msgs.find((m) => m.id === id)?.error?.message).toContain("method not found");
+  } finally {
+    g.kill();
+  }
+}, 30_000);
+
+test("F-3 (a5): http starts an upstream only for initialize, caps sessions, and ends idle ones", async () => {
+  const starts = join(tmp, "starts.log");
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const http = Bun.spawn(["bun", CLI, "gateway", "--root", gw, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), "--max-sessions", "1", "--session-idle", "1"], { env: { ...process.env, FAKE_UPSTREAM_STARTS: starts }, stderr: "pipe" });
+  const marks = () => (existsSync(starts) ? readFileSync(starts, "utf8").split("\n").filter(Boolean) : []);
+  const url = `http://127.0.0.1:${port}/mcp`;
+  const H = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  const init = (name: string) => fetch(url, { method: "POST", headers: H, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name, version: "1" } } }) });
+  try {
+    for (let i = 0; i < 100; i++) {
+      if (await fetch(url).then(() => true, () => false)) break;
+      await Bun.sleep(100);
+    }
+    for (let i = 0; i < 20; i++) {
+      const r = await fetch(url, { method: "POST", headers: H, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) });
+      expect(r.status).toBe(400);
+      await r.text();
+    }
+    const junk = await fetch(url, { method: "POST", headers: H, body: "not json" });
+    expect(junk.status).toBe(400);
+    await Bun.sleep(300);
+    expect(marks()).toEqual([]); // no upstream process for any of them
+    // An initialize the transport refuses (no Accept header): the upstream it started is stopped again.
+    const refused = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } } }) });
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    await refused.text();
+    for (let i = 0; i < 50 && marks().filter((m) => m.startsWith("stop")).length < 1; i++) await Bun.sleep(100);
+    expect(marks().filter((m) => m.startsWith("stop")).length).toBe(1);
+    // One session at most.
+    const a = await init("a");
+    expect(a.status).toBe(200);
+    expect(a.headers.get("mcp-session-id")).toBeTruthy();
+    await a.text();
+    const b = await init("b");
+    expect(b.status).toBe(503);
+    await b.text();
+    // Idle for more than 1 s: the session and its upstream end, and a new client fits.
+    for (let i = 0; i < 60 && marks().filter((m) => m.startsWith("stop")).length < 2; i++) await Bun.sleep(100);
+    expect(marks().filter((m) => m.startsWith("stop")).length).toBe(2);
+    const c = await init("c");
+    expect(c.status).toBe(200);
+    await c.text();
+  } finally {
+    http.kill();
+  }
+}, 60_000);
+
+test("F-4 (a7): a money action cannot be reached without an amount", async () => {
+  // tool_map may not map one action with and without amount_arg.
+  expect(() => parseToolMap({ issue_refund: { action: "refund", amount_arg: "amount", currency_arg: "currency" }, refund_order: { action: "refund" } })).toThrow("with and without amount_arg");
+  // decide (also stet act check): an action tool_map gives an amount needs one.
+  const { decide, loadMandate } = require("../src/act");
+  const m = loadMandate(join(tmp, "mandate.json")).doc;
+  expect(m.amount_actions).toEqual(["refund"]);
+  expect(decide({ ...m, limits: undefined }, { action: "refund" }).decision).toBe("deny");
+  expect(decide({ ...m, limits: undefined }, { action: "answer" }).decision).toBe("allow");
+  const ac = Bun.spawnSync(["bun", CLI, "act", "check", "--action", "refund", "--mandate", join(tmp, "mandate.json"), "--json"], { cwd: tmp, env: process.env });
+  expect(ac.exitCode).toBe(3);
+  expect(JSON.parse(ac.stdout.toString()).why).toContain("moves money");
+  // An unmapped tool that carries money arguments under a mandate with approval or limits: denied.
+  const c = await start();
+  const r = await c.callTool({ name: "answer", arguments: { question: "x", amount: "5000.00", currency: "USD" } });
+  expect(detailOf(r)).toMatchObject({ reason: "bad_arguments" });
+  expect(detailOf(r).why).toContain("looks like money");
+  expect(reached()).toEqual([]);
+}, 30_000);
+
+test("F-5: strict_args allows only the listed arguments", () => {
+  const map = parseToolMap({ issue_refund: { action: "refund", amount_arg: "amount", currency_arg: "currency", strict_args: true, allowed_args: ["order"] } })!;
+  expect(mapTool(map, "issue_refund", refund())).toMatchObject({ ok: true, amount: "150.00" });
+  expect(mapTool(map, "issue_refund", refund({ amount2: "999" }))).toMatchObject({ ok: false, reason: "bad_arguments" });
+  expect(() => parseToolMap({ x: { action: "a", strict_args: true } })).toThrow("go together");
+  expect(() => parseToolMap({ x: { action: "a", allowed_args: ["b"] } })).toThrow("go together");
+  expect(() => parseToolMap({ x: { action: "a", strict_args: false, allowed_args: [] } })).toThrow("strict_args must be true");
+});
+
+test("F-6 (a6): stet receipts verify accepts gateway.pub.pem only for act receipts with checked_by gateway", () => {
+  const dir = agentDir;
+  const rogue = generateEd25519();
+  const act = { kind: "act" as const, agent: AGENT, tool: "t", facts: [], action: "answer", outcome: "ok" as const, decision: "allow" as const };
+  writeReceipt(dir, act);
+  writeFileSync(join(dir, ".stet", "keys", "gateway.pub.pem"), rogue.publicPem);
+  writeReceipt(dir, { ...act, checked_by: "gateway" }, privateKeyFromPem(rogue.privatePem));
+  expect(verifyReceipts(dir).ok).toBe(true);
+  writeReceipt(dir, act, privateKeyFromPem(rogue.privatePem)); // no checked_by
+  expect(verifyReceipts(dir).problems.map((p) => p.problem)).toEqual(["bad_signature"]);
+  const d2 = join(tmp, "d2");
+  mkdirSync(d2);
+  writeFileSync(join(d2, ".gitkeep"), "");
+  writeReceipt(d2, act);
+  mkdirSync(join(d2, ".stet", "keys"), { recursive: true });
+  writeFileSync(join(d2, ".stet", "keys", "gateway.pub.pem"), rogue.publicPem);
+  writeReceipt(d2, { kind: "read", agent: AGENT, tool: "search", facts: [], checked_by: "gateway" }, privateKeyFromPem(rogue.privatePem));
+  expect(verifyReceipts(d2).ok).toBe(false);
+  // The certificate check: the same rule, and a checked_by of another spelling.
+  const cert = selfDeclare(dir, buildRequest(dir, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: join(tmp, "mandate.json"), gatewayKey: gkey.publicPem }));
+  const line = (o: Record<string, unknown>, key: string) => {
+    const b: Record<string, unknown> = { v: 1, id: crypto.randomUUID(), ts: new Date().toISOString(), ...act, prev: null, ...o };
+    b.sig = signWith(privateKeyFromPem(key), b);
+    return JSON.stringify(b);
+  };
+  const p = (o: Record<string, unknown>, key: string) => checkReceipts(cert, [line(o, key)]).problems.map((x) => x.problem);
+  expect(p({ checked_by: "gateway" }, gkey.privatePem)).toEqual([]);
+  expect(p({ checked_by: "GATEWAY" }, gkey.privatePem)).toEqual(["bad_signature", "bad_act"]);
+  expect(p({}, gkey.privatePem)).toEqual(["bad_signature"]);
+  expect(p({ kind: "read", checked_by: "gateway" }, gkey.privatePem)).toEqual(["bad_signature"]);
+  expect(p({ checked_by: "gateway" }, rogue.privatePem)).toEqual(["bad_signature"]);
 });

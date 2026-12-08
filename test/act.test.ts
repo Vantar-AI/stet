@@ -33,16 +33,17 @@ test("decide: the six rules", () => {
   expect(d({ action: "issue_refund", amount: "1e3", currency: "USD" })).toBe("deny");
 });
 
-test("check sums today's ok receipts for the daily limit; record hashes args and never stores them", () => {
+test("check sums today's ok and error receipts for the daily limit (blocked does not count); record hashes args", () => {
   const mandate = join(tmp, "mandate.json");
   const rec = (amount: string, outcome: "ok" | "error" = "ok") => recordAction(tmp, { action: "issue_refund", agent: "agent:acme.com/bot", amount, currency: "USD", outcome, decision: "allow", args: `{"order":"A-1","amount":${amount}}` });
   // receipts are dated now: pin today to the real date for the sum
   process.env.STET_TODAY = new Date().toISOString().slice(0, 10);
   rec("90.00");
   rec("90.00");
-  rec("200.00", "error"); // failed calls do not count
+  rec("50.00", "blocked" as "ok"); // a blocked call did not run: not counted
   expect(checkAction(tmp, { action: "issue_refund", amount: "90.00", currency: "USD" }, mandate)).toMatchObject({ decision: "allow", spent_today: "180.00" });
-  rec("90.00");
+  rec("90.00", "error"); // a failed call may have run: counted (fail safe, 0.13)
+  expect(checkAction(tmp, { action: "issue_refund", amount: "90.00", currency: "USD" }, mandate)).toMatchObject({ decision: "allow", spent_today: "270.00" });
   rec("90.00");
   expect(checkAction(tmp, { action: "issue_refund", amount: "90.00", currency: "USD" }, mandate).decision).toBe("deny");
   const line = readReceipts(tmp)[0]!.line;

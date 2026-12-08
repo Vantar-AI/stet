@@ -27,6 +27,7 @@ export interface ActInput {
 
 export interface MandateDoc extends MandateSummary {
   expires?: string;
+  amount_actions?: string[]; // actions that tool_map maps with amount_arg (GATEWAY.md): they need an amount
 }
 
 /** Add two decimal strings exactly (no floats). */
@@ -51,6 +52,8 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
   if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
   if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
   if (a.currency !== undefined && !CURRENCY_RE.test(a.currency)) return { decision: "deny", why: `currency "${a.currency}" is not an ISO 4217 code` };
+  // A money action (tool_map gives it amount_arg) without an amount would skip human_approval_over (review F-4).
+  if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount): pass --amount and --currency` };
   const lim: MandateLimit | undefined = m.limits?.find((l) => l.action === a.action);
   if (lim) {
     if (a.amount === undefined || a.currency === undefined) return { decision: "deny", why: `${a.action} has a limit: pass --amount and --currency` };
@@ -90,15 +93,29 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
       human_approval_over: typeof d.human_approval_over === "string" ? d.human_approval_over : undefined,
       approvers: parseApprovers(d.approvers, path),
       expires: typeof d.expires === "string" ? d.expires : undefined,
+      amount_actions: amountActions(d.tool_map),
     },
   };
 }
 
-/** Sum of today's `act` receipts with outcome ok for this action and currency. */
+/** Actions that the mandate's tool_map maps with amount_arg. The gateway checks tool_map in full. */
+function amountActions(v: unknown): string[] | undefined {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+  const out = Object.values(v as Record<string, unknown>).flatMap((e) => {
+    const x = e as { action?: unknown; amount_arg?: unknown } | null;
+    return x && typeof x.action === "string" && typeof x.amount_arg === "string" ? [x.action] : [];
+  });
+  return out.length ? [...new Set(out)] : undefined;
+}
+
+/** A call that may have run: ok or error. Only blocked did not run. Daily sums count both (fail safe, review F-1). */
+export const mayHaveRun = (outcome: unknown) => outcome === "ok" || outcome === "error";
+
+/** Sum of today's `act` receipts with outcome ok or error for this action and currency. */
 export function spentToday(root: string, action: string, currency: string | undefined, on = today()): string {
   let total = "0";
   for (const { receipt: r } of readReceipts(root)) {
-    if (r.kind !== "act" || r.action !== action || r.outcome !== "ok" || !r.amount || r.currency !== currency) continue;
+    if (r.kind !== "act" || r.action !== action || !mayHaveRun(r.outcome) || !r.amount || r.currency !== currency) continue;
     if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
     total = addDecimal(total, r.amount);
   }
@@ -335,7 +352,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       continue;
     }
     if (lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0) add("over_limit");
-    if (lim.max_per_day && r.outcome === "ok" && typeof r.ts === "string") {
+    if (lim.max_per_day && mayHaveRun(r.outcome) && typeof r.ts === "string") {
       const k = `${r.action}|${r.currency}|${r.ts.slice(0, 10)}`;
       const sum = addDecimal(day.get(k) ?? "0", r.amount!);
       day.set(k, sum);

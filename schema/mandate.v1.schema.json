@@ -50,9 +50,11 @@
         "properties": {
           "action": { "type": "string", "minLength": 1 },
           "amount_arg": { "type": "string", "minLength": 1 },
-          "currency_arg": { "type": "string", "minLength": 1 }
+          "currency_arg": { "type": "string", "minLength": 1 },
+          "strict_args": { "const": true },
+          "allowed_args": { "type": "array", "items": { "type": "string", "minLength": 1 } }
         },
-        "dependentRequired": { "amount_arg": ["currency_arg"], "currency_arg": ["amount_arg"] }
+        "dependentRequired": { "amount_arg": ["currency_arg"], "currency_arg": ["amount_arg"], "strict_args": ["allowed_args"], "allowed_args": ["strict_args"] }
       }
     },
     "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },

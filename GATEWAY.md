@@ -34,6 +34,8 @@ stet gateway --root /srv/stet-gateway \
 | `--observe` | Record what enforcing would do, but let calls run. The kill switch still stops calls |
 | `--hide-unmapped` | Remove tools whose action is not in the mandate from `tools/list` |
 | `--agent <id>`, `--registry`, `--offline`, `--status-max-age` | As for `stet act check` |
+| `--cancel-grace <s>` | After the client cancels a call, wait this long for the upstream's answer (default 30). The call keeps its lock meanwhile |
+| `--max-sessions <n>`, `--session-idle <s>` | HTTP: at most this many sessions (default 8), each with its own upstream; a session without messages for this long ends with its upstream (default 1800) |
 | `--root <dir>` | The gateway's folder: receipts, approval reservations, the STOP file, the status cache |
 
 Run the gateway in its own folder, as a user the agent cannot act as. Then the agent cannot remove the STOP file, edit the receipts or read the gateway key.
@@ -43,16 +45,17 @@ Run the gateway in its own folder, as a user the agent cannot act as. Then the a
 Every message goes through unchanged, both ways, except:
 
 - `tools/call` from the client (below);
-- a request or notification whose method differs from `tools/call` only in case, or a `tools/call` notification: refused or dropped, never forwarded;
-- a second `tools/call` with the id of one that still runs: refused;
+- a request or notification whose method reads as `tools/call` after NFKC, removing spaces and invisible characters, slash lookalikes and lowercase, but is not exactly `tools/call`, or a `tools/call` notification, or one with an id that is not a string or an integer: refused or dropped, never forwarded;
+- any request with the id of a `tools/call` that still runs: refused. A checked call goes upstream under its own id (`stet-gw-<uuid>`); the answer goes back under the client's id, and an answer for a call that already ended is dropped;
+- `notifications/cancelled` for a checked call: forwarded with the upstream id. The call stays open (and holds its lock) until the upstream answers or `--cancel-grace` ends; its receipt then says `error`, which counts toward the daily limit;
 - with `--hide-unmapped`, the `tools/list` result.
 
 For each `tools/call`:
 
 1. Kill switch: `.stet/agent/STOP` in the gateway's folder (`stet act stop --root <dir>`), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
 2. Tool name -> action (below).
-3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 6). The daily sum counts the `ok` receipts in the gateway's folder.
-4. `ask`: the gateway looks in the approvals folder for a `stet-approval` (any `*.json`, at most 1000 files of 64 KiB) for this agent, action, amount, currency and argument hash, checks it as `stet act check --approval` does, and reserves its nonce (`.stet/approvals/<nonce>`, exclusive create). Without one, the client gets a tool error with the exact approval request and the `stet act approve` command for a person.
+3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 6). The daily sum counts the `ok` and `error` receipts in the gateway's folder. Under a mandate with `human_approval_over` or limits, a call with no mapped amount whose argument names look like money (`amount`, `currency`, `price`, `total`, `cost`, `fee`, `cents`) is `bad_arguments`.
+4. `ask`: the gateway looks in the approvals folder for a `stet-approval` (any `*.json` of at most 64 KiB, newest first, at most 10000 files; more are logged and ignored, so remove used ones) for this agent, action, amount, currency and argument hash, checks it as `stet act check --approval` does, and reserves its nonce (`.stet/approvals/<nonce>`, exclusive create). Without one, the client gets a tool error with the exact approval request and the `stet act approve` command for a person.
 5. `deny`: a tool error. Nothing is sent upstream.
 6. `allow`, or `ask` with an approval: forward. The upstream answer goes to the client unchanged.
 
@@ -65,7 +68,7 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 | `stopped` | deny | STOP file or `STET_STOP` |
 | `cert_invalid` | deny | The certificate status is not good, or it is for another agent (`cert.reasons` lists why) |
 | `mandate_changed` | deny | `--mandate` is not the certificate's mandate, or the file changed after the start |
-| `bad_arguments` | deny | `arguments` is not an object, or a mapped amount or currency argument is missing or not valid |
+| `bad_arguments` | deny | `arguments` is not an object; a mapped amount or currency argument is missing or not valid; an argument outside `allowed_args` with `strict_args`; a money-looking argument on a tool without `amount_arg` |
 | `mapped_action` | deny | A tool that is not in `tool_map` has the name of an action that `tool_map` maps to |
 | `mandate_deny` | deny | The mandate check said deny |
 | `approval_required` | ask | No valid approval. `approval_request` and `command` say what a person must sign; `approvals_rejected` lists the files that did not count and why |
@@ -80,7 +83,8 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 
 - A tool in `tool_map` has the action named there. Without `tool_map`, or for a tool not in it, the action is the tool name.
 - The amount and currency come only from the arguments named by `amount_arg` and `currency_arg` (both or neither), never from other arguments or other tools. The amount is a string like `"150.00"` or a JSON number that prints as one (`150.5`, not `1e21`). The currency is an ISO 4217 code. Anything else is `bad_arguments`. Amounts compare as exact strings in approvals: `150` is not `150.00`.
-- A tool without `amount_arg` has no amount. An action with a limit then gives `deny`, so map every tool that moves money.
+- A tool without `amount_arg` has no amount. An action with a limit then gives `deny`, so map every tool that moves money. One action may not be mapped both with and without `amount_arg` (the mandate is refused), and an action mapped with `amount_arg` needs an amount, also in `stet act check`.
+- `"strict_args": true, "allowed_args": ["order"]` (both or neither): any argument besides those and `amount_arg`/`currency_arg` is `bad_arguments`. Use it when a tool has more than one field that changes what it does with money.
 - A tool not in `tool_map` whose name is an action that `tool_map` maps to is denied (`mapped_action`), so an unmapped twin cannot skip the amount.
 - `args_sha256` is the sha256 of the canonical JSON ([RECEIPTS.md](RECEIPTS.md#signature)) of `arguments` (`{}` when there are none). An approval binds this hash.
 
@@ -97,6 +101,7 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 - Run one gateway process per folder: the lock that orders calls is in memory. Several sessions of one `--listen http` gateway share it.
 - Calls with an amount run one at a time (so the daily sum and the order of approved calls hold); calls without one run in parallel. A slow tool with an amount holds up the others.
 - The gateway trusts the upstream answer for `outcome` and `result_sha256`. It does not check what the tool did.
-- Over HTTP, notifications and server requests that belong to one call reach the client only on the session's GET stream.
+- Over HTTP, notifications and server requests that belong to one call reach the client only on the session's GET stream. A new session starts only with an `initialize` POST.
+- A cancelled call whose upstream ignores the cancel and finishes after `--cancel-grace` still counts (its receipt says `error`), but the late answer is dropped.
 - `stet receipts prove` and `verify-proof` check receipt signatures with the folder key only.
 - The gateway's own folder must be safe: someone who can write to it can delete the STOP file or replace an approval reservation, as with `stet act check`.

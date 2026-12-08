@@ -198,9 +198,11 @@ export interface VerifyResult {
   problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | import("./witness").WitnessProblem; detail?: string }[];
 }
 
-/** Verify receipt lines in order against one public key (or any of several). Usable by any third party (see RECEIPTS.md). */
-export function verifyLines(lines: string[], publicPem: string | string[]): VerifyResult {
-  const keys = Array.isArray(publicPem) ? publicPem : [publicPem];
+/**
+ * Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md).
+ * `gatewayPem` (since 0.13, GATEWAY.md): also accept an `act` receipt with checked_by "gateway" signed by this key.
+ */
+export function verifyLines(lines: string[], publicPem: string, gatewayPem?: string): VerifyResult {
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
   let count = 0;
@@ -215,7 +217,8 @@ export function verifyLines(lines: string[], publicPem: string | string[]): Veri
       continue;
     }
     const { sig, ...rest } = receipt;
-    if (!keys.some((k) => verifyCanonical(rest, sig, k))) problems.push({ id: receipt.id, problem: "bad_signature" });
+    const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem);
+    if (!verifyCanonical(rest, sig, publicPem) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     prevLine = line;
   }
@@ -227,8 +230,7 @@ export function verifyReceipts(root: string): VerifyResult {
   const head = readHead(root);
   // A folder that stet gateway writes to also holds the gateway's public key (GATEWAY.md).
   const gw = join(keyPaths(root).dir, "gateway.pub.pem");
-  const keys = [readFileSync(keyPaths(root).pub, "utf8"), ...(existsSync(gw) ? [readFileSync(gw, "utf8")] : [])];
-  const r = all.length ? verifyLines(all.map((x) => x.line), keys) : { ok: true, count: 0, problems: [] as VerifyResult["problems"] };
+  const r = all.length ? verifyLines(all.map((x) => x.line), readFileSync(keyPaths(root).pub, "utf8"), existsSync(gw) ? readFileSync(gw, "utf8") : undefined) : { ok: true, count: 0, problems: [] as VerifyResult["problems"] };
   // The head kept outside the folder: lines at the end cannot be deleted or rewritten unnoticed.
   if (head && (all.length < head.count || sha(all[head.count - 1]!.line) !== head.last_sha256)) {
     r.problems.push({ id: `head ${head.count}`, problem: "truncated" });

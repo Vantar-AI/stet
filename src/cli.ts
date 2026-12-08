@@ -105,7 +105,8 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
 Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy in front of the real server
   gateway (--upstream-cmd "<cmd args>" | --upstream-url <http(s) MCP endpoint>) --mandate <file> --cert <file|serial|agent id>
           [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
-          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s]
+          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30]
+          [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
                                Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
                                and gets an act receipt signed with the gateway key (checked_by: gateway)
   gateway keygen --out <dir>   The gateway key (gateway.pem, gateway.pub.pem); name it with stet agent init --gateway-key
@@ -860,7 +861,7 @@ function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "
 // stet gateway (GATEWAY.md). In stdio mode stdout is the MCP channel: errors go to stderr only.
 async function gatewayCommand(root: string, pos: string[], flags: Flags) {
   const G = await import("./gateway");
-  for (const k of ["upstream-cmd", "upstream-url", "mandate", "cert", "approvals-dir", "key", "listen", "agent", "registry", "status-max-age", "out"]) {
+  for (const k of ["upstream-cmd", "upstream-url", "mandate", "cert", "approvals-dir", "key", "listen", "agent", "registry", "status-max-age", "out", "cancel-grace", "max-sessions", "session-idle"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   if (pos[0] === "keygen") {
@@ -886,6 +887,15 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
   if (keyPath === "-" && listen === "stdio") die("--key - reads stdin, which is the MCP channel in stdio mode: pass a file");
   const maxAge = str(flags, "status-max-age");
   if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) die("--status-max-age must be a number of seconds");
+  const int = (k: string, min: number) => {
+    const v = str(flags, k);
+    if (v === undefined) return undefined;
+    if (!/^\d{1,9}$/.test(v) || Number(v) < min) die(`--${k} must be a whole number, at least ${min}`);
+    return Number(v);
+  };
+  const grace = int("cancel-grace", 0);
+  const maxSessions = int("max-sessions", 1);
+  const idle = int("session-idle", 1);
   try {
     const g = await G.Gateway.open({
       root,
@@ -897,9 +907,10 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
       hideUnmapped: flags["hide-unmapped"] === true,
       agent: str(flags, "agent"),
       status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) },
+      cancelGraceMs: grace === undefined ? undefined : grace * 1000,
     });
     if ((str(flags, "upstream-cmd") === undefined) === (str(flags, "upstream-url") === undefined)) die("pass exactly one of --upstream-cmd or --upstream-url");
-    await G.serveGateway(g, { upstreamCmd: str(flags, "upstream-cmd"), upstreamUrl: str(flags, "upstream-url"), listen });
+    await G.serveGateway(g, { upstreamCmd: str(flags, "upstream-cmd"), upstreamUrl: str(flags, "upstream-url"), listen, maxSessions, sessionIdleMs: idle === undefined ? undefined : idle * 1000 });
   } catch (e) {
     die((e as Error).message);
   }
