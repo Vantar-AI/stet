@@ -283,7 +283,7 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     const fatal = own.reasons.filter((r) => ["bad_format", "bad_signature", "untrusted_issuer", "not_yet_valid", "expired"].includes(r));
     if (fatal.length) add("cert_not_valid_at_deal", `${p.agent}: certificate ${p.cert}: ${own.details.filter((d) => fatal.some((f) => d.startsWith(f))).join("; ")}`);
     const { sig: _s, ...pFields } = p;
-    if (!verifyWith(cert.agent.receipt_key, partyBody(body, pFields), p.sig)) add("bad_sig", `${p.agent}: signature does not match the terms, its party fields and its receipt_key`);
+    if (!verifyWith(cert.agent.receipt_key, partyBody(body, pFields), p.sig, { allowP256: true })) add("bad_sig", `${p.agent}: signature does not match the terms, its party fields and its receipt_key`);
     if (p.mandate_sha256 !== cert.mandate.sha256) add("mandate_mismatch", `${p.agent}: mandate hash is not the certificate's`);
     // A changed or foreign disclosure is an attempt to show a mandate that was never signed.
     for (const why of found.problems) add("bad_disclosure", `${p.agent}: ${why}`);
@@ -324,7 +324,7 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
   const goodRecord = (r: DealCancel) => {
     const { sig, ...rest } = r;
     const key = keyOf(r.agent);
-    return r.deal_sha256 === hash && !!key && verifyWith(key, rest, sig);
+    return r.deal_sha256 === hash && !!key && verifyWith(key, rest, sig, { allowP256: true });
   };
   const recs = o.records ?? [];
   for (const r of recs) if (!goodRecord(r)) add("bad_cancel", `${r.type} by ${r.agent}: wrong deal, not a party, or bad signature`);

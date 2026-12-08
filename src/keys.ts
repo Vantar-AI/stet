@@ -1,5 +1,8 @@
-// Shared Ed25519 + canonical JSON signing. Used by receipts, published facts and agent certificates.
+// Shared Ed25519 / ECDSA P-256 + canonical JSON signing. Used by receipts, published facts and agent certificates.
 // SECURITY CODE (rope 1): changes here affect every signature Stet writes or checks.
+// Since 0.13 a signature is Ed25519 or (folder and gateway keys only) ECDSA P-256 with SHA-256 (ES256). The
+// algorithm comes from the SPKI public key, never from the signed data. Both give exactly 64 bytes: for P-256
+// the raw r||s (IEEE P1363) with low S (s <= n/2), so every signature has one encoding (RECEIPTS.md, Signature).
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 
@@ -18,15 +21,59 @@ export function canonical(v: unknown): string {
 
 export const sha = (s: string | Buffer) => createHash("sha256").update(s).digest("hex");
 
-/** Parse a private key PEM and make sure it is Ed25519. Throws on anything else. */
-export function privateKeyFromPem(pem: string): KeyObject {
+/** The two signature algorithms. `p256` is ECDSA P-256 with SHA-256 (COSE ES256, alg -7). */
+export type KeyAlg = "ed25519" | "p256";
+
+/** The order n of the P-256 group, for the low-S rule. */
+export const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+const P256_HALF_N = P256_N >> 1n;
+
+/** The algorithm of a public or private key, or undefined for any other key type or curve. */
+export function keyAlgOf(key: KeyObject): KeyAlg | undefined {
+  if (key.asymmetricKeyType === "ed25519") return "ed25519";
+  if (key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1") return "p256";
+  return undefined;
+}
+
+/** The algorithm of a public key PEM, or undefined when it is not a valid Ed25519 or P-256 SPKI key. */
+export function publicKeyAlg(publicPem: string): KeyAlg | undefined {
+  try {
+    return keyAlgOf(createPublicKey(publicPem));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A key that signs without handing out its private part: a Secure Enclave, TPM or PKCS#11 key (hwkeys.ts).
+ * `signRaw` returns the 64-byte signature over `data` (P-256: raw r||s, any S; signWith makes it low-S).
+ */
+export interface Signer {
+  readonly alg: KeyAlg;
+  readonly kind: string; // "secure-enclave", "tpm", "pkcs11", "test-fake"
+  readonly publicPem: string;
+  signRaw(data: Buffer): Buffer;
+}
+
+/** A private key in memory (file key) or a hardware Signer. */
+export type SigningKey = KeyObject | Signer;
+
+export const isSigner = (k: SigningKey): k is Signer => typeof (k as Signer).signRaw === "function";
+
+/**
+ * Parse a private key PEM and make sure it is Ed25519. Throws on anything else.
+ * `allowP256`: also accept a P-256 key (only for the folder key and the gateway key, since 0.13).
+ */
+export function privateKeyFromPem(pem: string, opts: { allowP256?: boolean } = {}): KeyObject {
   let key: KeyObject;
   try {
     key = createPrivateKey(pem);
   } catch {
     throw new Error("not a valid private key PEM");
   }
-  if (key.asymmetricKeyType !== "ed25519") throw new Error(`private key must be Ed25519, got ${key.asymmetricKeyType}`);
+  const alg = keyAlgOf(key);
+  if (alg === "p256" && opts.allowP256) return key;
+  if (alg !== "ed25519") throw new Error(`private key must be Ed25519${opts.allowP256 ? " or ECDSA P-256" : ""}, got ${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` ${key.asymmetricKeyDetails.namedCurve}` : ""}`);
   return key;
 }
 
@@ -35,14 +82,61 @@ export function privateKeyFromPem(pem: string): KeyObject {
  * stdin lets a key go from a password manager to Stet without touching disk:
  *   op read "op://Vault/item/private.pem" | stet issuer issue ... --key -
  */
-export function loadPrivateKey(pathOrDash: string): KeyObject {
+export function loadPrivateKey(pathOrDash: string, opts: { allowP256?: boolean } = {}): KeyObject {
   const pem = pathOrDash === "-" ? readFileSync(0, "utf8") : readFileSync(pathOrDash, "utf8");
-  return privateKeyFromPem(pem);
+  return privateKeyFromPem(pem, opts);
 }
 
-/** SPKI PEM of the public half of a private key. */
-export function publicPemOf(priv: KeyObject): string {
+/** SPKI PEM of the public half of a private key (or of a hardware Signer). */
+export function publicPemOf(priv: SigningKey): string {
+  if (isSigner(priv)) return createPublicKey(priv.publicPem).export({ type: "spki", format: "pem" }).toString();
   return createPublicKey(priv).export({ type: "spki", format: "pem" }).toString();
+}
+
+const be32 = (n: bigint) => Buffer.from(n.toString(16).padStart(64, "0"), "hex");
+
+/** Make a raw P-256 signature (r||s, 64 bytes) low-S: s > n/2 becomes n - s. The signature stays valid. */
+export function lowS(sig: Buffer): Buffer {
+  if (sig.length !== 64) throw new Error("a P-256 signature must be 64 bytes (r||s)");
+  const s = BigInt(`0x${sig.subarray(32).toString("hex")}`);
+  return s > P256_HALF_N ? Buffer.concat([sig.subarray(0, 32), be32(P256_N - s)]) : Buffer.from(sig);
+}
+
+/** True when a raw P-256 signature has 0 < r < n and 0 < s <= n/2 (the one encoding Stet accepts). */
+export function strictP256(sig: Buffer): boolean {
+  if (sig.length !== 64) return false;
+  const r = BigInt(`0x${sig.subarray(0, 32).toString("hex")}`);
+  const s = BigInt(`0x${sig.subarray(32).toString("hex")}`);
+  return r > 0n && r < P256_N && s > 0n && s <= P256_HALF_N;
+}
+
+/** Sign bytes: Ed25519, or ES256 (SHA-256, raw r||s, low S). Always 64 bytes. */
+export function signBytes(priv: SigningKey, data: Buffer): Buffer {
+  if (isSigner(priv)) {
+    const raw = priv.signRaw(data);
+    const sig = priv.alg === "p256" ? lowS(raw) : raw;
+    // A hardware helper is outside this process: check what it returned before it goes into a log.
+    if (!verifyBytes(createPublicKey(priv.publicPem), data, sig)) throw new Error(`the ${priv.kind} signer returned a signature that does not verify`);
+    return sig;
+  }
+  const alg = keyAlgOf(priv);
+  if (alg === "ed25519") return edSign(null, data, priv);
+  if (alg === "p256") return lowS(edSign("sha256", data, { key: priv, dsaEncoding: "ieee-p1363" }));
+  throw new Error(`cannot sign with a ${priv.asymmetricKeyType} key: Ed25519 or P-256 only`);
+}
+
+/** Check a 64-byte signature over bytes with the algorithm of `key`. P-256 must be low-S. Never throws. */
+export function verifyBytes(key: KeyObject, data: Buffer | Uint8Array, sig: Buffer | Uint8Array): boolean {
+  try {
+    const s = Buffer.from(sig);
+    if (s.length !== 64) return false;
+    const alg = keyAlgOf(key);
+    if (alg === "ed25519") return edVerify(null, data, key, s);
+    if (alg === "p256") return strictP256(s) && edVerify("sha256", data, { key, dsaEncoding: "ieee-p1363" }, s);
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 /** Stable id of a public key: sha256 (hex) of its SPKI DER bytes. Throws on a bad PEM. */
@@ -59,40 +153,58 @@ export function samePublicKey(a: string, b: string): boolean {
   }
 }
 
-/** Ed25519 signature (base64) over the canonical JSON of `body`. `body` must not contain `sig`. */
-export function signWith(priv: KeyObject, body: object): string {
-  return edSign(null, Buffer.from(canonical(body)), priv).toString("base64");
+/** Signature (base64, Ed25519 or ES256) over the canonical JSON of `body`. `body` must not contain `sig`. */
+export function signWith(priv: SigningKey, body: object): string {
+  return signBytes(priv, Buffer.from(canonical(body))).toString("base64");
 }
 
-/** Check a base64 Ed25519 signature over the canonical JSON of `body`. Never throws. */
-export function verifyWith(publicPem: string, body: object, sig: string | undefined): boolean {
+/** Who may use P-256: only the receipt key and the gateway key, and what they sign (RECEIPTS.md, Signature). */
+export interface AlgOpts {
+  allowP256?: boolean;
+}
+
+/**
+ * Check a base64 signature over the canonical JSON of `body`. Never throws.
+ * Ed25519 only, unless `allowP256` (receipt key, gateway key): then also ES256.
+ */
+export function verifyWith(publicPem: string, body: object, sig: string | undefined, opts: AlgOpts = {}): boolean {
   // Exactly one encoding per signature: 64 bytes, canonical base64. Spare bits or extra text make it invalid.
   if (typeof sig !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(sig)) return false;
   if (Buffer.from(sig, "base64").toString("base64") !== sig) return false;
   try {
     const key = createPublicKey(publicPem);
-    if (key.asymmetricKeyType !== "ed25519") return false;
-    return edVerify(null, Buffer.from(canonical(body)), key, Buffer.from(sig, "base64"));
+    const alg = keyAlgOf(key);
+    if (alg !== "ed25519" && !(alg === "p256" && opts.allowP256)) return false;
+    return verifyBytes(key, Buffer.from(canonical(body)), Buffer.from(sig, "base64"));
   } catch {
     return false;
   }
 }
 
 /** Sign an object: returns a copy with `sig` set over all other fields. */
-export function sealWith<T extends object>(priv: KeyObject, body: T): T & { sig: string } {
+export function sealWith<T extends object>(priv: SigningKey, body: T): T & { sig: string } {
   const { sig: _drop, ...rest } = body as T & { sig?: string };
   return { ...(rest as T), sig: signWith(priv, rest) };
 }
 
-/** Check the `sig` field of an object against all its other fields. */
-export function verifySealed(publicPem: string, doc: { sig?: unknown }): boolean {
+/** Check the `sig` field of an object against all its other fields. Ed25519 only unless `allowP256`. */
+export function verifySealed(publicPem: string, doc: { sig?: unknown }, opts: AlgOpts = {}): boolean {
   if (!doc || typeof doc !== "object") return false;
   const { sig, ...rest } = doc;
-  return verifyWith(publicPem, rest, typeof sig === "string" ? sig : undefined);
+  return verifyWith(publicPem, rest, typeof sig === "string" ? sig : undefined, opts);
 }
 
 export function generateEd25519(): { privatePem: string; publicPem: string } {
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  return {
+    privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+    publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
+  };
+}
+
+/** A new ECDSA P-256 key pair (since 0.13: folder and gateway keys only). */
+export function generateP256(): { privatePem: string; publicPem: string } {
+  const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   return {
     privatePem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
     publicPem: publicKey.export({ type: "spki", format: "pem" }).toString(),

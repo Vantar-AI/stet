@@ -3,7 +3,7 @@
 Status: 0.13 part C. Read on 2026-12-08:
 
 - [draft-thaha-scitt-agent-execution-evidence-03](https://datatracker.ietf.org/doc/draft-thaha-scitt-agent-execution-evidence/) (3 December 2026), "Agent Execution Evidence: A SCITT Profile for Verifiable Records of AI Agent Runs". Called "AEE" below.
-- SCITT architecture: [RFC 9943](https://www.rfc-editor.org/rfc/rfc9943) (published from draft-ietf-scitt-architecture-22). COSE Receipts: RFC 9942. COSE: RFC 9052 (structures), RFC 9053 (EdDSA, alg -8). CWT Claims in COSE headers: RFC 9597. Deterministic CBOR: RFC 8949 section 4.2.1.
+- SCITT architecture: [RFC 9943](https://www.rfc-editor.org/rfc/rfc9943) (published from draft-ietf-scitt-architecture-22). COSE Receipts: RFC 9942. COSE: RFC 9052 (structures), RFC 9053 (EdDSA, alg -8; ES256, alg -7). CWT Claims in COSE headers: RFC 9597. Deterministic CBOR: RFC 8949 section 4.2.1.
 
 Field names in quotes are the drafts' own. Nothing here is a name we made up for the drafts.
 
@@ -13,7 +13,7 @@ One RFC 9943 Signed Statement per receipt line: a COSE_Sign1 with CBOR tag 18.
 
 | COSE part | Value | Source |
 |---|---|---|
-| protected `alg` (1) | -8 (EdDSA, Ed25519) | RFC 9053; AEE test vectors use the same |
+| protected `alg` (1) | -8 (EdDSA, Ed25519), or -7 (ES256, P-256) for a P-256 or hardware receipt key (since 0.13); the key decides | RFC 9053; AEE test vectors use the same |
 | protected `content type` (3) | `application/vnd.stet.receipt.v1+json` | RFC 9943 section 6: the Issuer picks the payload format. Not AEE's `application/aee-statement+json` (see gaps) |
 | protected `kid` (4) | sha256 of the receipt public key (SPKI DER), 32 bytes | RFC 9943: `kid` MUST be present when there is no `x5t`/`x5chain`. Same value as `key_sha256` elsewhere in Stet |
 | protected CWT Claims (15) `iss` (1) | `--issuer`, else `agent.id` from `.stet/agent/request.json` | RFC 9943 section 6; AEE section 3: "MUST carry the Issuer in iss" |

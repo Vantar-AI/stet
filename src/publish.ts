@@ -13,6 +13,7 @@ import { parseCertificate, today, validity, type Certificate } from "./spec";
 import { loadConfig } from "./config";
 import { pseudonym } from "./privacy";
 import { stateDir } from "./anchor";
+import { publicKeyAlg } from "./keys";
 
 /** The certificate as published: person ids become pseudonyms, owner and note stay home, unless publish.people is "show". */
 export function publicCert(root: string, c: Certificate, people: "pseudonym" | "show"): Certificate {
@@ -135,6 +136,8 @@ export function buildFactsDoc(root: string, origin: string, on: string = today()
   }
   const expiries = facts.map((f) => f.cert.expires).filter((x): x is string => !!x).sort();
   const doc: FactsDoc = { v: 1, origin, published: new Date().toISOString(), key: publicKeyPem(root), valid_until: expiries[0], facts };
+  // Published facts are checked by other parties with Ed25519 only (SPEC.md): a P-256 or hardware folder key cannot publish.
+  if (publicKeyAlg(doc.key) !== "ed25519") throw new Error("stet publish needs an Ed25519 folder key; this folder has a P-256 (or hardware) key");
   doc.sig = signCanonical(root, doc);
   return { doc, skipped };
 }

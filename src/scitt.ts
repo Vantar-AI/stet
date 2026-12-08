@@ -3,11 +3,10 @@
 // The JSONL receipt log stays the main format; a statement is a second, signed envelope around one line.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
 import type { CborValue } from "./cbor";
-import { ALG_EDDSA, CWT, H, parseSign1, signSign1, verifySign1 } from "./cose";
+import { coseAlgFor, CWT, H, parseSign1, signSign1, verifySign1 } from "./cose";
 import { stetDir } from "./config";
-import { keyFingerprint, publicPemOf, verifyWith } from "./keys";
+import { keyFingerprint, publicKeyAlg, publicPemOf, verifyWith, type SigningKey } from "./keys";
 import { verifyLines, type Receipt } from "./receipts";
 
 /** Content type (COSE header label 3) of the payload: one Stet receipt line, the exact UTF-8 bytes. */
@@ -42,11 +41,11 @@ const seconds = (ts: string) => {
 };
 
 /** Sign one receipt line as a SCITT Signed Statement. The line must be a receipt signed by the same key. */
-export function statementFor(line: string, priv: KeyObject, issuer: string): Buffer {
+export function statementFor(line: string, priv: SigningKey, issuer: string): Buffer {
   const r = JSON.parse(line) as Receipt;
   const pub = publicPemOf(priv);
   const { sig, ...body } = r;
-  if (!verifyWith(pub, body, sig)) throw new Error(`receipt ${r.id ?? "?"} is not signed by this key: only the key that wrote a receipt may export it`);
+  if (!verifyWith(pub, body, sig, { allowP256: true })) throw new Error(`receipt ${r.id ?? "?"} is not signed by this key: only the key that wrote a receipt may export it`);
   if (typeof r.agent !== "string" || !r.agent) throw new Error(`receipt ${r.id ?? "?"} has no agent`);
   const claims = new Map<CborValue, CborValue>([
     [CWT.iss, issuer],
@@ -55,7 +54,7 @@ export function statementFor(line: string, priv: KeyObject, issuer: string): Buf
   const iat = seconds(r.ts);
   if (iat !== undefined && iat >= 0) claims.set(CWT.iat, iat);
   const prot = new Map<CborValue, CborValue>([
-    [H.alg, ALG_EDDSA],
+    [H.alg, coseAlgFor(publicKeyAlg(pub))!],
     [H.content_type, SCITT_CONTENT_TYPE],
     [H.kid, kidOf(pub)],
     [H.cwt_claims, claims],
@@ -64,7 +63,7 @@ export function statementFor(line: string, priv: KeyObject, issuer: string): Buf
 }
 
 /** One statement per line, in log order. Throws when a line is not signed by `priv` (nothing is exported then). */
-export function exportStatements(lines: string[], priv: KeyObject, issuer: string): Statement[] {
+export function exportStatements(lines: string[], priv: SigningKey, issuer: string): Statement[] {
   if (!issuer) throw new Error("no issuer: pass --issuer <agent id or URL>");
   return lines.map((line, index) => ({ id: (JSON.parse(line) as Receipt).id, index, bytes: statementFor(line, priv, issuer) }));
 }
@@ -134,8 +133,8 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
       bad("scitt_bad_header", "unknown protected header label or CWT claim (crit is not supported)");
       continue;
     }
-    if (s.protected.get(H.alg) !== ALG_EDDSA || ct !== SCITT_CONTENT_TYPE || !(k instanceof Uint8Array) || !(claims instanceof Map) || typeof claims.get(CWT.iss) !== "string" || typeof claims.get(CWT.sub) !== "string" || s.payload === null || s.unprotected.size !== 0) {
-      bad("scitt_bad_header", "needs alg -8, content type, kid, CWT claims with iss and sub, an attached payload and an empty unprotected header");
+    if (s.protected.get(H.alg) !== coseAlgFor(publicKeyAlg(publicPem)) || ct !== SCITT_CONTENT_TYPE || !(k instanceof Uint8Array) || !(claims instanceof Map) || typeof claims.get(CWT.iss) !== "string" || typeof claims.get(CWT.sub) !== "string" || s.payload === null || s.unprotected.size !== 0) {
+      bad("scitt_bad_header", "needs the key's alg (-8 Ed25519, -7 P-256), content type, kid, CWT claims with iss and sub, an attached payload and an empty unprotected header");
       continue;
     }
     if (!Buffer.from(k).equals(kid)) {
@@ -153,7 +152,7 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
       line = new TextDecoder("utf-8", { fatal: true }).decode(s.payload);
       r = JSON.parse(line) as Receipt;
       const { sig, ...body } = r;
-      if (!verifyWith(publicPem, body, sig)) throw new Error("receipt signature does not verify with this key");
+      if (!verifyWith(publicPem, body, sig, { allowP256: true })) throw new Error("receipt signature does not verify with this key");
     } catch (e) {
       bad("scitt_bad_receipt", (e as Error).message);
       continue;

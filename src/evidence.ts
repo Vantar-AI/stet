@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createPublicKey, type KeyObject } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { canonical, keyFingerprint, publicPemOf, sha, signWith, verifyWith } from "./keys";
+import { canonical, keyFingerprint, publicPemOf, sha, signWith, verifyWith, type SigningKey } from "./keys";
 import { addDays, today } from "./spec";
 import { EXTERNAL_FRAMEWORKS } from "./frameworks";
 import type { BehaviorReport } from "./behave";
@@ -196,7 +196,7 @@ export interface SignInput {
 }
 
 /** Sign a statement with the tester's key. Throws on bad input. */
-export function signStatement(priv: KeyObject, i: SignInput, now = new Date()): EvidenceStatement {
+export function signStatement(priv: SigningKey, i: SignInput, now = new Date()): EvidenceStatement {
   const issued = process.env.STET_TODAY ? `${today()}T00:00:00.000Z` : now.toISOString();
   const body = {
     v: 1 as const,

@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
@@ -18,11 +18,12 @@ import { writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
-import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { generateEd25519, keyFingerprint, loadPrivateKey, sha } from "./keys";
+import { attestPolicyProblems, minTcbWarning } from "./tee";
+import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
@@ -63,6 +64,10 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
                                Also check the log against witnessed checkpoints (both keys pinned)
   witness keygen --out <dir>       Key for a file-based witness log (run by the witness, not the operator)
+  keys [show]                      The folder (receipt) key: algorithm, storage, sha256
+  keys new --alg ed25519|p256 [--replace]   A new file key (P-256 since 0.13). Refused when receipts exist
+  keys hardware --kind secure-enclave|tpm|pkcs11 [--replace] [--require-presence]   Make the folder key in hardware (P-256; it never leaves
+                               the chip). secure-enclave: macOS, compiles a small Swift helper once. tpm, pkcs11: not yet
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
@@ -110,7 +115,7 @@ Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy i
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
                                Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
                                and gets an act receipt signed with the gateway key (checked_by: gateway)
-  gateway keygen --out <dir>   The gateway key (gateway.pem, gateway.pub.pem); name it with stet agent init --gateway-key
+  gateway keygen --out <dir> [--alg ed25519|p256]   The gateway key (gateway.pem, gateway.pub.pem); name it with stet agent init --gateway-key
   deal offer --terms <terms.json> [--role buyer] [--cert <cert.json>] [--out f]   Sign deal terms as this agent (DEALS.md)
   deal accept <offer.json> [--role seller] [--cert f] [--out f]   Add this agent's signature to another agent's offer
   deal cancel <deal.json> --reason "…" [--cert f] [--out f]       Ask to cancel. The deal stays; the record says who and why
@@ -128,6 +133,9 @@ Certified agents (see AGENT-CERT.md):
   agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
                                --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
   agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
+  agent attest --tee sev-snp|tdx|nvidia-cc|tpm --evidence <report> [--certs <chain.pem>] [--nonce <nonce.json>]   Put platform
+                               evidence into request.json, bound to the receipt key, the build and the issuer's nonce.
+                               --binding [--nonce <nonce.json>] prints the report data to use
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
@@ -155,6 +163,11 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--evidence <dir>] [--evidence-keys a.json,b.json --trust-local-keys] [--offline]   Statements the request lists
                                must verify; audited needs an accredited tester's red-team statement for the request's build,
                                with keys fetched from the tester's domain (local key files only with --trust-local-keys, logged)
+             [--attest-policy policy.json]   Verify the request's attestation (stet-attest-policy: vendor roots, allowed
+                               measurements) and add hardware (attested) to the certificate; fails when it does not verify,
+                               or when the evidence or nonce is already in the state. Warns when the policy has no min_tcb
+  issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
+                               (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
   issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>   Accredit a tester
   issuer tester remove <domain> --root-key - --state <dir>
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
@@ -525,7 +538,7 @@ async function main() {
           const dir = resolve(str(flags, "out") ?? join(stetDir(root), "scitt"));
           mkdirSync(dir, { recursive: true });
           for (const s of stmts) writeFileSync(join(dir, statementFile(s)), s.bytes);
-          return out({ ok: true, dir, count: stmts.length, issuer }, () => `Wrote ${stmts.length} SCITT signed statements (COSE_Sign1, EdDSA) to ${dir}\n  Check them with: stet receipts verify --format scitt ${dir} --key public.pem --file receipts.jsonl`, flags);
+          return out({ ok: true, dir, count: stmts.length, issuer }, () => `Wrote ${stmts.length} SCITT signed statements (COSE_Sign1, ${publicKeyAlg(publicKeyPemOfFolder(root)) === "p256" ? "ES256" : "EdDSA"}) to ${dir}\n  Check them with: stet receipts verify --format scitt ${dir} --key public.pem --file receipts.jsonl`, flags);
         }
         if (pos[0] === "anchor") {
           const witness = str(flags, "witness") ?? fail("BAD_ARGS", "--witness <file|url> is required", flags);
@@ -664,6 +677,8 @@ async function main() {
         if (!p) fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
         return out({ ok: true, ...p }, () => `✓ pinned the signing policy ${p!.policy_sha256.slice(0, 16)}… in ${p!.path}\n  For CI or a server, set STET_POLICY_SHA256=${p!.policy_sha256}`, flags);
       }
+      case "keys":
+        return await keysCommand(root, pos, flags);
       case "witness": {
         if (pos[0] !== "keygen") return fail("BAD_ARGS", "witness commands: keygen", flags);
         const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the witness key away from the operator's folder)", flags));
@@ -735,6 +750,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   }
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
+  if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
@@ -840,6 +856,8 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       const b = (existsSync(bp) ? (JSON.parse(readFileSync(bp, "utf8")) as BuildManifest) : req?.agent.build) ?? fail("NOT_FOUND", "no build fingerprint: run stet agent build", flags);
       const domain = /^agent:([^/]+)\//.exec(agent!)?.[1] ?? fail("BAD_ARGS", `bad agent id ${agent}`, flags);
       const E = await import("./evidence");
+      // Evidence keys are Ed25519 only (EVIDENCE.md): a P-256 or hardware folder key cannot sign a statement.
+      if (publicKeyAlg(publicKeyPem(root)) !== "ed25519") fail("BAD_ARGS", "the folder key is not Ed25519 (P-256 or hardware key): evidence statements need an Ed25519 key", flags);
       const st = E.signStatement(folderPrivateKey(root), { agent: agent!, build: b!.material_sha256, prompts: b!.prompts_sha256, kind: str(flags, "kind") ?? "redteam", by: `org:${domain}`, reportBytes: bytes, expires: str(flags, "expires"), summary: E.behaviorSummary(r) });
       let file: string;
       if (str(flags, "out")) {
@@ -873,7 +891,9 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
     const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the gateway key away from the agent and out of the fact folder)", flags));
     if (isInside(dir, root)) fail("BAD_ARGS", "--out must be outside the fact folder: the private key must never be committed", flags);
     try {
-      const k = G.gatewayKeygen(dir, generateEd25519);
+      const alg = str(flags, "alg") ?? "ed25519";
+      if (alg !== "ed25519" && alg !== "p256") fail("BAD_ARGS", "--alg must be ed25519 or p256", flags);
+      const k = G.gatewayKeygen(dir, alg === "p256" ? generateP256 : generateEd25519);
       const fp = keyFingerprint(readFileSync(k.public, "utf8"));
       return out({ ok: true, ...k, fingerprint: fp }, () => `Wrote ${k.private} (keep it where the agent cannot read it) and ${k.public}\n  Next: stet agent init ... --gateway-key ${k.public}, then get the certificate issued (or self-declare) again`, flags);
     } catch (e) {
@@ -907,7 +927,8 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
       mandateFile: resolve(mandate),
       cert: existsSync(cert) ? resolve(cert) : cert,
       approvalsDir: str(flags, "approvals-dir") ? resolve(str(flags, "approvals-dir")!) : undefined,
-      key: keyPath ? loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath)) : undefined,
+      // The gateway key may be Ed25519 or (since 0.13) P-256.
+      key: keyPath ? loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath), { allowP256: true }) : undefined,
       observe: flags.observe === true,
       hideUnmapped: flags["hide-unmapped"] === true,
       agent: str(flags, "agent"),
@@ -1234,6 +1255,54 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       if (stop) process.exitCode = 3;
       return out({ certificate: certFile, level, verdict, changes: list, fields_known: !!changes, next, ...(enforce ? { enforce, blocked: stop } : {}) }, () => [`${certFile} (${level}): ${verdict === "none" ? "same build" : `${verdict} change`}`, ...list.map((c) => `  ${c.class.padEnd(8)} ${c.field}${c.from !== undefined || c.to !== undefined ? `: ${c.from ?? "(none)"} -> ${c.to ?? "(removed)"}` : ""}`), ...(changes ? [] : list.length ? ["  (no archived manifest for the certified build: only the class is known)"] : []), `  next: ${next}`].join("\n"), flags);
     }
+    case "attest": {
+      // Platform attestation (since 0.13, AGENT-CERT.md, Hardware keys and attestation).
+      const T = await import("./tee");
+      const { sealWith, publicPemOf, samePublicKey } = await import("./keys");
+      const { folderPrivateKey } = await import("./receipts");
+      const p = requestPath(root);
+      if (!existsSync(p)) fail("NOT_FOUND", "no .stet/agent/request.json: run stet agent init first", flags);
+      const req = JSON.parse(readFileSync(p, "utf8")) as AgentRequest;
+      if (!verifyRequest(req)) fail("BAD_ARGS", "request.json does not verify: run stet agent init again", flags);
+      const build = req.agent.build?.sha256 ?? fail("BAD_ARGS", "the request has no build fingerprint: run stet agent build, then stet agent init (the attestation binds the receipt key and the build)", flags);
+      const nonceFile = str(flags, "nonce");
+      if (nonceFile && !existsSync(nonceFile)) fail("NOT_FOUND", `no such file: ${nonceFile}`, flags);
+      let nonce: import("./tee").AttestNonce | undefined;
+      if (nonceFile) {
+        try {
+          nonce = JSON.parse(readFileSync(nonceFile, "utf8")) as import("./tee").AttestNonce;
+        } catch (e) {
+          fail("BAD_ARGS", `${nonceFile}: ${(e as Error).message}`, flags);
+        }
+        const np = T.nonceShapeProblems(nonce);
+        if (np.length) fail("BAD_ARGS", `${nonceFile} is not a stet-attest-nonce: ${np.join("; ")}`, flags);
+      }
+      const binding = T.attestBinding(req.agent.receipt_key, build!, nonce?.nonce);
+      if (flags.binding === true) {
+        const rd = Buffer.concat([binding, Buffer.alloc(32)]).toString("hex");
+        return out({ binding: binding.toString("hex"), report_data_64: rd, fields: T.BINDING_FIELD }, () => [`binding  ${binding.toString("hex")}`, `64-byte report data: ${rd}`, ...Object.entries(T.BINDING_FIELD).map(([k, v]) => `  ${k.padEnd(9)} ${v}`)].join("\n"), flags);
+      }
+      const tee = (str(flags, "tee") ?? fail("BAD_ARGS", `--tee ${T.TEE_PLATFORMS.join("|")} is required (or --binding to print the report data)`, flags)) as import("./tee").TeePlatform;
+      if (!T.TEE_PLATFORMS.includes(tee)) fail("BAD_ARGS", `--tee must be one of ${T.TEE_PLATFORMS.join(", ")}`, flags);
+      const ev = str(flags, "evidence") ?? fail("BAD_ARGS", "--evidence <file> is required (the raw report or quote)", flags);
+      if (!existsSync(ev!)) fail("NOT_FOUND", `no such file: ${ev}`, flags);
+      const certsFile = str(flags, "certs");
+      if (certsFile && !existsSync(certsFile)) fail("NOT_FOUND", `no such file: ${certsFile}`, flags);
+      const certs = certsFile ? T.splitPem(readFileSync(certsFile, "utf8")) : undefined;
+      const priv = folderPrivateKey(root);
+      if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) fail("BAD_ARGS", "the folder key is not the request's receipt_key", flags);
+      let attestation: import("./tee").Attestation;
+      try {
+        attestation = T.makeAttestation(tee, readFileSync(ev!), certs, req.agent.receipt_key, build!, nonce);
+      } catch (e) {
+        return fail("BAD_ARGS", (e as Error).message, flags);
+      }
+      const { sig: _old, ...body } = req;
+      const next = sealWith(priv, { ...body, attestation }) as AgentRequest;
+      writeRequest(root, next);
+      const verified = T.VERIFIED_PLATFORMS.includes(tee);
+      return out({ ok: true, request: p, platform: tee, evidence_sha256: attestation!.evidence_sha256, binding: binding.toString("hex"), issuer_verifies: verified }, () => `Added ${tee} evidence to ${p} (${attestation!.evidence_sha256.slice(0, 16)}…)${verified ? "" : `\n  warning: Stet ${VERSION} does not verify ${tee} evidence: the issuer cannot certify it as attested yet`}\n  Send the request to the issuer; it checks the chain and the measurement before it sets hardware (attested).`, flags);
+    }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).
       const pub = str(flags, "pub") ?? fail("BAD_ARGS", "--pub <public.pem> is required (the key the agent signs HTTP requests with)", flags);
@@ -1317,6 +1386,14 @@ async function issuerCommand(pos: string[], flags: Flags) {
       });
       return out({ ok: true, key_id: doc.key_id, role: doc.role, not_before: doc.not_before, not_after: doc.not_after }, () => `Delegated ${doc.key_id} (${doc.role}) ${doc.not_before} to ${doc.not_after}`, flags);
     }
+    case "attest-nonce": {
+      // A fresh nonce for the operator's attestation (since 0.13, AGENT-CERT.md, Freshness).
+      const { makeAttestNonce } = await import("./agentcert");
+      const n = makeAttestNonce(state(), loadPrivateKey(need("key")));
+      const outFile = str(flags, "out");
+      if (outFile) writeFileSync(outFile, JSON.stringify(n, null, 2) + "\n");
+      return out(outFile ? { ok: true, out: outFile, nonce: n.nonce, issued: n.issued, key_id: n.key_id } : n, () => (outFile ? `Wrote ${outFile} (nonce ${n.nonce.slice(0, 16)}…, ${n.issued}). Send it to the operator: stet agent attest --binding --nonce ${outFile}, then the report, then stet agent attest --tee … --nonce ${outFile}` : JSON.stringify(n, null, 2)), flags);
+    }
     case "issue": {
       const reqFile = pos[1];
       if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
@@ -1331,13 +1408,14 @@ async function issuerCommand(pos: string[], flags: Flags) {
         days: num(flags, "days"),
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
+        attestPolicy: attestPolicy(flags),
         hide: (str(flags, "hide") ?? "").split(",").map((x) => x.trim()).filter(Boolean),
         onDisclosures: (d) => {
           const f = resolve(str(flags, "disclosures-out") ?? fail("BAD_ARGS", "--hide needs --disclosures-out <file> (send that file to the operator, never publish it)", flags));
           writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
         },
       });
-      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}) }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "renew": {
       const oldSerial = pos[1] ?? fail("BAD_ARGS", "missing <old-serial>", flags);
@@ -1355,6 +1433,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         days: num(flags, "days"),
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
+        attestPolicy: attestPolicy(flags),
       });
       return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
@@ -1548,3 +1627,89 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
 }
 
 main();
+
+const publicKeyPemOfFolder = (root: string) => readFileSync(join(stetDir(root), "keys", "public.pem"), "utf8");
+
+/** --attest-policy <file>: the issuer's attestation policy (stet-attest-policy, AGENT-CERT.md). */
+function attestPolicy(flags: Flags): import("./tee").AttestPolicy | undefined {
+  const f = str(flags, "attest-policy");
+  if (!f) return undefined;
+  if (!existsSync(f)) fail("NOT_FOUND", `no such file: ${f}`, flags);
+  let p: unknown;
+  try {
+    p = JSON.parse(readFileSync(f, "utf8"));
+  } catch (e) {
+    return fail("BAD_ARGS", `${f}: ${(e as Error).message}`, flags);
+  }
+  const problems = attestPolicyProblems(p);
+  if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-attest-policy: ${problems.join("; ")}`, flags);
+  const policy = p as import("./tee").AttestPolicy;
+  // min_tcb stays optional, but an issuer must see that it accepts any firmware (review of PR #36).
+  const warning = minTcbWarning(policy, f);
+  if (warning) process.stderr.write(`${warning}\n`);
+  return policy;
+}
+
+/** stet keys show | new --alg ed25519|p256 | hardware --kind secure-enclave|tpm|pkcs11 (since 0.13). */
+async function keysCommand(root: string, pos: string[], flags: Flags) {
+  const H = await import("./hwkeys");
+  const { folderPrivateKey } = await import("./receipts");
+  const K = await import("./keys");
+  const dir = join(stetDir(root), "keys");
+  const hasReceipts = readReceipts(root).length > 0;
+  const show = () => {
+    if (!existsSync(join(dir, "public.pem")) && !existsSync(H.hardwarePath(dir))) return fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
+    try {
+      folderPrivateKey(root); // the same checks as signing: hardware.json and private.pem never together
+    } catch (e) {
+      return fail("BAD_KEYS", (e as Error).message, flags);
+    }
+    const pub = join(dir, "public.pem");
+    if (!existsSync(pub)) return fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
+    const pem = readFileSync(pub, "utf8");
+    const hw = existsSync(H.hardwarePath(dir)) ? H.readHardwareKeyFile(dir) : undefined;
+    const info = { alg: K.publicKeyAlg(pem), storage: hw ? hw.kind : "file", key_sha256: K.keyFingerprint(pem), public_key: pub };
+    return out(info, () => `${info.alg} ${info.storage} key ${info.key_sha256}\n  ${pub}`, flags);
+  };
+  // Never commit the HMAC secret of a hardware folder or a key that was moved aside.
+  const ignoreKeys = () => {
+    const gi = join(stetDir(root), ".gitignore");
+    let text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
+    for (const line of ["keys/private.pem", "keys/hmac.key", "keys/*.replaced-*"]) {
+      if (!text.split("\n").includes(line)) text = `${text}${text && !text.endsWith("\n") ? "\n" : ""}${line}\n`;
+    }
+    mkdirSync(stetDir(root), { recursive: true });
+    writeFileSync(gi, text);
+  };
+  switch (pos[0] ?? "show") {
+    case "show":
+      return show();
+    case "new": {
+      const alg = str(flags, "alg") ?? "ed25519";
+      if (alg !== "ed25519" && alg !== "p256") fail("BAD_ARGS", "--alg must be ed25519 or p256", flags);
+      const has = existsSync(join(dir, "private.pem")) || existsSync(H.hardwarePath(dir));
+      if (has && hasReceipts) fail("BAD_ARGS", "this folder has a key and receipts: a new key would not match the old receipts", flags);
+      if (has && flags.replace !== true) fail("BAD_ARGS", "this folder has a key already: pass --replace to move it aside (no receipts were signed with it)", flags);
+      const k = alg === "p256" ? K.generateP256() : K.generateEd25519();
+      mkdirSync(dir, { recursive: true });
+      ignoreKeys();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      for (const f of ["private.pem", "public.pem", "hardware.json"]) if (existsSync(join(dir, f))) renameSync(join(dir, f), join(dir, `${f}.replaced-${stamp}`));
+      writeFileSync(join(dir, "private.pem"), k.privatePem, { mode: 0o600 });
+      writeFileSync(join(dir, "public.pem"), k.publicPem);
+      return show();
+    }
+    case "hardware": {
+      const kind = str(flags, "kind") ?? fail("BAD_ARGS", `--kind ${H.HARDWARE_KINDS.join("|")} is required`, flags);
+      ignoreKeys();
+      try {
+        H.createHardwareKey(dir, kind!, { hasReceipts, replace: flags.replace === true, requirePresence: flags["require-presence"] === true });
+      } catch (e) {
+        return fail(e instanceof H.HardwareUnavailable ? "UNSUPPORTED" : "BAD_ARGS", (e as Error).message, flags);
+      }
+      return show();
+    }
+    default:
+      return fail("BAD_ARGS", "keys commands: show, new --alg ed25519|p256, hardware --kind secure-enclave|tpm|pkcs11", flags);
+  }
+}

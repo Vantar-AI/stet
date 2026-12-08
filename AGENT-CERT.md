@@ -57,6 +57,8 @@ Rules:
 - `level` is `self_declared`, `verified` or `audited`.
 - Unknown top-level fields are not allowed in v1.
 - `evidence` (optional, since 0.13) lists signed statements by testers (red team, guardrail, sandbox, monitoring, other) by hash. Format and checks: [EVIDENCE.md](EVIDENCE.md). Verifiers before 0.13 reject a certificate with this field (they fail closed); certificates without it stay valid.
+- `hardware` (optional, since 0.13) says the issuer verified platform attestation for `agent.receipt_key`. Only the issuer sets it. See [Hardware keys and attestation](#hardware-keys-and-attestation). Verifiers before 0.13 reject a certificate with this field.
+- `agent.receipt_key` and `agent.gateway_key` may be Ed25519 or (since 0.13) ECDSA P-256 ([RECEIPTS.md](RECEIPTS.md#signature)).
 
 ## Levels
 
@@ -65,6 +67,8 @@ Rules:
 | Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
 | Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
 | Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from an [accredited tester](#accredited-testers) for the current build (material, prompts and, when bound, the manifest; [EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
+
+Proof level `attested` (since 0.13): a Verified or Audited certificate with a `hardware` part. It is not a fourth `level` value. It adds to the level: the label is "Stet Certified Agent: Verified, attested (sev-snp)". `stet agent verify` reports `attested: true` only when the certificate is valid after every other check. A self-declared certificate can never carry `hardware`.
 
 Optional check at any level: `behavior_redteam` (results of open-source attack and task tests, see [Behaviour report](#behaviour-report)).
 
@@ -167,6 +171,7 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `renews` | For `renew`: the serial of the certificate it replaces |
 | `key_ref` | For `key`: the key that was delegated or revoked. For `tester`: the tester's domain. |
 | `tester_sha256` | For a `tester` accreditation (since 0.13): sha256 of the canonical JSON of the root-signed tester entry |
+| `evidence_sha256`, `attest_nonce`, `min_tcb` | For `issue` and `renew` of a certificate with `hardware` (since 0.13): the attestation's `evidence_sha256`, its issuer nonce (if any), and `"none"` when the attestation policy had no `min_tcb`. The issuer uses the first two to refuse a second use. |
 | `key_id` | The key that signed the line. `root` for `key` and `tester` events; other keys may not write them. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
 
@@ -376,6 +381,97 @@ The issuer runs `stet issuer renew <old-serial> <request.json> --reason build_ch
 ### Limits of `declared`
 
 At `proof: declared` the operator's own agent writes the build hashes into its receipts. This catches honest mistakes and silent drift: a teammate swaps the model, a deploy adds a tool. It does not stop an operator who lies on purpose: their agent can keep writing the old hash. Later levels: `signed` (the build pipeline signs the image) and `attested` (a TEE measures the running image).
+
+## Hardware keys and attestation (since 0.13)
+
+### Hardware keys
+
+The folder key signs the receipts. It can live in hardware, where it cannot be copied:
+
+```bash
+stet keys hardware --kind secure-enclave   # macOS: a P-256 key in the Secure Enclave
+stet keys                                  # algorithm, storage, key sha256
+```
+
+- The key is ECDSA P-256 (most chips do not do Ed25519). Receipts then carry ES256 signatures ([RECEIPTS.md](RECEIPTS.md#signature)). SCITT statements use COSE alg -7.
+- Stet keeps `.stet/keys/hardware.json` (kind, public key, a handle) and `public.pem`. There is no `private.pem`. For `secure-enclave` the handle is the CryptoKit key blob: only this Mac's Secure Enclave can use it. The key may only sign (`.privateKeyUsage`); `--require-presence` also asks for Touch ID or the password at every signature.
+- With `hardware.json` the folder key is always the hardware key. A `private.pem` next to it is an error (Stet never signs with it), a missing `public.pem` is restored from `hardware.json`, and a `public.pem` that is not the hardware key is an error.
+- The Swift helper: Stet compiles it on first use with `/usr/bin/xcrun swiftc` (Xcode command line tools) in a new private temp folder, then moves it to `~/.cache/stet/bin/` (or `$STET_CACHE_DIR/bin`) with its sha256 in a `.sha256` file (0600). Before each run Stet checks that the cache folder, the helper folder, the helper and the hash file are not symlinks, belong to this user and are not writable by group or others, and that the helper matches its sha256. Otherwise it refuses.
+- Search-text hashes need a secret that a hardware key cannot give out: such a folder keeps a random `keys/hmac.key` (gitignored).
+- `--kind tpm` (Linux, tpm2-tools) and `--kind pkcs11` are reserved and not implemented yet.
+- Make the hardware key before the first receipt. Stet refuses a new key in a folder that has receipts.
+- Limit: a buyer cannot check that a Secure Enclave key is in the Secure Enclave. Apple gives no attestation for keys of a command-line tool on macOS. So `hardware` is not set for it; the gain is for the operator (the key cannot be stolen from disk). Only platform attestation below gives `attested`.
+
+### Attestation in the request
+
+The agent runs in a confidential VM. The operator binds the VM's attestation to the receipt key and the build:
+
+```bash
+stet agent attest --binding [--nonce nonce.json]                # the 32-byte binding and the 64-byte report data
+stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem [--nonce nonce.json]
+```
+
+`binding = sha256(canonical JSON {"build_sha256": agent.build.sha256, "nonce": <issuer nonce>, "receipt_key_sha256": sha256 of receipt_key SPKI DER, "type": "stet-attest-binding", "v": 1})`. `nonce` is there only when the operator attests with `--nonce` (see [Freshness](#freshness)). The request needs a build fingerprint. The binding goes into the field each platform signs:
+
+| Platform | Field | Stet verifies |
+|---|---|---|
+| `sev-snp` (AMD) | `REPORT_DATA` (64 bytes): binding, then 32 zero bytes | yes |
+| `tdx` (Intel) | `REPORTDATA` of the TD report (64 bytes): binding, then 32 zero bytes | no, carried only |
+| `nvidia-cc` | the 32-byte nonce of the GPU attestation report | no, carried only |
+| `tpm` | `qualifyingData` of `TPM2_Quote`: the binding | no, carried only |
+
+`stet agent attest` adds `attestation: {platform, evidence (base64), certs, binding_sha256, evidence_sha256, nonce}` to `request.json` and signs the request again with the receipt key. Run it after `stet agent init`. Evidence for a platform Stet does not verify is never `attested`.
+
+### Issuer checks (sev-snp)
+
+`stet issuer issue … --attest-policy policy.json`. Without the flag the attestation is ignored. With it, issuance fails unless everything passes:
+
+```json
+{ "v": 1, "type": "stet-attest-policy",
+  "sev-snp": { "ark_sha256": ["<sha256 of the AMD ARK key, SPKI DER>"], "measurements": ["<96 hex: allowed launch measurements>"],
+               "min_tcb": { "bl": 3, "tee": 0, "snp": 8, "ucode": 115 } } }
+```
+
+The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `requires_nonce`, `max_age_days` (only with `requires_nonce`), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
+
+`min_tcb` stays optional. Without it, any firmware version passes, also one with known flaws. Then `stet issuer issue` and `stet issuer renew` print a warning, and the log line of the certificate records `min_tcb: "none"`. Anyone who reads the log sees which certificates were issued without a firmware floor.
+
+1. The report is 1184 bytes, version 2, 3 or 5 (the versions whose field offsets Stet checked), `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
+2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be in `ark_sha256`. Stet does not pin AMD keys in code. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`; ARK-Milan is `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9`, ARK-Genoa `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` (fetched 2026-12-08; check them yourself).
+3. The ECDSA P-384 / SHA-384 report signature verifies with the VCEK (r and s little-endian, high bytes zero).
+4. The VCEK is for this chip and TCB: its hwID extension equals `CHIP_ID`, its TCB extensions equal `REPORTED_TCB`. Turin reports are not supported yet.
+5. The guest policy does not allow debugging (bit 19), unless the policy sets `allow_debug: true` (tests only: a debuggable guest's host can read its keys). It does not allow a migration agent (`MIGRATE_MA`, bit 18), unless `allow_migrate_ma: true`.
+6. `VMPL` is the policy's `vmpl` (default 0): a report from a less privileged VMPL is refused. With `min_tcb`, each part of `REPORTED_TCB` (boot loader, TEE, SNP, microcode) must be at least its value.
+7. `REPORT_DATA` is the binding of this request's `receipt_key` and `build.sha256`.
+8. `MEASUREMENT` is in `measurements`. An empty list is not a valid policy.
+
+`evidence_sha256`: the bytes after the signature (0x330 to 0x49f) are not signed, and `(r, s)` and `(r, n - s)` are both valid, so a report has many byte forms. For SEV-SNP the hash is over a normal form: `sha256(bytes 0x000..0x29f || r || low s)`, r and s as 48-byte big-endian (the P-384 values; the report stores them in 72-byte little-endian fields whose high bytes are zero). Other platforms: sha256 of the raw bytes. Test vector: the AMD Milan sample in `test/vectors/attestation/sev-snp-milan/report.bin` has `evidence_sha256` `3c41b795551edb23df7294c645475540455b379c2ff88eacbfff3d4ff3710d72`.
+
+#### One use per report
+
+The issuer refuses an `evidence_sha256` that is already in its state: in the `hardware` of a certificate in its certificates folder, or in the `evidence_sha256` of a log line. This holds for issue and renew, for every agent. A renewal must bring a new report. The policy can turn this off with `allow_evidence_reuse`.
+
+#### Freshness
+
+A SEV-SNP report has no time and no counter. One use per report does not show when a report was made: an operator can make a report today and send it in a year. For freshness the issuer gives a nonce first:
+
+```bash
+stet issuer attest-nonce --key - --state <dir> --out nonce.json   # issuer: random 32 bytes, time, signed by an issuing or auditor key
+stet agent attest --binding --nonce nonce.json                    # operator: the report data now covers the nonce
+stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem --nonce nonce.json
+```
+
+The nonce goes into the binding, so the report was made after the nonce's `issued` time. The request carries the signed nonce. With `requires_nonce: true` in the policy, the issuer refuses an attestation without a nonce (`nonce_missing`). A nonce in a request is always checked: it must be signed by an issuing or auditor key of this issuer that was valid on the nonce's day, and its time must not be after the issue time (`nonce_invalid`). With `max_age_days`, the nonce may be at most that many days old at issue time (`nonce_expired`). A nonce is used once: the log line records it as `attest_nonce`, and a second use is refused (`nonce_reused`), unless `allow_evidence_reuse`. `max_age_days` without `requires_nonce` is not a valid policy, because only the nonce gives a time.
+
+Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`, `evidence_reused`, `nonce_missing`, `nonce_invalid`, `nonce_expired`, `nonce_reused`.
+
+### Limits
+
+- Attestation proves which code ran with the key, not that the decisions were right. A measured VM can run a bad prompt or a wrong guardrail.
+- It is true on `verified_on`. The VM can restart with other code later; the measurement then changes only if the operator attests again. Renew needs `--attest-policy` again, else the new certificate has no `hardware`.
+- It proves the key was in a VM with an allowed measurement. That the measurement is the image of `agent.build` is the issuer's decision when it fills `measurements`. `agent.build.proof` stays `declared`.
+- No revocation of AMD keys (CRL) yet. Without `min_tcb` any firmware version passes; the log line then says `min_tcb: "none"`.
+- Without `requires_nonce`, a report can be old. It is used once, but its age is not known.
 
 ## What a certificate does not prove
 

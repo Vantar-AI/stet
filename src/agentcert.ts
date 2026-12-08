@@ -1,11 +1,11 @@
 // Stet Certified Agent certificates: request, self-declare, issue, verify. Format: AGENT-CERT.md.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
+import { randomBytes, type KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
-import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
+import { canonical, keyAlgOf, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
@@ -13,6 +13,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
+import { hardwareShapeProblems, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
@@ -27,10 +28,12 @@ import {
   verifyLog,
   verifyRevocations,
   signRevocations,
+  signedByTrusted,
   writeJson,
   readJson,
   type IssuerDoc,
   type KeyDoc,
+  type LogEntry,
   type RevocationList,
 } from "./issuer";
 
@@ -119,6 +122,7 @@ export interface AgentRequest {
   receipts?: { uri?: string; head_sha256?: string };
   links?: { kind: string; ref: string }[];
   evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
+  attestation?: Attestation; // since 0.13: platform evidence bound to receipt_key and build (stet agent attest)
   sig: string; // by agent.receipt_key: proves the operator holds that key
 }
 
@@ -134,6 +138,7 @@ export interface AgentCert {
   receipts?: { uri?: string; head_sha256?: string };
   links?: { kind: string; ref: string }[];
   evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
+  hardware?: HardwarePart; // since 0.13: set by the issuer only after the attestation verified ("attested")
   checks: Check[];
   auditor: { id: string; license: string | null };
   issued: string; // ISO time
@@ -298,7 +303,7 @@ function withHidden<T extends object>(body: T, o: { hide?: string[]; onDisclosur
 }
 
 export function verifyRequest(req: AgentRequest): boolean {
-  return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req);
+  return !!req && req.type === "stet-agent-request" && typeof req.agent?.receipt_key === "string" && verifySealed(req.agent.receipt_key, req, { allowP256: true });
 }
 
 export const requestPath = (root: string) => join(stetDir(root), "agent", "request.json");
@@ -374,6 +379,7 @@ export interface IssueOptions {
   onDisclosures?: (disclosures: string[]) => void; // receives the disclosures for the operator; never published
   evidence?: IssueEvidence; // the statements the request lists and the testers' keys (EVIDENCE.md)
   accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
+  attestPolicy?: AttestPolicy; // since 0.13: verify the request's attestation under this policy and set `hardware`
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -394,12 +400,22 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   const expires = addDays(day, o.days ?? DEFAULT_DAYS);
   // Every listed statement must verify; audited needs a tester's red-team statement for this build (EVIDENCE.md).
   checkIssueEvidence(req, o.level, o.evidence, day, expires, o.accredited);
+  // Attestation (since 0.13): only with the issuer's policy, and only when it verifies. Never on a partial pass.
+  let hardware: HardwarePart | undefined;
+  if (o.attestPolicy) {
+    if (!req.attestation) throw new Error("--attest-policy was given, but the request has no attestation (stet agent attest)");
+    const a = verifyAttestation(req.attestation, req.agent.receipt_key, req.agent.build?.sha256, o.attestPolicy, new Date(issued));
+    if (!a.ok) throw new Error(`the attestation does not verify: ${a.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
+    hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256! };
+    checks.push({ id: "attestation", result: "pass", on: day, method: `${req.attestation.platform} report, chain to vendor root ${a.root_sha256!.slice(0, 16)}…, report data = receipt key + build`, evidence_sha256: req.attestation.evidence_sha256 });
+  }
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
     serial: o.serial,
     level: o.level,
     ...certBody(req),
+    hardware,
     checks,
     auditor: o.keyDoc.role === "auditor" ? { id: o.keyDoc.auditor!, license: o.license ?? null } : { id: "auditor:stet", license: null },
     issued,
@@ -441,13 +457,14 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
   const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
+  const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   mkdirSync(p.certs, { recursive: true });
   writeJson(join(p.certs, `${serial}.json`), cert);
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
     writeJson(p.revoked, signRevocations(o.priv, keyDoc.key_id, [], issued));
   }
-  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}) }, issued);
   return cert;
 }
 
@@ -473,6 +490,46 @@ export function buildChangeClass(old: AgentBuild | undefined, next: AgentBuild |
   const promptsMaterial = level === "audited" || old.prompts_material === true || next.prompts_material === true;
   if (old.prompts_sha256 !== next.prompts_sha256) return promptsMaterial ? "material" : "minor";
   return old.sha256 === next.sha256 ? "none" : "minor";
+}
+
+/**
+ * The checks of an attestation that need the issuer state (review N-1), before issue or renew. The evidence is used
+ * once in the whole state (certificates and log), unless the policy sets allow_evidence_reuse. A nonce must be signed
+ * by a key of this issuer that was valid on its day, not be newer than the issue time, be at most max_age_days old,
+ * and be used once. Returns the fields for the log line: evidence_sha256, attest_nonce, and min_tcb "none" when the
+ * policy accepts any firmware.
+ */
+export function attestStateFields(state: string, req: AgentRequest, policy: AttestPolicy | undefined, issuer: IssuerDoc, entries: LogEntry[], issued: string): Pick<LogEntry, "evidence_sha256" | "attest_nonce" | "min_tcb"> {
+  const a = req.attestation;
+  if (!policy || !a || typeof a !== "object") return {};
+  const snp = policy["sev-snp"];
+  const reuse = snp?.allow_evidence_reuse === true;
+  if (!reuse && typeof a.evidence_sha256 === "string") {
+    const cert = listCerts(state).find((c) => c.hardware?.evidence_sha256 === a.evidence_sha256);
+    const line = entries.find((e) => e.evidence_sha256 === a.evidence_sha256);
+    if (cert || line) throw new Error(`the attestation does not verify: evidence_reused (this report was used already for ${cert ? cert.serial : `log line ${line!.seq}`}: make a new report and run stet agent attest again)`);
+  }
+  const n = a.nonce;
+  if (n !== undefined) {
+    const shape = nonceShapeProblems(n);
+    if (shape.length) throw new Error(`the attestation does not verify: nonce_invalid (${shape.join("; ")})`);
+    const why = signedByTrusted(n, n.key_id, issuer, [issuer.root], { on: n.issued.slice(0, 10), roles: ["issuing", "auditor"] });
+    if (why) throw new Error(`the attestation does not verify: nonce_invalid (not a nonce of this issuer: ${why})`);
+    const age = Date.parse(issued) - Date.parse(n.issued);
+    if (age < 0) throw new Error(`the attestation does not verify: nonce_invalid (the nonce is from ${n.issued}, after the issue time ${issued})`);
+    if (snp?.max_age_days !== undefined && age > snp.max_age_days * 86_400_000) throw new Error(`the attestation does not verify: nonce_expired (the nonce is from ${n.issued}, older than max_age_days ${snp.max_age_days}: get a new one with stet issuer attest-nonce)`);
+    if (!reuse) {
+      const used = entries.find((e) => e.attest_nonce === n.nonce);
+      if (used) throw new Error(`the attestation does not verify: nonce_reused (log line ${used.seq} used this nonce: get a new one with stet issuer attest-nonce)`);
+    }
+  }
+  return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) };
+}
+
+/** A fresh nonce for an operator's attestation (stet issuer attest-nonce), signed by an issuing or auditor key. */
+export function makeAttestNonce(state: string, priv: KeyObject, issued = nowIso()): AttestNonce {
+  const keyDoc = signerFor(state, priv);
+  return sealWith(priv, { v: 1 as const, type: "stet-attest-nonce" as const, nonce: randomBytes(32).toString("hex"), issued, key_id: keyDoc.key_id }) as AttestNonce;
 }
 
 /** Replace a certificate: a new serial, a renew line in the log that names the old serial. */
@@ -533,9 +590,11 @@ export function renewIntoState(
   const serial = nextSerial(state, issued.slice(0, 4));
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, day, logCheck.entries);
+  // A renewal with attestation needs a fresh report, not the old certificate's or any other (review F-5, N-1).
+  const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logCheck.entries, issued);
   const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
-  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}) }, issued);
   return { cert, change };
 }
 
@@ -589,6 +648,8 @@ export interface CertCheck {
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
+  hardware?: HardwarePart; // since 0.13: the issuer verified platform attestation for the receipt key
+  attested?: boolean; // since 0.13: valid and carries hardware (proof level "attested" on top of the level)
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
 }
 
@@ -607,11 +668,11 @@ export interface VerifyOptions {
 
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build"];
 
-/** Why a gateway key cannot be named in a certificate, or undefined. It must be Ed25519 and not the receipt key. */
+/** Why a gateway key cannot be named in a certificate, or undefined. Ed25519 or (since 0.13) P-256, not the receipt key. */
 export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | undefined {
-  if (typeof key !== "string") return "must be an Ed25519 public key (SPKI PEM)";
+  if (typeof key !== "string") return "must be an Ed25519 or P-256 public key (SPKI PEM)";
   try {
-    if (createPublicKey(key).asymmetricKeyType !== "ed25519") return "must be an Ed25519 key";
+    if (!keyAlgOf(createPublicKey(key))) return "must be an Ed25519 or P-256 key";
   } catch {
     return "is not a valid public key PEM";
   }
@@ -619,7 +680,7 @@ export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | u
   if (typeof receiptKey === "string" && samePublicKey(key, receiptKey)) return "must be another key than the receipt key";
   return undefined;
 }
-const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
+const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "hardware", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
 export function certShapeProblems(c: unknown): string[] {
@@ -664,6 +725,11 @@ export function certShapeProblems(c: unknown): string[] {
   if (m?.summary && typeof m.summary === "object") p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
   p.push(...certEvidenceProblems(x.evidence));
+  if (x.hardware !== undefined) {
+    p.push(...hardwareShapeProblems(x.hardware));
+    // Only an issuer that checked the evidence may say "attested" (since 0.13).
+    if (x.level === "self_declared") p.push("a self-declared certificate cannot carry hardware");
+  }
   const i = x.issuer as AgentCert["issuer"] | undefined;
   if (!i || typeof i.key_id !== "string") p.push("issuer needs key_id");
   for (const k of ["not_before", "expires"]) if (typeof x[k] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(x[k] as string)) p.push(`${k} must be YYYY-MM-DD`);
@@ -727,8 +793,8 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
 /** Which certificate key signed a receipt: "agent" (receipt_key), "gateway" (gateway_key, since 0.13) or undefined. */
 export function receiptSigner(cert: AgentCert, r: Receipt): "agent" | "gateway" | undefined {
   const { sig, ...rest } = r;
-  if (verifyWith(cert.agent.receipt_key, rest, sig)) return "agent";
-  if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig)) return "gateway";
+  if (verifyWith(cert.agent.receipt_key, rest, sig, { allowP256: true })) return "agent";
+  if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig, { allowP256: true })) return "gateway";
   return undefined;
 }
 
@@ -836,6 +902,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     mandate: cert.mandate.summary,
     expires: cert.expires,
     issuer: cert.issuer.name,
+    ...(cert.hardware ? { hardware: cert.hardware } : {}),
   };
   if (on < cert.not_before) add("not_yet_valid", `valid from ${cert.not_before}`);
   if (on > cert.expires) add("expired", `expired after ${cert.expires}`);
@@ -864,7 +931,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else if (cert.agent.build) warnings.push("build not checked: pass the agent's receipts (--receipts) to see if it still runs the certified build");
 
   if (cert.level === "self_declared") {
-    if (!verifySealed(cert.agent.receipt_key, cert)) add("bad_signature", "not signed by agent.receipt_key");
+    if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
     return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
@@ -912,6 +979,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   } else warnings.push("domain not checked");
 
   const valid = reasons.length === 0;
-  return { valid, status: valid ? "certified" : "invalid", label: valid ? LEVEL_LABEL[cert.level] : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
+  const attested = valid && !!cert.hardware;
+  const label = valid ? (attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]) : null;
+  return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}) };
 }
 

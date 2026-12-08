@@ -3,7 +3,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
-import { canonical, generateEd25519, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { today } from "./spec";
 
 export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
@@ -114,6 +114,9 @@ export interface LogEntry {
   renews?: string; // renew: the serial this certificate replaces
   key_ref?: string; // key: the key_id that was delegated or revoked; tester: the tester's domain
   tester_sha256?: string; // tester: sha256 of the canonical JSON of the root-signed tester entry (absent on removal)
+  evidence_sha256?: string; // issue, renew with hardware (since 0.13): the attestation evidence, used once
+  attest_nonce?: string; // issue, renew with hardware: the issuer nonce in the binding, used once
+  min_tcb?: "none"; // issue, renew with sev-snp hardware: the policy had no min_tcb (any firmware passed)
   key_id: string; // key that signed this line ("root" for key events)
   prev: string | null; // sha256 of the previous raw line
   sig: string;
@@ -152,6 +155,8 @@ export function trustedKey(issuer: IssuerDoc | undefined, keyId: string, roots: 
   const key = matches[0]!;
   if (key.type !== "stet-key" || key.root_sha256 !== rootFp(issuer) || !verifySealed(issuer.root, key)) return { ok: false, why: `key ${keyId} is not signed by the issuer root`, key };
   if (!KEY_ROLES.includes(key.role)) return { ok: false, why: `key ${keyId} has an unknown role`, key };
+  // Issuer and auditor keys are Ed25519 only (P-256 is for receipt and gateway keys, since 0.13).
+  if (publicKeyAlg(key.public_key) !== "ed25519") return { ok: false, why: `key ${keyId} is not an Ed25519 key`, key };
   if (opts.roles && !opts.roles.includes(key.role)) return { ok: false, why: `key ${keyId} has role ${key.role}`, key };
   const rev = keyRevoked(issuer, keyId);
   if (rev) return { ok: false, why: `key ${keyId} was revoked on ${rev.revoked_on} (${rev.reason})`, key };
@@ -160,7 +165,7 @@ export function trustedKey(issuer: IssuerDoc | undefined, keyId: string, roots: 
 }
 
 /** Check a signed object made by `keyId`: "root" means the issuer root itself. */
-function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: IssuerDoc | undefined, roots: string[], opts: { on?: string; roles?: KeyRole[] }): string | undefined {
+export function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: IssuerDoc | undefined, roots: string[], opts: { on?: string; roles?: KeyRole[] }): string | undefined {
   if (keyId === "root") {
     if (!issuer || !roots.length || !rootTrusted(issuer, roots)) return "the issuer root is not a trusted Stet root";
     return verifySealed(issuer.root, doc) ? undefined : "bad signature by the root";
@@ -280,6 +285,7 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
   if (!DATE_RE.test(from) || !DATE_RE.test(input.validUntil) || input.validUntil < from) throw new Error("--valid-from / --valid-until must be YYYY-MM-DD, until after from");
   if (input.role === "auditor" && !/^auditor:[a-z0-9][a-z0-9._-]*$/.test(input.auditor ?? "")) throw new Error("an auditor key needs --auditor auditor:<id>");
   keyFingerprint(input.publicPem); // throws on a bad key
+  if (publicKeyAlg(input.publicPem) !== "ed25519") throw new Error("issuing and auditor keys must be Ed25519");
   const rootPub = publicPemOf(rootPriv);
   const p = statePaths(state);
   mkdirSync(state, { recursive: true });

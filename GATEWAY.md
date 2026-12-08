@@ -91,7 +91,7 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 
 ## Certificate and verify
 
-`agent.gateway_key` (optional, since 0.13) is the gateway's Ed25519 public key (SPKI PEM), set with `stet agent init --gateway-key`. The issuer copies it from the request, as `receipt_key`. It must not be the receipt key. Changing it at renewal is a material change.
+`agent.gateway_key` (optional, since 0.13) is the gateway's Ed25519 or (since 0.13) P-256 public key (SPKI PEM, `stet gateway keygen --alg p256`), set with `stet agent init --gateway-key`. The issuer copies it from the request, as `receipt_key`. It must not be the receipt key. Changing it at renewal is a material change.
 
 `stet agent verify --receipts` accepts a receipt signed by the receipt key, or an `act` receipt with `checked_by: "gateway"` signed by the gateway key. The gateway key on any other receipt is `bad_signature`. The result counts `receipts.checked_by: {gateway, agent}` (act receipts by signer). When the certificate names a gateway key, each `act` receipt that ran or may have run (`ok`, `error` or `unknown`) and is not signed by it is `not_via_gateway`: a warning at `self_declared` and `verified`, a receipt problem (so `bad_receipts`) at `audited`. `checked_by: "gateway"` on a receipt signed by the receipt key is only a claim: warning `gateway_unproven`. Gateway receipts with no build fields are left out of the build check: the gateway does not know the agent's build.
 

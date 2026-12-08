@@ -76,6 +76,20 @@
     "renews": {
       "type": "string",
       "description": "renew: the serial of the certificate this one replaces"
+    },
+    "evidence_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "issue, renew with hardware (since 0.13): evidence_sha256 of the attestation. The issuer refuses evidence that is already in its certificates or log, unless its policy sets allow_evidence_reuse."
+    },
+    "attest_nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "issue, renew with hardware (since 0.13): the issuer nonce in the attestation binding. Used once."
+    },
+    "min_tcb": {
+      "const": "none",
+      "description": "issue, renew with sev-snp hardware (since 0.13): the attestation policy had no min_tcb, so any firmware version passed."
     }
   }
 }
