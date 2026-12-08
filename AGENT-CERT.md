@@ -172,6 +172,7 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `key_ref` | For `key`: the key that was delegated or revoked. For `tester`: the tester's domain. |
 | `tester_sha256` | For a `tester` accreditation (since 0.13): sha256 of the canonical JSON of the root-signed tester entry |
 | `evidence_sha256`, `attest_nonce`, `min_tcb` | For `issue` and `renew` of a certificate with `hardware` (since 0.13): the attestation's `evidence_sha256`, its issuer nonce (if any), and `"none"` when the attestation policy had no `min_tcb`. The issuer uses the first two to refuse a second use. |
+| `extra_root_sha256` | For `issue` and `renew` of a certificate with `hardware` (since 0.14): the chain ended in a root the issuer named with `--trust-extra-root`, not a [pinned AMD root](#pinned-amd-roots-since-014) |
 | `key_id` | The key that signed the line. `root` for `key` and `tester` events; other keys may not write them. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
 
@@ -428,16 +429,16 @@ stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem [
 
 ```json
 { "v": 1, "type": "stet-attest-policy",
-  "sev-snp": { "ark_sha256": ["<sha256 of the AMD ARK key, SPKI DER>"], "measurements": ["<96 hex: allowed launch measurements>"],
+  "sev-snp": { "measurements": ["<96 hex: allowed launch measurements>"],
                "min_tcb": { "bl": 3, "tee": 0, "snp": 8, "ucode": 115 } } }
 ```
 
-The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `requires_nonce`, `max_age_days` (only with `requires_nonce`), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
+The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `ark_sha256` (since 0.14: narrows the [pinned roots](#pinned-amd-roots-since-014)), `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `requires_nonce`, `max_age_days` (only with `requires_nonce`), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
 
 `min_tcb` stays optional. Without it, any firmware version passes, also one with known flaws. Then `stet issuer issue` and `stet issuer renew` print a warning, and the log line of the certificate records `min_tcb: "none"`. Anyone who reads the log sees which certificates were issued without a firmware floor.
 
 1. The report is 1184 bytes, version 2, 3 or 5 (the versions whose field offsets Stet checked), `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
-2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be in `ark_sha256`. Stet does not pin AMD keys in code. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`; ARK-Milan is `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9`, ARK-Genoa `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` (fetched 2026-12-08; check them yourself).
+2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be a [pinned AMD root](#pinned-amd-roots-since-014) (or the `--trust-extra-root` key), and in `ark_sha256` when the policy has it. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`.
 3. The ECDSA P-384 / SHA-384 report signature verifies with the VCEK (r and s little-endian, high bytes zero).
 4. The VCEK is for this chip and TCB: its hwID extension equals `CHIP_ID`, its TCB extensions equal `REPORTED_TCB`. Turin reports are not supported yet.
 5. The guest policy does not allow debugging (bit 19), unless the policy sets `allow_debug: true` (tests only: a debuggable guest's host can read its keys). It does not allow a migration agent (`MIGRATE_MA`, bit 18), unless `allow_migrate_ma: true`.
@@ -446,6 +447,24 @@ The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/att
 8. `MEASUREMENT` is in `measurements`. An empty list is not a valid policy.
 
 `evidence_sha256`: the bytes after the signature (0x330 to 0x49f) are not signed, and `(r, s)` and `(r, n - s)` are both valid, so a report has many byte forms. For SEV-SNP the hash is over a normal form: `sha256(bytes 0x000..0x29f || r || low s)`, r and s as 48-byte big-endian (the P-384 values; the report stores them in 72-byte little-endian fields whose high bytes are zero). Other platforms: sha256 of the raw bytes. Test vector: the AMD Milan sample in `test/vectors/attestation/sev-snp-milan/report.bin` has `evidence_sha256` `3c41b795551edb23df7294c645475540455b379c2ff88eacbfff3d4ff3710d72`.
+
+#### Pinned AMD roots (since 0.14)
+
+Stet pins the AMD ARK keys in code (`src/tee-roots.ts`). Each was fetched on 2026-12-08 from the AMD Key Distribution Service and checked: the ARK is self-signed with RSASSA-PSS (RSA 4096, SHA-384), the ASK is signed by the ARK, both are CA certificates. The chains are in `test/vectors/attestation/amd-kds/`, and a test checks the pinned keys against them.
+
+| Product | ARK key sha256 (SPKI DER) | Source |
+|---|---|---|
+| Milan | `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9` | `https://kdsintf.amd.com/vcek/v1/Milan/cert_chain` |
+| Genoa | `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` | `https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain` |
+| Turin | `4f125410563a2ab9a50356f9243f6fe0b6f73de98603f53f90339c70e9d7ad08` | `https://kdsintf.amd.com/vcek/v1/Turin/cert_chain` |
+
+Turin reports are still refused (`unsupported_product`, other TCB layout); the root is pinned for when they are supported.
+
+- The policy can only narrow trust. `ark_sha256` is optional; without it every pinned root is accepted. With it, each entry must be a pinned root, else the policy is not valid.
+- Another root (a test chain, a private CA, an AMD root rotated after this release) needs `stet issuer issue|renew --trust-extra-root <root.pem>` (a PEM certificate or public key, one root). Stet prints a warning. The policy may then list that root too. A pinned root as an extra root is refused.
+- The log line of a certificate whose chain ends in the extra root records `extra_root_sha256`. The certificate's `hardware.root_sha256` names the root.
+- `stet agent verify` shows `attested` only when `hardware.root_sha256` is a pinned root. Otherwise the certificate can still be valid, with a warning, and without `attested`.
+- A root change (add, remove, rotate) goes in its own pull request and its own release.
 
 #### One use per report
 
@@ -470,7 +489,7 @@ Then the certificate gets `hardware: {kind: "tee", platform, measurement, verifi
 - Attestation proves which code ran with the key, not that the decisions were right. A measured VM can run a bad prompt or a wrong guardrail.
 - It is true on `verified_on`. The VM can restart with other code later; the measurement then changes only if the operator attests again. Renew needs `--attest-policy` again, else the new certificate has no `hardware`.
 - It proves the key was in a VM with an allowed measurement. That the measurement is the image of `agent.build` is the issuer's decision when it fills `measurements`. `agent.build.proof` stays `declared`.
-- No revocation of AMD keys (CRL) yet. Without `min_tcb` any firmware version passes; the log line then says `min_tcb: "none"`.
+- No revocation of AMD keys (CRL) yet. A new AMD root needs a new Stet release (or `--trust-extra-root`, logged). Without `min_tcb` any firmware version passes; the log line then says `min_tcb: "none"`.
 - Without `requires_nonce`, a report can be old. It is used once, but its age is not known.
 
 ## What a certificate does not prove

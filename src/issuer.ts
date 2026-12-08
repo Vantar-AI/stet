@@ -117,6 +117,7 @@ export interface LogEntry {
   evidence_sha256?: string; // issue, renew with hardware (since 0.13): the attestation evidence, used once
   attest_nonce?: string; // issue, renew with hardware: the issuer nonce in the binding, used once
   min_tcb?: "none"; // issue, renew with sev-snp hardware: the policy had no min_tcb (any firmware passed)
+  extra_root_sha256?: string; // issue, renew with hardware (since 0.14): the chain ended in this --trust-extra-root key, not a pinned root
   key_id: string; // key that signed this line ("root" for key events)
   prev: string | null; // sha256 of the previous raw line
   sig: string;

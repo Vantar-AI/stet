@@ -298,16 +298,21 @@ test("attested: the issuer verifies the evidence, sets hardware, and stet agent 
   mkdirSync(op);
   const a = attested(op);
   expect(verifyRequest(a.req)).toBe(true);
-  expect(verifyAttestation(a.req.attestation!, a.req.agent.receipt_key, a.req.agent.build!.sha256, a.policy, AT)).toMatchObject({ ok: true, measurement: MEASUREMENT.toString("hex"), root_sha256: a.arkSha });
+  expect(verifyAttestation(a.req.attestation!, a.req.agent.receipt_key, a.req.agent.build!.sha256, a.policy, AT, [a.arkSha])).toMatchObject({ ok: true, measurement: MEASUREMENT.toString("hex"), root_sha256: a.arkSha });
   const is = issuerState();
-  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, issued: "2026-12-10T00:00:00.000Z" });
+  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
   expect(cert.hardware).toEqual({ kind: "tee", platform: "sev-snp", measurement: MEASUREMENT.toString("hex"), verified_on: "2026-12-10", evidence_sha256: a.req.attestation!.evidence_sha256, root_sha256: a.arkSha });
   expect(cert.checks.find((c) => c.id === "attestation")?.result).toBe("pass");
   expect((cert as unknown as { attestation?: unknown }).attestation).toBeUndefined(); // the evidence stays out of the certificate
   expect(certShapeProblems(cert)).toEqual([]);
   const v = verifyCert(cert, { roots: [is.root.publicPem], issuer: loadIssuer(is.state), revoked: loadRevocations(is.state), log: readLogLines(is.state), domainSerials: [cert.serial], on: "2026-12-10" });
-  expect(v).toMatchObject({ valid: true, attested: true, label: "Stet Certified Agent: Verified, attested (sev-snp)" });
-  expect(v.hardware?.platform).toBe("sev-snp");
+  // The fake chain's root is not pinned: a verifier shows attested only when it names that root itself (since 0.14).
+  expect(v).toMatchObject({ valid: true, label: "Stet Certified Agent: Verified" });
+  expect(v.attested).toBeUndefined();
+  expect(v.warnings.join()).toContain("not a pinned AMD root");
+  const vx = verifyCert(cert, { roots: [is.root.publicPem], issuer: loadIssuer(is.state), revoked: loadRevocations(is.state), log: readLogLines(is.state), domainSerials: [cert.serial], on: "2026-12-10", extraTeeRoots: [a.arkSha] });
+  expect(vx).toMatchObject({ valid: true, attested: true, label: "Stet Certified Agent: Verified, attested (sev-snp)" });
+  expect(vx.hardware?.platform).toBe("sev-snp");
   // Without --attest-policy the same request gives a plain Verified certificate (no hardware).
   const plain = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, issued: "2026-12-10T00:00:00.000Z" });
   expect(plain.hardware).toBeUndefined();
@@ -322,12 +327,14 @@ test("attested: reject cases on the fake chain (binding, chip, TCB, VLEK, measur
   const op = join(tmp, "op");
   mkdirSync(op);
   const a = attested(op);
-  const v = (att: Attestation, pol: AttestPolicy | undefined = a.policy, key = a.req.agent.receipt_key, build: string | undefined = a.req.agent.build!.sha256, at = AT) => problems(verifyAttestation(att, key, build, pol, at));
+  // The fake chains' roots are not pinned: they are extra roots here (--trust-extra-root), narrowed by each policy.
+  const extraRoots = [a.arkSha];
+  const v = (att: Attestation, pol: AttestPolicy | undefined = a.policy, key = a.req.agent.receipt_key, build: string | undefined = a.req.agent.build!.sha256, at = AT) => problems(verifyAttestation(att, key, build, pol, at, extraRoots));
   const att = a.req.attestation!;
   // Bound to another receipt key or another build.
   expect(v(att, a.policy, generateEd25519().publicPem)).toEqual(["binding_mismatch"]);
   expect(v(att, a.policy, a.req.agent.receipt_key, "c".repeat(64))).toEqual(["binding_mismatch"]);
-  expect(problems(verifyAttestation(att, a.req.agent.receipt_key, undefined, a.policy, AT))).toEqual(["binding_mismatch"]);
+  expect(problems(verifyAttestation(att, a.req.agent.receipt_key, undefined, a.policy, AT, extraRoots))).toEqual(["binding_mismatch"]);
   // The report carries another binding, but binding_sha256 claims ours: report_data_mismatch.
   const other = makeReport({ reportData: Buffer.alloc(64, 7), chipId: a.chain.chipId, tcb: a.chain.tcb }, a.chain.vcek.privateKey);
   expect(v({ ...att, evidence: other.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", other) })).toEqual(["report_data_mismatch"]);
@@ -341,6 +348,7 @@ test("attested: reject cases on the fake chain (binding, chip, TCB, VLEK, measur
     const b = attestBinding(req.agent.receipt_key, req.agent.build!.sha256);
     const rep = makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: chip, tcb, ...extra }, c.vcek.privateKey);
     const arkSha = keyFingerprint(new X509Certificate(c.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
+    extraRoots.push(arkSha);
     return { att: { ...att, evidence: rep.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", rep), certs: c.pems }, pol: { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, ark_sha256: [arkSha] } } as AttestPolicy };
   };
   let x = rep2(wrongChip, a.chain.chipId);
@@ -380,7 +388,7 @@ test("attested: the issuer refuses on a failed attestation, a missing one, or an
   mkdirSync(op);
   const a = attested(op);
   const is = issuerState();
-  const issue = (req: AgentRequest, policy: AttestPolicy | undefined = a.policy) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-10T00:00:00.000Z" });
+  const issue = (req: AgentRequest, policy: AttestPolicy | undefined = a.policy) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
   expect(() => issue(a.req, { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, measurements: ["11".repeat(48)] } })).toThrow(/measurement_not_allowed/);
   const { attestation: _a, ...noAtt } = a.req;
   const bare = sealWith(folderPrivateKey(op), (({ sig: _s, ...b }) => b)(noAtt as AgentRequest)) as AgentRequest;
@@ -521,7 +529,7 @@ test("F-2/F-5: VMPL, MIGRATE_MA, min_tcb and report versions", () => {
   const b = Buffer.alloc(32, 9);
   const pol = { ark_sha256: [arkSha], measurements: [MEASUREMENT.toString("hex")] };
   const run = (over: Partial<Parameters<typeof makeReport>[0]> = {}, p: Record<string, unknown> = {}) =>
-    problems(verifySevSnp(makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: ch.chipId, tcb: ch.tcb, ...over }, ch.vcek.privateKey), ch.pems, b, { ...pol, ...p } as never, AT));
+    problems(verifySevSnp(makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: ch.chipId, tcb: ch.tcb, ...over }, ch.vcek.privateKey), ch.pems, b, { ...pol, ...p } as never, AT, [arkSha]));
   expect(run()).toEqual([]);
   expect(run({ vmpl: 1 })).toEqual(["vmpl_mismatch"]);
   expect(run({ vmpl: 3 })).toEqual(["vmpl_mismatch"]);
@@ -541,8 +549,8 @@ test("F-5: a renewal needs fresh attestation evidence unless the policy allows r
   mkdirSync(op);
   const a = attested(op);
   const is = issuerState();
-  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, issued: "2026-12-10T00:00:00.000Z" });
-  const renew = (policy: AttestPolicy) => renewIntoState(is.state, cert.serial, a.req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-11T00:00:00.000Z" });
+  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
+  const renew = (policy: AttestPolicy) => renewIntoState(is.state, cert.serial, a.req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: policy, extraRoot: a.arkSha, issued: "2026-12-11T00:00:00.000Z" });
   expect(() => renew(a.policy)).toThrow(/evidence_reused.*sac_2026_000001/);
   // The same report with s replaced by n - s and other unsigned bytes has the same evidence_sha256.
   const raw = Buffer.from(a.req.attestation!.evidence, "base64");
@@ -559,7 +567,7 @@ test("F-5: a renewal needs fresh attestation evidence unless the policy allows r
 });
 
 test("F-6: the attest policy is checked strictly", () => {
-  const ok = { v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)] } };
+  const ok = { v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: [MILAN_ARK], measurements: ["b".repeat(96)] } };
   expect(attestPolicyProblems(ok)).toEqual([]);
   const bad = (sn: Record<string, unknown>, top: Record<string, unknown> = {}) => attestPolicyProblems({ ...ok, ...top, "sev-snp": { ...ok["sev-snp"], ...sn } });
   expect(bad({ ark_sha256: "a".repeat(64) }).join()).toContain("ark_sha256"); // a string matched by substring before
@@ -663,7 +671,7 @@ test("N-1: a report is used once in the whole issuer state, on issue and renew, 
   mkdirSync(op);
   const a = attested(op);
   const is = issuerState();
-  const issue = (policy = a.policy, req = a.req) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-10T00:00:00.000Z" });
+  const issue = (policy = a.policy, req = a.req) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
   const cert = issue();
   const line = lastLog(is.state);
   expect(line).toMatchObject({ event: "issue", evidence_sha256: cert.hardware!.evidence_sha256, min_tcb: "none" });
@@ -697,7 +705,7 @@ test("min_tcb: optional, but without it issue warns and the log line records min
   expect(minTcbWarning(withTcb, "p.json")).toBeUndefined();
   expect(minTcbWarning({ v: 1, type: "stet-attest-policy" }, "p.json")).toBeUndefined();
   const is = issuerState();
-  issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: withTcb, issued: "2026-12-10T00:00:00.000Z" });
+  issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: withTcb, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
   expect(lastLog(is.state).min_tcb).toBeUndefined();
   // A certificate without hardware never gets the attestation fields.
   issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, issued: "2026-12-10T00:00:00.000Z" });
@@ -719,7 +727,7 @@ test("N-1: issuer nonce: requires_nonce, signed by this issuer, max_age_days, us
   expect(attestBinding(req.agent.receipt_key, req.agent.build!.sha256, nonce.nonce).equals(attestBinding(req.agent.receipt_key, req.agent.build!.sha256))).toBe(false);
   const a = attested(op, chain, {}, nonce, req);
   const pol = (extra: Record<string, unknown> = {}): AttestPolicy => ({ ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, requires_nonce: true, max_age_days: 2, ...extra } });
-  const issue = (r: AgentRequest, policy = pol(), issued = "2026-12-10T00:00:00.000Z") => issueIntoState(is.state, r, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued });
+  const issue = (r: AgentRequest, policy = pol(), issued = "2026-12-10T00:00:00.000Z") => issueIntoState(is.state, r, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, extraRoot: a.arkSha, issued });
   // No nonce but the policy requires one.
   const plain = attested(op, chain, {}, undefined, req);
   expect(() => issue(plain.req)).toThrow(/nonce_missing/);
@@ -748,7 +756,7 @@ test("N-1: issuer nonce: requires_nonce, signed by this issuer, max_age_days, us
   // Policy: max_age_days only with requires_nonce.
   expect(attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)], max_age_days: 1 } }).join()).toContain("requires_nonce");
   expect(attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)], requires_nonce: true, max_age_days: 0 } }).join()).toContain("max_age_days");
-  expect(attestPolicyProblems(pol())).toEqual([]);
+  expect(attestPolicyProblems(pol(), [a.arkSha])).toEqual([]);
 });
 
 function issuerState2() {
@@ -803,4 +811,108 @@ test.skipIf(process.platform !== "darwin")("N-2: every parent of the helper cach
     if (old === undefined) delete process.env.STET_CACHE_DIR;
     else process.env.STET_CACHE_DIR = old;
   }
+});
+
+// ---------- 0.14: pinned AMD roots; the policy only narrows; --trust-extra-root ----------
+
+test("pinned roots: the real Milan chain passes with no ark_sha256 in the policy; a policy can narrow it", () => {
+  const m = milan();
+  const pol = { measurements: [MILAN_MEASUREMENT], allow_debug: true };
+  const r = verifySevSnp(m.report, m.certs, Buffer.alloc(32), pol, AT);
+  // Chain and signature pass against the pinned ARK-Milan; only the binding differs (the sample is not bound to Stet).
+  expect(problems(r)).toEqual(["report_data_mismatch"]);
+  expect(r.root_sha256).toBe(MILAN_ARK);
+  expect(problems(verifySevSnp(m.report, m.certs, Buffer.alloc(32), { ...pol, ark_sha256: [MILAN_ARK] }, AT))).toEqual(["report_data_mismatch"]);
+  // Narrowed to Genoa: the Milan chain is refused.
+  expect(problems(verifySevSnp(m.report, m.certs, Buffer.alloc(32), { ...pol, ark_sha256: [GENOA_ARK] }, AT))).toEqual(["untrusted_root"]);
+});
+
+test("pinned roots: an unknown root fails without --trust-extra-root, on verify and on issue", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  const open: AttestPolicy = { v: 1, type: "stet-attest-policy", "sev-snp": { measurements: [MEASUREMENT.toString("hex")] } };
+  const res = verifyAttestation(a.req.attestation!, a.req.agent.receipt_key, a.req.agent.build!.sha256, open, AT);
+  expect(problems(res)).toEqual(["untrusted_root"]);
+  expect(res.problems[0]!.detail).toContain("not a pinned AMD root");
+  // With the root named as an extra root it passes.
+  expect(verifyAttestation(a.req.attestation!, a.req.agent.receipt_key, a.req.agent.build!.sha256, open, AT, [a.arkSha]).ok).toBe(true);
+  const is = issuerState();
+  expect(() => issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: open, issued: "2026-12-10T00:00:00.000Z" })).toThrow(/untrusted_root/);
+  // A policy that lists the root without the flag is not valid (it would widen trust).
+  expect(() => issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, issued: "2026-12-10T00:00:00.000Z" })).toThrow(/no_policy.*not a pinned AMD root/);
+  // An extra root that is not a sha256 is refused, never matched loosely.
+  expect(problems(verifyAttestation(a.req.attestation!, a.req.agent.receipt_key, a.req.agent.build!.sha256, open, AT, ["x"]))).toEqual(["no_policy"]);
+  expect(problems(verifySevSnp(a.report, a.chain.pems, Buffer.alloc(32), open["sev-snp"]!, AT, ["x"]))).toEqual(["no_policy"]);
+});
+
+test("pinned roots: a policy listing a non-pinned root is invalid; pinned subsets are valid", () => {
+  const pol = (ark: string[]) => ({ v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ark, measurements: ["b".repeat(96)] } });
+  expect(attestPolicyProblems(pol([MILAN_ARK, GENOA_ARK]))).toEqual([]);
+  expect(attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { measurements: ["b".repeat(96)] } })).toEqual([]);
+  expect(attestPolicyProblems(pol([MILAN_ARK, "c".repeat(64)])).join()).toContain(`ark_sha256 ${"c".repeat(64)} is not a pinned AMD root`);
+  expect(attestPolicyProblems(pol(["c".repeat(64)]), ["c".repeat(64)])).toEqual([]);
+  expect(attestPolicyProblems(pol([])).join()).toContain("non-empty");
+});
+
+test("CLI: --trust-extra-root warns, issues, and the log line records extra_root_sha256; without it the issue fails", () => {
+  const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  const state = join(tmp, "issuer");
+  const root = generateEd25519();
+  const k = generateEd25519();
+  delegate(state, privateKeyFromPem(root.privatePem), { publicPem: k.publicPem, role: "issuing", keyId: "t-1", validFrom: "2026-01-01", validUntil: "2099-12-31", ts: "2026-01-01T00:00:00.000Z" });
+  writeFileSync(join(tmp, "req.json"), JSON.stringify(a.req));
+  writeFileSync(join(tmp, "checks.yml"), CHECKS.map((c) => `- id: ${c.id}\n  result: pass\n`).join(""));
+  writeFileSync(join(tmp, "ark.pem"), a.chain.pems[2]!);
+  writeFileSync(join(tmp, "open.json"), JSON.stringify({ v: 1, type: "stet-attest-policy", "sev-snp": { measurements: [MEASUREMENT.toString("hex")], min_tcb: a.chain.tcb } }));
+  writeFileSync(join(tmp, "listed.json"), JSON.stringify(a.policy));
+  writeFileSync(join(tmp, "milan-ark.pem"), splitPem(readFileSync(join(MILAN, "ask-ark.pem"), "utf8"))[1]!);
+  const run = (...extra: string[]) => {
+    const p = Bun.spawnSync(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", state, "--json", ...extra], { env: { ...process.env, STET_TODAY: "2026-12-10" }, stdin: Buffer.from(k.privatePem) });
+    return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+  };
+  // Without the flag: the open policy ends in untrusted_root, the listing policy is not valid.
+  const no = run("--attest-policy", join(tmp, "open.json"));
+  expect(no.code).not.toBe(0);
+  expect(no.out + no.err).toContain("untrusted_root");
+  const listed = run("--attest-policy", join(tmp, "listed.json"));
+  expect(listed.code).toBe(2);
+  expect(listed.out + listed.err).toContain("not a pinned AMD root");
+  // A pinned root as an extra root is refused (it adds nothing), and the flag needs --attest-policy.
+  expect(run("--attest-policy", join(tmp, "open.json"), "--trust-extra-root", join(tmp, "milan-ark.pem")).code).toBe(2);
+  expect(run("--trust-extra-root", join(tmp, "ark.pem")).code).toBe(2);
+  // With the flag: a warning, a certificate with hardware, and the log line names the root.
+  const ok = run("--attest-policy", join(tmp, "listed.json"), "--trust-extra-root", join(tmp, "ark.pem"));
+  expect(ok.code).toBe(0);
+  expect(ok.err).toContain("--trust-extra-root");
+  expect(ok.err).toContain(a.arkSha);
+  expect(JSON.parse(ok.out).hardware.root_sha256).toBe(a.arkSha);
+  const line = JSON.parse(readLogLines(state).at(-1)!);
+  expect(line).toMatchObject({ event: "issue", extra_root_sha256: a.arkSha });
+  // A public-key PEM works the same way.
+  writeFileSync(join(tmp, "ark-key.pem"), new X509Certificate(a.chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
+  const fresh = attested(op, a.chain, {}, undefined, a.req);
+  writeFileSync(join(tmp, "req.json"), JSON.stringify(fresh.req));
+  const ok2 = run("--attest-policy", join(tmp, "open.json"), "--trust-extra-root", join(tmp, "ark-key.pem"));
+  expect(ok2.code).toBe(0);
+  expect(JSON.parse(readLogLines(state).at(-1)!).extra_root_sha256).toBe(a.arkSha);
+});
+
+test("extra_root_sha256 only on a certificate whose chain ends in the extra root", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  const is = issuerState();
+  // The fake root is extra, but a renewal or issue whose chain ends elsewhere records nothing: check the helper path.
+  const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
+  expect(JSON.parse(readLogLines(is.state).at(-1)!).extra_root_sha256).toBe(a.arkSha);
+  const plain = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, extraRoot: a.arkSha, issued: "2026-12-10T00:00:00.000Z" });
+  expect(plain.hardware).toBeUndefined();
+  expect(JSON.parse(readLogLines(is.state).at(-1)!).extra_root_sha256).toBeUndefined();
+  expect(cert.hardware!.root_sha256).toBe(a.arkSha);
 });
