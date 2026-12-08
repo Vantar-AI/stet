@@ -51,6 +51,7 @@ Rules:
 - `agent.id` is `agent:<domain>/<name>`, lowercase. The domain must equal `operator.domain`.
 - `agent.receipt_key` links the certificate to the receipts: a buyer checks a receipt log against the certificate with no other trust.
 - `agent.gateway_key` (optional, since 0.13): the Ed25519 public key (SPKI PEM) of the `stet gateway` that checks this agent's tool calls outside the agent ([GATEWAY.md](GATEWAY.md)). Set with `stet agent init --gateway-key`; the issuer copies it from the request. It must not equal `receipt_key` (`bad_format`). Verifiers before 0.13 reject a certificate with this field (they fail closed); certificates without it stay valid.
+- `agent.key_storage` (optional, since 0.14): `{kind, proof}`, where the operator says the receipt key is kept. Only with `stet agent init --key-storage`; needs verifiers 0.14 or later. `kind` is `file`, `secure-enclave`, `tpm`, `pkcs11` or `other`; `proof` is `declared`. A claim, never proof. See [Key storage claim](#key-storage-claim-since-014).
 - Fields the operator states but Stet did not check start with `declared: `.
 - Evidence (register extracts, call notes) never goes into the certificate. Only `evidence_sha256`.
 - `expires` is the last valid day. Validity is 90 days for every level.
@@ -74,7 +75,7 @@ Optional check at any level: `behavior_redteam` (results of open-source attack a
 
 ## Request
 
-The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type `stet-agent-request`, the `agent`, `operator`, `mandate`, `facts` and `receipts` parts, `evidence` (since 0.13: the statements stored with `stet evidence add`), a `created` time, and `sig` by the folder key. That key becomes `agent.receipt_key`, so the signed request proves key possession.
+The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type `stet-agent-request`, the `agent`, `operator`, `mandate`, `facts` and `receipts` parts, `evidence` (since 0.13: the statements stored with `stet evidence add`), `agent.key_storage` (since 0.14, a declared claim), a `created` time, and `sig` by the folder key. That key becomes `agent.receipt_key`, so the signed request proves key possession.
 
 ## Mandate
 
@@ -402,6 +403,24 @@ stet keys                                  # algorithm, storage, key sha256
 - `--kind tpm` (Linux, tpm2-tools) and `--kind pkcs11` are reserved and not implemented yet.
 - Make the hardware key before the first receipt. Stet refuses a new key in a folder that has receipts.
 - Limit: a buyer cannot check that a Secure Enclave key is in the Secure Enclave. Apple gives no attestation for keys of a command-line tool on macOS. So `hardware` is not set for it; the gain is for the operator (the key cannot be stolen from disk). Only platform attestation below gives `attested`.
+
+### Key storage claim (since 0.14)
+
+The request and the certificate can say where the receipt key is kept: `agent.key_storage: {kind, proof}`, like `agent.build.proof`.
+
+| `kind` | Meaning |
+|---|---|
+| `file` | a key file (`.stet/keys/private.pem`) |
+| `secure-enclave` | the Apple Secure Enclave (`stet keys hardware --kind secure-enclave`) |
+| `tpm`, `pkcs11` | a TPM or a PKCS#11 token (HSM, smart card) |
+| `other` | another place the operator names outside Stet |
+
+- `stet agent init` adds it only when the operator passes `--key-storage <kind>`, never by default. A certificate with `key_storage` needs verifiers 0.14 or later: older verifiers reject it (they fail closed on unknown fields). For a folder with `.stet/keys/hardware.json`, `stet agent init` prints a hint, for example "add --key-storage secure-enclave to declare it".
+- The kind may not contradict the folder: `file` with `hardware.json`, or a hardware kind with `private.pem`, is refused.
+- `proof` is `declared` only: the operator says so, nobody checked it. The issuer copies the field as it is and refuses a request with another `proof`. `attested` is reserved for later, when Stet verifies a key attestation by the platform: Apple Managed Device Attestation (MDM), TPM key attestation (`TPM2_Certify`), YubiKey PIV attestation, Android Key Attestation. Until then a request or certificate with `proof: "attested"` is refused (`bad_format`).
+- A self-declared certificate may carry it, always `declared`.
+- `stet agent verify` shows it as a claim of the operator. It never changes `valid`, the level, or `attested`. Only `hardware` (platform attestation, checked by the issuer) gives `attested`.
+- Adding or changing it is not a material change on renew: it is a claim about the same receipt key.
 
 ### Attestation in the request
 
