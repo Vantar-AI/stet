@@ -59,7 +59,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts export --format scitt [--file f.jsonl] [--out dir] [--issuer id]   Each receipt as a SCITT signed statement (COSE_Sign1, EdDSA)
   receipts verify --format scitt <dir|file.cose> [--key public.pem] [--file f.jsonl]   COSE signatures + payload = the receipt line
   receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
-  receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N]
+  receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
                                Also check the log against witnessed checkpoints (both keys pinned)
   witness keygen --out <dir>       Key for a file-based witness log (run by the witness, not the operator)
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
@@ -440,7 +440,7 @@ async function main() {
           if (witnessPub && !existsSync(witnessPub)) fail("NOT_FOUND", `witness key not found: ${witnessPub}`, flags);
           const keyPem = keyFile ? readFileSync(keyFile, "utf8") : undefined;
           const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : undefined;
-          let v: import("./receipts").VerifyResult & { witness?: import("./witness").WitnessCheck };
+          let v: import("./receipts").VerifyResult & { witness?: import("./witness").WitnessCheck; witness_pinned?: boolean };
           if (lines) v = verifyLines(lines, keyPem!);
           else if (keyPem) {
             // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
@@ -462,6 +462,11 @@ async function main() {
               if (!/^\d+$/.test(minEntries)) fail("BAD_ARGS", "--witness-min-entries must be a whole number", flags);
               pins.minEntries = Number(minEntries);
             }
+            const maxAge = str(flags, "witness-head-max-age");
+            if (maxAge !== undefined) {
+              if (!/^\d+$/.test(maxAge)) fail("BAD_ARGS", "--witness-head-max-age must be a whole number of seconds", flags);
+              pins.headMaxAgeSeconds = Number(maxAge);
+            }
             const maxBytes = str(flags, "witness-max-bytes");
             if (maxBytes !== undefined && !/^\d+$/.test(maxBytes)) fail("BAD_ARGS", "--witness-max-bytes must be a whole number", flags);
             let text: string;
@@ -474,12 +479,14 @@ async function main() {
             if (!lines) pins.known = savedWitnessEntries(root, wpub);
             const w = W.checkAgainstWitness(receiptLines, keyPem!, text, wpub, pins);
             v.witness = w;
+            v.witness_pinned = w.witness_pinned;
             if (!w.ok) {
               v.ok = false;
               for (const p of w.problems) v.problems.push({ id: p.id, problem: p.problem, ...(p.detail ? { detail: p.detail } : {}) });
             }
           }
-          out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`), flags);
+          const warn = v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
+          out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
         }

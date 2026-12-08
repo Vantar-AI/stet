@@ -6,8 +6,8 @@
 // has seen must come with an RFC 9162 consistency proof from the last witnessed size, so the witness never
 // signs a fork. Later, `stet receipts verify --witness` checks that the operator's log still has, at each
 // witnessed size, the same last line and root: a rewrite gives witness_mismatch, a cut log gives truncated.
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, writeSync } from "node:fs";
-import type { KeyObject } from "node:crypto";
+import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { randomUUID, type KeyObject } from "node:crypto";
 import { canonical, keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
 import { merkleRoot, verifyConsistency } from "./merkle";
 import type { Checkpoint } from "./proofs";
@@ -55,16 +55,22 @@ export type WitnessProblem =
   | "witness_bad" // an entry is not valid JSON, not in its one serialized form, has a bad shape, or a signature that does not verify
   | "witness_broken_chain" // an entry's prev or seq does not follow the line before it
   | "witness_mismatch" // the receipt log differs from a witnessed checkpoint at its size
-  | "witness_key_changed" // the witness log has entries for the same agent under another receipt key
   | "witness_truncated" // the witness log is shorter than a pinned head, a minimum, its signed head, or a saved entry
   | "truncated" // the receipt log is shorter than a witnessed checkpoint
+  | "witness_stale_head" // the witness's signed head is older than the allowed age (or its time does not parse)
   | "witness_none"; // no entry in the witness log is for this receipt key
+
+export type WitnessWarning =
+  | "witness_key_changed" // the same agent name is in the witness log under other receipt keys (names are not authenticated)
+  | "witness_unpinned"; // no pinned head, minimum, signed head or saved entry: a cut witness log would not show
 
 export interface WitnessCheck {
   ok: boolean;
   entries: number; // entries in the witness log
   checkpoints: number; // entries for this receipt key that were checked
+  witness_pinned: boolean; // a head, a minimum, a signed head or a saved entry bounded the witness log
   problems: { id: string; problem: WitnessProblem; detail?: string }[];
+  warnings: { id: string; warning: WitnessWarning; detail: string; keys?: string[] }[];
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -155,12 +161,15 @@ export interface WitnessPins {
   minEntries?: number; // the witness log must have at least this many entries
   signedHead?: WitnessHead; // the witness's signed head (URL witness): the log must reach it
   known?: WitnessEntry[]; // entries saved when anchoring: each must be in the log at its seq
+  headMaxAgeSeconds?: number; // a signed head older than this is witness_stale_head (default 3600)
+  now?: Date;
 }
 
 /**
  * Check a receipt log against a witness log: every checkpoint for this receipt key must still match the
  * log at its size (sha256 of line `size` and the Merkle root of the first `size` lines). The receipt key
- * must be the pinned one: entries for the same agent under another key are reported (witness_key_changed).
+ * must be the pinned one; only its history is checked. The same agent name under other keys is a warning
+ * (witness_key_changed): agent names in a witness log are not authenticated.
  */
 export function checkAgainstWitness(receiptLines: string[], receiptPublicPem: string, witnessText: string, witnessPublicPem: string, pins: WitnessPins = {}): WitnessCheck {
   const lines = witnessLines(witnessText);
@@ -174,9 +183,10 @@ export function checkAgainstWitness(receiptLines: string[], receiptPublicPem: st
     if (receiptLines.length < c.size) problems.push({ id, problem: "truncated", detail: `the log has ${receiptLines.length} lines, ${c.size} were witnessed` });
     else if (sha(receiptLines[c.size - 1]!) !== c.last || merkleRoot(receiptLines.slice(0, c.size)) !== c.root) problems.push({ id, problem: "witness_mismatch", detail: `the first ${c.size} lines changed after they were witnessed` });
   }
-  const agents = new Set(mine.map((e) => e.agent));
-  for (const e of entries) {
-    if (agents.has(e.agent) && e.key_sha256 !== fp) problems.push({ id: `witness ${e.seq + 1}`, problem: "witness_key_changed", detail: `agent ${e.agent} was also witnessed under another receipt key (${e.key_sha256.slice(0, 16)}…)` });
+  const warnings: WitnessCheck["warnings"] = [];
+  for (const agent of new Set(mine.map((e) => e.agent))) {
+    const keys = [...new Set(entries.filter((e) => e.agent === agent).map((e) => e.key_sha256))];
+    if (keys.length > 1) warnings.push({ id: "witness", warning: "witness_key_changed", detail: `agent ${agent} is in the witness log under ${keys.length} receipt keys; only the pinned key's history was checked`, keys });
   }
   if (fp && mine.length === 0) problems.push({ id: "witness", problem: "witness_none", detail: "no witnessed checkpoint for this receipt key" });
   const shas = lines.map((l) => sha(l));
@@ -184,12 +194,17 @@ export function checkAgainstWitness(receiptLines: string[], receiptPublicPem: st
   if (pins.head !== undefined && !shas.includes(pins.head)) problems.push({ id: "witness", problem: "witness_truncated", detail: "the pinned witness head is not in the log" });
   if (pins.signedHead) {
     const h = pins.signedHead;
+    const age = (pins.now ?? new Date()).getTime() - Date.parse(h.ts);
+    const maxAge = (pins.headMaxAgeSeconds ?? 3600) * 1000;
+    if (!Number.isFinite(age) || age > maxAge || age < -300_000) problems.push({ id: "witness", problem: "witness_stale_head", detail: `the signed head is from ${h.ts}, older than ${maxAge / 1000} s or in the future` });
     if (lines.length < h.count || (h.count > 0 && shas[h.count - 1] !== h.head_sha256)) problems.push({ id: "witness", problem: "witness_truncated", detail: `the witness signed a head at ${h.count} entries that this log does not reach` });
   }
   for (const k of pins.known ?? []) {
     if (lines[k.seq] !== JSON.stringify(k)) problems.push({ id: `witness ${k.seq + 1}`, problem: "witness_truncated", detail: "an entry saved when anchoring is not in the log at its place" });
   }
-  return { ok: problems.length === 0, entries: lines.length, checkpoints: mine.length, problems };
+  const pinned = pins.head !== undefined || pins.minEntries !== undefined || !!pins.signedHead || (pins.known?.length ?? 0) > 0;
+  if (!pinned) warnings.push({ id: "witness", warning: "witness_unpinned", detail: "no --witness-head, --witness-min-entries, signed head or saved entry: a witness log cut at the end would not show" });
+  return { ok: problems.length === 0, entries: lines.length, checkpoints: mine.length, witness_pinned: pinned, problems, warnings };
 }
 
 /** The last entry this witness log holds for a receipt key, after checking the log. Throws when the log does not verify. */
@@ -201,53 +216,107 @@ export function lastFor(witnessText: string, witnessPublicPem: string, receiptPu
 }
 
 const LOCK_STALE_MS = 60_000;
+const BREAK_STALE_MS = 10_000;
+const LOCK_TRIES = 100;
 
-function takeLock(lock: string): number {
-  const attempt = () => openSync(lock, "wx");
+const readLock = (lock: string): string | null => {
   try {
-    return attempt();
+    return readFileSync(lock, "utf8");
   } catch {
-    // A lock is stale when its process is gone or it is older than a minute.
-    let stale = false;
-    try {
-      const [pidText] = readFileSync(lock, "utf8").split(" ");
-      const pid = Number(pidText);
-      const age = Date.now() - statSync(lock).mtimeMs;
-      // No pid yet: another process has just made the lock. Only its age can make it stale.
-      let alive = !pidText || (Number.isSafeInteger(pid) && pid > 0);
-      if (pidText && alive) {
-        try {
-          process.kill(pid, 0);
-        } catch (e) {
-          alive = (e as NodeJS.ErrnoException).code === "EPERM";
-        }
-      }
-      stale = !alive || age > LOCK_STALE_MS;
-    } catch {
-      stale = false;
-    }
-    if (!stale) throw new Error(`witness: ${lock} exists (another append is running)`);
-    rmSync(lock, { force: true });
-    try {
-      return attempt();
-    } catch {
-      throw new Error(`witness: ${lock} exists (another append is running)`);
-    }
+    return null;
+  }
+};
+
+/** A lock is stale when its process is gone or it is older than a minute. An empty lock (just made) only by age. */
+function lockStale(lock: string, text: string): boolean {
+  let age: number;
+  try {
+    age = Date.now() - statSync(lock).mtimeMs;
+  } catch {
+    return false;
+  }
+  if (age > LOCK_STALE_MS) return true;
+  const pid = Number(text.split(" ")[0]);
+  if (!text || !Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "EPERM";
   }
 }
 
+const sleepMs = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** One try at the lock. Returns our lock text, or null when another writer holds it. */
+function tryLock(lock: string): string | null {
+  const mine = `${process.pid} ${Date.now()} ${randomUUID()}`;
+  try {
+    const fd = openSync(lock, "wx");
+    try {
+      writeSync(fd, mine);
+    } finally {
+      closeSync(fd);
+    }
+    return mine;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+  }
+  const seen = readLock(lock);
+  if (seen === null || !lockStale(lock, seen)) return null;
+  // Take over a stale lock under a second exclusive lock, so only one process can do it, and only while
+  // the lock still holds what we judged stale. The new lock replaces the old one in one rename.
+  const brk = `${lock}.break`;
+  let bfd: number;
+  try {
+    bfd = openSync(brk, "wx");
+  } catch {
+    try {
+      if (Date.now() - statSync(brk).mtimeMs > BREAK_STALE_MS) rmSync(brk, { force: true });
+    } catch {
+      // gone already
+    }
+    return null;
+  }
+  closeSync(bfd);
+  try {
+    if (readLock(lock) !== seen) return null;
+    const tmp = `${lock}.${randomUUID()}`;
+    writeFileSync(tmp, mine, { flag: "wx" });
+    renameSync(tmp, lock);
+    return readLock(lock) === mine ? mine : null;
+  } finally {
+    rmSync(brk, { force: true });
+  }
+}
+
+function takeLock(lock: string): string {
+  for (let i = 0; i < LOCK_TRIES; i++) {
+    const mine = tryLock(lock);
+    if (mine) return mine;
+    sleepMs(10 + Math.floor(Math.random() * 20));
+  }
+  throw new Error(`witness: ${lock} exists (another append is running)`);
+}
+
+/** Remove the lock only when it is still ours. */
+function releaseLock(lock: string, mine: string) {
+  if (readLock(lock) === mine) rmSync(lock, { force: true });
+}
+
 /**
- * The witness side, for a file-based witness log: check the request and the log so far. Refuse a new
- * receipt key for an agent it has seen, a checkpoint that goes back, contradicts the last one, or grows
- * without a valid consistency proof. Then append one signed entry. A lock file keeps two writers apart.
+ * The witness side, for a file-based witness log: check the request and the log so far. Per receipt key,
+ * the history must only grow: refuse a checkpoint that goes back, contradicts the last one, or grows
+ * without a valid consistency proof. Agent names are labels: another key under a known name is allowed
+ * (verify warns). Then append one signed entry. A lock file (with a random nonce) keeps writers apart, and
+ * the log is read again just before the write: if it changed, nothing is appended.
  */
 export function appendWitness(file: string, req: WitnessRequest, witnessKey: KeyObject, now = new Date()): WitnessEntry {
   const bad = requestProblems(req);
   if (bad.length) throw new Error(`witness: ${bad.join("; ")}`);
   const lock = `${file}.lock`;
-  const fd = takeLock(lock);
+  const mine = takeLock(lock);
   try {
-    writeSync(fd, `${process.pid} ${Date.now()}`);
     const pub = publicPemOf(witnessKey);
     const text = existsSync(file) ? readFileSync(file, "utf8") : "";
     if (text.length && !text.endsWith("\n")) throw new Error(`witness: the last line of ${file} is incomplete (a torn write). Check it and remove the partial line by hand; nothing appended`);
@@ -255,8 +324,6 @@ export function appendWitness(file: string, req: WitnessRequest, witnessKey: Key
     const { entries, problems } = checkWitnessLog(lines, pub);
     if (problems.length) throw new Error(`witness: the witness log does not verify (${problems.map((p) => `${p.id} ${p.problem}`).join(", ")}); nothing appended`);
     const fp = keyFingerprint(req.key);
-    const other = entries.find((e) => e.agent === req.agent && e.key_sha256 !== fp);
-    if (other) throw new Error(`witness_key_changed: agent ${req.agent} is witnessed under another receipt key. After a key rotation, start a new witness log (see RECEIPTS.md)`);
     const last = entries.filter((e) => e.key_sha256 === fp).at(-1);
     const c = req.checkpoint;
     if (last) {
@@ -280,6 +347,8 @@ export function appendWitness(file: string, req: WitnessRequest, witnessKey: Key
       witnessed_at: now.toISOString(),
       witness_key_sha256: keyFingerprint(pub),
     } as WitnessEntry);
+    const now2 = existsSync(file) ? readFileSync(file, "utf8") : "";
+    if (now2 !== text || readLock(lock) !== mine) throw new Error("witness: the witness log or its lock changed during the append; nothing appended, try again");
     const fileFd = openSync(file, "a");
     try {
       writeSync(fileFd, JSON.stringify(entry) + "\n");
@@ -288,8 +357,7 @@ export function appendWitness(file: string, req: WitnessRequest, witnessKey: Key
     }
     return entry;
   } finally {
-    closeSync(fd);
-    rmSync(lock, { force: true });
+    releaseLock(lock, mine);
   }
 }
 

@@ -255,3 +255,29 @@ test("RFC 9162 consistency proofs: every pair of sizes up to 40 verifies, a chan
   }
   expect(verifyConsistency(0, 1, "", "", [])).toBe(false);
 });
+
+test("N-3: consistency proofs for all 1 <= m <= n <= 70; changed, short, long and m±1 proofs fail; no 32-bit limits", async () => {
+  const { consistencyPath, merkleRoot, verifyConsistency } = await import("../src/merkle");
+  const A = Array.from({ length: 70 }, (_, i) => `a${i}`);
+  for (let n = 1; n <= 70; n++) {
+    const rn = merkleRoot(A.slice(0, n));
+    for (let m = 1; m <= n; m++) {
+      const rm = merkleRoot(A.slice(0, m));
+      const p = consistencyPath(A.slice(0, n), m);
+      expect(verifyConsistency(m, n, rm, rn, p)).toBe(true);
+      if (m < n) {
+        const B = A.slice(0, n);
+        B[m - 1] = "X";
+        expect(verifyConsistency(m, n, rm, merkleRoot(B), consistencyPath(B, m))).toBe(false); // a fork
+        expect(verifyConsistency(m + 1, n, rm, rn, p)).toBe(false);
+      }
+      if (m > 1) expect(verifyConsistency(m - 1, n, rm, rn, p)).toBe(false);
+      if (p.length) expect(verifyConsistency(m, n, rm, rn, p.slice(0, -1))).toBe(false);
+      expect(verifyConsistency(m, n, rm, rn, [...p, rm])).toBe(false);
+      if (p.length) expect(verifyConsistency(m, n, rm, rn, [rm, ...p])).toBe(false);
+    }
+  }
+  // sizes above 2^32: no bitwise operators (2^32 + 1 is not a power of two)
+  expect(verifyConsistency(2 ** 32 + 1, 2 ** 32 + 2, "0".repeat(64), "1".repeat(64), ["2".repeat(64)])).toBe(false);
+  expect(verifyConsistency(1, 2 ** 53, "0".repeat(64), "1".repeat(64), [])).toBe(false);
+});

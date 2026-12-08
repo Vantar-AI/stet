@@ -183,23 +183,27 @@ const otherFolder = () => {
   return r;
 };
 
-test("F-1: the witness refuses a new receipt key for a known agent; verify with the pinned key reports witness_key_changed", () => {
+test("F-1/N-2: a key swap under the same agent name: the pinned key decides, the other key is a warning; squatting a name does not block", () => {
   write(5);
-  appendWitness(logFile(), request(), wkey());
   const r2 = otherFolder();
   try {
+    // A squatter anchors first under our agent name with its own key.
     for (let i = 0; i < 5; i++) writeReceipt(r2, { kind: "read", agent: "agent:t", tool: "REWRITTEN", facts: [] });
-    const swap: WitnessRequest = { v: 1, type: "stet-witness-request", agent: "agent:acme.com/bot", key: publicKeyPem(r2), checkpoint: writeCheckpoint(r2) };
-    expect(() => appendWitness(logFile(), swap, wkey())).toThrow(/witness_key_changed/);
-    // A witness log that took the swap anyway (an older or careless witness): forge its second entry with the witness key.
-    const first = readFileSync(logFile(), "utf8");
-    const e2 = sealWith(wkey(), { v: 1, type: "stet-witness-entry", seq: 1, prev: new Bun.CryptoHasher("sha256").update(first.trim()).digest("hex"), agent: "agent:acme.com/bot", key_sha256: (require("../src/keys") as typeof import("../src/keys")).keyFingerprint(swap.key), key: swap.key, checkpoint: swap.checkpoint, witnessed_at: new Date().toISOString(), witness_key_sha256: (require("../src/keys") as typeof import("../src/keys")).keyFingerprint(witness.publicPem) });
-    writeFileSync(logFile(), first + JSON.stringify(e2) + "\n");
+    const squat: WitnessRequest = { v: 1, type: "stet-witness-request", agent: "agent:acme.com/bot", key: publicKeyPem(r2), checkpoint: writeCheckpoint(r2) };
+    appendWitness(logFile(), squat, wkey());
+    // The real operator can still anchor its own key under the name.
+    expect(appendWitness(logFile(), request(), wkey()).seq).toBe(1);
+    const text = readFileSync(logFile(), "utf8");
     const rewritten = readReceipts(r2).map((x) => x.line);
-    // pinned old key: the rewritten log fails
-    expect(checkAgainstWitness(rewritten, publicKeyPem(root), readFileSync(logFile(), "utf8"), witness.publicPem).ok).toBe(false);
-    // even with the new key, the swap is visible
-    expect(checkAgainstWitness(rewritten, publicKeyPem(r2), readFileSync(logFile(), "utf8"), witness.publicPem).problems.map((p) => p.problem)).toContain("witness_key_changed");
+    // The operator's rewritten history (other key) fails against the pinned real key.
+    expect(checkAgainstWitness(rewritten, publicKeyPem(root), text, witness.publicPem).ok).toBe(false);
+    // The real log passes with the pinned key; the other key under the same name is a warning with both keys.
+    const real = checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem);
+    expect(real.ok).toBe(true);
+    const w = real.warnings.find((x) => x.warning === "witness_key_changed")!;
+    expect(w.keys).toHaveLength(2);
+    // Per key, the history still only grows.
+    expect(() => appendWitness(logFile(), { ...squat, checkpoint: writeCheckpoint(r2) }, wkey())).not.toThrow();
   } finally {
     rmSync(r2, { recursive: true, force: true });
   }
@@ -340,3 +344,71 @@ test("F-7: --key without --file checks the folder's chain with that key", () => 
   expect(r.exitCode).toBe(1);
   expect(JSON.parse(r.stdout.toString()).problems.every((p: { problem: string }) => p.problem === "bad_signature")).toBe(true);
 });
+
+
+// ---------- review fixes 2 (N-1 … N-4) ----------
+
+test("N-4: without a pin the result says witness_pinned false and warns witness_unpinned; an old signed head is witness_stale_head", async () => {
+  const { signHead } = await import("../src/witness");
+  write(2);
+  appendWitness(logFile(), request(), wkey());
+  const text = readFileSync(logFile(), "utf8");
+  const free = checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem);
+  expect(free.ok).toBe(true);
+  expect(free.witness_pinned).toBe(false);
+  expect(free.warnings.map((w) => w.warning)).toContain("witness_unpinned");
+  const pinned = checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem, { minEntries: 1 });
+  expect([pinned.witness_pinned, pinned.warnings.length]).toEqual([true, 0]);
+  const old = signHead(text, wkey(), new Date(Date.now() - 2 * 3600_000));
+  expect(checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem, { signedHead: old }).problems.map((p) => p.problem)).toEqual(["witness_stale_head"]);
+  expect(checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem, { signedHead: old, headMaxAgeSeconds: 3 * 3600 }).ok).toBe(true);
+  const future = signHead(text, wkey(), new Date(Date.now() + 3600_000));
+  expect(checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem, { signedHead: future }).problems.map((p) => p.problem)).toEqual(["witness_stale_head"]);
+});
+
+test("N-1: a lock taken over or a log changed during the append: nothing is appended; the lock is only removed by its owner", () => {
+  write(1);
+  appendWitness(logFile(), request(), wkey());
+  // someone else's live lock stays in place after our failed try
+  writeFileSync(`${logFile()}.lock`, `${process.pid} ${Date.now()} other-nonce`);
+  expect(() => appendWitness(logFile(), request(), wkey())).toThrow(/another append is running/);
+  expect(readFileSync(`${logFile()}.lock`, "utf8")).toContain("other-nonce");
+  rmSync(`${logFile()}.lock`);
+});
+
+test("N-1: 12 processes race on a stale lock; the witness log always stays a valid chain", async () => {
+  const cli = join(import.meta.dir, "..", "src");
+  const wpem = join(wdir, "w.pem");
+  writeFileSync(wpem, witness.privatePem);
+  const child = join(wdir, "child.ts");
+  writeFileSync(
+    child,
+    `import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPrivateKey } from "node:crypto";
+import { ensureKeys, publicKeyPem, writeReceipt } from "${cli}/receipts";
+import { writeCheckpoint } from "${cli}/proofs";
+import { appendWitness } from "${cli}/witness";
+const [log, wpem, idx] = process.argv.slice(2);
+const r = mkdtempSync(join(tmpdir(), "stet-lr-")); ensureKeys(r); writeReceipt(r, { kind: "read", agent: "a", tool: "s", facts: [] });
+const cp = writeCheckpoint(r);
+await Bun.sleep(Math.max(0, Number(process.env.START_AT) - Date.now()));
+try { appendWitness(log!, { v: 1, type: "stet-witness-request", agent: "agent:" + idx, key: publicKeyPem(r), checkpoint: cp }, createPrivateKey(readFileSync(wpem!, "utf8"))); console.log("ok"); } catch (e) { console.log("err " + (e as Error).message); }
+`,
+  );
+  const { checkWitnessLog, witnessLines } = await import("../src/witness");
+  for (let round = 0; round < 3; round++) {
+    const log = join(wdir, `race-${round}.jsonl`);
+    writeFileSync(`${log}.lock`, "999999 1 stale"); // a stale lock from a dead process
+    const START_AT = String(Date.now() + 1500);
+    const procs = Array.from({ length: 12 }, (_, i) => Bun.spawn(["bun", child, log, wpem, String(i)], { env: { ...process.env, START_AT }, stdout: "pipe" }));
+    const outs = await Promise.all(procs.map(async (p) => (await new Response(p.stdout).text()).trim()));
+    const text = existsSync(log) ? readFileSync(log, "utf8") : "";
+    const ls = witnessLines(text);
+    expect(checkWitnessLog(ls, witness.publicPem).problems).toEqual([]);
+    expect(ls.length).toBe(outs.filter((o) => o === "ok").length);
+    expect(ls.length).toBeGreaterThan(0);
+    expect(existsSync(`${log}.lock`)).toBe(false);
+  }
+}, 60_000);
