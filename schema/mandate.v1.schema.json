@@ -40,6 +40,21 @@
         }
       }
     },
+    "tool_map": {
+      "type": "object",
+      "description": "Since 0.13, for stet gateway (GATEWAY.md, Mapping): MCP tool name -> action, and the arguments that hold the amount and currency.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["action"],
+        "additionalProperties": false,
+        "properties": {
+          "action": { "type": "string", "minLength": 1 },
+          "amount_arg": { "type": "string", "minLength": 1 },
+          "currency_arg": { "type": "string", "minLength": 1 }
+        },
+        "dependentRequired": { "amount_arg": ["currency_arg"], "currency_arg": ["amount_arg"] }
+      }
+    },
     "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
     "signed_by": { "type": "string", "description": "person:<email> of the responsible person" }
   }

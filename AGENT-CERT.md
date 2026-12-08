@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.12.0, plus the optional `approvers` and `evidence` fields of 0.13). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.12.0, plus the optional `approvers`, `evidence` and `agent.gateway_key` fields of 0.13). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -50,6 +50,7 @@ Rules:
 - `sig` uses the same canonical JSON and Ed25519 rules as [RECEIPTS.md](RECEIPTS.md#signature). No other crypto.
 - `agent.id` is `agent:<domain>/<name>`, lowercase. The domain must equal `operator.domain`.
 - `agent.receipt_key` links the certificate to the receipts: a buyer checks a receipt log against the certificate with no other trust.
+- `agent.gateway_key` (optional, since 0.13): the Ed25519 public key (SPKI PEM) of the `stet gateway` that checks this agent's tool calls outside the agent ([GATEWAY.md](GATEWAY.md)). Set with `stet agent init --gateway-key`; the issuer copies it from the request. It must not equal `receipt_key` (`bad_format`). Verifiers before 0.13 reject a certificate with this field (they fail closed); certificates without it stay valid.
 - Fields the operator states but Stet did not check start with `declared: `.
 - Evidence (register extracts, call notes) never goes into the certificate. Only `evidence_sha256`.
 - `expires` is the last valid day. Validity is 90 days for every level.
@@ -73,9 +74,11 @@ The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type 
 
 ## Mandate
 
-A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `tool_map` (since 0.13), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
 
 `approvers` (optional, since 0.13) is a list of `{ "id": "person:<email>", "key": "<Ed25519 SPKI PEM>" }`: the people who may sign approvals for `ask` actions ([RECEIPTS.md](RECEIPTS.md#signed-approvals-since-013)). The summary in the certificate carries the same list, so the issuer signs who may approve. With it, `stet agent verify --receipts` counts an `ask` as approved only with a valid signed approval. A malformed list makes the certificate `bad_format`. Verifiers before 0.13 ignore the field.
+
+`tool_map` (optional, since 0.13) maps MCP tool names to actions for `stet gateway`, and names the arguments that hold the amount and currency ([GATEWAY.md](GATEWAY.md#mapping)). It is not in the certificate's summary; the mandate hash covers it.
 
 ## Trust chain
 
@@ -127,7 +130,7 @@ The Stet root decides whose evidence counts for the audited level. The issuer do
 | If `agent.web_bot_auth` is set (online only): the operator's key directory lists that key | `wba_key_missing` |
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
-| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)) | `bad_receipts` |
+| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)). Since 0.13 an `act` receipt with `checked_by: "gateway"` may instead be signed by `agent.gateway_key`; with a gateway key in the certificate, an `act` receipt that ran without it is `not_via_gateway` (a problem at `audited`, a warning below) ([GATEWAY.md](GATEWAY.md#certificate-and-verify)) | `bad_receipts` |
 | Since 0.13, each statement in `evidence` (from `--evidence <dir>` or the operator's `.well-known`): key, signature, build, expiry and the tester's accreditation. Failures only at `audited` and only for accredited testers' statements, warnings otherwise. Online, a listed statement the operator does not serve is `evidence_missing`; offline it is the warning `evidence_unchecked` ([EVIDENCE.md](EVIDENCE.md#verify)) | `evidence_bad`, `evidence_expired`, `evidence_build_mismatch`, `evidence_missing` |
 | Level is self-declared | `self_declared` |
 

@@ -39,7 +39,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval` and `started_at` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval`, `started_at` and `checked_by` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -56,6 +56,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
 | `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. When it counts, `approved_by` equals its `approver`. When it does not count, `approved_by` is left out and the approval stays as evidence. See [Signed approvals](#signed-approvals-since-013). |
 | `started_at` | no | (0.13) ISO time in UTC when the call started (the time of `stet act check`). Not after `ts`. Approvals are checked at this time. |
+| `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -145,7 +146,7 @@ With a mandate (`--mandate` or `STET_MANDATE`), the approvers come only from it.
 Verifiers before 0.13 ignore `approval` and `approvers`: they check the signature and chain of the receipt and use `approved_by` as before.
 
 Limits of signed approvals:
-- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (0.13 part D) closes more of this.
+- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (`stet gateway`, [GATEWAY.md](GATEWAY.md)) closes more of this.
 - A nonce is unique only in one receipt log. The same approval used by two agents with two logs is not detected (the approval names one agent, so the other agent's verify reports `approval_bad`).
 
 ## Kill switch (since 0.13)

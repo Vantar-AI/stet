@@ -124,6 +124,10 @@ export interface RecordInput extends ActInput {
   approval?: unknown; // a stet-approval (parsed JSON), checked before the receipt is written
   mandateFile?: string; // where the approvers list comes from; default STET_MANDATE
   startedAt?: string; // ISO time the call started (the check time); approvals are checked at this time
+  // stet gateway (GATEWAY.md): sign with the gateway key, mark the receipt, name the mandate the gateway loaded.
+  signer?: import("node:crypto").KeyObject;
+  checkedBy?: "gateway";
+  mandate?: { ref: string; sha256: string };
 }
 
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
@@ -251,7 +255,9 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     started_at: i.startedAt,
     approved_by: counted ? approval!.approver : i.approval !== undefined ? undefined : i.approvedBy,
     approval,
-  });
+    checked_by: i.checkedBy,
+    ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
+  }, i.signer);
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
   return receipt;
 }
@@ -294,6 +300,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       continue;
     }
     if (r.amount !== undefined && (!AMOUNT_RE.test(r.amount) || !r.currency || !CURRENCY_RE.test(r.currency))) add("bad_act");
+    if (r.checked_by !== undefined && r.checked_by !== "gateway") add("bad_act", "checked_by must be gateway or left out");
     // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
     let approved = false;
     if (r.approval !== undefined) {

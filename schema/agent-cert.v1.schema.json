@@ -77,6 +77,10 @@
           "type": "string",
           "description": "Ed25519 SPKI PEM that signs this agent's receipts (RECEIPTS.md)."
         },
+        "gateway_key": {
+          "type": "string",
+          "description": "Since 0.13, optional: Ed25519 SPKI PEM of the stet gateway that checks this agent's tool calls outside the agent (GATEWAY.md). Must differ from receipt_key."
+        },
         "runtime": {
           "type": "object",
           "additionalProperties": false,

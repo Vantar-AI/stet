@@ -169,6 +169,11 @@
       "format": "date-time",
       "description": "Since 0.13, kind act: when the call started (the check time). Not after ts."
     },
+    "checked_by": {
+      "type": "string",
+      "enum": ["gateway"],
+      "description": "Since 0.13, kind act: the mandate check ran in stet gateway, outside the agent (GATEWAY.md). Signed with the certificate's agent.gateway_key."
+    },
     "approval": {
       "type": "object",
       "description": "Since 0.13, kind act with decision ask: the signed stet-approval (RECEIPTS.md, Signed approvals).",
