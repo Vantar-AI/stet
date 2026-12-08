@@ -40,7 +40,7 @@ export interface Receipt {
   currency?: string;
   args_sha256?: string;
   result_sha256?: string;
-  outcome?: "ok" | "error" | "blocked";
+  outcome?: "ok" | "error" | "blocked" | "unknown";
   decision?: "allow" | "ask" | "deny";
   approved_by?: string;
   started_at?: string; // since 0.13, kind act: when the call started (the check time)

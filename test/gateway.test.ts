@@ -9,7 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
-import { argsHash, looseMethod, mapTool, parseToolMap, splitCommand } from "../src/gateway";
+import { argsHash, looseMethod, mapTool, moneyArg, nameParts, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
 import { certStatus, stopAgent } from "../src/killswitch";
@@ -506,7 +506,7 @@ const dailyMandate = () => {
 };
 const call = (id: unknown, name: string, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
 
-test("F-1 (a1): a cancelled refund keeps the lock until the upstream ends, and counts toward the daily limit", async () => {
+test("F-1 (a1), N-1: a cancelled refund keeps the lock until the upstream ends; its receipt says unknown and counts toward the daily limit", async () => {
   dailyMandate();
   const g = raw(["--cancel-grace", "1"], { FAKE_SLOW_MS: "300" });
   try {
@@ -521,21 +521,44 @@ test("F-1 (a1): a cancelled refund keeps the lock until the upstream ends, and c
     // The upstream did the first refund. The second and third were checked after it ended: over 300/day.
     expect(reached().map((x) => x.args.order)).toEqual(["O-1"]);
     const rs = receipts().map((r) => `${r.amount} ${r.decision} ${r.outcome}`);
-    expect(rs).toEqual(["200.00 allow error", "200.00 deny blocked", "200.00 deny blocked"]);
+    expect(rs).toEqual(["200.00 allow unknown", "200.00 deny blocked", "200.00 deny blocked"]);
     expect(detailOf(g.msgs.find((m) => m.id === 2).result).why).toContain("over the daily limit");
   } finally {
     g.kill();
   }
 }, 30_000);
 
-test("F-1: verify counts error receipts toward the daily limit", () => {
-  const { actProblemsAll } = require("../src/act");
+test("N-1 (a9): daily sums count ok and unknown; a clean error and blocked do not (old logs verify as before)", () => {
+  const { actProblemsAll, spentToday } = require("../src/act");
   const day = new Date().toISOString();
   const r = (id: string, outcome: string) => ({ v: 1, id, ts: day, kind: "act", agent: AGENT, tool: "t", facts: [], action: "refund", amount: "200.00", currency: "USD", outcome, decision: "allow", prev: null });
   const m = { actions: ["refund"], limits: [{ action: "refund", max_per_day: "300.00", currency: "USD" }] };
-  expect(actProblemsAll(m, [r("a", "error"), r("b", "ok")])).toEqual([{ id: "b", problem: "over_limit" }]);
-  expect(actProblemsAll(m, [r("a", "blocked"), r("b", "ok")])).toEqual([]);
+  expect(actProblemsAll(m, [r("a", "ok"), r("b", "error")], [])).toEqual([]);
+  expect(actProblemsAll(m, [r("a", "error"), r("b", "ok")], [])).toEqual([]);
+  expect(actProblemsAll(m, [r("a", "blocked"), r("b", "ok")], [])).toEqual([]);
+  expect(actProblemsAll(m, [r("a", "unknown"), r("b", "ok")], [])).toEqual([{ id: "b", problem: "over_limit" }]);
+  // spentToday (stet act check and the gateway) uses the same rule.
+  process.env.STET_TODAY = day.slice(0, 10);
+  for (const o of ["ok", "error", "blocked", "unknown"]) writeReceipt(gw, { kind: "act", agent: AGENT, tool: "t", facts: [], action: "refund", amount: "10.00", currency: "USD", outcome: o as Receipt["outcome"], decision: "allow" });
+  expect(spentToday(gw, "refund", "USD")).toBe("20.00");
+  // stet act record --outcome unknown is allowed; a made-up outcome is not.
+  const rec = (o: string) => Bun.spawnSync(["bun", CLI, "act", "record", "--root", gw, "--action", "refund", "--agent", AGENT, "--decision", "allow", "--amount", "5.00", "--currency", "USD", "--outcome", o, "--json"], { cwd: tmp, env: process.env });
+  expect(rec("unknown").exitCode).toBe(0);
+  expect(readReceipts(gw).at(-1)!.receipt.outcome).toBe("unknown");
+  expect(rec("maybe").exitCode).not.toBe(0);
 });
+
+test("N-1: the upstream gone after the send writes unknown; the upstream's own error answer writes error", async () => {
+  const c = await start([], { FAKE_SLOW_MS: "5000" });
+  // fail: the upstream's clean error answer (trusted).
+  await c.callTool({ name: "fail", arguments: {} });
+  const pending = c.callTool({ name: "issue_refund", arguments: refund({ amount: "50.00" }) }).catch((e) => e);
+  await Bun.sleep(400);
+  await c.close();
+  await pending;
+  await Bun.sleep(800);
+  expect(receipts().map((r) => `${r.action} ${r.outcome}`)).toEqual(["fail error", "refund unknown"]);
+}, 30_000);
 
 test("F-2 (a2): a request reusing a running call's id is refused; the call keeps its own upstream answer", async () => {
   dailyMandate();
@@ -660,6 +683,51 @@ test("F-4 (a7): a money action cannot be reached without an amount", async () =>
   expect(detailOf(r)).toMatchObject({ reason: "bad_arguments" });
   expect(detailOf(r).why).toContain("looks like money");
   expect(reached()).toEqual([]);
+}, 30_000);
+
+test("N-2 (a8): money names match whole name parts, at any depth, with lookalikes folded", () => {
+  expect(nameParts("paymentAmount")).toEqual(["payment", "amount"]);
+  expect(nameParts("TOTAL_price-2")).toEqual(["total", "price"]);
+  expect(nameParts("\u0430mount")).toEqual(["amount"]);
+  expect(nameParts("am\u200bount")).toEqual(["amount"]);
+  const pass = [{ feedback: "great" }, { total_pages: 3 }, { costume: "x" }, { coffee: 1 }, { value: "5000" }, { sum: 5000 }, { usd: 5000 }, { question: "q", tags: ["a", { name: "b" }] }];
+  for (const a of pass) expect(moneyArg(a)).toBeUndefined();
+  const deny: [Record<string, unknown>, string][] = [
+    [{ amt: "5000" }, "amt"],
+    [{ AMOUNT: "1" }, "AMOUNT"],
+    [{ payment: { amount: "5000", currency: "USD" } }, "payment.amount"],
+    [{ "\u0430mount": "5000" }, "\u0430mount"],
+    [{ line_items: [{ sku: "x", price: "9.99" }] }, "line_items[0].price"],
+    [{ fees: [1] }, "fees"],
+    [{ totalCost: 3 }, "totalCost"],
+    [{ order_total: 3 }, "order_total"],
+    [{ grandTotal: 3 }, "grandTotal"],
+  ];
+  for (const [a, p] of deny) expect(moneyArg(a)).toBe(p);
+  // Too deep or too large: fail safe ("").
+  let deep: Record<string, unknown> = { x: 1 };
+  for (let i = 0; i < 12; i++) deep = { d: deep };
+  expect(moneyArg(deep)).toBe("");
+  expect(moneyArg({ list: Array.from({ length: 20_000 }, () => 1) })).toBe("");
+});
+
+test("N-2 (a8): the gateway denies unlisted tools with money names; a tool in tool_map without amount_arg passes", async () => {
+  const m = mandate();
+  writeFileSync(join(tmp, "mandate.json"), JSON.stringify({ ...m, actions: [...m.actions, "support"], tool_map: { ...m.tool_map, delete_customer: { action: "support" } } }));
+  const c = await start();
+  for (const a of [{ feedback: "great" }, { total_pages: 3 }, { costume: "x" }, { coffee: 1 }]) {
+    const r = await c.callTool({ name: "answer", arguments: { question: "q", ...a } });
+    expect(r.isError).toBeFalsy();
+  }
+  expect(reached().length).toBe(4);
+  for (const a of [{ amt: "5000" }, { payment: { amount: "5000", currency: "USD" } }, { "\u0430mount": "5000" }, { line_items: [{ price: "9.99" }] }]) {
+    const r = await c.callTool({ name: "answer", arguments: { question: "q", ...a } });
+    expect(detailOf(r)).toMatchObject({ reason: "bad_arguments" });
+  }
+  expect(reached().length).toBe(4);
+  const ok = await c.callTool({ name: "delete_customer", arguments: { id: "c-1", fee: "5.00" } });
+  expect(ok.isError).toBeFalsy();
+  expect(reached().length).toBe(5);
 }, 30_000);
 
 test("F-5: strict_args allows only the listed arguments", () => {

@@ -22,8 +22,65 @@ const MAX_APPROVAL_FILES = 10_000;
 const MAX_APPROVAL_BYTES = 64 * 1024;
 const PREVIEW_CHARS = 4000;
 const CALL_TIMEOUT_MS = 23 * 3600 * 1000;
-/** Argument names that look like money: a call to a tool without amount_arg that has one is denied (GATEWAY.md). */
-export const MONEY_KEY = /amount|currency|price|total|cost|fee|cents/i;
+/**
+ * Name parts that look like money (GATEWAY.md, Money-name rule): anywhere in the name. "total" counts only as the
+ * last part (order_total, but not total_pages). Not value or sum: too common outside money.
+ */
+export const MONEY_PARTS = new Set(["amount", "amt", "currency", "price", "cost", "fee", "cents", "cent"]);
+const MONEY_LAST_PARTS = new Set(["total"]);
+const MONEY_MAX_DEPTH = 8;
+const MONEY_MAX_NODES = 10_000;
+// Cyrillic and Greek letters that look like Latin ones, folded before the split (review N-2).
+const CONFUSABLE: Record<string, string> = {
+  а: "a", в: "b", е: "e", к: "k", м: "m", н: "h", о: "o", р: "p", с: "c", т: "t", у: "y", х: "x", і: "i", ј: "j", ѕ: "s", ԁ: "d", ԛ: "q", ԝ: "w", ү: "y", һ: "h", ӏ: "l",
+  А: "A", В: "B", Е: "E", К: "K", М: "M", Н: "H", О: "O", Р: "P", С: "C", Т: "T", У: "Y", Х: "X", І: "I", Ј: "J", Ѕ: "S",
+  α: "a", ο: "o", ρ: "p", τ: "t", υ: "u", ν: "v", ι: "i", κ: "k", ε: "e", ϲ: "c", χ: "x", μ: "u",
+  Α: "A", Β: "B", Ε: "E", Ζ: "Z", Η: "H", Ι: "I", Κ: "K", Μ: "M", Ν: "N", Ο: "O", Ρ: "P", Τ: "T", Υ: "Y", Χ: "X",
+};
+
+/** The lowercase parts of an argument name: NFKC, marks and invisible characters removed, lookalikes folded, split on _ - digits and camelCase. */
+export function nameParts(name: string): string[] {
+  const folded = [...name.normalize("NFKD").replace(/[\p{M}\p{Cf}]/gu, "").normalize("NFKC")].map((c) => CONFUSABLE[c] ?? c).join("");
+  return folded
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z]+/)
+    .filter(Boolean)
+    .map((p) => p.toLowerCase());
+}
+
+const singular = (p: string) => (p.endsWith("s") ? p.slice(0, -1) : p);
+const isMoneyName = (name: string) => {
+  const parts = nameParts(name);
+  const last = parts.at(-1);
+  return parts.some((p) => MONEY_PARTS.has(p) || MONEY_PARTS.has(singular(p))) || (last !== undefined && (MONEY_LAST_PARTS.has(last) || MONEY_LAST_PARTS.has(singular(last))));
+};
+
+/**
+ * The path of the first argument, at any depth, whose name looks like money; "" when the arguments are too deep or
+ * too large to check (fail safe); undefined when none.
+ */
+export function moneyArg(args: Record<string, unknown>): string | undefined {
+  let nodes = 0;
+  const walk = (v: unknown, path: string, depth: number): string | undefined => {
+    if (++nodes > MONEY_MAX_NODES || depth > MONEY_MAX_DEPTH) return "";
+    if (Array.isArray(v)) {
+      for (let i = 0; i < v.length; i++) {
+        const r = walk(v[i], `${path}[${i}]`, depth + 1);
+        if (r !== undefined) return r;
+      }
+    } else if (v && typeof v === "object") {
+      for (const [k, x] of Object.entries(v)) {
+        const p = path ? `${path}.${k}` : k;
+        if (isMoneyName(k)) return p;
+        const r = walk(x, p, depth + 1);
+        if (r !== undefined) return r;
+      }
+    }
+    return undefined;
+  };
+  return walk(args, "", 0);
+}
 
 /** Reason codes of a blocked call (GATEWAY.md). */
 export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed";
@@ -150,6 +207,14 @@ export interface GatewayOptions {
   cancelGraceMs?: number; // a cancelled call waits this long for the upstream's answer (default 30 s)
 }
 
+/** Answers the gateway makes up when the call was sent but no upstream answer came: outcome unknown. */
+const UNKNOWN = new WeakSet<object>();
+function unknownAnswer(id: string | number, code: number, message: string): Response {
+  const r: Response = { jsonrpc: "2.0", id, error: { code, message } };
+  UNKNOWN.add(r);
+  return r;
+}
+
 /** A tool result or a JSON-RPC error from upstream, as one response message. */
 type Response = { jsonrpc: "2.0"; id: string | number; result?: Record<string, unknown>; error?: { code: number; message: string; data?: unknown } };
 
@@ -244,11 +309,15 @@ export class Gateway {
       if (now !== this.mandateSha) return block("deny", "mandate_changed", "the mandate file changed since the gateway started: restart the gateway");
       // 2. Mapping and arguments. In observe mode a deny is recorded, not enforced.
       if (!mapped.ok) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", mapped.reason, mapped.why);
-      // A call without a mapped amount that carries a money argument, under a mandate with approval or limits:
-      // the amount would never be checked, so deny (review F-4).
-      if (mapped.amount === undefined && (this.mandate.human_approval_over !== undefined || this.mandate.limits?.length)) {
-        const money = Object.keys(args).filter((k) => MONEY_KEY.test(k));
-        if (money.length) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "bad_arguments", `argument ${JSON.stringify(money[0])} looks like money, but ${tool} has no amount_arg in the mandate's tool_map: map it with amount_arg and currency_arg`);
+      // Money-name rule (a safety net; strict_args is the real control): a tool that is NOT in tool_map, under a
+      // mandate with approval or limits, whose arguments carry a money-like name at any depth: the amount would
+      // never be checked, so deny (review F-4, N-2). Tools in tool_map are the mandate author's decision.
+      if (!this.toolMap?.has(tool) && (this.mandate.human_approval_over !== undefined || this.mandate.limits?.length)) {
+        const money = moneyArg(args);
+        if (money !== undefined) {
+          const why = money === "" ? `the arguments of ${tool} are too deep or too large to check for money names` : `argument ${JSON.stringify(money)} looks like money, but ${tool} is not in the mandate's tool_map: map it with amount_arg and currency_arg`;
+          return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "bad_arguments", why);
+        }
       }
       // 3. Decide, with the same code as stet act check.
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
@@ -333,9 +402,10 @@ export class Gateway {
     try {
       res = await forward();
     } catch (e) {
-      res = { jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: upstream failed: ${(e as Error).message}` } };
+      res = unknownAnswer(id, -32603, `stet gateway: upstream failed: ${(e as Error).message}`);
     }
-    const outcome: Outcome = res.error || res.result?.isError === true ? "error" : "ok";
+    // The gateway trusts the upstream's own error answer (error); without an answer the call may have run (unknown).
+    const outcome: Outcome = UNKNOWN.has(res) ? "unknown" : res.error || res.result?.isError === true ? "error" : "ok";
     const result_sha256 = sha(canonical(res.error ? { error: res.error } : res.result ?? null));
     this.receipt({ ...r, outcome, decision, result_sha256, approval });
     this.log(`${decision.toUpperCase()} ${r.tool} (${r.action}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${(approval as { approver: string }).approver}` : ""}`);
@@ -439,7 +509,7 @@ export class ProxySession {
   private close(why?: string) {
     if (this.closed) return;
     this.closed = true;
-    for (const [, p] of this.byUp) p.done({ jsonrpc: "2.0", id: p.client, error: { code: -32603, message: `stet gateway: ${why ?? "closed"}` } });
+    for (const [, p] of this.byUp) p.done(unknownAnswer(p.client, -32603, `stet gateway: ${why ?? "closed"}`));
     this.byUp.clear();
     void this.up.close().catch(() => {});
     void this.down.close().catch(() => {});
@@ -491,7 +561,7 @@ export class ProxySession {
           p.cancelled = setTimeout(() => {
             if (this.byUp.get(upId) !== p) return;
             this.byUp.delete(upId);
-            p.done({ jsonrpc: "2.0", id: p.client, error: { code: -32800, message: `cancelled by the client; the upstream did not answer within ${Math.round(this.cancelGraceMs / 1000)} s` } });
+            p.done(unknownAnswer(p.client, -32800, `cancelled by the client; the upstream did not answer within ${Math.round(this.cancelGraceMs / 1000)} s`));
           }, this.cancelGraceMs);
           p.cancelled.unref?.();
         }
@@ -525,13 +595,13 @@ export class ProxySession {
     this.calls.set(id, undefined);
     const forward = () =>
       new Promise<Response>((resolve_) => {
-        if (this.closed) return resolve_({ jsonrpc: "2.0", id, error: { code: -32603, message: "stet gateway: upstream closed" } });
+        if (this.closed) return resolve_(unknownAnswer(id, -32603, "stet gateway: upstream closed"));
         const upId = `stet-gw-${randomUUID()}`;
         // A call may run at most 24 h (RECEIPTS.md): end it before, so its receipt can still be written.
         const timer = setTimeout(() => {
           if (this.byUp.get(upId)?.done !== done) return;
           this.byUp.delete(upId);
-          done({ jsonrpc: "2.0", id, error: { code: -32001, message: "stet gateway: the upstream did not answer within 23 h" } });
+          done(unknownAnswer(id, -32001, "stet gateway: the upstream did not answer within 23 h"));
         }, CALL_TIMEOUT_MS);
         timer.unref?.();
         const done = (r: Response) => {
@@ -542,7 +612,7 @@ export class ProxySession {
         this.calls.set(id, upId);
         this.up.send({ ...m, id: upId } as unknown as JSONRPCMessage).catch((e) => {
           this.byUp.delete(upId);
-          done({ jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: upstream send failed: ${(e as Error).message}` } });
+          done(unknownAnswer(id, -32603, `stet gateway: upstream send failed: ${(e as Error).message}`));
         });
       });
     let res: Response;

@@ -709,7 +709,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
       by.agent++;
       if (r.checked_by === "gateway") unproven++;
       // With a gateway key in the certificate, a call that ran without it skipped the gateway.
-      if (gk && (r.outcome === "ok" || r.outcome === "error")) notVia.push(r.id);
+      if (gk && (r.outcome === "ok" || r.outcome === "error" || r.outcome === "unknown")) notVia.push(r.id);
     }
   }
   const warnings: string[] = [];

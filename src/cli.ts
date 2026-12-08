@@ -90,7 +90,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
                                this call; the decision stays ask.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
                                is revoked, expired, not trusted or its status is unknown. These denies also apply with --observe.
-  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked]
+  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
                                Signed receipt for one tool call (hashes of arguments and result only).

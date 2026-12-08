@@ -12,8 +12,9 @@ import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
 export type Decision = "allow" | "ask" | "deny";
-export type Outcome = "ok" | "error" | "blocked";
-export const OUTCOMES: Outcome[] = ["ok", "error", "blocked"];
+// unknown (since 0.13): the call may have run, its result is not known (stet gateway: cancel, timeout, upstream gone).
+export type Outcome = "ok" | "error" | "blocked" | "unknown";
+export const OUTCOMES: Outcome[] = ["ok", "error", "blocked", "unknown"];
 export const DECISIONS: Decision[] = ["allow", "ask", "deny"];
 
 const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
@@ -108,14 +109,17 @@ function amountActions(v: unknown): string[] | undefined {
   return out.length ? [...new Set(out)] : undefined;
 }
 
-/** A call that may have run: ok or error. Only blocked did not run. Daily sums count both (fail safe, review F-1). */
-export const mayHaveRun = (outcome: unknown) => outcome === "ok" || outcome === "error";
+/**
+ * Outcomes that count toward a daily limit: ok, and unknown (since 0.13: may have run). A clean error answer
+ * (error) does not count, as before 0.13; blocked never ran.
+ */
+export const countsToday = (outcome: unknown) => outcome === "ok" || outcome === "unknown";
 
-/** Sum of today's `act` receipts with outcome ok or error for this action and currency. */
+/** Sum of today's `act` receipts with outcome ok or unknown for this action and currency. */
 export function spentToday(root: string, action: string, currency: string | undefined, on = today()): string {
   let total = "0";
   for (const { receipt: r } of readReceipts(root)) {
-    if (r.kind !== "act" || r.action !== action || !mayHaveRun(r.outcome) || !r.amount || r.currency !== currency) continue;
+    if (r.kind !== "act" || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
     if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
     total = addDecimal(total, r.amount);
   }
@@ -352,7 +356,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       continue;
     }
     if (lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0) add("over_limit");
-    if (lim.max_per_day && mayHaveRun(r.outcome) && typeof r.ts === "string") {
+    if (lim.max_per_day && countsToday(r.outcome) && typeof r.ts === "string") {
       const k = `${r.action}|${r.currency}|${r.ts.slice(0, 10)}`;
       const sum = addDecimal(day.get(k) ?? "0", r.amount!);
       day.set(k, sum);
