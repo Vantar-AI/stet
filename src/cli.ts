@@ -29,7 +29,7 @@ import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.12.0";
+const VERSION = "0.12.1";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
