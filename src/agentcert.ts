@@ -1,7 +1,7 @@
 // Stet Certified Agent certificates: request, self-declare, issue, verify. Format: AGENT-CERT.md.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
+import { randomBytes, type KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
@@ -13,7 +13,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
-import { hardwareShapeProblems, verifyAttestation, type Attestation, type AttestPolicy, type HardwarePart } from "./tee";
+import { hardwareShapeProblems, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
@@ -28,10 +28,12 @@ import {
   verifyLog,
   verifyRevocations,
   signRevocations,
+  signedByTrusted,
   writeJson,
   readJson,
   type IssuerDoc,
   type KeyDoc,
+  type LogEntry,
   type RevocationList,
 } from "./issuer";
 
@@ -455,13 +457,14 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
   const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
+  const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   mkdirSync(p.certs, { recursive: true });
   writeJson(join(p.certs, `${serial}.json`), cert);
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
     writeJson(p.revoked, signRevocations(o.priv, keyDoc.key_id, [], issued));
   }
-  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}) }, issued);
   return cert;
 }
 
@@ -489,6 +492,46 @@ export function buildChangeClass(old: AgentBuild | undefined, next: AgentBuild |
   return old.sha256 === next.sha256 ? "none" : "minor";
 }
 
+/**
+ * The checks of an attestation that need the issuer state (review N-1), before issue or renew. The evidence is used
+ * once in the whole state (certificates and log), unless the policy sets allow_evidence_reuse. A nonce must be signed
+ * by a key of this issuer that was valid on its day, not be newer than the issue time, be at most max_age_days old,
+ * and be used once. Returns the fields for the log line: evidence_sha256, attest_nonce, and min_tcb "none" when the
+ * policy accepts any firmware.
+ */
+export function attestStateFields(state: string, req: AgentRequest, policy: AttestPolicy | undefined, issuer: IssuerDoc, entries: LogEntry[], issued: string): Pick<LogEntry, "evidence_sha256" | "attest_nonce" | "min_tcb"> {
+  const a = req.attestation;
+  if (!policy || !a || typeof a !== "object") return {};
+  const snp = policy["sev-snp"];
+  const reuse = snp?.allow_evidence_reuse === true;
+  if (!reuse && typeof a.evidence_sha256 === "string") {
+    const cert = listCerts(state).find((c) => c.hardware?.evidence_sha256 === a.evidence_sha256);
+    const line = entries.find((e) => e.evidence_sha256 === a.evidence_sha256);
+    if (cert || line) throw new Error(`the attestation does not verify: evidence_reused (this report was used already for ${cert ? cert.serial : `log line ${line!.seq}`}: make a new report and run stet agent attest again)`);
+  }
+  const n = a.nonce;
+  if (n !== undefined) {
+    const shape = nonceShapeProblems(n);
+    if (shape.length) throw new Error(`the attestation does not verify: nonce_invalid (${shape.join("; ")})`);
+    const why = signedByTrusted(n, n.key_id, issuer, [issuer.root], { on: n.issued.slice(0, 10), roles: ["issuing", "auditor"] });
+    if (why) throw new Error(`the attestation does not verify: nonce_invalid (not a nonce of this issuer: ${why})`);
+    const age = Date.parse(issued) - Date.parse(n.issued);
+    if (age < 0) throw new Error(`the attestation does not verify: nonce_invalid (the nonce is from ${n.issued}, after the issue time ${issued})`);
+    if (snp?.max_age_days !== undefined && age > snp.max_age_days * 86_400_000) throw new Error(`the attestation does not verify: nonce_expired (the nonce is from ${n.issued}, older than max_age_days ${snp.max_age_days}: get a new one with stet issuer attest-nonce)`);
+    if (!reuse) {
+      const used = entries.find((e) => e.attest_nonce === n.nonce);
+      if (used) throw new Error(`the attestation does not verify: nonce_reused (log line ${used.seq} used this nonce: get a new one with stet issuer attest-nonce)`);
+    }
+  }
+  return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) };
+}
+
+/** A fresh nonce for an operator's attestation (stet issuer attest-nonce), signed by an issuing or auditor key. */
+export function makeAttestNonce(state: string, priv: KeyObject, issued = nowIso()): AttestNonce {
+  const keyDoc = signerFor(state, priv);
+  return sealWith(priv, { v: 1 as const, type: "stet-attest-nonce" as const, nonce: randomBytes(32).toString("hex"), issued, key_id: keyDoc.key_id }) as AttestNonce;
+}
+
 /** Replace a certificate: a new serial, a renew line in the log that names the old serial. */
 export function renewIntoState(
   state: string,
@@ -513,10 +556,6 @@ export function renewIntoState(
   // Revoked in the list or in the log (review G-010).
   if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.event === "revoke" && e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
   if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
-  // A renewal with attestation needs a fresh report, not the one the old certificate was issued on (review F-5).
-  if (o.attestPolicy && req.attestation && old.hardware?.evidence_sha256 === req.attestation.evidence_sha256 && o.attestPolicy["sev-snp"]?.allow_evidence_reuse !== true) {
-    throw new Error("the request has the same attestation evidence as the old certificate: attest again (stet agent attest) for the renewal");
-  }
   const level = o.level ?? old.level;
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
@@ -551,9 +590,11 @@ export function renewIntoState(
   const serial = nextSerial(state, issued.slice(0, 4));
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, day, logCheck.entries);
+  // A renewal with attestation needs a fresh report, not the old certificate's or any other (review F-5, N-1).
+  const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logCheck.entries, issued);
   const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
-  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}) }, issued);
   return { cert, change };
 }
 

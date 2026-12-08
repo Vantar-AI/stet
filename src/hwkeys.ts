@@ -9,9 +9,9 @@
 // - tpm, pkcs11: not implemented yet. The kinds are reserved so the file format does not change later.
 import { spawnSync } from "node:child_process";
 import { createHash, createPublicKey } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { keyAlgOf, keyFingerprint, samePublicKey, type KeyAlg, type Signer } from "./keys";
 
 export const HARDWARE_KINDS = ["secure-enclave", "tpm", "pkcs11"] as const;
@@ -184,6 +184,30 @@ export function assertPrivatePath(path: string, what: string): void {
   if (st.mode & 0o022) throw new HardwareUnavailable(`${what} ${path} is writable by group or others: refusing to use it (set STET_CACHE_DIR to a private folder)`);
 }
 
+/**
+ * Every parent folder of `path` up to /, like ssh StrictModes (review N-2): owned by root or this user, and not
+ * writable by group or others unless it has the sticky bit (like /tmp). Else another user could rename the cache
+ * folder away and put their own in its place. Checked on the path as written (a symlink in it must be owned by root
+ * or this user) and on the real path.
+ */
+export function assertSafeParents(path: string, what: string): void {
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  const ok = (d: string, st: Stats) => {
+    if (st.uid !== 0 && st.uid !== uid) throw new HardwareUnavailable(`${what} ${path} is inside ${d}, which another user owns: refusing to use it (set STET_CACHE_DIR to a private folder)`);
+    if (!st.isSymbolicLink() && st.mode & 0o022 && !(st.mode & 0o1000)) throw new HardwareUnavailable(`${what} ${path} is inside ${d}, which group or others can write without the sticky bit: refusing to use it (set STET_CACHE_DIR to a private folder)`);
+  };
+  const walk = (start: string, stat: (p: string) => Stats) => {
+    for (let d = start; ; d = dirname(d)) {
+      ok(d, stat(d));
+      if (dirname(d) === d) break;
+    }
+  };
+  const parent = dirname(resolve(path));
+  walk(parent, lstatSync);
+  walk(realpathSync(parent), statSync);
+}
+
 const fileSha = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 /**
@@ -197,6 +221,7 @@ export function seHelperPath(): string {
   const base = cacheDir();
   const dir = join(base, "bin");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  assertSafeParents(base, "the Stet cache folder");
   assertPrivatePath(base, "the Stet cache folder");
   assertPrivatePath(dir, "the Stet helper folder");
   const bin = join(dir, `stet-se-${hash}`);

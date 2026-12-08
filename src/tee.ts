@@ -27,6 +27,40 @@ export interface Attestation {
   certs?: string[]; // PEM certificates the platform needs, leaf first (sev-snp: VCEK, ASK, ARK)
   binding_sha256: string; // hex of the 32-byte binding the evidence must carry
   evidence_sha256: string; // sha256 hex of the evidence bytes
+  nonce?: AttestNonce; // since 0.13: the issuer's signed nonce, part of the binding (stet issuer attest-nonce)
+}
+
+/**
+ * A fresh value from the issuer (stet issuer attest-nonce), signed by its issuing or auditor key. The report has no
+ * time of its own: a report that carries this nonce in its binding was made after `issued`.
+ */
+export interface AttestNonce {
+  v: 1;
+  type: "stet-attest-nonce";
+  nonce: string; // 64 hex, random
+  issued: string; // ISO time
+  key_id: string; // the issuer key that signed it
+  sig: string;
+}
+
+/** The warning for a policy without min_tcb (issue and renew print it; the log line records min_tcb: "none"). */
+export function minTcbWarning(policy: AttestPolicy, file: string): string | undefined {
+  if (!policy["sev-snp"] || policy["sev-snp"].min_tcb) return undefined;
+  return `warning: ${file} has no sev-snp.min_tcb: any SEV-SNP firmware version passes, also one with known flaws. The log line records min_tcb: none. Set min_tcb to the oldest firmware you accept.`;
+}
+
+/** Shape problems of a signed nonce (the signature is checked by the issuer against its own keys). */
+export function nonceShapeProblems(n: unknown): string[] {
+  const x = n as Partial<AttestNonce> | null;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return ["nonce must be an object"];
+  const p: string[] = [];
+  for (const k of Object.keys(x)) if (!["v", "type", "nonce", "issued", "key_id", "sig"].includes(k)) p.push(`unknown field nonce.${k}`);
+  if (x.v !== 1 || x.type !== "stet-attest-nonce") p.push("nonce is not a stet-attest-nonce v1");
+  if (!HEX64.test(String(x.nonce))) p.push("nonce.nonce must be 64 hex characters");
+  if (typeof x.issued !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(x.issued) || Number.isNaN(Date.parse(x.issued))) p.push("nonce.issued must be an ISO time");
+  if (typeof x.key_id !== "string" || !x.key_id) p.push("nonce.key_id must be a string");
+  if (typeof x.sig !== "string") p.push("nonce.sig must be a string");
+  return p;
 }
 
 /** In the certificate (signed by the issuer), only after the evidence verified. */
@@ -53,7 +87,9 @@ export interface SnpPolicy {
   min_tcb?: SnpTcb; // the oldest firmware the issuer accepts (strongly recommended)
   allow_debug?: boolean; // tests only
   allow_migrate_ma?: boolean; // accept a guest policy with MIGRATE_MA (bit 18)
-  allow_evidence_reuse?: boolean; // renew may take the same report again
+  allow_evidence_reuse?: boolean; // the issuer may take a report (or nonce) it took before
+  requires_nonce?: boolean; // the binding must carry a nonce this issuer signed, used once
+  max_age_days?: number; // with requires_nonce: the nonce must be at most this many days old at issue time
 }
 
 /** The issuer's attestation policy: vendor roots it trusts and the measurements it accepts. Fail closed. */
@@ -76,11 +112,16 @@ export function attestPolicyProblems(p: unknown): string[] {
   const s = x["sev-snp"] as Record<string, unknown> | undefined;
   if (s === undefined) return out;
   if (!s || typeof s !== "object" || Array.isArray(s)) return [...out, "sev-snp must be an object"];
-  for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse"].includes(k)) out.push(`unknown field sev-snp.${k}`);
+  for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce", "max_age_days"].includes(k)) out.push(`unknown field sev-snp.${k}`);
   if (!isHexList(s.ark_sha256, 64)) out.push("sev-snp.ark_sha256 must be a non-empty list of 64 lowercase hex characters");
   if (!isHexList(s.measurements, 96)) out.push("sev-snp.measurements must be a non-empty list of 96 lowercase hex characters");
   if (s.vmpl !== undefined && !(Number.isInteger(s.vmpl) && (s.vmpl as number) >= 0 && (s.vmpl as number) <= 3)) out.push("sev-snp.vmpl must be 0, 1, 2 or 3");
-  for (const k of ["allow_debug", "allow_migrate_ma", "allow_evidence_reuse"]) if (s[k] !== undefined && typeof s[k] !== "boolean") out.push(`sev-snp.${k} must be true or false`);
+  if (s.max_age_days !== undefined) {
+    if (!(Number.isInteger(s.max_age_days) && (s.max_age_days as number) >= 1 && (s.max_age_days as number) <= 366)) out.push("sev-snp.max_age_days must be a whole number of days, 1 to 366");
+    // The report has no time of its own: only the issuer's nonce gives one (AGENT-CERT.md, Freshness).
+    if (s.requires_nonce !== true) out.push("sev-snp.max_age_days needs requires_nonce: true (the SEV-SNP report carries no time; only the nonce does)");
+  }
+  for (const k of ["allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce"]) if (s[k] !== undefined && typeof s[k] !== "boolean") out.push(`sev-snp.${k} must be true or false`);
   if (s.min_tcb !== undefined) {
     const t = s.min_tcb as Record<string, unknown> | null;
     if (!t || typeof t !== "object" || Array.isArray(t) || Object.keys(t).sort().join(",") !== "bl,snp,tee,ucode" || !["bl", "tee", "snp", "ucode"].every((k) => isByte(t[k]))) out.push("sev-snp.min_tcb must be {bl, tee, snp, ucode}, each 0..255");
@@ -106,6 +147,10 @@ export type AttestProblem =
   | "tcb_too_old"
   | "migration_agent_allowed"
   | "evidence_reused"
+  | "nonce_missing" // the policy requires a nonce and the attestation has none
+  | "nonce_invalid" // not a nonce this issuer signed, or not valid at issue time
+  | "nonce_expired" // older than max_age_days
+  | "nonce_reused"
   | "no_policy";
 
 export interface AttestResult {
@@ -118,10 +163,14 @@ export interface AttestResult {
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
-/** The 32-byte binding of a receipt key and a build: sha256 of canonical JSON. Goes into the platform's report data. */
-export function attestBinding(receiptKeyPem: string, buildSha256: string): Buffer {
+/**
+ * The 32-byte binding of a receipt key, a build and (optional) the issuer's nonce: sha256 of canonical JSON.
+ * Goes into the platform's report data.
+ */
+export function attestBinding(receiptKeyPem: string, buildSha256: string, nonce?: string): Buffer {
   if (!HEX64.test(buildSha256)) throw new Error("the build sha256 must be 64 hex characters");
-  return Buffer.from(sha(canonical({ v: 1, type: "stet-attest-binding", receipt_key_sha256: keyFingerprint(receiptKeyPem), build_sha256: buildSha256 })), "hex");
+  if (nonce !== undefined && !HEX64.test(nonce)) throw new Error("the nonce must be 64 hex characters");
+  return Buffer.from(sha(canonical({ v: 1, type: "stet-attest-binding", receipt_key_sha256: keyFingerprint(receiptKeyPem), build_sha256: buildSha256, ...(nonce !== undefined ? { nonce } : {}) })), "hex");
 }
 
 /** Shape problems of an attestation in a request. */
@@ -129,10 +178,11 @@ export function attestationShapeProblems(a: unknown): string[] {
   const x = a as Partial<Attestation> | null;
   if (!x || typeof x !== "object" || Array.isArray(x)) return ["attestation must be an object"];
   const p: string[] = [];
-  for (const k of Object.keys(x)) if (!["platform", "evidence", "certs", "binding_sha256", "evidence_sha256"].includes(k)) p.push(`unknown field attestation.${k}`);
+  for (const k of Object.keys(x)) if (!["platform", "evidence", "certs", "binding_sha256", "evidence_sha256", "nonce"].includes(k)) p.push(`unknown field attestation.${k}`);
   if (!TEE_PLATFORMS.includes(x.platform as TeePlatform)) p.push(`attestation.platform must be one of ${TEE_PLATFORMS.join(", ")}`);
   if (typeof x.evidence !== "string" || !x.evidence || Buffer.from(x.evidence, "base64").toString("base64") !== x.evidence) p.push("attestation.evidence must be canonical base64");
   if (x.certs !== undefined && (!Array.isArray(x.certs) || !x.certs.every((c) => typeof c === "string"))) p.push("attestation.certs must be a list of PEM strings");
+  if (x.nonce !== undefined) p.push(...nonceShapeProblems(x.nonce).map((m) => `attestation.${m}`));
   if (!HEX64.test(String(x.binding_sha256))) p.push("attestation.binding_sha256 must be 64 hex characters");
   if (!HEX64.test(String(x.evidence_sha256))) p.push("attestation.evidence_sha256 must be 64 hex characters");
   else if (typeof x.evidence === "string" && TEE_PLATFORMS.includes(x.platform as TeePlatform) && evidenceDigest(x.platform as TeePlatform, Buffer.from(x.evidence, "base64")) !== x.evidence_sha256) p.push("attestation.evidence_sha256 does not match the evidence");
@@ -155,15 +205,19 @@ export function hardwareShapeProblems(h: unknown): string[] {
 }
 
 /** Make the attestation part of a request. Checks what can be checked without the vendor chain (report data). */
-export function makeAttestation(platform: TeePlatform, evidence: Buffer, certs: string[] | undefined, receiptKeyPem: string, buildSha256: string): Attestation {
+export function makeAttestation(platform: TeePlatform, evidence: Buffer, certs: string[] | undefined, receiptKeyPem: string, buildSha256: string, nonce?: AttestNonce): Attestation {
   if (!TEE_PLATFORMS.includes(platform)) throw new Error(`--tee must be one of ${TEE_PLATFORMS.join(", ")}`);
-  const binding = attestBinding(receiptKeyPem, buildSha256);
+  if (nonce !== undefined) {
+    const np = nonceShapeProblems(nonce);
+    if (np.length) throw new Error(`the nonce file is not valid: ${np.join("; ")}`);
+  }
+  const binding = attestBinding(receiptKeyPem, buildSha256, nonce?.nonce);
   if (platform === "sev-snp") {
     if (evidence.length !== SNP_REPORT_LEN) throw new Error(`a SEV-SNP report is ${SNP_REPORT_LEN} bytes, this file has ${evidence.length}`);
     if (!evidence.subarray(SNP.reportData, SNP.reportData + 64).equals(reportData64(binding))) throw new Error(`REPORT_DATA is not the binding of this receipt key and build: put ${reportData64(binding).toString("hex")} into REPORT_DATA (stet agent attest --binding)`);
     if (!certs || certs.length !== 3) throw new Error("sev-snp needs --certs with 3 PEM certificates: VCEK, ASK, ARK (from the AMD KDS)");
   }
-  return { platform, evidence: evidence.toString("base64"), ...(certs?.length ? { certs } : {}), binding_sha256: binding.toString("hex"), evidence_sha256: evidenceDigest(platform, evidence) };
+  return { platform, evidence: evidence.toString("base64"), ...(certs?.length ? { certs } : {}), binding_sha256: binding.toString("hex"), evidence_sha256: evidenceDigest(platform, evidence), ...(nonce ? { nonce } : {}) };
 }
 
 const P384_N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
@@ -180,7 +234,7 @@ export function evidenceDigest(platform: TeePlatform, evidence: Buffer): string 
   const r = be(evidence.subarray(SNP.signature, SNP.signature + 72));
   let s = be(evidence.subarray(SNP.signature + 72, SNP.signature + 144));
   if (s > P384_N >> 1n) s = P384_N - s;
-  const hex = (n: bigint) => Buffer.from(n.toString(16).padStart(144, "0"), "hex");
+  const hex = (n: bigint) => Buffer.from(n.toString(16).padStart(96, "0"), "hex");
   return sha(Buffer.concat([evidence.subarray(0, SNP.signature), hex(r), hex(s)]));
 }
 
@@ -211,7 +265,7 @@ function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha2
   if (!buildSha256) return fail("binding_mismatch", "attestation needs agent.build: the binding covers the receipt key and the build");
   let binding: Buffer;
   try {
-    binding = attestBinding(receiptKeyPem, buildSha256);
+    binding = attestBinding(receiptKeyPem, buildSha256, a.nonce?.nonce);
   } catch (e) {
     return fail("binding_mismatch", (e as Error).message);
   }
@@ -221,6 +275,8 @@ function verifyAttestationInner(a: Attestation, receiptKeyPem: string, buildSha2
   const pp = attestPolicyProblems(policy);
   if (pp.length) return fail("no_policy", `the attestation policy is not valid: ${pp.join("; ")}`);
   if (!policy["sev-snp"]) return fail("no_policy", "no sev-snp entry in the issuer's attestation policy");
+  // The signature, age and single use of the nonce are checked by the issuer against its state (agentcert.ts).
+  if (policy["sev-snp"].requires_nonce && !a.nonce) return fail("nonce_missing", "the policy requires an issuer nonce: get one with stet issuer attest-nonce, then attest with --nonce");
   return verifySevSnp(Buffer.from(a.evidence, "base64"), a.certs ?? [], binding, policy["sev-snp"], at);
 }
 

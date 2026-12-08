@@ -22,7 +22,7 @@ import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_L
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { attestPolicyProblems } from "./tee";
+import { attestPolicyProblems, minTcbWarning } from "./tee";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
@@ -133,8 +133,9 @@ Certified agents (see AGENT-CERT.md):
   agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
                                --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
   agent build [--mandate <file>] [--out f]   Build fingerprint from agent.build in .stet/config.yml (pinned model, prompts, tools, MCP, code) → .stet/agent/build.json
-  agent attest --tee sev-snp|tdx|nvidia-cc|tpm --evidence <report> [--certs <chain.pem>]   Put platform evidence into
-                               request.json, bound to the receipt key and the build. --binding prints the report data to use
+  agent attest --tee sev-snp|tdx|nvidia-cc|tpm --evidence <report> [--certs <chain.pem>] [--nonce <nonce.json>]   Put platform
+                               evidence into request.json, bound to the receipt key, the build and the issuer's nonce.
+                               --binding [--nonce <nonce.json>] prints the report data to use
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
@@ -163,7 +164,10 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
                                must verify; audited needs an accredited tester's red-team statement for the request's build,
                                with keys fetched from the tester's domain (local key files only with --trust-local-keys, logged)
              [--attest-policy policy.json]   Verify the request's attestation (stet-attest-policy: vendor roots, allowed
-                               measurements) and add hardware (attested) to the certificate; fails when it does not verify
+                               measurements) and add hardware (attested) to the certificate; fails when it does not verify,
+                               or when the evidence or nonce is already in the state. Warns when the policy has no min_tcb
+  issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
+                               (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
   issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>   Accredit a tester
   issuer tester remove <domain> --root-key - --state <dir>
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
@@ -1261,7 +1265,19 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       const req = JSON.parse(readFileSync(p, "utf8")) as AgentRequest;
       if (!verifyRequest(req)) fail("BAD_ARGS", "request.json does not verify: run stet agent init again", flags);
       const build = req.agent.build?.sha256 ?? fail("BAD_ARGS", "the request has no build fingerprint: run stet agent build, then stet agent init (the attestation binds the receipt key and the build)", flags);
-      const binding = T.attestBinding(req.agent.receipt_key, build!);
+      const nonceFile = str(flags, "nonce");
+      if (nonceFile && !existsSync(nonceFile)) fail("NOT_FOUND", `no such file: ${nonceFile}`, flags);
+      let nonce: import("./tee").AttestNonce | undefined;
+      if (nonceFile) {
+        try {
+          nonce = JSON.parse(readFileSync(nonceFile, "utf8")) as import("./tee").AttestNonce;
+        } catch (e) {
+          fail("BAD_ARGS", `${nonceFile}: ${(e as Error).message}`, flags);
+        }
+        const np = T.nonceShapeProblems(nonce);
+        if (np.length) fail("BAD_ARGS", `${nonceFile} is not a stet-attest-nonce: ${np.join("; ")}`, flags);
+      }
+      const binding = T.attestBinding(req.agent.receipt_key, build!, nonce?.nonce);
       if (flags.binding === true) {
         const rd = Buffer.concat([binding, Buffer.alloc(32)]).toString("hex");
         return out({ binding: binding.toString("hex"), report_data_64: rd, fields: T.BINDING_FIELD }, () => [`binding  ${binding.toString("hex")}`, `64-byte report data: ${rd}`, ...Object.entries(T.BINDING_FIELD).map(([k, v]) => `  ${k.padEnd(9)} ${v}`)].join("\n"), flags);
@@ -1277,7 +1293,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) fail("BAD_ARGS", "the folder key is not the request's receipt_key", flags);
       let attestation: import("./tee").Attestation;
       try {
-        attestation = T.makeAttestation(tee, readFileSync(ev!), certs, req.agent.receipt_key, build!);
+        attestation = T.makeAttestation(tee, readFileSync(ev!), certs, req.agent.receipt_key, build!, nonce);
       } catch (e) {
         return fail("BAD_ARGS", (e as Error).message, flags);
       }
@@ -1369,6 +1385,14 @@ async function issuerCommand(pos: string[], flags: Flags) {
         name: str(flags, "name"),
       });
       return out({ ok: true, key_id: doc.key_id, role: doc.role, not_before: doc.not_before, not_after: doc.not_after }, () => `Delegated ${doc.key_id} (${doc.role}) ${doc.not_before} to ${doc.not_after}`, flags);
+    }
+    case "attest-nonce": {
+      // A fresh nonce for the operator's attestation (since 0.13, AGENT-CERT.md, Freshness).
+      const { makeAttestNonce } = await import("./agentcert");
+      const n = makeAttestNonce(state(), loadPrivateKey(need("key")));
+      const outFile = str(flags, "out");
+      if (outFile) writeFileSync(outFile, JSON.stringify(n, null, 2) + "\n");
+      return out(outFile ? { ok: true, out: outFile, nonce: n.nonce, issued: n.issued, key_id: n.key_id } : n, () => (outFile ? `Wrote ${outFile} (nonce ${n.nonce.slice(0, 16)}…, ${n.issued}). Send it to the operator: stet agent attest --binding --nonce ${outFile}, then the report, then stet agent attest --tee … --nonce ${outFile}` : JSON.stringify(n, null, 2)), flags);
     }
     case "issue": {
       const reqFile = pos[1];
@@ -1619,7 +1643,11 @@ function attestPolicy(flags: Flags): import("./tee").AttestPolicy | undefined {
   }
   const problems = attestPolicyProblems(p);
   if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-attest-policy: ${problems.join("; ")}`, flags);
-  return p as import("./tee").AttestPolicy;
+  const policy = p as import("./tee").AttestPolicy;
+  // min_tcb stays optional, but an issuer must see that it accepts any firmware (review of PR #36).
+  const warning = minTcbWarning(policy, f);
+  if (warning) process.stderr.write(`${warning}\n`);
+  return policy;
 }
 
 /** stet keys show | new --alg ed25519|p256 | hardware --kind secure-enclave|tpm|pkcs11 (since 0.13). */

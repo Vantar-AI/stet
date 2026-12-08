@@ -4,7 +4,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as nodeSig
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { buildManifest } from "../src/build";
 import { ALG_EDDSA, ALG_ES256, H, parseSign1, signSign1, verifySign1 } from "../src/cose";
 import { createHardwareKey, HARDWARE_BACKENDS, HardwareUnavailable, loadHardwareSigner } from "../src/hwkeys";
@@ -14,7 +14,7 @@ import { generateEd25519, generateP256, isSigner as isSignerKey, keyFingerprint,
 import { queryHmac } from "../src/privacy";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, verifyReceipts, writeReceipt } from "../src/receipts";
 import { exportStatements, verifyStatements } from "../src/scitt";
-import { attestBinding, attestPolicyProblems, evidenceDigest, makeAttestation, splitPem, verifyAttestation, verifySevSnp, type Attestation, type AttestPolicy } from "../src/tee";
+import { attestBinding, attestPolicyProblems, evidenceDigest, makeAttestation, minTcbWarning, splitPem, verifyAttestation, verifySevSnp, type Attestation, type AttestNonce, type AttestPolicy } from "../src/tee";
 import { makeChain, makeReport, MEASUREMENT } from "./helpers/snp";
 
 const VEC = join(import.meta.dir, "vectors");
@@ -271,12 +271,11 @@ function operatorWithBuild(dir: string): AgentRequest {
   return buildRequest(dir, { id: "agent:acme.example/bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, buildFile });
 }
 
-function attested(dir: string, chain = makeChain(), over: Partial<Parameters<typeof makeReport>[0]> = {}) {
-  const req = operatorWithBuild(dir);
-  const binding = attestBinding(req.agent.receipt_key, req.agent.build!.sha256);
+function attested(dir: string, chain = makeChain(), over: Partial<Parameters<typeof makeReport>[0]> = {}, nonce?: AttestNonce, req = operatorWithBuild(dir)) {
+  const binding = attestBinding(req.agent.receipt_key, req.agent.build!.sha256, nonce?.nonce);
   const report = makeReport({ reportData: Buffer.concat([binding, Buffer.alloc(32)]), chipId: chain.chipId, tcb: chain.tcb, ...over }, chain.vcek.privateKey);
   const { sig: _s, ...body } = req;
-  const attestation = makeAttestation("sev-snp", report, chain.pems, req.agent.receipt_key, req.agent.build!.sha256);
+  const attestation = makeAttestation("sev-snp", report, chain.pems, req.agent.receipt_key, req.agent.build!.sha256, nonce);
   const signed = sealWith(folderPrivateKey(dir), { ...body, attestation }) as AgentRequest;
   const arkSha = keyFingerprint(new X509Certificate(chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
   const policy: AttestPolicy = { v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: [arkSha], measurements: [MEASUREMENT.toString("hex")] } };
@@ -544,7 +543,7 @@ test("F-5: a renewal needs fresh attestation evidence unless the policy allows r
   const is = issuerState();
   const cert = issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: a.policy, issued: "2026-12-10T00:00:00.000Z" });
   const renew = (policy: AttestPolicy) => renewIntoState(is.state, cert.serial, a.req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-11T00:00:00.000Z" });
-  expect(() => renew(a.policy)).toThrow(/same attestation evidence/);
+  expect(() => renew(a.policy)).toThrow(/evidence_reused.*sac_2026_000001/);
   // The same report with s replaced by n - s and other unsigned bytes has the same evidence_sha256.
   const raw = Buffer.from(a.req.attestation!.evidence, "base64");
   const mal = Buffer.from(raw);
@@ -635,6 +634,171 @@ test.skipIf(process.platform !== "darwin")("F-4: a shared, planted or changed he
     chmodSync(bin, 0o777);
     expect(() => H.seHelperPath()).toThrow(/writable by group or others/);
     expect(existsSync(join(process.cwd(), "planted"))).toBe(false);
+  } finally {
+    if (old === undefined) delete process.env.STET_CACHE_DIR;
+    else process.env.STET_CACHE_DIR = old;
+  }
+});
+
+// ---------- review N-1, N-2, N-3, min_tcb ----------
+
+const lastLog = (state: string) => JSON.parse(readLogLines(state).at(-1)!) as Record<string, unknown>;
+
+test("N-3: evidence_sha256 normal form is r and low s as 48-byte big-endian (fixed vector: AMD Milan sample)", () => {
+  const r = milan().report;
+  expect(evidenceDigest("sev-snp", r)).toBe("3c41b795551edb23df7294c645475540455b379c2ff88eacbfff3d4ff3710d72");
+  // The same by hand, as AGENT-CERT.md says it.
+  const N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+  const be = (b: Buffer) => BigInt(`0x${Buffer.from(b).reverse().toString("hex")}`);
+  let sv = be(r.subarray(0x2a0 + 72, 0x2a0 + 144));
+  if (sv > N >> 1n) sv = N - sv;
+  const b48 = (n: bigint) => Buffer.from(n.toString(16).padStart(96, "0"), "hex");
+  expect(b48(sv).length).toBe(48);
+  expect(sha(Buffer.concat([r.subarray(0, 0x2a0), b48(be(r.subarray(0x2a0, 0x2a0 + 72))), b48(sv)]))).toBe(evidenceDigest("sev-snp", r));
+});
+
+test("N-1: a report is used once in the whole issuer state, on issue and renew, also when only the log has it", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  const is = issuerState();
+  const issue = (policy = a.policy, req = a.req) => issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued: "2026-12-10T00:00:00.000Z" });
+  const cert = issue();
+  const line = lastLog(is.state);
+  expect(line).toMatchObject({ event: "issue", evidence_sha256: cert.hardware!.evidence_sha256, min_tcb: "none" });
+  expect(line.attest_nonce).toBeUndefined();
+  // A second issue with the same report (the reviewer's reuse.ts): refused.
+  expect(() => issue()).toThrow(/evidence_reused.*sac_2026_000001/);
+  // The certificate file is gone: the log line still refuses it.
+  rmSync(join(is.state, "certs", `${cert.serial}.json`));
+  expect(() => issue()).toThrow(/evidence_reused.*log line/);
+  // Another agent of another operator with the same report bytes (binding differs) never gets past the state check either.
+  const op2 = join(tmp, "op2");
+  mkdirSync(op2);
+  const b = attested(op2);
+  const stolen = sealWith(folderPrivateKey(op2), (({ sig: _s, ...x }) => x)({ ...b.req, attestation: a.req.attestation }) as AgentRequest) as AgentRequest;
+  expect(() => issue(a.policy, stolen)).toThrow(/evidence_reused/);
+  // A new report for the same agent is fine.
+  const fresh = attested(op, a.chain, {}, undefined, a.req);
+  expect(fresh.req.attestation!.evidence_sha256).not.toBe(a.req.attestation!.evidence_sha256);
+  expect(issue({ ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, ark_sha256: [fresh.arkSha] } }, fresh.req).hardware).toBeDefined();
+  // allow_evidence_reuse turns the check off.
+  expect(issue({ ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, allow_evidence_reuse: true } }).hardware).toBeDefined();
+});
+
+test("min_tcb: optional, but without it issue warns and the log line records min_tcb none", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const a = attested(op);
+  expect(minTcbWarning(a.policy, "p.json")).toMatch(/p.json has no sev-snp.min_tcb.*min_tcb: none/);
+  const withTcb: AttestPolicy = { ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, min_tcb: { bl: 0, tee: 0, snp: 0, ucode: 0 } } };
+  expect(minTcbWarning(withTcb, "p.json")).toBeUndefined();
+  expect(minTcbWarning({ v: 1, type: "stet-attest-policy" }, "p.json")).toBeUndefined();
+  const is = issuerState();
+  issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: withTcb, issued: "2026-12-10T00:00:00.000Z" });
+  expect(lastLog(is.state).min_tcb).toBeUndefined();
+  // A certificate without hardware never gets the attestation fields.
+  issueIntoState(is.state, a.req, { level: "verified", checks: CHECKS, priv: is.key, issued: "2026-12-10T00:00:00.000Z" });
+  expect(Object.keys(lastLog(is.state)).filter((k) => ["evidence_sha256", "attest_nonce", "min_tcb"].includes(k))).toEqual([]);
+});
+
+test("N-1: issuer nonce: requires_nonce, signed by this issuer, max_age_days, used once", () => {
+  process.env.STET_TODAY = "2026-12-10";
+  const is = issuerState();
+  const op = join(tmp, "op");
+  mkdirSync(op);
+  const req = operatorWithBuild(op);
+  const chain = makeChain();
+  const nonce = makeAttestNonce(is.state, is.key, "2026-12-09T12:00:00.000Z");
+  expect(nonce).toMatchObject({ v: 1, type: "stet-attest-nonce", key_id: "t-1", issued: "2026-12-09T12:00:00.000Z" });
+  expect(nonce.nonce).toMatch(/^[0-9a-f]{64}$/);
+  expect(makeAttestNonce(is.state, is.key).nonce).not.toBe(nonce.nonce);
+  // The nonce is part of the binding.
+  expect(attestBinding(req.agent.receipt_key, req.agent.build!.sha256, nonce.nonce).equals(attestBinding(req.agent.receipt_key, req.agent.build!.sha256))).toBe(false);
+  const a = attested(op, chain, {}, nonce, req);
+  const pol = (extra: Record<string, unknown> = {}): AttestPolicy => ({ ...a.policy, "sev-snp": { ...a.policy["sev-snp"]!, requires_nonce: true, max_age_days: 2, ...extra } });
+  const issue = (r: AgentRequest, policy = pol(), issued = "2026-12-10T00:00:00.000Z") => issueIntoState(is.state, r, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policy, issued });
+  // No nonce but the policy requires one.
+  const plain = attested(op, chain, {}, undefined, req);
+  expect(() => issue(plain.req)).toThrow(/nonce_missing/);
+  // A nonce of another issuer.
+  const other = issuerState2();
+  const foreign = attested(op, chain, {}, makeAttestNonce(other.state, other.key, "2026-12-09T12:00:00.000Z"), req);
+  expect(() => issue(foreign.req)).toThrow(/nonce_invalid.*not a nonce of this issuer/);
+  // A nonce whose time was changed after signing.
+  const moved = attested(op, chain, {}, { ...nonce, issued: "2026-12-09T23:00:00.000Z" }, req);
+  expect(() => issue(moved.req)).toThrow(/nonce_invalid/);
+  // A nonce from after the issue time.
+  expect(() => issue(a.req, pol(), "2026-12-09T00:00:00.000Z")).toThrow(/nonce_invalid.*after the issue time/);
+  // Too old.
+  expect(() => issue(a.req, pol(), "2026-12-12T00:00:01.000Z")).toThrow(/nonce_expired/);
+  // A report bound without the nonce, but the attestation claims it: the binding does not match.
+  const claimed = sealWith(folderPrivateKey(op), (({ sig: _s, ...x }) => x)({ ...req, attestation: { ...plain.req.attestation!, nonce } }) as AgentRequest) as AgentRequest;
+  expect(() => issue(claimed)).toThrow(/binding_mismatch/);
+  // All good: the certificate is attested and the log line records the nonce.
+  const cert = issue(a.req);
+  expect(cert.hardware).toBeDefined();
+  expect(lastLog(is.state)).toMatchObject({ attest_nonce: nonce.nonce, evidence_sha256: cert.hardware!.evidence_sha256, min_tcb: "none" });
+  // The same nonce with a new report: used once.
+  const again = attested(op, chain, {}, nonce, req);
+  expect(again.req.attestation!.evidence_sha256).not.toBe(a.req.attestation!.evidence_sha256);
+  expect(() => issue(again.req)).toThrow(/nonce_reused/);
+  // Policy: max_age_days only with requires_nonce.
+  expect(attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)], max_age_days: 1 } }).join()).toContain("requires_nonce");
+  expect(attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: ["a".repeat(64)], measurements: ["b".repeat(96)], requires_nonce: true, max_age_days: 0 } }).join()).toContain("max_age_days");
+  expect(attestPolicyProblems(pol())).toEqual([]);
+});
+
+function issuerState2() {
+  const state = join(tmp, "issuer2");
+  const root = generateEd25519();
+  const k = generateEd25519();
+  delegate(state, privateKeyFromPem(root.privatePem), { publicPem: k.publicPem, role: "issuing", keyId: "t-1", validFrom: "2026-12-01", validUntil: "2027-12-31", ts: "2026-12-01T00:00:00.000Z" });
+  return { state, key: privateKeyFromPem(k.privatePem) };
+}
+
+test.skipIf(process.platform !== "darwin")("N-2: every parent of the helper cache must be safe (0777 non-sticky refused, sticky like /tmp allowed)", async () => {
+  const H = await import("../src/hwkeys");
+  const { chmodSync } = await import("node:fs");
+  const { spawnSync } = await import("node:child_process");
+  const hash = (await import("node:crypto")).createHash("sha256").update(H.SE_HELPER_SOURCE).digest("hex").slice(0, 16);
+  const old = process.env.STET_CACHE_DIR;
+  const plant = (parentMode: number) => {
+    const parent = join(tmp, `parent-${parentMode.toString(8)}`);
+    const base = join(parent, "stet");
+    mkdirSync(join(base, "bin"), { recursive: true, mode: 0o700 });
+    chmodSync(base, 0o700);
+    chmodSync(join(base, "bin"), 0o700);
+    const bin = join(base, "bin", `stet-se-${hash}`);
+    writeFileSync(bin, "#!/bin/sh\n", { mode: 0o700 });
+    writeFileSync(`${bin}.sha256`, sha(readFileSync(bin)) + "\n", { mode: 0o600 });
+    // Bun's chmodSync drops the sticky bit: use chmod(1).
+    expect(spawnSync("chmod", [parentMode.toString(8), parent]).status).toBe(0);
+    process.env.STET_CACHE_DIR = base;
+    return bin;
+  };
+  try {
+    plant(0o777);
+    expect(() => H.seHelperPath()).toThrow(/group or others can write without the sticky bit/);
+    plant(0o775);
+    expect(() => H.seHelperPath()).toThrow(/without the sticky bit/);
+    const bin = plant(0o1777);
+    expect(H.seHelperPath()).toBe(bin);
+    // A parent of the parent counts too.
+    const deep = join(tmp, "open", "a", "b");
+    mkdirSync(join(deep, "stet", "bin"), { recursive: true, mode: 0o700 });
+    chmodSync(join(tmp, "open"), 0o777);
+    process.env.STET_CACHE_DIR = join(deep, "stet");
+    expect(() => H.seHelperPath()).toThrow(/inside .*open/);
+    // The path as written also counts: a symlink in an open folder is refused even if its target is private.
+    const { symlinkSync } = await import("node:fs");
+    mkdirSync(join(tmp, "target", "stet", "bin"), { recursive: true, mode: 0o700 });
+    symlinkSync(join(tmp, "target"), join(tmp, "open", "link"));
+    process.env.STET_CACHE_DIR = join(tmp, "open", "link", "stet");
+    expect(() => H.seHelperPath()).toThrow(/inside .*open/);
+    expect(() => H.assertSafeParents(join(tmp, "target", "stet"), "x")).not.toThrow();
   } finally {
     if (old === undefined) delete process.env.STET_CACHE_DIR;
     else process.env.STET_CACHE_DIR = old;

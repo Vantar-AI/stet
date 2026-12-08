@@ -114,6 +114,9 @@ export interface LogEntry {
   renews?: string; // renew: the serial this certificate replaces
   key_ref?: string; // key: the key_id that was delegated or revoked; tester: the tester's domain
   tester_sha256?: string; // tester: sha256 of the canonical JSON of the root-signed tester entry (absent on removal)
+  evidence_sha256?: string; // issue, renew with hardware (since 0.13): the attestation evidence, used once
+  attest_nonce?: string; // issue, renew with hardware: the issuer nonce in the binding, used once
+  min_tcb?: "none"; // issue, renew with sev-snp hardware: the policy had no min_tcb (any firmware passed)
   key_id: string; // key that signed this line ("root" for key events)
   prev: string | null; // sha256 of the previous raw line
   sig: string;
@@ -162,7 +165,7 @@ export function trustedKey(issuer: IssuerDoc | undefined, keyId: string, roots: 
 }
 
 /** Check a signed object made by `keyId`: "root" means the issuer root itself. */
-function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: IssuerDoc | undefined, roots: string[], opts: { on?: string; roles?: KeyRole[] }): string | undefined {
+export function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: IssuerDoc | undefined, roots: string[], opts: { on?: string; roles?: KeyRole[] }): string | undefined {
   if (keyId === "root") {
     if (!issuer || !roots.length || !rootTrusted(issuer, roots)) return "the issuer root is not a trusted Stet root";
     return verifySealed(issuer.root, doc) ? undefined : "bad signature by the root";

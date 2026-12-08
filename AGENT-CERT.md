@@ -171,6 +171,7 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 | `renews` | For `renew`: the serial of the certificate it replaces |
 | `key_ref` | For `key`: the key that was delegated or revoked. For `tester`: the tester's domain. |
 | `tester_sha256` | For a `tester` accreditation (since 0.13): sha256 of the canonical JSON of the root-signed tester entry |
+| `evidence_sha256`, `attest_nonce`, `min_tcb` | For `issue` and `renew` of a certificate with `hardware` (since 0.13): the attestation's `evidence_sha256`, its issuer nonce (if any), and `"none"` when the attestation policy had no `min_tcb`. The issuer uses the first two to refuse a second use. |
 | `key_id` | The key that signed the line. `root` for `key` and `tester` events; other keys may not write them. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
 
@@ -406,11 +407,11 @@ stet keys                                  # algorithm, storage, key sha256
 The agent runs in a confidential VM. The operator binds the VM's attestation to the receipt key and the build:
 
 ```bash
-stet agent attest --binding                                     # the 32-byte binding and the 64-byte report data
-stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem
+stet agent attest --binding [--nonce nonce.json]                # the 32-byte binding and the 64-byte report data
+stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem [--nonce nonce.json]
 ```
 
-`binding = sha256(canonical JSON {"build_sha256": agent.build.sha256, "receipt_key_sha256": sha256 of receipt_key SPKI DER, "type": "stet-attest-binding", "v": 1})`. The request needs a build fingerprint. The binding goes into the field each platform signs:
+`binding = sha256(canonical JSON {"build_sha256": agent.build.sha256, "nonce": <issuer nonce>, "receipt_key_sha256": sha256 of receipt_key SPKI DER, "type": "stet-attest-binding", "v": 1})`. `nonce` is there only when the operator attests with `--nonce` (see [Freshness](#freshness)). The request needs a build fingerprint. The binding goes into the field each platform signs:
 
 | Platform | Field | Stet verifies |
 |---|---|---|
@@ -419,7 +420,7 @@ stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem
 | `nvidia-cc` | the 32-byte nonce of the GPU attestation report | no, carried only |
 | `tpm` | `qualifyingData` of `TPM2_Quote`: the binding | no, carried only |
 
-`stet agent attest` adds `attestation: {platform, evidence (base64), certs, binding_sha256, evidence_sha256}` to `request.json` and signs the request again with the receipt key. Run it after `stet agent init`. Evidence for a platform Stet does not verify is never `attested`.
+`stet agent attest` adds `attestation: {platform, evidence (base64), certs, binding_sha256, evidence_sha256, nonce}` to `request.json` and signs the request again with the receipt key. Run it after `stet agent init`. Evidence for a platform Stet does not verify is never `attested`.
 
 ### Issuer checks (sev-snp)
 
@@ -431,7 +432,9 @@ stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem
                "min_tcb": { "bl": 3, "tee": 0, "snp": 8, "ucode": 115 } } }
 ```
 
-The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
+The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/attest-policy.v1.schema.json)): lists of lowercase hex of the exact length, no unknown fields. Optional: `vmpl` (0 to 3, default 0), `min_tcb` (strongly recommended: the oldest firmware you accept), `requires_nonce`, `max_age_days` (only with `requires_nonce`), `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug` (tests only).
+
+`min_tcb` stays optional. Without it, any firmware version passes, also one with known flaws. Then `stet issuer issue` and `stet issuer renew` print a warning, and the log line of the certificate records `min_tcb: "none"`. Anyone who reads the log sees which certificates were issued without a firmware floor.
 
 1. The report is 1184 bytes, version 2, 3 or 5 (the versions whose field offsets Stet checked), `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
 2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be in `ark_sha256`. Stet does not pin AMD keys in code. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`; ARK-Milan is `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9`, ARK-Genoa `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` (fetched 2026-12-08; check them yourself).
@@ -442,18 +445,33 @@ The policy is checked strictly ([schema/attest-policy.v1.schema.json](schema/att
 7. `REPORT_DATA` is the binding of this request's `receipt_key` and `build.sha256`.
 8. `MEASUREMENT` is in `measurements`. An empty list is not a valid policy.
 
-`evidence_sha256`: the bytes after the signature (0x330 to 0x49f) are not signed, and `(r, s)` and `(r, n - s)` are both valid, so a report has many byte forms. For SEV-SNP the hash is over a normal form: `sha256(bytes 0x000..0x29f || r || low s)`, r and s as 48-byte big-endian. Other platforms: sha256 of the raw bytes.
+`evidence_sha256`: the bytes after the signature (0x330 to 0x49f) are not signed, and `(r, s)` and `(r, n - s)` are both valid, so a report has many byte forms. For SEV-SNP the hash is over a normal form: `sha256(bytes 0x000..0x29f || r || low s)`, r and s as 48-byte big-endian (the P-384 values; the report stores them in 72-byte little-endian fields whose high bytes are zero). Other platforms: sha256 of the raw bytes. Test vector: the AMD Milan sample in `test/vectors/attestation/sev-snp-milan/report.bin` has `evidence_sha256` `3c41b795551edb23df7294c645475540455b379c2ff88eacbfff3d4ff3710d72`.
 
-Renew: with `--attest-policy`, a renewal must bring a new report. The same `evidence_sha256` as the old certificate is refused, unless the policy sets `allow_evidence_reuse`. There is no issuer nonce yet: a report the operator made earlier is accepted once.
+#### One use per report
 
-Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`.
+The issuer refuses an `evidence_sha256` that is already in its state: in the `hardware` of a certificate in its certificates folder, or in the `evidence_sha256` of a log line. This holds for issue and renew, for every agent. A renewal must bring a new report. The policy can turn this off with `allow_evidence_reuse`.
+
+#### Freshness
+
+A SEV-SNP report has no time and no counter. One use per report does not show when a report was made: an operator can make a report today and send it in a year. For freshness the issuer gives a nonce first:
+
+```bash
+stet issuer attest-nonce --key - --state <dir> --out nonce.json   # issuer: random 32 bytes, time, signed by an issuing or auditor key
+stet agent attest --binding --nonce nonce.json                    # operator: the report data now covers the nonce
+stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem --nonce nonce.json
+```
+
+The nonce goes into the binding, so the report was made after the nonce's `issued` time. The request carries the signed nonce. With `requires_nonce: true` in the policy, the issuer refuses an attestation without a nonce (`nonce_missing`). A nonce in a request is always checked: it must be signed by an issuing or auditor key of this issuer that was valid on the nonce's day, and its time must not be after the issue time (`nonce_invalid`). With `max_age_days`, the nonce may be at most that many days old at issue time (`nonce_expired`). A nonce is used once: the log line records it as `attest_nonce`, and a second use is refused (`nonce_reused`), unless `allow_evidence_reuse`. `max_age_days` without `requires_nonce` is not a valid policy, because only the nonce gives a time.
+
+Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`, `evidence_reused`, `nonce_missing`, `nonce_invalid`, `nonce_expired`, `nonce_reused`.
 
 ### Limits
 
 - Attestation proves which code ran with the key, not that the decisions were right. A measured VM can run a bad prompt or a wrong guardrail.
 - It is true on `verified_on`. The VM can restart with other code later; the measurement then changes only if the operator attests again. Renew needs `--attest-policy` again, else the new certificate has no `hardware`.
 - It proves the key was in a VM with an allowed measurement. That the measurement is the image of `agent.build` is the issuer's decision when it fills `measurements`. `agent.build.proof` stays `declared`.
-- No revocation of AMD keys (CRL) yet. Without `min_tcb` any firmware version passes.
+- No revocation of AMD keys (CRL) yet. Without `min_tcb` any firmware version passes; the log line then says `min_tcb: "none"`.
+- Without `requires_nonce`, a report can be old. It is used once, but its age is not known.
 
 ## What a certificate does not prove
 
