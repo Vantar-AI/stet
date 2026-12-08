@@ -1,8 +1,9 @@
 // The Stet issuer side: root and issuing keys, key documents, the issuance log and the revocation list.
 // SECURITY CODE (rope 1). Format: AGENT-CERT.md. The code is public; it is useless without the Stet keys.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
+import { randomBytes, type KeyObject } from "node:crypto";
 import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { today } from "./spec";
 
@@ -247,12 +248,136 @@ export function readLogLines(state: string): string[] {
 
 /** Append one signed, hash-chained line to the issuance log. */
 export function appendLog(state: string, priv: KeyObject, keyId: string, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts = nowIso()): LogEntry {
-  const lines = readLogLines(state);
-  const last = lines[lines.length - 1];
-  const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
+  // Under the state lock: two writers must not read the same last line and both append a line with the same seq.
+  return withStateLock(state, () => {
+    const lines = readLogLines(state);
+    const last = lines[lines.length - 1];
+    const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
+    mkdirSync(state, { recursive: true });
+    appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
+    return entry;
+  });
+}
+
+// ---------- state lock (review M-3) ----------
+
+export const LOCK_FILE = ".lock";
+const LOCK_TIMEOUT_MS = 15_000;
+const LOCK_STALE_MS = 120_000;
+const held = new Map<string, { token: string; depth: number }>();
+
+interface LockDoc {
+  pid: number;
+  host: string;
+  ts: number; // ms since 1970
+  token: string;
+}
+
+const sleepMs = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function readLock(path: string): LockDoc | undefined {
+  try {
+    const d = JSON.parse(readFileSync(path, "utf8")) as LockDoc;
+    return typeof d?.token === "string" && Number.isInteger(d.pid) && typeof d.ts === "number" && typeof d.host === "string" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Why a lock file is stale, or undefined when its holder may still run: older than staleMs, or its process is gone
+ * (same host only). An unreadable lock counts by its file time (a holder that died while writing it).
+ */
+function staleWhy(path: string, d: LockDoc | undefined, staleMs: number, now: number): string | undefined {
+  if (!d) {
+    try {
+      return now - statSync(path).mtimeMs > staleMs ? "unreadable and old" : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  if (now - d.ts > staleMs) return `older than ${staleMs} ms`;
+  if (d.host === hostname() && d.pid !== process.pid && !pidAlive(d.pid)) return `process ${d.pid} is gone`;
+  return undefined;
+}
+
+/** Remove a stale lock only if it is still the one we judged stale (another process may have replaced it). */
+function breakStaleLock(path: string, seen: LockDoc | undefined): void {
+  const aside = `${path}.stale-${randomBytes(6).toString("hex")}`;
+  try {
+    renameSync(path, aside);
+  } catch {
+    return; // gone already
+  }
+  const got = readLock(aside);
+  if ((got?.token ?? null) === (seen?.token ?? null)) {
+    unlinkSync(aside);
+    return;
+  }
+  // We moved a fresh lock: put it back unless a new one is there already.
+  try {
+    linkSync(aside, path);
+  } catch {}
+  unlinkSync(aside);
+}
+
+/**
+ * Run `fn` holding the issuer state lock (<state>/.lock, created with O_EXCL). Reentrant in one process. Waits up to
+ * timeoutMs for another holder; breaks a stale lock (older than staleMs, or its process is gone on this host).
+ * Issue and renew hold it from the reuse checks to the log line (review M-3), appendLog always.
+ */
+export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: number; staleMs?: number } = {}): T {
   mkdirSync(state, { recursive: true });
-  appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
-  return entry;
+  const path = join(state, LOCK_FILE);
+  const mine = held.get(path);
+  if (mine) {
+    mine.depth++;
+    try {
+      return fn();
+    } finally {
+      mine.depth--;
+    }
+  }
+  const timeoutMs = o.timeoutMs ?? LOCK_TIMEOUT_MS;
+  const staleMs = o.staleMs ?? LOCK_STALE_MS;
+  const token = randomBytes(16).toString("hex");
+  const start = Date.now();
+  for (;;) {
+    try {
+      const fd = openSync(path, "wx", 0o600);
+      try {
+        writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), ts: Date.now(), token } satisfies LockDoc));
+      } finally {
+        closeSync(fd);
+      }
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    const d = readLock(path);
+    if (staleWhy(path, d, staleMs, Date.now())) {
+      breakStaleLock(path, d);
+      continue;
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is locked by another stet process${d ? ` (pid ${d.pid} on ${d.host})` : ""}: try again; if no stet issuer command runs, remove ${path}`);
+    sleepMs(25 + Math.floor(Math.random() * 25));
+  }
+  held.set(path, { token, depth: 1 });
+  try {
+    return fn();
+  } finally {
+    held.delete(path);
+    if (readLock(path)?.token === token) unlinkSync(path);
+  }
 }
 
 /** Write a new key pair. The private key file is mode 0600; move it into a password manager and delete it. */

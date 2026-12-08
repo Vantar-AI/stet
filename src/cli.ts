@@ -178,6 +178,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--trust-extra-root root.pem]   Also trust this vendor root (not pinned): warns, logged as extra_root_sha256
   issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
                                (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
+             [--agent agent:<id>] [--receipt-key <public.pem>]   (0.14) the nonce is valid only for this agent and/or
+                               receipt key; issue refuses it for another (nonce_wrong_subject)
   issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>   Accredit a tester
   issuer tester remove <domain> --root-key - --state <dir>
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
@@ -1357,6 +1359,9 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         }
         const np = T.nonceShapeProblems(nonce);
         if (np.length) fail("BAD_ARGS", `${nonceFile} is not a stet-attest-nonce: ${np.join("; ")}`, flags);
+        // A nonce for another agent or receipt key fails at the issuer (nonce_wrong_subject): say so now.
+        if (nonce!.agent !== undefined && nonce!.agent !== req.agent.id) fail("BAD_ARGS", `${nonceFile} is for ${nonce!.agent}, this request for ${req.agent.id}: ask the issuer for a nonce for this agent`, flags);
+        if (nonce!.receipt_key_sha256 !== undefined && nonce!.receipt_key_sha256 !== keyFingerprint(req.agent.receipt_key)) fail("BAD_ARGS", `${nonceFile} is for another receipt key: ask the issuer for a nonce for this folder's key`, flags);
       }
       const binding = T.attestBinding(req.agent.receipt_key, build!, nonce?.nonce);
       if (flags.binding === true) {
@@ -1470,7 +1475,17 @@ async function issuerCommand(pos: string[], flags: Flags) {
     case "attest-nonce": {
       // A fresh nonce for the operator's attestation (since 0.13, AGENT-CERT.md, Freshness).
       const { makeAttestNonce } = await import("./agentcert");
-      const n = makeAttestNonce(state(), loadPrivateKey(need("key")));
+      const rk = str(flags, "receipt-key");
+      if (rk && !existsSync(rk)) fail("NOT_FOUND", `no such file: ${rk}`, flags);
+      let receiptKeySha256: string | undefined;
+      if (rk) {
+        try {
+          receiptKeySha256 = keyFingerprint(readFileSync(rk, "utf8"));
+        } catch (e) {
+          fail("BAD_ARGS", `${rk} is not a public key PEM: ${(e as Error).message}`, flags);
+        }
+      }
+      const n = makeAttestNonce(state(), loadPrivateKey(need("key")), undefined, { agent: str(flags, "agent"), receiptKeySha256 });
       const outFile = str(flags, "out");
       if (outFile) writeFileSync(outFile, JSON.stringify(n, null, 2) + "\n");
       return out(outFile ? { ok: true, out: outFile, nonce: n.nonce, issued: n.issued, key_id: n.key_id } : n, () => (outFile ? `Wrote ${outFile} (nonce ${n.nonce.slice(0, 16)}…, ${n.issued}). Send it to the operator: stet agent attest --binding --nonce ${outFile}, then the report, then stet agent attest --tee … --nonce ${outFile}` : JSON.stringify(n, null, 2)), flags);

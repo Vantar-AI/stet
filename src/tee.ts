@@ -42,6 +42,8 @@ export interface AttestNonce {
   nonce: string; // 64 hex, random
   issued: string; // ISO time
   key_id: string; // the issuer key that signed it
+  agent?: string; // since 0.14: only for this agent id (stet issuer attest-nonce --agent)
+  receipt_key_sha256?: string; // since 0.14: only for this receipt key, sha256 of its SPKI DER (--receipt-key)
   sig: string;
 }
 
@@ -51,16 +53,21 @@ export function minTcbWarning(policy: AttestPolicy, file: string): string | unde
   return `warning: ${file} has no sev-snp.min_tcb: any SEV-SNP firmware version passes, also one with known flaws. The log line records min_tcb: none. Set min_tcb to the oldest firmware you accept.`;
 }
 
+/** hardware.nonce_sha256: sha256 of the 32 nonce bytes (not of the hex text). */
+export const nonceSha256 = (nonce: string): string => sha(Buffer.from(nonce, "hex"));
+
 /** Shape problems of a signed nonce (the signature is checked by the issuer against its own keys). */
 export function nonceShapeProblems(n: unknown): string[] {
   const x = n as Partial<AttestNonce> | null;
   if (!x || typeof x !== "object" || Array.isArray(x)) return ["nonce must be an object"];
   const p: string[] = [];
-  for (const k of Object.keys(x)) if (!["v", "type", "nonce", "issued", "key_id", "sig"].includes(k)) p.push(`unknown field nonce.${k}`);
+  for (const k of Object.keys(x)) if (!["v", "type", "nonce", "issued", "key_id", "agent", "receipt_key_sha256", "sig"].includes(k)) p.push(`unknown field nonce.${k}`);
   if (x.v !== 1 || x.type !== "stet-attest-nonce") p.push("nonce is not a stet-attest-nonce v1");
   if (!HEX64.test(String(x.nonce))) p.push("nonce.nonce must be 64 hex characters");
   if (typeof x.issued !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(x.issued) || Number.isNaN(Date.parse(x.issued))) p.push("nonce.issued must be an ISO time");
   if (typeof x.key_id !== "string" || !x.key_id) p.push("nonce.key_id must be a string");
+  if (x.agent !== undefined && (typeof x.agent !== "string" || !/^agent:[a-z0-9.-]+\/[a-z0-9][a-z0-9._-]*$/.test(x.agent))) p.push("nonce.agent must be an agent id (agent:<domain>/<name>)");
+  if (x.receipt_key_sha256 !== undefined && !HEX64.test(String(x.receipt_key_sha256))) p.push("nonce.receipt_key_sha256 must be 64 hex characters");
   if (typeof x.sig !== "string") p.push("nonce.sig must be a string");
   return p;
 }
@@ -73,6 +80,7 @@ export interface HardwarePart {
   verified_on: string; // YYYY-MM-DD, the day the issuer checked the evidence
   evidence_sha256: string;
   root_sha256: string; // sha256 of the vendor root key (SPKI DER) the chain ends in
+  nonce_sha256?: string; // since 0.14: sha256 of the 32 bytes of the issuer nonce in the binding, when there was one
 }
 
 export interface SnpTcb {
@@ -173,6 +181,7 @@ export type AttestProblem =
   | "nonce_invalid" // not a nonce this issuer signed, or not valid at issue time
   | "nonce_expired" // older than max_age_days
   | "nonce_reused"
+  | "nonce_wrong_subject" // since 0.14: the nonce names another agent or receipt key
   | "no_policy";
 
 export interface AttestResult {
@@ -216,13 +225,14 @@ export function hardwareShapeProblems(h: unknown): string[] {
   const x = h as Partial<HardwarePart> | null;
   if (!x || typeof x !== "object" || Array.isArray(x)) return ["hardware must be an object"];
   const p: string[] = [];
-  for (const k of Object.keys(x)) if (!["kind", "platform", "measurement", "verified_on", "evidence_sha256", "root_sha256"].includes(k)) p.push(`unknown field hardware.${k}`);
+  for (const k of Object.keys(x)) if (!["kind", "platform", "measurement", "verified_on", "evidence_sha256", "root_sha256", "nonce_sha256"].includes(k)) p.push(`unknown field hardware.${k}`);
   if (x.kind !== "tee") p.push("hardware.kind must be tee");
   if (!VERIFIED_PLATFORMS.includes(x.platform as TeePlatform)) p.push(`hardware.platform must be one Stet verifies: ${VERIFIED_PLATFORMS.join(", ")}`);
   if (typeof x.measurement !== "string" || !/^[0-9a-f]{2,256}$/.test(x.measurement)) p.push("hardware.measurement must be lowercase hex");
   if (typeof x.verified_on !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(x.verified_on)) p.push("hardware.verified_on must be YYYY-MM-DD");
   if (!HEX64.test(String(x.evidence_sha256))) p.push("hardware.evidence_sha256 must be 64 hex characters");
   if (!HEX64.test(String(x.root_sha256))) p.push("hardware.root_sha256 must be 64 hex characters");
+  if (x.nonce_sha256 !== undefined && !HEX64.test(String(x.nonce_sha256))) p.push("hardware.nonce_sha256 must be 64 hex characters");
   return p;
 }
 

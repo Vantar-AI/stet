@@ -489,6 +489,8 @@ Turin reports are still refused (`unsupported_product`, other TCB layout); the r
 
 The issuer refuses an `evidence_sha256` that is already in its state: in the `hardware` of a certificate in its certificates folder, or in the `evidence_sha256` of a log line. This holds for issue and renew, for every agent. A renewal must bring a new report. The policy can turn this off with `allow_evidence_reuse`.
 
+Since 0.14 `stet issuer issue` and `stet issuer renew` hold a lock on the issuer state from these checks to the log line: `<state>/.lock`, made with `O_EXCL` (pid, host, time, a random token). Two issues of the same report at the same time: exactly one succeeds, the other gets `evidence_reused`. Every log append holds it too, so two writers never append the same `seq`. A second command waits up to 15 seconds. A lock older than 2 minutes, or whose process is gone (same host), is stale and is removed. If a command says the state is locked and no `stet issuer` command runs, remove the file.
+
 #### Freshness
 
 A SEV-SNP report has no time and no counter. One use per report does not show when a report was made: an operator can make a report today and send it in a year. For freshness the issuer gives a nonce first:
@@ -499,9 +501,17 @@ stet agent attest --binding --nonce nonce.json                    # operator: th
 stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem --nonce nonce.json
 ```
 
-The nonce goes into the binding, so the report was made after the nonce's `issued` time. The request carries the signed nonce. With `requires_nonce: true` in the policy, the issuer refuses an attestation without a nonce (`nonce_missing`). A nonce in a request is always checked: it must be signed by an issuing or auditor key of this issuer that was valid on the nonce's day, and its time must not be after the issue time (`nonce_invalid`). With `max_age_days`, the nonce may be at most that many days old at issue time (`nonce_expired`). A nonce is used once: the log line records it as `attest_nonce`, and a second use is refused (`nonce_reused`), unless `allow_evidence_reuse`. `max_age_days` without `requires_nonce` is not a valid policy, because only the nonce gives a time.
+The nonce goes into the binding, so the report was made after the nonce's `issued` time. The request carries the signed nonce. With `requires_nonce: true` in the policy, the issuer refuses an attestation without a nonce (`nonce_missing`). A nonce in a request is always checked: it must be signed by an issuing or auditor key of this issuer that was valid on the nonce's day, and its time must not be after the issue time (`nonce_invalid`). With `max_age_days`, the nonce may be at most that many days old at issue time (`nonce_expired`). A nonce is used once: the log line records it as `attest_nonce`, the certificate (since 0.14) as `hardware.nonce_sha256` (sha256 of the 32 nonce bytes), and a second use is refused (`nonce_reused`) when either is in the state, unless `allow_evidence_reuse`. `max_age_days` without `requires_nonce` is not a valid policy, because only the nonce gives a time.
 
-Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`, `evidence_reused`, `nonce_missing`, `nonce_invalid`, `nonce_expired`, `nonce_reused`.
+Since 0.14 the issuer can bind a nonce to one agent and/or one receipt key:
+
+```bash
+stet issuer attest-nonce --key - --state <dir> --agent agent:acme.com/bot --receipt-key public.pem --out nonce.json
+```
+
+The nonce then carries `agent` and `receipt_key_sha256` (sha256 of the SPKI DER), signed with the rest. At issue and renew, a nonce for another agent id or another receipt key is refused (`nonce_wrong_subject`). `stet agent attest --nonce` refuses it already on the operator's side. Without the flags a nonce is valid for any request of this issuer, as in 0.13.
+
+Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256, nonce_sha256}` (`nonce_sha256` since 0.14, only when the binding had a nonce; verifiers before 0.14 reject a certificate with it, they fail closed) and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `vmpl_mismatch`, `debug_allowed`, `migration_agent_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`, `evidence_reused`, `nonce_missing`, `nonce_invalid`, `nonce_expired`, `nonce_reused`, `nonce_wrong_subject` (since 0.14).
 
 ### Limits
 
