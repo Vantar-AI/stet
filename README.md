@@ -142,7 +142,11 @@ stet act record --action issue_refund --agent agent:acme.com/bot --decision ask 
   --amount 150.00 --currency USD --args-file args.json --result-file result.json
 ```
 
-The receipt keeps only hashes of the arguments and the result. `stet agent verify --receipts` then flags any call that ran outside the mandate, over a limit, or without the needed approval. `--observe` reports without blocking, so you can watch first and enforce later. Hooks for PraisonAI: [examples/praisonai](examples/praisonai/). Format: [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012).
+The receipt keeps only hashes of the arguments and the result. `stet agent verify --receipts` then flags any call that ran outside the mandate, over a limit, or without the needed approval. `--observe` reports without blocking, so you can watch first and enforce later. Format: [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012).
+
+- PraisonAI hooks: [examples/praisonai](examples/praisonai/)
+- Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
+- OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
 
 ## Agents that sign their web requests (Web Bot Auth)
 
