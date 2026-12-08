@@ -6,6 +6,8 @@ import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey } from "./wba";
+import { judgeEvidence, resolveEvidence } from "./evidence";
+import { today } from "./spec";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 
@@ -29,6 +31,10 @@ export interface AgentVerifyOptions {
   roots?: TrustRoots;
   wellKnown?: (domain: string) => string; // tests: where to find a domain's stet-agent.json
   wbaDirectory?: (domain: string) => string; // tests: where to find a domain's Web Bot Auth key directory
+  evidenceDir?: string; // folder with the tester statements the certificate lists (EVIDENCE.md)
+  evidenceKeysFiles?: string[]; // testers' stet-evidence-keys.json files, for offline checks
+  evidenceUrl?: (operatorDomain: string, sha256: string) => string; // tests: where a statement is published
+  evidenceKeysUrl?: (domain: string) => string; // tests: where a tester's keys are published
 }
 
 export interface AgentVerifyReport {
@@ -93,7 +99,31 @@ async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: st
 }
 
 async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
-  return withDisclosures(await checkOneInner(cert, o, roots, known), cert, known.disclosures);
+  return withDisclosures(await withEvidence(await checkOneInner(cert, o, roots, known), cert, o), cert, known.disclosures);
+}
+
+/**
+ * Tester statements (EVIDENCE.md): read each one the certificate lists (local folder, else the operator's
+ * .well-known), check it with the tester's published key. Failures count only at audited; a statement that
+ * cannot be read is evidence_unchecked, a warning, never a pass.
+ */
+async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions): Promise<CertCheck> {
+  if (r.reasons.includes("bad_format")) return r;
+  if (!cert.evidence && cert.level !== "audited") return r;
+  const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl });
+  const v = judgeEvidence(cert, resolved, o.on ?? today());
+  if (cert.evidence) r.evidence = v.results;
+  r.warnings.push(...v.warnings);
+  for (const f of v.failures) {
+    if (!r.reasons.includes(f.reason)) r.reasons.push(f.reason);
+    r.details.push(`${f.reason}: ${f.detail}`);
+  }
+  if (v.failures.length) {
+    r.valid = false;
+    r.status = "invalid";
+    r.label = null;
+  }
+  return r;
 }
 
 /** The mandate the receipts are checked against: the disclosed view, and how many fields stay hidden. */

@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "type": "stet-evidence-keys",
+  "domain": "redteam.example",
+  "keys": [
+    {
+      "key_sha256": "a8b0a711b8d2d97a4003d294afc82def9eeab127ded2e6b3569e56ed2347cc40",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAdye0GS+HMufzU9RNLX+qrYJGome1wc4zaOH3ACdoA/I=\n-----END PUBLIC KEY-----\n",
+      "not_after": "2027-12-31"
+    }
+  ]
+}

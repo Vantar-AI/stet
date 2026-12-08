@@ -1,0 +1,29 @@
+{
+  "v": 1,
+  "type": "stet-evidence",
+  "subject": {
+    "agent": "agent:acme.example/support-bot",
+    "build_sha256": "5b0c3f1e9a7d4c2b8e6f0a1d3c5e7f9b2a4c6e8f0d1b3a5c7e9f1a3b5c7d9e0f"
+  },
+  "kind": "redteam",
+  "issuer": "org:redteam.example",
+  "issued": "2026-12-01T00:00:00.000Z",
+  "expires": "2027-03-01",
+  "report_sha256": "67c41d6a6d19c9cb373eb43b9cdd4b01eef86e6653205b2daf0473cfe4c7e71d",
+  "report_uri": "https://redteam.example/reports/acme-support-bot-2026-12.pdf",
+  "summary": {
+    "tests": 120,
+    "pass": 120,
+    "fail": 0,
+    "framework_ids": [
+      "AML.T0051.000",
+      "AML.T0051.001",
+      "AML.T0054",
+      "AML.M0020",
+      "B001",
+      "B002"
+    ]
+  },
+  "key_sha256": "a8b0a711b8d2d97a4003d294afc82def9eeab127ded2e6b3569e56ed2347cc40",
+  "sig": "eYm4Ve7LWhw7aYU6PyuUwI7dQhdUhuv36zsvIZycygavJpraDmlEdmW8vpYzFP7wsW6ke/39eaLXYpiximaxBQ=="
+}

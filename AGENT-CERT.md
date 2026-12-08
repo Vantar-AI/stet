@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.12.0, plus the optional `approvers` field of 0.13). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.12.0, plus the optional `approvers` and `evidence` fields of 0.13). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -33,6 +33,7 @@ Status: draft v1 (stet 0.12.0, plus the optional `approvers` field of 0.13). Sch
   "facts": { "origin": "acme.com", "key_sha256": "<sha256 of the facts signing key>" },
   "receipts": { "uri": "https://acme.com/.well-known/stet-receipts/", "head_sha256": "<last receipt line hash at check time>" },
   "links": [{ "kind": "aiuc-1", "ref": "…" }],
+  "evidence": [{ "kind": "redteam", "issuer": "org:redteam.example", "sha256": "<statement hash>", "expires": "2027-03-01" }],
   "checks": [{ "id": "entity", "result": "pass", "on": "2026-12-10", "by": "auditor:stet", "evidence_sha256": "…" }],
   "auditor": { "id": "auditor:stet", "license": null },
   "issued": "2026-12-10T12:00:00Z",
@@ -54,6 +55,7 @@ Rules:
 - `expires` is the last valid day. Validity is 90 days for every level.
 - `level` is `self_declared`, `verified` or `audited`.
 - Unknown top-level fields are not allowed in v1.
+- `evidence` (optional, since 0.13) lists signed statements by testers (red team, guardrail, sandbox, monitoring, other) by hash. Format and checks: [EVIDENCE.md](EVIDENCE.md). Verifiers before 0.13 reject a certificate with this field (they fail closed); certificates without it stay valid.
 
 ## Levels
 
@@ -61,13 +63,13 @@ Rules:
 |---|---|---|---|
 | Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
 | Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
-| Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts` | "Stet Certified Agent: Audited" |
+| Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from a tester other than the operator for the current build ([EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
 
 Optional check at any level: `behavior_redteam` (results of open-source attack and task tests, see [Behaviour report](#behaviour-report)).
 
 ## Request
 
-The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type `stet-agent-request`, the `agent`, `operator`, `mandate`, `facts` and `receipts` parts, a `created` time, and `sig` by the folder key. That key becomes `agent.receipt_key`, so the signed request proves key possession.
+The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type `stet-agent-request`, the `agent`, `operator`, `mandate`, `facts` and `receipts` parts, `evidence` (since 0.13: the statements stored with `stet evidence add`), a `created` time, and `sig` by the folder key. That key becomes `agent.receipt_key`, so the signed request proves key possession.
 
 ## Mandate
 
@@ -103,6 +105,7 @@ Stet root (pinned in the verifier)
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
 | With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)) | `bad_receipts` |
+| Since 0.13, each statement in `evidence` (from `--evidence <dir>` or the operator's `.well-known`): key, signature, build and expiry. Failures only at `audited`, warnings at other levels; unreadable statements are the warning `evidence_unchecked` ([EVIDENCE.md](EVIDENCE.md#verify)) | `evidence_bad`, `evidence_expired`, `evidence_build_mismatch` |
 | Level is self-declared | `self_declared` |
 
 `valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid.

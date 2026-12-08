@@ -12,6 +12,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
+import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
   loadRevocations,
@@ -114,6 +115,7 @@ export interface AgentRequest {
   facts?: { origin: string; key_sha256: string };
   receipts?: { uri?: string; head_sha256?: string };
   links?: { kind: string; ref: string }[];
+  evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
   sig: string; // by agent.receipt_key: proves the operator holds that key
 }
 
@@ -128,6 +130,7 @@ export interface AgentCert {
   facts?: { origin: string; key_sha256: string };
   receipts?: { uri?: string; head_sha256?: string };
   links?: { kind: string; ref: string }[];
+  evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
   checks: Check[];
   auditor: { id: string; license: string | null };
   issued: string; // ISO time
@@ -173,6 +176,7 @@ export interface RequestInput {
   receiptsUri?: string;
   wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
   buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
+  warnings?: string[]; // receives notes, for example evidence statements that were left out
 }
 
 function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
@@ -237,6 +241,8 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     mandate,
     facts: { origin: input.domain, key_sha256: keyFingerprint(receiptKey) },
     receipts: input.receiptsUri || head ? { uri: input.receiptsUri, head_sha256: head } : undefined,
+    // Tester statements stored with stet evidence add (EVIDENCE.md): only those for this agent and build.
+    evidence: requestEvidence(evidenceDir(stetDir(root)), input.id, build?.material_sha256, created.slice(0, 10), input.warnings),
   };
   return clean(sealWith(folderPrivateKey(root), body)) as AgentRequest;
 }
@@ -295,7 +301,7 @@ export function writeRequest(root: string, req: AgentRequest): string {
 }
 
 function certBody(req: AgentRequest) {
-  return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links };
+  return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links, evidence: req.evidence };
 }
 
 /** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. */
@@ -356,6 +362,7 @@ export interface IssueOptions {
   license?: string; // auditor license id, for auditor keys
   hide?: string[]; // fields to replace with salted digests (disclose.ts HIDEABLE)
   onDisclosures?: (disclosures: string[]) => void; // receives the disclosures for the operator; never published
+  evidence?: IssueEvidence; // the statements the request lists and the testers' keys (EVIDENCE.md)
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -373,6 +380,9 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (!samePublicKey(publicPemOf(o.priv), o.keyDoc.public_key)) throw new Error("the private key does not match the key document");
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
+  const expires = addDays(day, o.days ?? DEFAULT_DAYS);
+  // Every listed statement must verify; audited needs a tester's red-team statement for this build (EVIDENCE.md).
+  checkIssueEvidence(req, o.level, o.evidence, day, expires);
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
@@ -383,7 +393,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     auditor: o.keyDoc.role === "auditor" ? { id: o.keyDoc.auditor!, license: o.license ?? null } : { id: "auditor:stet", license: null },
     issued,
     not_before: day,
-    expires: addDays(day, o.days ?? DEFAULT_DAYS),
+    expires,
     status_uri: o.registry ? `${o.registry.replace(/\/+$/, "")}/v1/agents/${o.serial}.json` : undefined,
     issuer: { name: o.issuerName, key_id: o.keyDoc.key_id },
   };
@@ -539,7 +549,10 @@ export type Reason =
   | "self_declared"
   | "build_changed"
   | "build_unreported"
-  | "superseded";
+  | "superseded"
+  | "evidence_bad"
+  | "evidence_expired"
+  | "evidence_build_mismatch";
 
 export interface CertCheck {
   valid: boolean; // true only for a Stet Certified certificate with no failed check
@@ -558,6 +571,7 @@ export interface CertCheck {
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[] };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
+  evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
 }
 
 export interface VerifyOptions {
@@ -574,7 +588,7 @@ export interface VerifyOptions {
 }
 
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "runtime", "autonomy", "web_bot_auth", "build"];
-const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
+const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
 export function certShapeProblems(c: unknown): string[] {
@@ -614,6 +628,7 @@ export function certShapeProblems(c: unknown): string[] {
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
   if (m?.summary && typeof m.summary === "object") p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
+  p.push(...certEvidenceProblems(x.evidence));
   const i = x.issuer as AgentCert["issuer"] | undefined;
   if (!i || typeof i.key_id !== "string") p.push("issuer needs key_id");
   for (const k of ["not_before", "expires"]) if (typeof x[k] !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(x[k] as string)) p.push(`${k} must be YYYY-MM-DD`);
