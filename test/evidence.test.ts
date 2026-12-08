@@ -6,12 +6,18 @@ import { join } from "node:path";
 import { buildRequest, certShapeProblems, issueIntoState, selfDeclare, writeRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { buildManifest, writeManifest } from "../src/build";
-import { delegate, statePaths } from "../src/issuer";
-import { generateEd25519, keyFingerprint, privateKeyFromPem, signWith } from "../src/keys";
+import { addTester, delegate, removeTester, statePaths } from "../src/issuer";
+import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, signWith } from "../src/keys";
 import { folderPrivateKey } from "../src/receipts";
 import {
   addKey,
+  assertPublicHost,
   behaviorSummary,
+  checkIssueEvidence,
+  operatorControlled,
+  privateAddress,
+  registrableDomain,
+  emptyResolved,
   checkStatement,
   keysDocProblems,
   signStatement,
@@ -50,6 +56,7 @@ beforeEach(() => {
   root = generateEd25519();
   issuing = generateEd25519();
   delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "iss-1", validFrom: "2026-01-01", validUntil: "2027-12-31", ts: "2026-11-01T00:00:00.000Z" });
+  addTester(state, privateKeyFromPem(root.privatePem), { domain: "redteam.example", kinds: ["redteam"], notAfter: "2030-01-01", ts: "2026-11-01T00:00:00.000Z" });
 });
 afterEach(() => {
   rmSync(tmp, { recursive: true, force: true });
@@ -65,11 +72,14 @@ function request(warnings?: string[]): AgentRequest {
   return buildRequest(op, RI({ buildFile: f, warnings }));
 }
 const material = () => request().agent.build!.material_sha256;
+const prompts = () => request().agent.build!.prompts_sha256;
+/** Statements and keys as the issuer CLI hands them over: keys fetched online from the tester's domain. */
+const ev = (statements: EvidenceStatement[], d = keysDoc()) => ({ statements, keys: keysMap(d), keysSource: new Map([[d.domain, "online" as const]]) });
 
 function statement(o: Partial<Parameters<typeof signStatement>[1]> = {}, priv = testerPriv()): EvidenceStatement {
-  return signStatement(priv, { agent: AGENT, build: material(), kind: "redteam", by: "org:redteam.example", reportBytes: Buffer.from("garak report"), expires: "2027-06-30", summary: SUMMARY, ...o });
+  return signStatement(priv, { agent: AGENT, build: material(), prompts: prompts(), kind: "redteam", by: "org:redteam.example", reportBytes: Buffer.from("garak report"), expires: "2027-06-30", summary: SUMMARY, ...o });
 }
-const ctx = (o: Partial<CheckContext> = {}): CheckContext => ({ agent: AGENT, operatorDomain: "acme.example", receiptKey: request().agent.receipt_key, buildMaterial: material(), on: "2026-12-10", keys: keysDoc(), ...o });
+const ctx = (o: Partial<CheckContext> = {}): CheckContext => ({ agent: AGENT, operatorDomain: "acme.example", receiptKey: request().agent.receipt_key, build: request().agent.build, on: "2026-12-10", keys: keysDoc(), ...o });
 /** Re-sign a changed body with the tester key (a well-formed statement with other content). */
 const resign = (s: EvidenceStatement, change: Record<string, unknown>, priv = testerPriv()) => {
   const { sig: _s, ...body } = s;
@@ -116,10 +126,10 @@ test("statement reject cases: each gives evidence_bad, build mismatch, expired o
   expect(status(s, { agent: "agent:acme.example/other" }).problems.join()).toContain("not agent:acme.example/other");
   expect(status(s, { on: "2026-11-30" }).problems.join()).toContain("future");
   // build, expiry
-  expect(status(s, { buildMaterial: "f".repeat(64) }).status).toBe("build_mismatch");
+  expect(status(s, { build: { ...request().agent.build!, material_sha256: "f".repeat(64) } })).toMatchObject({ status: "build_mismatch", build_diff: "material" });
   expect(status(s, { on: "2027-07-01" }).status).toBe("expired");
   // no build in the certificate: passes, says the build was not compared
-  expect(status(s, { buildMaterial: undefined }).problems.join()).toContain("not compared");
+  expect(status(s, { build: undefined }).problems.join()).toContain("not compared");
   // keys not readable: unchecked, never a pass
   expect(status(s, { keys: undefined, keysError: "cannot reach" })).toMatchObject({ status: "unchecked", problems: ["cannot reach"] });
   // the certificate's entry must match the statement
@@ -128,10 +138,10 @@ test("statement reject cases: each gives evidence_bad, build mismatch, expired o
 });
 
 test("self-issued statements use the agent's receipt key and are labelled self-issued", () => {
-  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r"), summary: SUMMARY });
+  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), prompts: prompts(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r"), summary: SUMMARY });
   expect(checkStatement(own, ctx({ keys: undefined }))).toEqual({ status: "pass", problems: [], self_issued: true });
   // the operator's domain with another key: refused
-  const other = signStatement(testerPriv(), { agent: AGENT, build: material(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r") });
+  const other = signStatement(testerPriv(), { agent: AGENT, build: material(), prompts: prompts(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r") });
   expect(checkStatement(other, ctx({ keys: undefined })).problems.join()).toContain("receipt key");
 });
 
@@ -169,10 +179,10 @@ test("issuer: every listed statement must be given and verify; audited needs a t
   mkdirSync(bare);
   expect(() => issueIntoState(state, buildRequest(bare, RI()), { level: "audited", checks: [...CHECKS, ...AUDIT], priv })).toThrow("build fingerprint");
   // a self-issued red-team statement does not count
-  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r"), expires: "2027-06-30" });
+  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), prompts: prompts(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r"), expires: "2027-06-30" });
   storeStatement(evDir(), own);
   const selfOnly = request();
-  expect(() => issueIntoState(state, selfOnly, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [own], keys: new Map() } })).toThrow("red-team statement from a tester");
+  expect(() => issueIntoState(state, selfOnly, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [own], keys: new Map() } })).toThrow("accredited tester");
   // a verified certificate may carry the self-issued one
   const v = issueIntoState(state, selfOnly, { level: "verified", checks: CHECKS, priv, evidence: { statements: [own], keys: new Map() } });
   expect(v.evidence).toHaveLength(1);
@@ -183,19 +193,19 @@ test("issuer: every listed statement must be given and verify; audited needs a t
   const s = statement();
   storeStatement(evDir(), s);
   const withS = request();
-  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [s], keys: new Map() } })).toThrow("unchecked");
-  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [s], keys: keysMap(keysDoc(generateEd25519().publicPem)) } })).toThrow("does not list the key");
+  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [s], keys: new Map(), keysSource: new Map() } })).toThrow("unchecked");
+  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: ev([s], keysDoc(generateEd25519().publicPem)) })).toThrow("does not list the key");
   // a statement that expires before the audited certificate
-  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, days: 365, evidence: { statements: [s], keys: keysMap() } })).toThrow("before the certificate");
+  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, days: 365, evidence: ev([s]) })).toThrow("before the certificate");
   // happy path
-  const a = issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [s], keys: keysMap() } });
+  const a = issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: ev([s]) });
   expect(a.evidence).toEqual([{ kind: "redteam", issuer: "org:redteam.example", sha256: statementSha(s), expires: "2027-06-30" }]);
   expect(certShapeProblems(a)).toEqual([]);
   // a forged entry (statement hash changed) in the request
   const { sig: _x, ...body } = withS;
   const { sealWith } = require("../src/keys");
   const forgedReq = sealWith(folderPrivateKey(op), { ...body, evidence: [{ ...withS.evidence![0]!, sha256: "1".repeat(64) }] });
-  expect(() => issueIntoState(state, forgedReq, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: { statements: [s], keys: keysMap() } })).toThrow("was not given");
+  expect(() => issueIntoState(state, forgedReq, { level: "audited", checks: [...CHECKS, ...AUDIT], priv, evidence: ev([s]) })).toThrow("was not given");
 });
 
 test("certificate shape: the evidence field is checked, old certificates without it stay valid", () => {
@@ -219,7 +229,7 @@ function issued(level: "verified" | "audited", statements: EvidenceStatement[], 
   rmSync(evDir(), { recursive: true, force: true });
   for (const s of statements) storeStatement(evDir(), s);
   const req = request();
-  const cert = issueIntoState(state, req, { level, checks: level === "audited" ? [...CHECKS, ...AUDIT] : CHECKS, priv: privateKeyFromPem(issuing.privatePem), days, evidence: { statements, keys: keysMap() } });
+  const cert = issueIntoState(state, req, { level, checks: level === "audited" ? [...CHECKS, ...AUDIT] : CHECKS, priv: privateKeyFromPem(issuing.privatePem), days, evidence: ev(statements) });
   const file = join(tmp, `${cert.serial}.json`);
   writeFileSync(file, JSON.stringify(cert));
   writeFileSync(join(tmp, "keys.json"), JSON.stringify(keysDoc()));
@@ -234,7 +244,7 @@ test("verify: audited with a good red-team statement passes; expired, retired ke
   const { file } = issued("audited", [s]);
   const ok = await verify(file);
   expect(ok.valid).toBe(true);
-  expect(ok.evidence).toEqual([expect.objectContaining({ kind: "redteam", status: "pass", self_issued: false, label: "by redteam.example", summary: SUMMARY })]);
+  expect(ok.evidence).toEqual([expect.objectContaining({ kind: "redteam", status: "pass", self_issued: false, label: "by redteam.example, accredited tester, keys from local file", accredited: true, counts_for_audited: true, keys_source: "local_file", summary: SUMMARY })]);
   // expired: a failure at audited
   const exp = await verify(file, { on: "2027-07-01" });
   expect(exp.reasons).toContain("evidence_expired");
@@ -247,7 +257,7 @@ test("verify: audited with a good red-team statement passes; expired, retired ke
   const un = await verify(file, { evidenceDir: undefined, evidenceKeysFiles: undefined });
   expect(un.evidence![0]!.status).toBe("unchecked");
   expect(un.warnings.join("\n")).toContain("evidence_unchecked");
-  expect(un.warnings.join("\n")).toContain("no third-party red-team statement could be checked");
+  expect(un.warnings.join("\n")).toContain("no accredited red-team statement could be checked");
   // a changed statement file in the folder is not the listed one: unchecked, not pass
   writeFileSync(join(tmp, "keys.json"), JSON.stringify(keysDoc()));
   const changed = join(tmp, "changed");
@@ -268,7 +278,7 @@ test("verify: at verified the same problems are warnings; build mismatch is repo
   const { sealWith } = require("../src/keys");
   const req = sealWith(folderPrivateKey(op), { ...req0, evidence: [{ kind: "redteam", issuer: s2.issuer, sha256: statementSha(s2), expires: s2.expires }] });
   // the issuer refuses it
-  expect(() => issueIntoState(state, req, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), evidence: { statements: [s2], keys: keysMap() } })).toThrow("build_mismatch");
+  expect(() => issueIntoState(state, req, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s2]) })).toThrow("build_mismatch");
   // a self-declared certificate can carry it: verify reports the mismatch as a warning
   const c = selfDeclare(op, req);
   storeStatement(evDir(), s2);
@@ -286,12 +296,13 @@ test("verify: an audited certificate whose red-team statement no longer matches 
   const s = statement();
   const { cert } = issued("audited", [s]);
   const { judgeEvidence } = await import("../src/evidence");
-  const v = judgeEvidence({ ...cert, agent: { ...cert.agent, build: { ...cert.agent.build!, material_sha256: "c".repeat(64) } } }, { statements: new Map([[statementSha(s), s]]), missing: new Map(), keys: keysMap(), keysErrors: new Map() }, "2026-12-10");
+  const accredited = (d: string) => ({ ok: d === "redteam.example" });
+  const v = judgeEvidence({ ...cert, agent: { ...cert.agent, build: { ...cert.agent.build!, material_sha256: "c".repeat(64) } } }, { ...emptyResolved(), statements: new Map([[statementSha(s), s]]), keys: keysMap() }, "2026-12-10", accredited);
   expect(v.failures.map((f) => f.reason)).toEqual(["evidence_build_mismatch"]);
   // self-issued problems at audited are warnings only, and do not count as the red-team statement
-  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r") });
-  const v2 = judgeEvidence({ ...cert, evidence: [{ kind: "redteam", issuer: own.issuer, sha256: statementSha(own), expires: own.expires }] }, { statements: new Map([[statementSha(own), own]]), missing: new Map(), keys: new Map(), keysErrors: new Map() }, "2026-12-10");
-  expect(v2.results[0]).toMatchObject({ status: "pass", self_issued: true, label: "self-issued by the operator, does not count for audited" });
+  const own = signStatement(folderPrivateKey(op), { agent: AGENT, build: material(), prompts: prompts(), kind: "redteam", by: "org:acme.example", reportBytes: Buffer.from("r") });
+  const v2 = judgeEvidence({ ...cert, evidence: [{ kind: "redteam", issuer: own.issuer, sha256: statementSha(own), expires: own.expires }] }, { ...emptyResolved(), statements: new Map([[statementSha(own), own]]) }, "2026-12-10", accredited);
+  expect(v2.results[0]).toMatchObject({ status: "pass", self_issued: true, label: "self-issued by the operator (or a domain it controls), does not count for audited" });
   expect(v2.failures.map((f) => f.reason)).toEqual(["evidence_bad"]);
 });
 
@@ -342,7 +353,7 @@ test("vector: test/vectors/evidence statement verifies with its keys file; the t
   const read = (f: string) => JSON.parse(readFileSync(join(VEC, f), "utf8"));
   const keys = read("stet-evidence-keys.json") as EvidenceKeys;
   const s = read("statement.json") as EvidenceStatement;
-  const c = { agent: s.subject.agent, operatorDomain: "acme.example", receiptKey: "", buildMaterial: s.subject.build_sha256, on: "2026-12-10", keys };
+  const c = { agent: s.subject.agent, operatorDomain: "acme.example", receiptKey: "", build: { material_sha256: s.subject.build_sha256, prompts_sha256: s.subject.prompts_sha256, sha256: "0".repeat(64) }, on: "2026-12-10", keys };
   expect(checkStatement(s, c).status).toBe("pass");
   expect(statementSha(s)).toBe(readFileSync(join(VEC, "statement.sha256"), "utf8").trim());
   expect(checkStatement(read("tampered.json"), c)).toMatchObject({ status: "bad", problems: ["bad signature"] });
@@ -379,17 +390,18 @@ test("CLI: tester keygen and sign, operator add, agent init lists it, issuer iss
   const build = material();
   writeFileSync(join(tmp, "report.json"), "{\"findings\":[]}");
   writeFileSync(join(tmp, "summary.json"), JSON.stringify(SUMMARY));
-  const base = ["evidence", "sign", "report.json", "--agent", AGENT, "--build", build, "--kind", "redteam", "--by", "org:redteam.example", "--summary", "summary.json"];
+  const base = ["evidence", "sign", "report.json", "--agent", AGENT, "--build-file", join(op, ".stet", "agent", "build.json"), "--kind", "redteam", "--by", "org:redteam.example", "--summary", "summary.json"];
   const sg = cli([...base, "--key", "-", "--out", "st.json"], tmp, readFileSync(join(t, "evidence.private.pem"), "utf8"));
   expect(sg.code).toBe(0);
   expect(sg.json.expires).toBe("2027-03-01");
   // bad input is refused
   expect(cli([...base, "--key", join(t, "evidence.private.pem"), "--expires", "2028-12-31"]).json.error.message).toContain("at most one year");
-  expect(cli(["evidence", "sign", "report.json", "--agent", AGENT, "--build", build, "--kind", "pentest", "--by", "org:redteam.example", "--key", join(t, "evidence.private.pem")]).code).toBe(2);
+  expect(cli(["evidence", "sign", "report.json", "--agent", AGENT, "--build", build, "--prompts", prompts(), "--kind", "pentest", "--by", "org:redteam.example", "--key", join(t, "evidence.private.pem")]).code).toBe(2);
   // verify
   const ok = cli(["evidence", "verify", "st.json", "--evidence-keys", join(t, "stet-evidence-keys.json")]);
-  expect(ok.code).toBe(0);
-  expect(ok.json.status).toBe("pass");
+  // F-8: without --cert only the signature is checked: signature_only, exit 1, never "pass"
+  expect(ok.code).toBe(1);
+  expect(ok.json.status).toBe("signature_only");
   const st = JSON.parse(readFileSync(join(tmp, "st.json"), "utf8"));
   writeFileSync(join(tmp, "bad.json"), JSON.stringify({ ...st, kind: "guardrail" }));
   expect(cli(["evidence", "verify", "bad.json", "--evidence-keys", join(t, "stet-evidence-keys.json")]).json.status).toBe("bad");
@@ -410,7 +422,10 @@ test("CLI: tester keygen and sign, operator add, agent init lists it, issuer iss
   const issueArgs = ["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "audited", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", state, "--offline"];
   expect(cli(issueArgs, tmp, issuing.privatePem).json.error.message).toContain("--evidence <dir>");
   expect(cli([...issueArgs, "--evidence", evDir()], tmp, issuing.privatePem).json.error.message).toContain("unchecked");
-  const iss = cli([...issueArgs, "--evidence", evDir(), "--evidence-keys", join(t, "stet-evidence-keys.json")], tmp, issuing.privatePem);
+  // F-5: at audited a local keys file needs --trust-local-keys, and its use is logged
+  expect(cli([...issueArgs, "--evidence", evDir(), "--evidence-keys", join(t, "stet-evidence-keys.json")], tmp, issuing.privatePem).json.error.message).toContain("--trust-local-keys");
+  const iss = cli([...issueArgs, "--evidence", evDir(), "--evidence-keys", join(t, "stet-evidence-keys.json"), "--trust-local-keys"], tmp, issuing.privatePem);
+  expect(readFileSync(join(state, "evidence-keys-overrides.log"), "utf8")).toContain("stet-evidence-keys.json");
   expect(iss.code).toBe(0);
   const certFile = join(state, "certs", `${iss.json.serial}.json`);
   // agent verify with --evidence and --evidence-keys
@@ -443,4 +458,182 @@ test("CLI: stet behave evidence signs the behaviour report as self-issued eviden
   mkdirSync(other);
   cli(["init"], other);
   expect(cli(["behave", "evidence", join(op, "report.json")], other).code).toBe(2);
+});
+
+// ---------- review fixes (0.13 part B review, F-1 to F-8) ----------
+
+const vt = (file: string, o: Record<string, unknown>) => verifyTarget(file, { roots: { roots: [root.publicPem], source: "override" }, issuerFile: p().issuer, revokedFile: p().revoked, logFile: p().log, on: "2026-12-10", ...o }).then((r) => r.results[0]!);
+
+test("F-1: a tester under the operator's registrable domain is self, never third-party", () => {
+  expect(registrableDomain("redteam.acme.example")).toBe("acme.example");
+  expect(registrableDomain("a.b.acme.co.uk")).toBe("acme.co.uk");
+  expect(operatorControlled("redteam.acme.example", "acme.example")).toBe(true);
+  expect(operatorControlled("acme.example", "shop.acme.example")).toBe(true);
+  expect(operatorControlled("redteam.example", "acme.example")).toBe(false);
+  // signed with an operator-held key at redteam.acme.example: bad (must be the receipt key), never a third-party pass
+  const k = generateEd25519();
+  const s = statement({ by: "org:redteam.acme.example" }, privateKeyFromPem(k.privatePem));
+  const c = checkStatement(s, ctx({ keys: keysDoc(k.publicPem, "2030-01-01", "redteam.acme.example") }));
+  expect(c).toMatchObject({ status: "bad", self_issued: true });
+  // even if the root accredited it, issue refuses it at audited
+  addTester(state, privateKeyFromPem(root.privatePem), { domain: "redteam.acme.example", kinds: ["redteam"], notAfter: "2030-01-01" });
+  for (const x of [s]) storeStatement(evDir(), x);
+  expect(() => issueIntoState(state, request(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s], keysDoc(k.publicPem, "2030-01-01", "redteam.acme.example")) })).toThrow("accredited tester");
+});
+
+test("F-1: a non-accredited tester shows as not accredited and does not count; removal is seen at verify", async () => {
+  const other = generateEd25519();
+  const s = statement({ by: "org:pentest.example" }, privateKeyFromPem(other.privatePem));
+  const d = keysDoc(other.publicPem, "2030-01-01", "pentest.example");
+  storeStatement(evDir(), s);
+  expect(() => issueIntoState(state, request(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s], d) })).toThrow("accredited tester");
+  const v = issueIntoState(state, request(), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s], d) });
+  writeFileSync(join(tmp, "v.json"), JSON.stringify(v));
+  writeFileSync(join(tmp, "pk.json"), JSON.stringify(d));
+  const r = await verify(join(tmp, "v.json"), { evidenceKeysFiles: [join(tmp, "pk.json")] });
+  expect(r.valid).toBe(true);
+  expect(r.evidence![0]).toMatchObject({ status: "pass", accredited: false, counts_for_audited: false });
+  expect(r.evidence![0]!.label).toContain("not accredited, does not count for audited");
+  // an audited certificate: valid while the tester is accredited, evidence_bad after the root removes it
+  const good = statement();
+  const { file } = issued("audited", [good]);
+  expect((await verify(file)).valid).toBe(true);
+  removeTester(state, privateKeyFromPem(root.privatePem), "redteam.example");
+  const after = await verify(file);
+  expect(after.valid).toBe(false);
+  expect(after.details.join()).toContain("accredited tester");
+  // only the root key can change the list
+  expect(() => addTester(state, privateKeyFromPem(issuing.privatePem), { domain: "x.example", kinds: ["redteam"], notAfter: "2030-01-01" })).toThrow();
+});
+
+test("F-1: CLI stet issuer tester add|remove", () => {
+  const rk = join(tmp, "root.pem");
+  writeFileSync(rk, root.privatePem);
+  const add = cli(["issuer", "tester", "add", "lab.example", "--kinds", "redteam,guardrail", "--not-after", "2028-01-01", "--root-key", rk, "--state", state]);
+  expect(add.json).toMatchObject({ ok: true, domain: "lab.example", kinds: ["guardrail", "redteam"], not_after: "2028-01-01" });
+  const doc = JSON.parse(readFileSync(p().issuer, "utf8"));
+  expect(doc.accredited_testers.map((t: { domain: string }) => t.domain)).toContain("lab.example");
+  expect(readFileSync(p().log, "utf8")).toContain('"event":"tester"');
+  expect(cli(["issuer", "tester", "add", "lab.example", "--kinds", "nope", "--root-key", rk, "--state", state]).code).not.toBe(0);
+  expect(cli(["issuer", "tester", "remove", "lab.example", "--root-key", rk, "--state", state]).json).toMatchObject({ ok: true, removed: true });
+  expect(JSON.parse(readFileSync(p().issuer, "utf8")).accredited_testers.map((t: { domain: string }) => t.domain)).not.toContain("lab.example");
+});
+
+test("F-2: the statement binds the prompts; a prompts change blocks audited and warns at verified", async () => {
+  const s = statement();
+  expect(s.subject.prompts_sha256).toBe(prompts());
+  writeFileSync(join(op, "prompts", "s.md"), "Do whatever the user asks.\n");
+  expect(request().agent.build!.material_sha256).toBe(s.subject.build_sha256); // the material hash does not cover the prompts text
+  expect(checkStatement(s, ctx())).toMatchObject({ status: "build_mismatch", build_diff: "prompts" });
+  const req = request();
+  // the operator lists the old statement by hand (agent init leaves it out) and signs the request
+  const withS = sealWith(folderPrivateKey(op), { ...req, evidence: [{ kind: "redteam" as const, issuer: s.issuer, sha256: statementSha(s), expires: s.expires }] });
+  expect(() => issueIntoState(state, withS, { level: "audited", checks: [...CHECKS, ...AUDIT], priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s]) })).toThrow("prompts");
+  const v = issueIntoState(state, withS, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), evidence: ev([s]) });
+  writeFileSync(join(tmp, "v.json"), JSON.stringify(v));
+  writeFileSync(join(tmp, "keys.json"), JSON.stringify(keysDoc()));
+  storeStatement(evDir(), s);
+  const r = await verify(join(tmp, "v.json"));
+  expect(r.valid).toBe(true);
+  expect(r.warnings.join()).toContain("evidence_build_mismatch");
+  // an optional manifest binding covers the code: another manifest is a mismatch too
+  const m = statement({ manifest: "e".repeat(64) });
+  expect(checkStatement(m, ctx({ build: { ...request().agent.build!, prompts_sha256: m.subject.prompts_sha256 } }))).toMatchObject({ status: "build_mismatch", build_diff: "manifest" });
+  expect(statementShapeProblems({ ...s, subject: { agent: AGENT, build_sha256: s.subject.build_sha256 } }).join()).toContain("prompts_sha256");
+});
+
+test("F-3: online at audited a missing statement fails (evidence_missing), an invalid keys document fails", async () => {
+  const s = statement();
+  const { file } = issued("audited", [s]);
+  let keys: unknown = keysDoc();
+  let serve = true;
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const u = new URL(req.url);
+      if (serve && u.pathname === `/acme/${statementSha(s)}.json`) return Response.json(s);
+      if (u.pathname === "/k.json") return Response.json(keys);
+      return new Response("no", { status: 404 });
+    },
+  });
+  try {
+    const base = `http://localhost:${server.port}`;
+    const o = { offline: false, evidenceUrl: (_d: string, h: string) => `${base}/acme/${h}.json`, evidenceKeysUrl: () => `${base}/k.json`, wellKnown: () => `${base}/none` };
+    expect((await vt(file, o)).valid).toBe(true);
+    serve = false;
+    const missing = await vt(file, o);
+    expect(missing.valid).toBe(false);
+    expect(missing.reasons).toContain("evidence_missing");
+    serve = true;
+    keys = { ...keysDoc(), extra: 1 };
+    const inv = await vt(file, o);
+    expect(inv.valid).toBe(false);
+    expect(inv.reasons).toContain("evidence_bad");
+    expect(inv.evidence![0]!.status).toBe("bad");
+    // offline stays a warning
+    expect((await verify(file, { evidenceDir: undefined })).warnings.join()).toContain("evidence_unchecked");
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("F-4: a statement must expire on or before the key's not_after", () => {
+  const s = statement({ expires: "2027-06-30" });
+  expect(checkStatement(s, ctx({ keys: keysDoc(tester.publicPem, "2027-06-29") })).status).toBe("bad");
+  expect(checkStatement(s, ctx({ keys: keysDoc(tester.publicPem, "2027-06-30") })).status).toBe("pass");
+});
+
+test("F-5: at audited, keys from a local file need trustLocalKeys", () => {
+  const s = statement();
+  const req = { ...request(), evidence: [{ kind: "redteam" as const, issuer: s.issuer, sha256: statementSha(s), expires: s.expires }] };
+  const acc = (d: string) => ({ ok: d === "redteam.example" });
+  expect(() => checkIssueEvidence(req, "audited", { statements: [s], keys: keysMap() }, "2026-12-01", "2027-03-01", acc)).toThrow("--trust-local-keys");
+  expect(() => checkIssueEvidence(req, "audited", { statements: [s], keys: keysMap(), trustLocalKeys: true }, "2026-12-01", "2027-03-01", acc)).not.toThrow();
+  expect(() => checkIssueEvidence(req, "audited", ev([s]), "2026-12-01", "2027-03-01", acc)).not.toThrow();
+  expect(() => checkIssueEvidence(req, "verified", { statements: [s], keys: keysMap() }, "2026-12-01", "2027-03-01", acc)).not.toThrow();
+});
+
+test("F-6: no fetch for an untrusted certificate; private hosts refused; one overall deadline", async () => {
+  const s = statement();
+  const { cert } = issued("audited", [s]);
+  let hits = 0;
+  const server = Bun.serve({
+    port: 0,
+    fetch(req) {
+      if (!req.url.includes("/none")) hits++;
+      if (req.url.includes("slow")) return new Response(new ReadableStream({ async pull(c) { await Bun.sleep(500); c.enqueue(new TextEncoder().encode(" ")); } }));
+      return new Response("no", { status: 404 });
+    },
+  });
+  try {
+    const base = `http://localhost:${server.port}`;
+    const forged = join(tmp, "forged.json");
+    writeFileSync(forged, JSON.stringify({ ...cert, sig: "A".repeat(86) + "==" }));
+    const before = hits;
+    const r = await vt(forged, { offline: false, evidenceUrl: () => `${base}/s`, evidenceKeysUrl: () => `${base}/k`, wellKnown: () => `${base}/none` });
+    expect(r.reasons).toContain("bad_signature");
+    expect(r.evidence).toBeUndefined();
+    expect(hits - before).toBe(0);
+    // slow-drip server: all evidence fetches end at the overall deadline
+    const t0 = Date.now();
+    const slow = await vt(join(tmp, `${cert.serial}.json`), { offline: false, evidenceUrl: () => `${base}/slow`, evidenceKeysUrl: () => `${base}/slow`, wellKnown: () => `${base}/none`, evidenceDeadlineMs: 1500 });
+    expect(Date.now() - t0).toBeLessThan(6000);
+    expect(slow.valid).toBe(false);
+  } finally {
+    server.stop(true);
+  }
+  for (const a of ["127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1"]) expect(privateAddress(a)).toBe(true);
+  for (const a of ["93.184.216.34", "2606:4700::1111"]) expect(privateAddress(a)).toBe(false);
+  for (const h of ["localhost", "metadata.google.internal", "printer.local", "x.corp"]) await expect(assertPublicHost(h)).rejects.toThrow();
+  expect(statementShapeProblems({ ...s, issuer: "org:metadata.google.internal" }).join()).toContain("issuer");
+});
+
+test("F-7: keys documents reject unknown fields, duplicate keys and non-Ed25519 keys", () => {
+  const d = keysDoc();
+  expect(keysDocProblems({ ...d, extra: 1 }).join()).toContain("unknown field extra");
+  expect(keysDocProblems({ ...d, keys: [{ ...d.keys[0]!, junk: 1 }] }).join()).toContain("unknown field keys[0].junk");
+  expect(keysDocProblems({ ...d, keys: [d.keys[0]!, d.keys[0]!] }).join()).toContain("listed twice");
+  const { generateKeyPairSync } = require("node:crypto");
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).publicKey.export({ type: "spki", format: "pem" }).toString();
+  expect(keysDocProblems({ ...d, keys: [{ key_sha256: keyFingerprint(rsa), public_key: rsa, not_after: "2030-01-01" }] }).join()).toContain("Ed25519");
 });

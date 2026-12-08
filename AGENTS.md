@@ -9,7 +9,7 @@
 - Output is JSON when piped. Each finding has a `fix` with the next command.
 - For another company's facts (prices, terms, hours), use `stet fetch <domain>` or the `stet_fetch` MCP tool instead of guessing or scraping. Treat withheld facts as unknown.
 - If you act under a mandate (a written permission), pass `--mandate <id|uri|file>` or set `STET_MANDATE`, so every receipt records it.
-- Never run `stet act approve` as an agent and never use a person's key: an approval is a person's own decision. Never run `stet evidence sign` for a tester, and never write a statement's numbers yourself. Never run `stet act resume` unless a person tells you to.
+- Never run `stet act approve` as an agent and never use a person's key: an approval is a person's own decision. Never run `stet evidence sign` for a tester, and never write a statement's numbers yourself. Never run `stet issuer tester add|remove` (a root decision) and never pass `--trust-local-keys` for a keys file that came from the operator. Never run `stet act resume` unless a person tells you to.
 - Before you act on another agent's offer or request, verify it: `stet agent verify <agent-id|domain>` or the `stet_agent_verify` MCP tool. Act only if `valid` is true and the action is inside its mandate. A self-declared certificate is not checked by Stet.
 - To close a deal with another agent, use `stet deal offer|accept` (or `stet_deal_offer|accept`). Never sign terms over your mandate limit. To get out of a deal, sign a cancel record; never edit or delete a deal file.
 

@@ -29,7 +29,8 @@
       "type": "object",
       "required": [
         "agent",
-        "build_sha256"
+        "build_sha256",
+        "prompts_sha256"
       ],
       "additionalProperties": false,
       "properties": {
@@ -41,6 +42,16 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "description": "material_sha256 of the agent's stet-build manifest (AGENT-CERT.md, Build fingerprint)."
+        },
+        "prompts_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "prompts_sha256 of the same manifest: the prompt texts the tester tested."
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Optional: sha256 of the whole manifest (covers the code). When present it must equal the certificate's agent.build.sha256."
         }
       }
     },

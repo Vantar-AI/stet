@@ -63,7 +63,7 @@ Rules:
 |---|---|---|---|
 | Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
 | Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
-| Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from a tester other than the operator for the current build ([EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
+| Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from an [accredited tester](#accredited-testers) for the current build (material, prompts and, when bound, the manifest; [EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
 
 Optional check at any level: `behavior_redteam` (results of open-source attack and task tests, see [Behaviour report](#behaviour-report)).
 
@@ -90,6 +90,27 @@ Stet root (pinned in the verifier)
 - The root signs key documents only. It never signs certificates.
 - An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
 
+### Issuer rule: never remove, only revoke
+
+Never remove a key document or a key revocation from the issuer document. To stop a key, revoke it (`stet issuer revoke-key`). Kill-switch caches (`.stet/cache/status.json`, [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)) remember every key and key revocation they have seen. An issuer document without one of them looks like a rollback, and every `stet act check --cert` with such a cache denies with `status_rollback` until the cache is cleared.
+
+Recovery after a key or key revocation was removed by mistake: put it back in the issuer document and publish the registry. If that is not possible, first check the served issuer document by hand (root, keys, revocations as you expect them), then delete `.stet/cache/status.json` on each agent host. The next check reads the registry again.
+
+## Accredited testers
+
+The Stet root decides whose evidence counts for the audited level. The issuer document carries an optional list `accredited_testers` (since 0.13). Each entry is signed by the root, like a key document:
+
+```json
+{ "v": 1, "type": "stet-tester", "domain": "redteam.example", "kinds": ["redteam"], "not_after": "2027-12-31", "root_sha256": "…", "sig": "…" }
+```
+
+- `kinds`: the evidence kinds the tester is accredited for (`redteam`, `guardrail`, `sandbox`, `monitoring`, `other`). `not_after`: the last day of the accreditation.
+- Change the list only with the root key: `stet issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>` and `stet issuer tester remove <domain> --root-key - --state <dir>`. Each change writes a root-signed `tester` line to the log. Then rebuild and publish the registry.
+- At audited, the issuer requires at least one valid `redteam` statement from a tester accredited for `redteam` on the issue day. `stet agent verify` checks the accreditation again on the check day: when the tester was removed, its accreditation ended, or the last `tester` log line for the domain says `removed`, the statement no longer counts, and an audited certificate without another counting red-team statement fails with `evidence_bad`.
+- A tester domain equal to or under the operator's registrable domain never counts, even when accredited. "Registrable domain" is the last two labels, or the last three under common two-label public suffixes (`co.uk`, `com.au` and others); see the limits in [EVIDENCE.md](EVIDENCE.md#limits).
+- Statements by other testers are still shown, with the label "not accredited, does not count for audited". At verified they count as before.
+- Accreditation is the basis of the paid Stet tester and auditor licence: a tester pays to be listed, and the root removes it when the licence ends or the tester breaks the rules.
+
 ## Verify
 
 `stet agent verify <serial | agent id | domain | URL | file>` checks, and reports one reason per failure:
@@ -105,7 +126,7 @@ Stet root (pinned in the verifier)
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
 | With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)) | `bad_receipts` |
-| Since 0.13, each statement in `evidence` (from `--evidence <dir>` or the operator's `.well-known`): key, signature, build and expiry. Failures only at `audited`, warnings at other levels; unreadable statements are the warning `evidence_unchecked` ([EVIDENCE.md](EVIDENCE.md#verify)) | `evidence_bad`, `evidence_expired`, `evidence_build_mismatch` |
+| Since 0.13, each statement in `evidence` (from `--evidence <dir>` or the operator's `.well-known`): key, signature, build, expiry and the tester's accreditation. Failures only at `audited` and only for accredited testers' statements, warnings otherwise. Online, a listed statement the operator does not serve is `evidence_missing`; offline it is the warning `evidence_unchecked` ([EVIDENCE.md](EVIDENCE.md#verify)) | `evidence_bad`, `evidence_expired`, `evidence_build_mismatch`, `evidence_missing` |
 | Level is self-declared | `self_declared` |
 
 `valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid.
@@ -135,11 +156,11 @@ Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `lice
 |---|---|
 | `v`, `seq` | `1`, and the line number from 0 |
 | `ts` | ISO time |
-| `event` | `issue`, `renew`, `revoke` or `key` |
+| `event` | `issue`, `renew`, `revoke`, `key` or (since 0.13) `tester` |
 | `serial`, `cert_sha256` | For certificate events. `cert_sha256` is the sha256 of the canonical JSON of the full certificate, `sig` included. |
 | `reason` | For `revoke` and key revocations. For `renew`: `build_change` or `scheduled`. |
 | `renews` | For `renew`: the serial of the certificate it replaces |
-| `key_ref` | For `key`: the key that was delegated or revoked |
+| `key_ref` | For `key`: the key that was delegated or revoked. For `tester`: the tester's domain. |
 | `key_id` | The key that signed the line. `root` for `key` events. |
 | `prev`, `sig` | sha256 of the previous raw line (`null` first), and Ed25519 over the other fields |
 

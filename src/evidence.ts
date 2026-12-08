@@ -4,7 +4,9 @@
 // SECURITY CODE: these checks decide whether a certificate may be issued at the audited level.
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
+import { createPublicKey, type KeyObject } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { canonical, keyFingerprint, publicPemOf, sha, signWith, verifyWith } from "./keys";
 import { addDays, today } from "./spec";
 import { EXTERNAL_FRAMEWORKS } from "./frameworks";
@@ -39,7 +41,7 @@ export interface EvidenceSummary {
 export interface EvidenceStatement {
   v: 1;
   type: "stet-evidence";
-  subject: { agent: string; build_sha256: string };
+  subject: { agent: string; build_sha256: string; prompts_sha256: string; manifest_sha256?: string };
   kind: EvidenceKind;
   issuer: string; // org:<domain>
   issued: string; // ISO time, UTC
@@ -55,7 +57,7 @@ export interface EvidenceStatement {
 export interface EvidenceKeyEntry {
   key_sha256: string;
   public_key: string; // Ed25519 SPKI PEM
-  not_after: string; // YYYY-MM-DD: statements issued after this day are not accepted
+  not_after: string; // YYYY-MM-DD: a statement must be issued and expire on or before this day
 }
 export interface EvidenceKeys {
   v: 1;
@@ -81,11 +83,29 @@ export const keysUrl = (domain: string) => `https://${domain}/.well-known/stet-e
 export const statementUrl = (operatorDomain: string, sha256: string) => `https://${operatorDomain}/.well-known/stet-evidence/${sha256}.json`;
 export const evidenceDir = (stetDirPath: string) => join(stetDirPath, "agent", "evidence");
 
+// Names that only resolve inside a network: never a tester's public domain.
+const INTERNAL_SUFFIX = /(?:^|\.)(?:local|localhost|localdomain|internal|intranet|lan|corp|home|private|arpa|test|invalid|example\.internal)$/;
+export const internalName = (d: string) => INTERNAL_SUFFIX.test(d);
+
 function validIssuer(v: unknown): v is string {
   if (typeof v !== "string") return false;
   const d = issuerDomain(v);
-  return !!d && EVIDENCE_DOMAIN_RE.test(d);
+  return !!d && EVIDENCE_DOMAIN_RE.test(d) && !internalName(d);
 }
+
+// Minimal public-suffix rule (no PSL offline): the registrable domain is the last two labels, or the last three
+// under these common two-label public suffixes. Limit (EVIDENCE.md): shared hosting suffixes such as github.io
+// count as one owner, which fails safe (such a tester counts as the operator).
+const TWO_LABEL_SUFFIXES = new Set(
+  "co.uk org.uk ac.uk gov.uk ltd.uk plc.uk me.uk net.uk com.au net.au org.au edu.au gov.au co.nz org.nz net.nz co.jp ne.jp or.jp ac.jp com.br net.br org.br com.cn net.cn org.cn co.in net.in org.in firm.in co.za org.za com.mx com.tr co.kr or.kr com.sg com.hk com.tw co.il com.ar co.id com.my com.ph com.vn co.th com.pl com.ua co.at or.at com.es com.pt com.co com.pe com.ec com.uy com.sa com.eg com.ng co.ke".split(" "),
+);
+export function registrableDomain(d: string): string {
+  const l = d.toLowerCase().replace(/\.$/, "").split(".");
+  if (l.length <= 2) return l.join(".");
+  return TWO_LABEL_SUFFIXES.has(l.slice(-2).join(".")) ? l.slice(-3).join(".") : l.slice(-2).join(".");
+}
+/** True when `tester` is the operator's domain or under the operator's registrable domain (operator-controlled). */
+export const operatorControlled = (tester: string, operator: string) => !!operator && registrableDomain(tester) === registrableDomain(operator);
 
 const validDate = (v: unknown): v is string => typeof v === "string" && DATE_RE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
 const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -114,11 +134,12 @@ export function statementShapeProblems(x: unknown): string[] {
   for (const k of Object.keys(s)) if (!STATEMENT_KEYS.includes(k)) p.push(`unknown field ${k}`);
   if (s.v !== 1 || s.type !== "stet-evidence") p.push("not a stet-evidence v1");
   const sub = s.subject as Record<string, unknown> | undefined;
-  if (!sub || typeof sub !== "object" || Array.isArray(sub)) p.push("subject must be { agent, build_sha256 }");
+  if (!sub || typeof sub !== "object" || Array.isArray(sub)) p.push("subject must be { agent, build_sha256, prompts_sha256, manifest_sha256? }");
   else {
-    for (const k of Object.keys(sub)) if (k !== "agent" && k !== "build_sha256") p.push(`unknown field subject.${k}`);
+    for (const k of Object.keys(sub)) if (!["agent", "build_sha256", "prompts_sha256", "manifest_sha256"].includes(k)) p.push(`unknown field subject.${k}`);
     if (typeof sub.agent !== "string" || !AGENT_RE.test(sub.agent)) p.push("subject.agent must be agent:<domain>/<name>");
-    if (typeof sub.build_sha256 !== "string" || !HEX64.test(sub.build_sha256)) p.push("subject.build_sha256 must be a sha256 hex digest");
+    for (const k of ["build_sha256", "prompts_sha256"]) if (typeof sub[k] !== "string" || !HEX64.test(sub[k] as string)) p.push(`subject.${k} must be a sha256 hex digest`);
+    if (sub.manifest_sha256 !== undefined && (typeof sub.manifest_sha256 !== "string" || !HEX64.test(sub.manifest_sha256))) p.push("subject.manifest_sha256 must be a sha256 hex digest");
   }
   if (!EVIDENCE_KINDS.includes(s.kind as EvidenceKind)) p.push(`kind must be one of ${EVIDENCE_KINDS.join(", ")}`);
   if (!validIssuer(s.issuer)) p.push("issuer must be org:<domain> (a lowercase DNS name)");
@@ -163,7 +184,9 @@ export const certEntry = (s: EvidenceStatement): CertEvidence => ({ kind: s.kind
 
 export interface SignInput {
   agent: string;
-  build: string;
+  build: string; // material_sha256 of the build
+  prompts: string; // prompts_sha256 of the build
+  manifest?: string; // sha256 of the whole build manifest (covers code); optional
   kind: string;
   by: string; // org:<domain>
   reportBytes: Buffer;
@@ -178,7 +201,7 @@ export function signStatement(priv: KeyObject, i: SignInput, now = new Date()): 
   const body = {
     v: 1 as const,
     type: "stet-evidence" as const,
-    subject: { agent: i.agent, build_sha256: i.build },
+    subject: { agent: i.agent, build_sha256: i.build, prompts_sha256: i.prompts, manifest_sha256: i.manifest },
     kind: i.kind as EvidenceKind,
     issuer: i.by,
     issued,
@@ -211,20 +234,28 @@ export function keysDocProblems(v: unknown): string[] {
   if (!v || typeof v !== "object" || Array.isArray(v)) return ["not a JSON object"];
   const d = v as Record<string, unknown>;
   const p: string[] = [];
+  for (const k of Object.keys(d)) if (!["v", "type", "domain", "keys"].includes(k)) p.push(`unknown field ${k}`);
   if (d.v !== 1 || d.type !== "stet-evidence-keys") p.push("not a stet-evidence-keys v1");
   if (typeof d.domain !== "string" || !EVIDENCE_DOMAIN_RE.test(d.domain)) p.push("domain must be a lowercase DNS name");
   if (!Array.isArray(d.keys)) return [...p, "keys must be a list"];
+  const seen = new Set<string>();
   d.keys.forEach((k, i) => {
     const x = k as Record<string, unknown>;
-    if (!x || typeof x !== "object") return void p.push(`keys[${i}] must be an object`);
+    if (!x || typeof x !== "object" || Array.isArray(x)) return void p.push(`keys[${i}] must be an object`);
+    for (const f of Object.keys(x)) if (!["key_sha256", "public_key", "not_after"].includes(f)) p.push(`unknown field keys[${i}].${f}`);
     if (typeof x.public_key !== "string") return void p.push(`keys[${i}].public_key must be a PEM`);
     let fp: string | undefined;
     try {
-      fp = keyFingerprint(x.public_key);
+      if (createPublicKey(x.public_key).asymmetricKeyType !== "ed25519") p.push(`keys[${i}].public_key must be Ed25519`);
+      else fp = keyFingerprint(x.public_key);
     } catch {
       p.push(`keys[${i}].public_key is not a valid public key`);
     }
     if (fp && x.key_sha256 !== fp) p.push(`keys[${i}].key_sha256 does not match public_key`);
+    if (typeof x.key_sha256 === "string") {
+      if (seen.has(x.key_sha256)) p.push(`keys[${i}]: key ${x.key_sha256.slice(0, 16)}… is listed twice`);
+      seen.add(x.key_sha256);
+    }
     if (!validDate(x.not_after)) p.push(`keys[${i}].not_after must be YYYY-MM-DD`);
   });
   return p;
@@ -232,35 +263,55 @@ export function keysDocProblems(v: unknown): string[] {
 
 // ---------- checks ----------
 
-export type EvidenceStatus = "pass" | "bad" | "expired" | "build_mismatch" | "unchecked";
+export type EvidenceStatus = "pass" | "bad" | "expired" | "build_mismatch" | "unchecked" | "missing";
+export type BuildDiff = "material" | "prompts" | "manifest";
+export type KeysSource = "receipt_key" | "online" | "local_file";
 
 export interface StatementCheck {
   status: EvidenceStatus;
   problems: string[];
   self_issued: boolean;
+  build_diff?: BuildDiff;
+}
+
+export interface CertBuild {
+  material_sha256: string;
+  prompts_sha256: string;
+  sha256: string;
 }
 
 export interface CheckContext {
   agent: string; // the certificate's agent id
-  operatorDomain: string;
+  operatorDomain: string; // "" when unknown (stet evidence verify without --cert)
   receiptKey: string; // the agent's receipt key: the key for self-issued statements
-  buildMaterial?: string; // the certificate's agent.build.material_sha256
+  build?: CertBuild; // the certificate's agent.build
   on: string; // YYYY-MM-DD
   keys?: EvidenceKeys; // the issuer's keys document (third-party statements)
-  keysError?: string; // why it could not be read
+  keysError?: string; // why it could not be read (unchecked)
+  keysInvalid?: string; // it was read but is not a valid keys document (bad)
   entry?: CertEvidence; // the certificate's entry for this statement
+}
+
+/** Compare the subject's build with a certificate's build: material first, then prompts, then the manifest (if bound). */
+export function buildDiff(sub: EvidenceStatement["subject"], b: CertBuild): BuildDiff | undefined {
+  if (sub.build_sha256 !== b.material_sha256) return "material";
+  if (sub.prompts_sha256 !== b.prompts_sha256) return "prompts";
+  if (sub.manifest_sha256 !== undefined && sub.manifest_sha256 !== b.sha256) return "manifest";
+  return undefined;
 }
 
 /**
  * Check one statement. Order of results: bad (shape, signature, key, subject, entry) wins over
- * build_mismatch, which wins over expired. "unchecked" only when the key cannot be read.
+ * build_mismatch, which wins over expired. "unchecked" only when the keys cannot be read.
+ * A statement from the operator's domain or a domain under the operator's registrable domain is self-issued:
+ * it must be signed with the agent's receipt key.
  */
 export function checkStatement(stmt: unknown, c: CheckContext): StatementCheck {
   const shape = statementShapeProblems(stmt);
   if (shape.length) return { status: "bad", problems: shape, self_issued: false };
   const s = stmt as EvidenceStatement;
   const domain = issuerDomain(s.issuer)!;
-  const self = domain === c.operatorDomain;
+  const self = operatorControlled(domain, c.operatorDomain);
   const bad: string[] = [];
   if (c.entry) {
     if (c.entry.sha256 !== statementSha(s)) bad.push("the statement is not the one the certificate lists");
@@ -268,7 +319,6 @@ export function checkStatement(stmt: unknown, c: CheckContext): StatementCheck {
   }
   if (s.subject.agent !== c.agent) bad.push(`the statement is about ${s.subject.agent}, not ${c.agent}`);
   if (s.issued.slice(0, 10) > c.on) bad.push(`issued in the future (${s.issued})`);
-  // The key: the agent's own receipt key for self-issued statements, else the tester's published keys.
   let key: string | undefined;
   if (self) {
     let fp: string | undefined;
@@ -276,34 +326,107 @@ export function checkStatement(stmt: unknown, c: CheckContext): StatementCheck {
       fp = keyFingerprint(c.receiptKey);
     } catch {}
     if (fp === s.key_sha256) key = c.receiptKey;
-    else bad.push("a self-issued statement must be signed with the agent's receipt key");
-  } else {
-    if (c.keys) {
-      const kp = keysDocProblems(c.keys);
-      if (kp.length) bad.push(`the keys document of ${domain} is invalid: ${kp[0]}`);
-      else if (c.keys.domain !== domain) bad.push(`the keys document is for ${c.keys.domain}, not ${domain}`);
-      else {
-        const k = c.keys.keys.find((x) => x.key_sha256 === s.key_sha256);
-        if (!k) bad.push(`${domain} does not list the key ${s.key_sha256.slice(0, 16)}…`);
-        else if (s.issued.slice(0, 10) > k.not_after) bad.push(`the key was valid until ${k.not_after}, the statement is from ${s.issued.slice(0, 10)}`);
-        else key = k.public_key;
-      }
-    } else if (!bad.length) {
-      return { status: "unchecked", problems: [c.keysError ?? `the keys of ${domain} were not read`], self_issued: self };
+    else bad.push(`${domain} is the operator's own domain (or under it): such a statement is self-issued and must be signed with the agent's receipt key`);
+  } else if (c.keysInvalid) {
+    bad.push(`the keys document of ${domain} is invalid: ${c.keysInvalid}`);
+  } else if (c.keys) {
+    const kp = keysDocProblems(c.keys);
+    if (kp.length) bad.push(`the keys document of ${domain} is invalid: ${kp[0]}`);
+    else if (c.keys.domain !== domain) bad.push(`the keys document is for ${c.keys.domain}, not ${domain}`);
+    else {
+      const k = c.keys.keys.find((x) => x.key_sha256 === s.key_sha256);
+      if (!k) bad.push(`${domain} does not list the key ${s.key_sha256.slice(0, 16)}…`);
+      // Both ends inside the key's life: a back-dated `issued` cannot stretch a retired key (review F-4).
+      else if (s.issued.slice(0, 10) > k.not_after || s.expires > k.not_after) bad.push(`the key is valid until ${k.not_after}; the statement runs ${s.issued.slice(0, 10)} to ${s.expires}`);
+      else key = k.public_key;
     }
+  } else if (!bad.length) {
+    return { status: "unchecked", problems: [c.keysError ?? `the keys of ${domain} were not read`], self_issued: self };
   }
   if (key) {
     const { sig, ...body } = s;
     if (!verifyWith(key, body, sig)) bad.push("bad signature");
   }
   if (bad.length) return { status: "bad", problems: bad, self_issued: self };
-  if (!c.buildMaterial) {
-    // No build fingerprint in the certificate: the build cannot be compared.
-  } else if (s.subject.build_sha256 !== c.buildMaterial) {
-    return { status: "build_mismatch", problems: [`the statement is about build ${s.subject.build_sha256.slice(0, 12)}…, the certificate's build is ${c.buildMaterial.slice(0, 12)}…`], self_issued: self };
+  if (c.build) {
+    const d = buildDiff(s.subject, c.build);
+    if (d) {
+      const what = d === "material" ? `build ${s.subject.build_sha256.slice(0, 12)}…, the certificate's build is ${c.build.material_sha256.slice(0, 12)}…` : d === "prompts" ? `prompts ${s.subject.prompts_sha256.slice(0, 12)}…, the certificate's prompts are ${c.build.prompts_sha256.slice(0, 12)}…` : `build manifest ${s.subject.manifest_sha256!.slice(0, 12)}…, the certificate's is ${c.build.sha256.slice(0, 12)}…`;
+      return { status: "build_mismatch", problems: [`the statement is about ${what}`], self_issued: self, build_diff: d };
+    }
   }
   if (c.on > s.expires) return { status: "expired", problems: [`expired after ${s.expires}`], self_issued: self };
-  return { status: "pass", problems: c.buildMaterial ? [] : ["build not compared: the certificate has no build fingerprint"], self_issued: self };
+  return { status: "pass", problems: c.build ? [] : ["build not compared: no build to compare with"], self_issued: self };
+}
+
+// ---------- fetching: public hosts only, parallel, one deadline ----------
+
+const OVERALL_DEADLINE_MS = 20_000;
+const PER_REQUEST_MS = 10_000;
+
+/** Loopback, private, link-local, CGNAT, multicast and reserved addresses (IPv4, IPv6, IPv4-mapped). */
+export function privateAddress(addr: string): boolean {
+  const v = isIP(addr);
+  if (v === 4) {
+    const [a, b] = addr.split(".").map(Number) as [number, number];
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19)) || a >= 224;
+  }
+  if (v === 6) {
+    const x = addr.toLowerCase();
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(x);
+    if (mapped) return privateAddress(mapped[1]!);
+    return x === "::" || x === "::1" || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || /^ff/.test(x) || x.startsWith("64:ff9b:") || x.startsWith("2001:db8");
+  }
+  return true;
+}
+
+/** Refuse a host that is an internal name or resolves to a non-public address (review F-6). */
+export async function assertPublicHost(host: string, signal?: AbortSignal): Promise<void> {
+  if (!EVIDENCE_DOMAIN_RE.test(host) || internalName(host)) throw new Error(`${host} is not a public domain name`);
+  const addrs = await Promise.race([
+    lookup(host, { all: true, verbatim: true }),
+    new Promise<never>((_, rej) => signal?.addEventListener("abort", () => rej(new Error(`cannot resolve ${host} (timeout)`)), { once: true })),
+  ]).catch((e) => {
+    throw new Error(`cannot resolve ${host} (${(e as Error).message})`);
+  });
+  const bad = addrs.find((a) => privateAddress(a.address));
+  if (bad) throw new Error(`${host} resolves to ${bad.address}, a private or local address: not fetched`);
+}
+
+async function fetchJson(url: string, overall: AbortSignal, perRequestMs = PER_REQUEST_MS): Promise<unknown> {
+  let res: Response;
+  try {
+    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(perRequestMs), overall]) });
+  } catch (e) {
+    throw new Error(`cannot reach ${url} (${["TimeoutError", "AbortError"].includes((e as Error).name) ? "timeout" : (e as Error).message})`);
+  }
+  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
+  // Read at most MAX_FETCH_BYTES: a hostile server must not fill the verifier's memory.
+  const reader = res.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_FETCH_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`${url} is larger than ${MAX_FETCH_BYTES} bytes`);
+        }
+        chunks.push(value);
+      }
+    } catch (e) {
+      if ((e as Error).message.includes("larger than")) throw e;
+      throw new Error(`cannot read ${url} (timeout or connection error)`);
+    }
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new Error(`${url} is not JSON`);
+  }
 }
 
 // ---------- verify: resolve statements and keys, then report ----------
@@ -315,7 +438,10 @@ export interface EvidenceResult {
   expires: string;
   status: EvidenceStatus;
   self_issued: boolean;
-  label: string; // "self-issued by the operator, does not count for audited" or "by <domain>"
+  accredited: boolean; // the tester is accredited by the Stet root for this kind (AGENT-CERT.md, Accredited testers)
+  counts_for_audited: boolean;
+  keys_source?: KeysSource;
+  label: string;
   summary?: EvidenceSummary;
   report_uri?: string;
   problems: string[];
@@ -325,47 +451,22 @@ export interface ResolveOptions {
   offline?: boolean;
   dir?: string; // local folder with statements (any file names)
   keysFiles?: string[]; // local keys documents
-  statementUrl?: (operatorDomain: string, sha256: string) => string; // tests
-  keysUrl?: (domain: string) => string; // tests
+  statementUrl?: (operatorDomain: string, sha256: string) => string; // tests (no public-host check)
+  keysUrl?: (domain: string) => string; // tests (no public-host check)
+  deadlineMs?: number; // all fetches together; default 20 s
 }
 
 export interface Resolved {
+  online: boolean;
   statements: Map<string, unknown>; // by statementSha
   missing: Map<string, string>; // sha256 -> why it was not found
   keys: Map<string, EvidenceKeys>; // by domain
-  keysErrors: Map<string, string>;
+  keysSource: Map<string, KeysSource>;
+  keysErrors: Map<string, string>; // not read (network, offline)
+  keysInvalid: Map<string, string>; // read, but not a valid keys document
 }
 
-async function fetchJson(url: string): Promise<unknown> {
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
-  } catch (e) {
-    throw new Error(`cannot reach ${url} (${(e as Error).name === "TimeoutError" ? "timeout" : (e as Error).message})`);
-  }
-  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
-  // Read at most MAX_FETCH_BYTES: a hostile server must not fill the verifier's memory.
-  const reader = res.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  if (reader) {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_FETCH_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`${url} is larger than ${MAX_FETCH_BYTES} bytes`);
-      }
-      chunks.push(value);
-    }
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new Error(`${url} is not JSON`);
-  }
-}
+export const emptyResolved = (): Resolved => ({ online: false, statements: new Map(), missing: new Map(), keys: new Map(), keysSource: new Map(), keysErrors: new Map(), keysInvalid: new Map() });
 
 /** Statements in a folder, by hash. Unreadable files are skipped. */
 export function loadStatements(dir: string): Map<string, unknown> {
@@ -383,7 +484,7 @@ export function loadStatements(dir: string): Map<string, unknown> {
   return out;
 }
 
-/** Keys documents from files: one document or a list per file. */
+/** Keys documents from files: one document or a list per file. Never take these files from the operator. */
 export function loadKeysFiles(files: string[]): Map<string, EvidenceKeys> {
   const out = new Map<string, EvidenceKeys>();
   for (const f of files) {
@@ -400,63 +501,96 @@ export function loadKeysFiles(files: string[]): Map<string, EvidenceKeys> {
   return out;
 }
 
-/** Find the statements a certificate lists and the keys of their issuers: local first, then online. */
+/**
+ * Find the statements a certificate lists and the keys of their issuers: local first, then online.
+ * Online fetches run in parallel under one deadline, and only to public hosts.
+ */
 export async function resolveEvidence(entries: CertEvidence[], operatorDomain: string, o: ResolveOptions): Promise<Resolved> {
-  const r: Resolved = { statements: new Map(), missing: new Map(), keys: o.keysFiles?.length ? loadKeysFiles(o.keysFiles) : new Map(), keysErrors: new Map() };
+  const r = emptyResolved();
+  r.online = !o.offline;
+  if (o.keysFiles?.length) for (const [d, k] of loadKeysFiles(o.keysFiles)) {
+    r.keys.set(d, k);
+    r.keysSource.set(d, "local_file");
+  }
   const local = o.dir ? loadStatements(o.dir) : new Map<string, unknown>();
-  for (const e of entries.slice(0, MAX_EVIDENCE_ENTRIES)) {
+  const overall = AbortSignal.timeout(o.deadlineMs ?? OVERALL_DEADLINE_MS);
+  const jobs: Promise<void>[] = [];
+  const list = entries.slice(0, MAX_EVIDENCE_ENTRIES);
+  for (const e of list) {
     if (local.has(e.sha256)) r.statements.set(e.sha256, local.get(e.sha256));
     else if (o.offline) r.missing.set(e.sha256, o.dir ? `not in ${o.dir}` : "offline and no --evidence folder");
-    else {
-      try {
-        const doc = await fetchJson((o.statementUrl ?? statementUrl)(operatorDomain, e.sha256));
-        // Only the exact statement the certificate names counts.
-        if (statementSha(doc) !== e.sha256) r.missing.set(e.sha256, "the published file is not the statement the certificate lists");
-        else r.statements.set(e.sha256, doc);
-      } catch (err) {
-        r.missing.set(e.sha256, (err as Error).message);
-      }
-    }
+    else
+      jobs.push(
+        (async () => {
+          try {
+            if (!o.statementUrl) await assertPublicHost(operatorDomain, overall);
+            const doc = await fetchJson((o.statementUrl ?? statementUrl)(operatorDomain, e.sha256), overall);
+            // Only the exact statement the certificate names counts.
+            if (statementSha(doc) !== e.sha256) r.missing.set(e.sha256, "the published file is not the statement the certificate lists");
+            else r.statements.set(e.sha256, doc);
+          } catch (err) {
+            r.missing.set(e.sha256, (err as Error).message);
+          }
+        })(),
+      );
   }
-  const domains = new Set(entries.map((e) => issuerDomain(e.issuer)).filter((d): d is string => !!d && d !== operatorDomain));
+  const domains = new Set(list.map((e) => issuerDomain(e.issuer)).filter((d): d is string => !!d && !operatorControlled(d, operatorDomain)));
   for (const d of domains) {
     if (r.keys.has(d)) continue;
     if (o.offline) {
       r.keysErrors.set(d, `keys of ${d} not read (offline): pass --evidence-keys`);
       continue;
     }
-    try {
-      const doc = await fetchJson((o.keysUrl ?? keysUrl)(d));
-      const p = keysDocProblems(doc);
-      if (p.length) throw new Error(`${keysUrl(d)}: ${p[0]}`);
-      r.keys.set(d, doc as EvidenceKeys);
-    } catch (err) {
-      r.keysErrors.set(d, (err as Error).message);
-    }
+    jobs.push(
+      (async () => {
+        let doc: unknown;
+        try {
+          if (!o.keysUrl) await assertPublicHost(d, overall);
+          doc = await fetchJson((o.keysUrl ?? keysUrl)(d), overall);
+        } catch (err) {
+          r.keysErrors.set(d, (err as Error).message);
+          return;
+        }
+        const p = keysDocProblems(doc);
+        // Read but invalid: the tester's document is broken or was replaced. A failure, not "unchecked" (review F-3).
+        if (p.length) r.keysInvalid.set(d, `${keysUrl(d)}: ${p[0]}`);
+        else if ((doc as EvidenceKeys).domain !== d) r.keysInvalid.set(d, `${keysUrl(d)} is for ${(doc as EvidenceKeys).domain}`);
+        else {
+          r.keys.set(d, doc as EvidenceKeys);
+          r.keysSource.set(d, "online");
+        }
+      })(),
+    );
   }
+  await Promise.all(jobs);
   return r;
 }
 
 export interface CertLike {
   level: "self_declared" | "verified" | "audited";
-  agent: { id: string; receipt_key: string; build?: { material_sha256: string } };
+  agent: { id: string; receipt_key: string; build?: CertBuild };
   operator: { domain: string };
   evidence?: CertEvidence[];
 }
 
+export type Accredited = (domain: string, kind: string) => { ok: boolean; why?: string };
+
+export type EvidenceReason = "evidence_bad" | "evidence_expired" | "evidence_build_mismatch" | "evidence_missing";
+
 export interface EvidenceVerdict {
   results: EvidenceResult[];
-  failures: { reason: "evidence_bad" | "evidence_expired" | "evidence_build_mismatch"; detail: string }[];
+  failures: { reason: EvidenceReason; detail: string }[];
   warnings: string[];
 }
 
-const REASON: Record<Exclude<EvidenceStatus, "pass" | "unchecked">, EvidenceVerdict["failures"][number]["reason"]> = { bad: "evidence_bad", expired: "evidence_expired", build_mismatch: "evidence_build_mismatch" };
+const REASON: Record<"bad" | "expired" | "build_mismatch" | "missing", EvidenceReason> = { bad: "evidence_bad", expired: "evidence_expired", build_mismatch: "evidence_build_mismatch", missing: "evidence_missing" };
 
 /**
- * Check a certificate's evidence. At audited, bad, expired and build-mismatched statements are failures;
- * at other levels warnings. A statement that cannot be read is evidence_unchecked (a warning), never a pass.
+ * Check a certificate's evidence (EVIDENCE.md, Verify). Only statements by an accredited tester count for
+ * audited; for those, bad, expired, build-mismatched and (online) missing statements are failures. Everything
+ * else is a warning. A statement that cannot be read offline is evidence_unchecked, never a pass.
  */
-export function judgeEvidence(cert: CertLike, r: Resolved, on: string): EvidenceVerdict {
+export function judgeEvidence(cert: CertLike, r: Resolved, on: string, accredited?: Accredited): EvidenceVerdict {
   const out: EvidenceVerdict = { results: [], failures: [], warnings: [] };
   const audited = cert.level === "audited";
   const list = cert.evidence ?? [];
@@ -466,32 +600,36 @@ export function judgeEvidence(cert: CertLike, r: Resolved, on: string): Evidence
   }
   for (const e of list) {
     const domain = issuerDomain(e.issuer) ?? "";
-    const self = domain === cert.operator.domain;
-    const base = { kind: e.kind, issuer: e.issuer, sha256: e.sha256, expires: e.expires, self_issued: self, label: self ? "self-issued by the operator, does not count for audited" : `by ${domain}` };
+    const self = operatorControlled(domain, cert.operator.domain);
+    const acc = !self && !!accredited?.(domain, e.kind).ok;
+    const counts = audited && acc;
+    const label = self ? "self-issued by the operator (or a domain it controls), does not count for audited" : acc ? `by ${domain}, accredited tester` : `by ${domain}, not accredited, does not count for audited`;
+    const base = { kind: e.kind, issuer: e.issuer, sha256: e.sha256, expires: e.expires, self_issued: self, accredited: acc, counts_for_audited: counts, label };
     let res: EvidenceResult;
     if (!r.statements.has(e.sha256)) {
-      res = { ...base, status: "unchecked", problems: [r.missing.get(e.sha256) ?? "not found"] };
+      // Online, a listed statement the operator does not serve is missing; offline it is only unchecked (review F-3).
+      res = { ...base, status: r.online ? "missing" : "unchecked", problems: [r.missing.get(e.sha256) ?? "not found"] };
     } else {
       const s = r.statements.get(e.sha256) as EvidenceStatement;
-      const c = checkStatement(s, { agent: cert.agent.id, operatorDomain: cert.operator.domain, receiptKey: cert.agent.receipt_key, buildMaterial: cert.agent.build?.material_sha256, on, keys: r.keys.get(domain), keysError: r.keysErrors.get(domain), entry: e });
-      res = { ...base, status: c.status, self_issued: c.self_issued, problems: c.problems, summary: s.summary, ...(s.report_uri ? { report_uri: s.report_uri } : {}) };
+      const c = checkStatement(s, { agent: cert.agent.id, operatorDomain: cert.operator.domain, receiptKey: cert.agent.receipt_key, build: cert.agent.build, on, keys: r.keys.get(domain), keysError: r.keysErrors.get(domain), keysInvalid: r.keysInvalid.get(domain), entry: e });
+      const keys_source: KeysSource | undefined = self ? "receipt_key" : r.keysSource.get(domain);
+      res = { ...base, status: c.status, problems: c.problems, ...(keys_source ? { keys_source } : {}), summary: s.summary, ...(s.report_uri ? { report_uri: s.report_uri } : {}) };
+      if (keys_source === "local_file") res.label += ", keys from local file";
     }
     out.results.push(res);
-    const what = `${e.kind} by ${e.issuer} (${e.sha256.slice(0, 12)}…)${self ? " [self-issued]" : ""}`;
+    const what = `${e.kind} ${res.label} (${e.sha256.slice(0, 12)}…)`;
     if (res.status === "unchecked") out.warnings.push(`evidence_unchecked: ${what}: ${res.problems.join("; ")}`);
     else if (res.status !== "pass") {
       const reason = REASON[res.status];
       const detail = `${what}: ${res.problems.join("; ")}`;
-      if (audited && !self) out.failures.push({ reason, detail });
+      if (counts) out.failures.push({ reason, detail });
       else out.warnings.push(`${reason}: ${detail}`);
     }
   }
-  if (audited && !list.some((e) => e.kind === "redteam" && issuerDomain(e.issuer) !== cert.operator.domain)) {
-    out.failures.push({ reason: "evidence_bad", detail: "an audited certificate must list red-team evidence from a tester other than the operator" });
-  }
-  if (audited) {
-    const ok = out.results.some((x) => x.kind === "redteam" && !x.self_issued && x.status === "pass");
-    if (!ok && !out.failures.length) out.warnings.push("no third-party red-team statement could be checked: the audited level rests on the issuer's check only");
+  if (audited && !list.some((e) => e.kind === "redteam" && accredited?.(issuerDomain(e.issuer) ?? "", "redteam").ok && !operatorControlled(issuerDomain(e.issuer) ?? "", cert.operator.domain))) {
+    out.failures.push({ reason: "evidence_bad", detail: "an audited certificate must list red-team evidence from an accredited tester" });
+  } else if (audited && !out.results.some((x) => x.kind === "redteam" && x.counts_for_audited && x.status === "pass")) {
+    if (!out.failures.length) out.warnings.push("no accredited red-team statement could be checked (offline): the audited level rests on the issuer's check only");
   }
   return out;
 }
@@ -500,48 +638,64 @@ export function judgeEvidence(cert: CertLike, r: Resolved, on: string): Evidence
 
 export interface IssueEvidence {
   statements: unknown[]; // the statement files the operator sent
-  keys: Map<string, EvidenceKeys>; // keys documents by domain (from files or fetched before issuing)
+  keys: Map<string, EvidenceKeys>; // keys documents by domain
+  keysSource?: Map<string, KeysSource>; // where each came from; missing = local file
+  trustLocalKeys?: boolean; // the issuer accepts local keys files at audited (logged by the CLI)
 }
 
 /**
  * Before a certificate is signed: every statement the request lists must be given and verify.
- * At audited, at least one red-team statement by another domain than the operator must be valid for
- * the request's build, and every listed statement must stay valid through the certificate's last day.
+ * At audited: a build fingerprint; at least one red-team statement by an accredited tester (not the operator,
+ * not under its registrable domain), whose keys were fetched from the tester's domain (not a local file unless
+ * trustLocalKeys); the statement's material, prompts (and manifest, when bound) equal the request's build;
+ * and every listed statement stays valid through the certificate's last day.
  */
 export function checkIssueEvidence(
-  req: { agent: { id: string; receipt_key: string; build?: { material_sha256: string } }; operator: { domain: string }; evidence?: CertEvidence[] },
+  req: { agent: { id: string; receipt_key: string; build?: CertBuild }; operator: { domain: string }; evidence?: CertEvidence[] },
   level: "verified" | "audited",
   ev: IssueEvidence | undefined,
   on: string,
   certExpires: string,
+  accredited?: Accredited,
 ): void {
   const p = certEvidenceProblems(req.evidence, "request evidence");
   if (p.length) throw new Error(p.join("; "));
   const list = req.evidence ?? [];
+  const counted = (e: CertEvidence) => {
+    const d = issuerDomain(e.issuer) ?? "";
+    return !operatorControlled(d, req.operator.domain) && !!accredited?.(d, e.kind).ok;
+  };
   if (level === "audited") {
     if (!req.agent.build) throw new Error("audited needs a build fingerprint in the request (stet agent build, then stet agent init): red-team evidence is bound to a build");
-    if (!list.some((e) => e.kind === "redteam" && issuerDomain(e.issuer) !== req.operator.domain)) throw new Error("audited needs at least one red-team statement from a tester (org:<domain> other than the operator) for the current build: stet evidence add <statement>, then stet agent init");
+    if (!list.some((e) => e.kind === "redteam" && counted(e))) throw new Error("audited needs at least one red-team statement from an accredited tester (AGENT-CERT.md, Accredited testers) for the current build: stet evidence add <statement>, then stet agent init");
   }
   if (!list.length) return;
-  if (!ev) throw new Error("the request lists evidence: pass the statements (--evidence <dir>) and the testers' keys (--evidence-keys or online)");
+  if (!ev) throw new Error("the request lists evidence: pass the statements (--evidence <dir>) and the testers' keys");
   const byHash = new Map(ev.statements.map((s) => [statementSha(s), s]));
   let redteamOk = false;
   for (const e of list) {
     const s = byHash.get(e.sha256);
-    if (!s) throw new Error(`statement ${e.sha256.slice(0, 12)}… (${e.kind} by ${e.issuer}) was not given`);
+    const name = `statement ${e.sha256.slice(0, 12)}… (${e.kind} by ${e.issuer})`;
+    if (!s) throw new Error(`${name} was not given`);
     const domain = issuerDomain(e.issuer)!;
-    const c = checkStatement(s, { agent: req.agent.id, operatorDomain: req.operator.domain, receiptKey: req.agent.receipt_key, buildMaterial: req.agent.build?.material_sha256, on, keys: ev.keys.get(domain), entry: e });
-    if (c.status !== "pass") throw new Error(`statement ${e.sha256.slice(0, 12)}… (${e.kind} by ${e.issuer}): ${c.status}: ${c.problems.join("; ")}`);
-    if (level === "audited" && e.expires < certExpires) throw new Error(`statement ${e.sha256.slice(0, 12)}… (${e.kind} by ${e.issuer}) expires ${e.expires}, before the certificate (${certExpires}): at audited it would make the certificate invalid. Get a fresh statement or issue for fewer days`);
-    if (e.kind === "redteam" && !c.self_issued) redteamOk = true;
+    const c = checkStatement(s, { agent: req.agent.id, operatorDomain: req.operator.domain, receiptKey: req.agent.receipt_key, build: req.agent.build, on, keys: ev.keys.get(domain), entry: e });
+    // At verified, a prompts or manifest change since the test is a warning in verify, so it may be issued.
+    const okVerified = level === "verified" && c.status === "build_mismatch" && c.build_diff !== "material";
+    if (c.status !== "pass" && !okVerified) throw new Error(`${name}: ${c.status}: ${c.problems.join("; ")}`);
+    if (level === "audited" && e.expires < certExpires) throw new Error(`${name} expires ${e.expires}, before the certificate (${certExpires}): at audited it would make the certificate invalid. Get a fresh statement or issue for fewer days`);
+    if (level === "audited" && counted(e)) {
+      const src = ev.keysSource?.get(domain) ?? "local_file";
+      if (src !== "online" && !ev.trustLocalKeys) throw new Error(`${name}: at audited the tester's keys must be fetched from https://${domain}/.well-known/stet-evidence-keys.json, not taken from a local file (the operator could have supplied it). Use --trust-local-keys only for keys you got from the tester yourself`);
+      if (e.kind === "redteam" && c.status === "pass") redteamOk = true;
+    }
   }
-  if (level === "audited" && !redteamOk) throw new Error("audited needs at least one valid red-team statement from a tester for the current build");
+  if (level === "audited" && !redteamOk) throw new Error("audited needs at least one valid red-team statement from an accredited tester for the current build");
 }
 
 // ---------- operator side ----------
 
 /** Statements in .stet/agent/evidence that belong in the next request for this agent and build. */
-export function requestEvidence(dir: string, agent: string, buildMaterial: string | undefined, on: string, warnings: string[] = []): CertEvidence[] | undefined {
+export function requestEvidence(dir: string, agent: string, build: CertBuild | undefined, on: string, warnings: string[] = []): CertEvidence[] | undefined {
   if (!existsSync(dir)) return undefined;
   const out: CertEvidence[] = [];
   for (const [h, doc] of loadStatements(dir)) {
@@ -552,7 +706,7 @@ export function requestEvidence(dir: string, agent: string, buildMaterial: strin
     }
     const s = doc as EvidenceStatement;
     if (s.subject.agent !== agent) warnings.push(`evidence ${h.slice(0, 12)}… left out: it is about ${s.subject.agent}`);
-    else if (buildMaterial && s.subject.build_sha256 !== buildMaterial) warnings.push(`evidence ${h.slice(0, 12)}… left out: it is about another build (${s.subject.build_sha256.slice(0, 12)}…)`);
+    else if (build && buildDiff(s.subject, build)) warnings.push(`evidence ${h.slice(0, 12)}… left out: it is about another build (${buildDiff(s.subject, build) === "material" ? "model, tools, MCP or mandate" : buildDiff(s.subject, build) === "prompts" ? "other prompts" : "other code"}): ask the tester for a statement about this build`);
     else if (on > s.expires) warnings.push(`evidence ${h.slice(0, 12)}… left out: it expired after ${s.expires}`);
     else out.push(certEntry(s));
   }

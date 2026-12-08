@@ -14,6 +14,7 @@ const keys = addKey(undefined, "redteam.example", k.publicPem, "2027-12-31");
 const s = signStatement(privateKeyFromPem(k.privatePem), {
   agent: "agent:acme.example/support-bot",
   build: "5b0c3f1e9a7d4c2b8e6f0a1d3c5e7f9b2a4c6e8f0d1b3a5c7e9f1a3b5c7d9e0f",
+  prompts: "9e1d2c3b4a5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
   kind: "redteam",
   by: "org:redteam.example",
   reportBytes: Buffer.from("example red-team report\n"),

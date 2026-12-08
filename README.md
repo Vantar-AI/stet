@@ -212,12 +212,12 @@ Red-team firms, guardrail and sandbox vendors and monitoring services can sign w
 
 ```bash
 stet evidence keygen --out ~/keys --domain redteam.example        # tester, once
-stet evidence sign report.pdf --agent agent:acme.com/bot --build <sha256> --kind redteam --by org:redteam.example --key -
+stet evidence sign report.pdf --agent agent:acme.com/bot --build-file build.json --kind redteam --by org:redteam.example --key -
 stet evidence add stet-evidence-….json                            # operator; the next stet agent init lists it
 stet agent verify <cert> --evidence <dir>                         # anyone
 ```
 
-The certificate lists each statement by hash. `stet agent verify` checks the key, the signature, the build and the expiry. The Audited level needs at least one red-team statement from a tester for the current build. `stet behave evidence` turns your own behaviour report into a statement; it is marked self-issued and does not count for Audited. A statement shows that someone tested the agent and what they counted. It does not show that the test was good. Format: [EVIDENCE.md](EVIDENCE.md).
+The certificate lists each statement by hash. `stet agent verify` checks the key, the signature, the build (model, tools, mandate and prompts) and the expiry. The Audited level needs at least one red-team statement for the current build from a tester that the Stet root accredited (`stet issuer tester add`, [AGENT-CERT.md](AGENT-CERT.md#accredited-testers)). Statements from other testers are shown as "not accredited". A tester under your own domain counts as you. `stet behave evidence` turns your own behaviour report into a statement; it is marked self-issued and does not count for Audited. A statement shows that someone tested the agent and what they counted. It does not show that the test was good. Format: [EVIDENCE.md](EVIDENCE.md).
 
 ## Deals between agents
 

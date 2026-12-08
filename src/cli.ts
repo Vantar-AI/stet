@@ -22,7 +22,7 @@ import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_L
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
+import { generateEd25519, keyFingerprint, loadPrivateKey, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
@@ -122,10 +122,12 @@ Certified agents (see AGENT-CERT.md):
 Evidence from testers (see EVIDENCE.md):
   evidence keygen --out <dir> --domain <your domain> [--not-after YYYY-MM-DD]   A tester's signing key and the
                                stet-evidence-keys.json to serve at https://<domain>/.well-known/stet-evidence-keys.json
-  evidence sign <report> --agent agent:<id> --build <sha256> --kind redteam|guardrail|sandbox|monitoring|other
+  evidence sign <report> --agent agent:<id> (--build-file <build.json> [--bind-code] | --build <material sha256> --prompts <sha256> [--manifest <sha256>])
+             --kind redteam|guardrail|sandbox|monitoring|other
              --by org:<domain> --key <private.pem>|- [--expires YYYY-MM-DD] [--summary summary.json] [--report-uri https://…] [--out f]
                                A tester signs a statement about one agent build (default 90 days, at most one year)
-  evidence verify <statement.json> [--cert <cert.json>] [--evidence-keys f] [--offline]   Check a statement. Exit 0 when it passes
+  evidence verify <statement.json> [--cert <cert.json>] [--evidence-keys f] [--offline]   Check a statement. Exit 0 when it passes;
+                               without --cert the result is signature_only (exit 1): the build and operator are not compared
   evidence add <statement.json> [--evidence-keys f] [--offline]   The operator stores a statement in .stet/agent/evidence/;
                                the next stet agent init lists it in the certificate request
 
@@ -133,8 +135,11 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer keygen --root|--issuing|--auditor --out <dir>
   issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
   issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
-             [--evidence <dir>] [--evidence-keys a.json,b.json] [--offline]   Statements the request lists must verify;
-                               audited needs a tester's red-team statement for the request's build
+             [--evidence <dir>] [--evidence-keys a.json,b.json --trust-local-keys] [--offline]   Statements the request lists
+                               must verify; audited needs an accredited tester's red-team statement for the request's build,
+                               with keys fetched from the tester's domain (local key files only with --trust-local-keys, logged)
+  issuer tester add <domain> --kinds redteam[,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>   Accredit a tester
+  issuer tester remove <domain> --root-key - --state <dir>
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
   issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
@@ -634,10 +639,10 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       const req = existsSync(requestPath(root)) ? (JSON.parse(readFileSync(requestPath(root), "utf8")) as AgentRequest) : undefined;
       const agent = r.agent ?? req?.agent.id ?? fail("NOT_FOUND", "the report names no agent: run stet agent init first", flags);
       const bp = join(stetDir(root), "agent", "build.json");
-      const build = str(flags, "build") ?? (existsSync(bp) ? (JSON.parse(readFileSync(bp, "utf8")) as BuildManifest).material_sha256 : req?.agent.build?.material_sha256) ?? fail("NOT_FOUND", "no build fingerprint: run stet agent build (or pass --build <material sha256>)", flags);
+      const b = (existsSync(bp) ? (JSON.parse(readFileSync(bp, "utf8")) as BuildManifest) : req?.agent.build) ?? fail("NOT_FOUND", "no build fingerprint: run stet agent build", flags);
       const domain = /^agent:([^/]+)\//.exec(agent!)?.[1] ?? fail("BAD_ARGS", `bad agent id ${agent}`, flags);
       const E = await import("./evidence");
-      const st = E.signStatement(folderPrivateKey(root), { agent: agent!, build: build!, kind: str(flags, "kind") ?? "redteam", by: `org:${domain}`, reportBytes: bytes, expires: str(flags, "expires"), summary: E.behaviorSummary(r) });
+      const st = E.signStatement(folderPrivateKey(root), { agent: agent!, build: b!.material_sha256, prompts: b!.prompts_sha256, kind: str(flags, "kind") ?? "redteam", by: `org:${domain}`, reportBytes: bytes, expires: str(flags, "expires"), summary: E.behaviorSummary(r) });
       let file: string;
       if (str(flags, "out")) {
         file = resolve(str(flags, "out")!);
@@ -1061,7 +1066,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
       if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
       const issueReq = JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest;
       const cert = issueIntoState(state(), issueReq, {
-        evidence: await issueEvidence(issueReq, flags),
+        evidence: await issueEvidence(issueReq, flags, need("level"), state()),
         level: need("level") as "verified" | "audited",
         checks: parseChecks(readFileSync(checksFile, "utf8")),
         priv: loadPrivateKey(need("key")),
@@ -1084,7 +1089,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
       if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
       const renewReq = JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest;
       const { cert, change } = renewIntoState(state(), oldSerial!, renewReq, {
-        evidence: await issueEvidence(renewReq, flags),
+        evidence: await issueEvidence(renewReq, flags, str(flags, "level") ?? oldLevel(state(), oldSerial!), state()),
         reason: need("reason") as RenewReason,
         level: str(flags, "level") as "verified" | "audited" | undefined,
         checks: parseChecks(readFileSync(checksFile, "utf8")),
@@ -1103,6 +1108,21 @@ async function issuerCommand(pos: string[], flags: Flags) {
     case "refresh-status": {
       const list = refreshRevocations(state(), loadPrivateKey(need("key")), undefined, parseNextUpdate(str(flags, "next-update")));
       return out({ ok: true, updated: list.updated, next_update: list.next_update, revoked: list.entries.length }, () => `Signed the revocation list again: valid until ${list.next_update}. Rebuild and publish the registry now, and again before that time.`, flags);
+    }
+    case "tester": {
+      // Accredited testers (AGENT-CERT.md): the root signs who may give evidence that counts for audited.
+      const { addTester, removeTester } = await import("./issuer");
+      const domain = pos[2] ?? fail("BAD_ARGS", "missing <domain>", flags);
+      if (pos[1] === "add") {
+        const kinds = (str(flags, "kinds") ?? fail("BAD_ARGS", "--kinds redteam[,guardrail,…] is required", flags))!.split(",").map((x) => x.trim()).filter(Boolean);
+        const t = addTester(state(), loadPrivateKey(need("root-key")), { domain: domain!, kinds, notAfter: str(flags, "not-after") ?? addDays(today(), 365) });
+        return out({ ok: true, domain: t.domain, kinds: t.kinds, not_after: t.not_after }, () => `Accredited ${t.domain} for ${t.kinds.join(", ")} until ${t.not_after}. Rebuild and publish the registry now.`, flags);
+      }
+      if (pos[1] === "remove") {
+        removeTester(state(), loadPrivateKey(need("root-key")), domain!);
+        return out({ ok: true, domain, removed: true }, () => `Removed ${domain} from the accredited testers. Rebuild and publish the registry now.`, flags);
+      }
+      return fail("BAD_ARGS", "issuer tester add|remove <domain> [--kinds redteam,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>", flags);
     }
     case "revoke-key": {
       const keyId = pos[1] ?? fail("BAD_ARGS", "missing <key-id>", flags);
@@ -1130,28 +1150,48 @@ async function issuerCommand(pos: string[], flags: Flags) {
   }
 }
 
-/** Statements and testers' keys for stet issuer issue|renew: --evidence <dir>, --evidence-keys files, else online. */
-async function issueEvidence(req: AgentRequest, flags: Flags) {
+/** The level of a certificate in the issuer state (for renew without --level). */
+function oldLevel(state: string, serial: string): string | undefined {
+  const f = join(state, "certs", `${serial}.json`);
+  return existsSync(f) ? (JSON.parse(readFileSync(f, "utf8")) as AgentCert).level : undefined;
+}
+
+/**
+ * Statements and testers' keys for stet issuer issue|renew. Statements come from --evidence <dir>. Keys come from
+ * the testers' domains; --evidence-keys files only at verified, or at audited with --trust-local-keys (logged in
+ * <state>/evidence-keys-overrides.log), because the operator could have supplied such a file (review F-5).
+ */
+async function issueEvidence(req: AgentRequest, flags: Flags, level: string | undefined, state: string) {
   if (!req?.evidence?.length) return undefined;
   const E = await import("./evidence");
   const dir = str(flags, "evidence") ?? fail("BAD_ARGS", "the request lists evidence: pass --evidence <dir> with the statement files", flags);
-  const r = await E.resolveEvidence(req.evidence, req.operator.domain, { dir: resolve(dir!), keysFiles: list(flags, "evidence-keys"), offline: true });
-  // Statements come from the folder only; the testers' keys may be fetched unless --offline.
+  const files = list(flags, "evidence-keys");
+  const trust = flags["trust-local-keys"] === true;
+  if (level === "audited" && files?.length && !trust) fail("BAD_ARGS", "at audited the testers' keys are fetched from their domains: --evidence-keys needs --trust-local-keys (only for files you got from the tester yourself, never from the operator)", flags);
+  const r = await E.resolveEvidence(req.evidence, req.operator.domain, { dir: resolve(dir!), keysFiles: files, offline: true });
   if (flags.offline !== true) {
     const need = req.evidence.filter((e) => {
       const d = E.issuerDomain(e.issuer);
-      return !!d && d !== req.operator.domain && !r.keys.has(d) && r.statements.has(e.sha256);
+      return !!d && !E.operatorControlled(d, req.operator.domain) && !r.keys.has(d) && r.statements.has(e.sha256);
     });
     const more = await E.resolveEvidence(need, req.operator.domain, { dir: resolve(dir!), offline: false });
-    for (const [d, k] of more.keys) r.keys.set(d, k);
+    for (const [d, k] of more.keys) {
+      r.keys.set(d, k);
+      r.keysSource.set(d, "online");
+    }
   }
-  return { statements: [...r.statements.values()], keys: r.keys };
+  if (trust && files?.length) {
+    const line = { ts: new Date().toISOString(), agent: req.agent.id, level, files: files.map((f) => ({ file: f, sha256: sha(readFileSync(f)) })) };
+    appendFileSync(join(state, "evidence-keys-overrides.log"), JSON.stringify(line) + "\n");
+    process.stderr.write(`stet: warning: --trust-local-keys: tester keys taken from local files, logged in ${join(state, "evidence-keys-overrides.log")}\n`);
+  }
+  return { statements: [...r.statements.values()], keys: r.keys, keysSource: r.keysSource, trustLocalKeys: trust };
 }
 
 // Evidence from testers (EVIDENCE.md).
 async function evidenceCommand(root: string, pos: string[], flags: Flags) {
   const E = await import("./evidence");
-  for (const k of ["agent", "build", "kind", "by", "key", "expires", "summary", "report-uri", "out", "domain", "not-after", "evidence-keys", "cert"]) {
+  for (const k of ["agent", "build", "prompts", "manifest", "build-file", "kind", "by", "key", "expires", "summary", "report-uri", "out", "domain", "not-after", "evidence-keys", "cert"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   const readStatement = (f: string | undefined) => {
@@ -1169,7 +1209,7 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
     const entry = { kind: "other" as const, issuer: String(s?.issuer ?? ""), sha256: E.statementSha(stmt), expires: "2000-01-01" };
     const r = await E.resolveEvidence(E.issuerDomain(entry.issuer) ? [entry] : [], operatorDomain, { keysFiles: list(flags, "evidence-keys"), offline: flags.offline === true });
     const d = E.issuerDomain(entry.issuer) ?? "";
-    return { keys: r.keys.get(d), keysError: r.keysErrors.get(d) };
+    return { keys: r.keys.get(d), keysError: r.keysErrors.get(d), keysInvalid: r.keysInvalid.get(d) };
   };
   const show = (c: { status: string; problems: string[]; self_issued: boolean }, s: unknown) => {
     const x = s as { kind?: string; issuer?: string; subject?: { agent?: string; build_sha256?: string }; expires?: string; summary?: { tests: number; pass: number; fail: number } };
@@ -1198,7 +1238,12 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
       const need = (k: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required`, flags);
       const summaryFile = str(flags, "summary");
       const summary = summaryFile ? JSON.parse(readFileSync(resolve(summaryFile), "utf8")) : undefined;
-      const st = E.signStatement(loadPrivateKey(need("key")), { agent: need("agent"), build: need("build"), kind: need("kind"), by: need("by"), reportBytes: readFileSync(resolve(report!)), reportUri: str(flags, "report-uri"), expires: str(flags, "expires"), summary });
+      // The build: --build-file <build.json> (from the operator), or --build <material> --prompts <prompts> [--manifest <sha256>].
+      const bf = str(flags, "build-file");
+      const m = bf ? (JSON.parse(readFileSync(resolve(bf), "utf8")) as BuildManifest) : undefined;
+      if (m && manifestProblems(m).length) fail("BAD_ARGS", `${bf}: ${manifestProblems(m).join("; ")}`, flags);
+      const build = m ? { build: m.material_sha256, prompts: m.prompts_sha256, manifest: flags["bind-code"] === true ? m.sha256 : undefined } : { build: need("build"), prompts: need("prompts"), manifest: str(flags, "manifest") };
+      const st = E.signStatement(loadPrivateKey(need("key")), { agent: need("agent"), ...build, kind: need("kind"), by: need("by"), reportBytes: readFileSync(resolve(report!)), reportUri: str(flags, "report-uri"), expires: str(flags, "expires"), summary });
       const h = E.statementSha(st);
       const file = resolve(str(flags, "out") ?? `stet-evidence-${h.slice(0, 16)}.json`);
       writeFileSync(file, JSON.stringify(st, null, 2) + "\n");
@@ -1212,7 +1257,9 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
       const agentId = cert?.agent?.id ?? String(s?.subject?.agent ?? "");
       const operatorDomain = cert?.operator?.domain ?? "";
       const k = await keysFor(stmt, operatorDomain);
-      const c = E.checkStatement(stmt, { agent: agentId, operatorDomain, receiptKey: cert?.agent?.receipt_key ?? "", buildMaterial: cert ? cert.agent.build?.material_sha256 : s?.subject?.build_sha256, on: today(), ...k });
+      const c0 = E.checkStatement(stmt, { agent: agentId, operatorDomain, receiptKey: cert?.agent?.receipt_key ?? "", build: cert?.agent.build, on: today(), ...k });
+      // Without --cert there is nothing to compare the build or the operator with: only the signature was checked (review F-8).
+      const c = !cert && c0.status === "pass" ? { ...c0, status: "signature_only" as const, problems: ["signature and key only: pass --cert <certificate.json> to compare the agent, the build and the operator"] } : c0;
       const listed = cert ? (cert.evidence ?? []).some((e) => e.sha256 === E.statementSha(stmt)) : undefined;
       out({ ...c, sha256: E.statementSha(stmt), ...(cert ? { listed_in_certificate: listed } : {}) }, () => show(c, stmt) + (cert && !listed ? "\n  note: the certificate does not list this statement" : ""), flags);
       process.exitCode = c.status === "pass" ? 0 : 1;
@@ -1225,15 +1272,16 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
       const req = existsSync(requestPath(root)) ? (JSON.parse(readFileSync(requestPath(root), "utf8")) as AgentRequest) : undefined;
       const agentId = req?.agent.id ?? (str(flags, "agent") !== "unknown" ? str(flags, "agent") : undefined) ?? fail("NOT_FOUND", "no .stet/agent/request.json: run stet agent init first (or pass --agent agent:<id>)", flags);
       const domain = /^agent:([^/]+)\//.exec(agentId!)?.[1] ?? "";
-      let build = req?.agent.build?.material_sha256;
+      let build = req?.agent.build;
       const bp = join(stetDir(root), "agent", "build.json");
-      if (existsSync(bp)) build = (JSON.parse(readFileSync(bp, "utf8")) as BuildManifest).material_sha256;
+      if (existsSync(bp)) build = JSON.parse(readFileSync(bp, "utf8")) as BuildManifest as unknown as AgentCert["agent"]["build"];
       ensureKeys(root);
       const { publicKeyPem } = await import("./receipts");
-      const c = E.checkStatement(stmt, { agent: agentId!, operatorDomain: domain, receiptKey: publicKeyPem(root), buildMaterial: build, on: today(), ...(await keysFor(stmt, domain)) });
-      if (c.status !== "pass" && c.status !== "unchecked") fail("BAD_ARGS", `not added: ${c.status}: ${c.problems.join("; ")}`, flags);
+      const c = E.checkStatement(stmt, { agent: agentId!, operatorDomain: domain, receiptKey: publicKeyPem(root), build, on: today(), ...(await keysFor(stmt, domain)) });
+      // A prompts or code change since the test is allowed here (a warning at verified); another material build is not.
+      if (c.status !== "pass" && c.status !== "unchecked" && !(c.status === "build_mismatch" && c.build_diff !== "material")) fail("BAD_ARGS", `not added: ${c.status}: ${c.problems.join("; ")}`, flags);
       const file = E.storeStatement(E.evidenceDir(stetDir(root)), stmt as import("./evidence").EvidenceStatement);
-      const warnings = [...(c.status === "unchecked" ? [`signature not checked: ${c.problems.join("; ")}. The issuer checks it before issuing.`] : []), ...(!build ? ["no build fingerprint here: the build in the statement was not compared"] : []), ...(c.self_issued ? ["self-issued: it is shown in the certificate but does not count for audited"] : [])];
+      const warnings = [...(c.status === "build_mismatch" ? [`${c.problems.join("; ")}: it does not count for audited until the tester signs the current build`] : []), ...(c.status === "unchecked" ? [`signature not checked: ${c.problems.join("; ")}. The issuer checks it before issuing.`] : []), ...(!build ? ["no build fingerprint here: the build in the statement was not compared"] : []), ...(c.self_issued ? ["self-issued: it is shown in the certificate but does not count for audited"] : [])];
       return out({ ok: true, file, sha256: E.statementSha(stmt), status: c.status, self_issued: c.self_issued, warnings }, () => `Stored ${file}\n  Next: stet agent init … again, so the request lists it. Publish the file at ${E.statementUrl(domain, E.statementSha(stmt))} so others can check it${warnings.map((w) => `\n  warning: ${w}`).join("")}`, flags);
     }
     default:

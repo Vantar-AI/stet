@@ -12,7 +12,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
-import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
+import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
   loadRevocations,
@@ -21,6 +21,7 @@ import {
   SERIAL_RE,
   signerFor,
   statePaths,
+  testerAccredited,
   trustedKey,
   verifyLog,
   verifyRevocations,
@@ -242,7 +243,7 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     facts: { origin: input.domain, key_sha256: keyFingerprint(receiptKey) },
     receipts: input.receiptsUri || head ? { uri: input.receiptsUri, head_sha256: head } : undefined,
     // Tester statements stored with stet evidence add (EVIDENCE.md): only those for this agent and build.
-    evidence: requestEvidence(evidenceDir(stetDir(root)), input.id, build?.material_sha256, created.slice(0, 10), input.warnings),
+    evidence: requestEvidence(evidenceDir(stetDir(root)), input.id, build, created.slice(0, 10), input.warnings),
   };
   return clean(sealWith(folderPrivateKey(root), body)) as AgentRequest;
 }
@@ -363,6 +364,7 @@ export interface IssueOptions {
   hide?: string[]; // fields to replace with salted digests (disclose.ts HIDEABLE)
   onDisclosures?: (disclosures: string[]) => void; // receives the disclosures for the operator; never published
   evidence?: IssueEvidence; // the statements the request lists and the testers' keys (EVIDENCE.md)
+  accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -382,7 +384,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   const day = issued.slice(0, 10);
   const expires = addDays(day, o.days ?? DEFAULT_DAYS);
   // Every listed statement must verify; audited needs a tester's red-team statement for this build (EVIDENCE.md).
-  checkIssueEvidence(req, o.level, o.evidence, day, expires);
+  checkIssueEvidence(req, o.level, o.evidence, day, expires, o.accredited);
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
@@ -425,7 +427,9 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   const serial = o.serial ?? nextSerial(state, issued.slice(0, 4));
   const p = statePaths(state);
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
-  const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial });
+  const logEntries = verifyLog(readLogText(p.log), issuer, [issuer.root]).entries;
+  const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
+  const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   mkdirSync(p.certs, { recursive: true });
   writeJson(join(p.certs, `${serial}.json`), cert);
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
@@ -516,7 +520,8 @@ export function renewIntoState(
   if (keyDoc.role === "auditor" && old.issuer.key_id !== keyDoc.key_id) throw new Error(`only an issuing key or ${old.issuer.key_id} can renew ${oldSerial}`);
   const serial = nextSerial(state, issued.slice(0, 4));
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
-  const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial });
+  const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, day, logCheck.entries);
+  const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
   appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason }, issued);
   return { cert, change };
@@ -552,7 +557,8 @@ export type Reason =
   | "superseded"
   | "evidence_bad"
   | "evidence_expired"
-  | "evidence_build_mismatch";
+  | "evidence_build_mismatch"
+  | "evidence_missing";
 
 export interface CertCheck {
   valid: boolean; // true only for a Stet Certified certificate with no failed check

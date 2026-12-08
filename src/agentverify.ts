@@ -2,7 +2,7 @@
 import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
-import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
+import { SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey } from "./wba";
@@ -35,6 +35,7 @@ export interface AgentVerifyOptions {
   evidenceKeysFiles?: string[]; // testers' stet-evidence-keys.json files, for offline checks
   evidenceUrl?: (operatorDomain: string, sha256: string) => string; // tests: where a statement is published
   evidenceKeysUrl?: (domain: string) => string; // tests: where a tester's keys are published
+  evidenceDeadlineMs?: number; // all evidence fetches together; default 20 s
 }
 
 export interface AgentVerifyReport {
@@ -99,19 +100,32 @@ async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: st
 }
 
 async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
-  return withDisclosures(await withEvidence(await checkOneInner(cert, o, roots, known), cert, o), cert, known.disclosures);
+  const ctx: EvidenceCtx = {};
+  const r = await checkOneInner(cert, o, roots, known, ctx);
+  return withDisclosures(await withEvidence(r, cert, o, roots, ctx), cert, known.disclosures);
+}
+
+/** What the evidence step needs from the certificate check: the issuer document and the verified log. */
+interface EvidenceCtx {
+  issuer?: IssuerDoc;
+  logEntries?: LogEntry[];
 }
 
 /**
  * Tester statements (EVIDENCE.md): read each one the certificate lists (local folder, else the operator's
- * .well-known), check it with the tester's published key. Failures count only at audited; a statement that
- * cannot be read is evidence_unchecked, a warning, never a pass.
+ * .well-known), check it with the tester's published key. Only statements by accredited testers count for audited.
+ * Runs only for a certificate whose signature and issuer are trusted, so a forged file makes no fetches (review F-6).
  */
-async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions): Promise<CertCheck> {
-  if (r.reasons.includes("bad_format")) return r;
+async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, ctx: EvidenceCtx): Promise<CertCheck> {
   if (!cert.evidence && cert.level !== "audited") return r;
-  const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl });
-  const v = judgeEvidence(cert, resolved, o.on ?? today());
+  if (r.reasons.some((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer")) {
+    if (cert.evidence?.length) r.warnings.push("evidence not checked: the certificate itself is not trusted");
+    return r;
+  }
+  const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl, deadlineMs: o.evidenceDeadlineMs });
+  const on = o.on ?? today();
+  const accredited = cert.level === "self_declared" ? undefined : (d: string, k: string) => testerAccredited(ctx.issuer, roots.roots, d, k, on, ctx.logEntries);
+  const v = judgeEvidence(cert, resolved, on, accredited);
   if (cert.evidence) r.evidence = v.results;
   r.warnings.push(...v.warnings);
   for (const f of v.failures) {
@@ -155,7 +169,7 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
   return r;
 }
 
-async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
+async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }, ctx: EvidenceCtx = {}): Promise<CertCheck> {
   const warnings: string[] = [];
   const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
   const mandate = receipts ? mandateView(cert, known.disclosures) : undefined;
@@ -180,6 +194,11 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
   const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
   const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on, mandate });
+  ctx.issuer = issuer;
+  if (log) {
+    const l = verifyLog(log, issuer, roots.roots);
+    if (l.ok) ctx.logEntries = l.entries;
+  }
   // Web Bot Auth: the request-signing key named in the certificate must be in the operator's key directory.
   const wba = cert?.agent?.web_bot_auth;
   if (wba && r.status !== "self_declared") {

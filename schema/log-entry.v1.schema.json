@@ -32,7 +32,8 @@
         "issue",
         "renew",
         "revoke",
-        "key"
+        "key",
+        "tester"
       ]
     },
     "serial": {

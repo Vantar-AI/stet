@@ -732,3 +732,12 @@ test("review 2: CLI issuer refresh-status re-signs the list with a new next_upda
   expect(Date.parse(r.json.next_update) - Date.parse(r.json.updated)).toBe(2 * 3600_000);
   expect(cli(["issuer", "refresh-status", "--key", join(tmp, "issuing.pem"), "--state", s.state, "--next-update", "90d"]).code).not.toBe(0);
 });
+
+test("N1: a call may run at most 24 h: record refuses an older --started-at, verify reports bad_act", () => {
+  const old = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
+  expect(() => recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: old })).toThrow("24 h");
+  const r = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: new Date(Date.now() - 3600 * 1000).toISOString() });
+  expect(actProblemsAll({ actions: ["lookup"] }, [r]).map((x) => x.problem)).not.toContain("bad_act");
+  const stretched = { ...r, started_at: new Date(Date.parse(r.ts) - 24 * 3600 * 1000 - 1000).toISOString() };
+  expect(actProblemsAll({ actions: ["lookup"] }, [stretched])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "started_at is more than 24 h before ts" }));
+});

@@ -4,8 +4,8 @@
   "domain": "redteam.example",
   "keys": [
     {
-      "key_sha256": "a8b0a711b8d2d97a4003d294afc82def9eeab127ded2e6b3569e56ed2347cc40",
-      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAdye0GS+HMufzU9RNLX+qrYJGome1wc4zaOH3ACdoA/I=\n-----END PUBLIC KEY-----\n",
+      "key_sha256": "c06f82bd86208f85dfaaf683275b265c85e8d2ecb0ded33507812bf0d691853f",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAL3ZReqaWbKe+gEJSrp4Zu66O1aNjZsYx0YGetXWv2X4=\n-----END PUBLIC KEY-----\n",
       "not_after": "2027-12-31"
     }
   ]
