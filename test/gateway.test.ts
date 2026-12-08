@@ -703,3 +703,10 @@ test("F-6 (a6): stet receipts verify accepts gateway.pub.pem only for act receip
   expect(p({ kind: "read", checked_by: "gateway" }, gkey.privatePem)).toEqual(["bad_signature"]);
   expect(p({ checked_by: "gateway" }, rogue.privatePem)).toEqual(["bad_signature"]);
 });
+
+test("receipts verify --file --key --gateway-key accepts gateway act receipts", () => {
+  const VEC = join(import.meta.dir, "vectors", "receipts", "gateway");
+  const run = (extra: string[]) => Bun.spawnSync(["bun", CLI, "receipts", "verify", "--file", join(VEC, "chain.jsonl"), "--key", join(VEC, "receipt.pub.pem"), ...extra, "--json"], { cwd: tmp, env: process.env });
+  expect(run([]).exitCode).toBe(1);
+  expect(run(["--gateway-key", join(VEC, "gateway.pub.pem")]).exitCode).toBe(0);
+});

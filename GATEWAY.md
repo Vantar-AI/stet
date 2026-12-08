@@ -103,5 +103,5 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 - The gateway trusts the upstream answer for `outcome` and `result_sha256`. It does not check what the tool did.
 - Over HTTP, notifications and server requests that belong to one call reach the client only on the session's GET stream. A new session starts only with an `initialize` POST.
 - A cancelled call whose upstream ignores the cancel and finishes after `--cancel-grace` still counts (its receipt says `error`), but the late answer is dropped.
-- `stet receipts prove` and `verify-proof` check receipt signatures with the folder key only.
+- `stet receipts verify --file f --key k` takes `--gateway-key <gateway.pub.pem>` for gateway receipts. `stet receipts prove`, `verify-proof` and `export --format scitt` check receipt signatures with the folder key only, so `export` refuses a log with gateway receipts (it would sign them with the folder key).
 - The gateway's own folder must be safe: someone who can write to it can delete the STOP file or replace an approval reservation, as with `stet act check`.

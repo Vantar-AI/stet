@@ -53,6 +53,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+                               [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
   receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
@@ -449,13 +450,17 @@ async function main() {
           if (witnessPub && !witness) fail("BAD_ARGS", "--witness-pub needs --witness <file|url>", flags);
           if (witnessPub && !existsSync(witnessPub)) fail("NOT_FOUND", `witness key not found: ${witnessPub}`, flags);
           const keyPem = keyFile ? readFileSync(keyFile, "utf8") : undefined;
+          // stet gateway (GATEWAY.md): its act receipts (checked_by gateway) are signed by the gateway key.
+          const gwFile = str(flags, "gateway-key");
+          if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
+          const gwPem = gwFile ? readFileSync(gwFile, "utf8") : undefined;
           const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : undefined;
           let v: import("./receipts").VerifyResult & { witness?: import("./witness").WitnessCheck; witness_pinned?: boolean };
-          if (lines) v = verifyLines(lines, keyPem!);
+          if (lines) v = verifyLines(lines, keyPem!, gwPem);
           else if (keyPem) {
             // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
             const folder = verifyReceipts(root);
-            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem);
+            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem, gwPem);
             v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
             v.ok = v.problems.length === 0;
           } else v = verifyReceipts(root);
