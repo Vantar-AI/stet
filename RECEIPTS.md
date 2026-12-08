@@ -225,3 +225,78 @@ The hash chain proves the order, but to check one receipt you need all lines bef
 
 A checkpoint does not stop someone with the private key from signing a different log later. Publishing checkpoints in a public log closes that gap.
 
+
+## SCITT export and witness (since 0.13)
+
+The JSONL log stays the main format. Two additions let other tools and other parties check it.
+
+### Receipts as SCITT signed statements
+
+```bash
+stet receipts export --format scitt [--file receipts.jsonl] [--out dir] [--issuer agent:acme.com/bot]
+stet receipts verify --format scitt <dir|file.cose> --key public.pem [--file receipts.jsonl]
+```
+
+Export writes one file per receipt line (`<line number>-<receipt id>.cose`, default `.stet/scitt/`). Each file is a SCITT Signed Statement (RFC 9943 section 6): a COSE_Sign1 (RFC 9052) with CBOR tag 18, in deterministic CBOR (RFC 8949 section 4.2.1), signed with the receipt key.
+
+| Part | Value |
+|---|---|
+| `alg` (1) | -8 (EdDSA, Ed25519) |
+| content type (3) | `application/vnd.stet.receipt.v1+json` |
+| `kid` (4) | sha256 of the receipt public key (SPKI DER), 32 bytes |
+| CWT Claims (15) | `iss` (1): `--issuer`, else the agent id in `.stet/agent/request.json`. `sub` (2): the receipt's `agent`. `iat` (6): the receipt's `ts` in seconds |
+| unprotected header | empty |
+| payload | the receipt line, the exact bytes from the JSONL file |
+
+Export first checks the whole log with the folder key. It refuses a log that does not verify, and a line the folder key did not sign: only the key that wrote a receipt can export it.
+
+Verify checks each statement: a tagged, deterministic COSE_Sign1; the header values above; `kid` is the given key; the COSE signature; the payload is a receipt signed by the same key; `sub` and `iat` match the receipt; and the payload is byte for byte the line with that id in the JSONL log (`--file`, else the folder's log). For a directory, every line must have a statement. Problems: `scitt_bad_cose`, `scitt_bad_header`, `scitt_wrong_key`, `scitt_bad_signature`, `scitt_bad_receipt`, `scitt_claims_mismatch`, `scitt_payload_mismatch`, `scitt_duplicate`, `scitt_missing`.
+
+Any COSE library can check the signature with the public key (tested with python `pycose`). The field mapping to draft-thaha-scitt-agent-execution-evidence-03 and the gaps are in [docs/scitt-mapping.md](docs/scitt-mapping.md). In short: the envelope follows SCITT, the payload is a Stet receipt, not that draft's `execution-receipt`.
+
+### Witness log
+
+A checkpoint signed by the operator does not stop the operator from rewriting the log and signing again. A witness, someone else, keeps the checkpoints:
+
+```bash
+stet witness keygen --out ~/witness-keys                       # the witness, once
+stet receipts anchor --witness witness.jsonl --witness-key ~/witness-keys/witness.pem
+stet receipts verify --witness witness.jsonl --witness-pub witness.pub.pem   # later, anyone
+```
+
+`anchor` checks the log, signs a `stet-receipt-checkpoint` over it (see [Proof for one receipt](#proof-for-one-receipt-since-010): `size`, RFC 9162 `root`, `last` = sha256 of line `size`), and sends `{v, type: "stet-witness-request", agent, key, checkpoint}` to the witness. `agent` comes from `--issuer` or `.stet/agent/request.json`; `key` is the receipt public key (SPKI PEM).
+
+The witness log is JSONL, append only. Each line (`stet-witness-entry` v1):
+
+| Field | Meaning |
+|---|---|
+| `v`, `type` | `1`, `stet-witness-entry` |
+| `seq` | position in the witness log, from 0 |
+| `prev` | sha256 of the previous line exactly as written, `null` for the first |
+| `agent`, `key`, `key_sha256` | from the request; `key_sha256` = sha256 of the key (SPKI DER) |
+| `checkpoint` | the operator's signed checkpoint |
+| `witnessed_at` | ISO time in UTC |
+| `witness_key_sha256` | sha256 of the witness public key |
+| `sig` | Ed25519 by the witness key over the canonical JSON of all other fields (same rules as [Signature](#signature)) |
+
+Before it appends, the witness checks its own log, the checkpoint signature against `key`, and refuses a checkpoint smaller than the last one for the same key, or of the same size with another `root` or `last`.
+
+Witness kinds: a file (`--witness <file>`; whoever runs `anchor` needs `--witness-key`, so the witness runs it or the file lives with the witness), or a URL (`--witness <https url>`): `anchor` POSTs the request as JSON and gets the entry back (checked with `--witness-pub` when given); `verify` GETs the log as JSONL. The Stet registry can host such a URL later.
+
+`stet receipts verify --witness <file|url> --witness-pub <pem>` (with or without `--file … --key …`) checks the witness log (chain and signatures with the pinned witness key, and each checkpoint signature), then every checkpoint for this receipt key against the log:
+
+| Problem | When |
+|---|---|
+| `witness_mismatch` | line `size` or the Merkle root of the first `size` lines differs from a witnessed checkpoint: history was rewritten after anchoring |
+| `truncated` | the log is shorter than a witnessed `size` |
+| `witness_bad` | a witness entry is not JSON, or a witness or checkpoint signature does not verify |
+| `witness_broken_chain` | a witness entry's `prev` or `seq` does not follow the line before it |
+| `witness_none` | no entry in the witness log is for this receipt key |
+
+A witnessed checkpoint is also a normal checkpoint: `stet receipts prove` reuses it, so a proof for one receipt points to a root a third party has seen.
+
+Limits:
+- The witness only sees checkpoints, not receipts. It can refuse a smaller or contradicting checkpoint, but not check that a later checkpoint extends an earlier one (no consistency proof yet). Verify finds that afterwards, because every witnessed checkpoint must still match the log.
+- Lines written after the last anchor are protected only by the operator's own signature. Anchor often.
+- A file witness is only as independent as the person who holds the witness key and the file. Verifiers must pin the witness public key (`--witness-pub`); a key taken from the log itself proves nothing.
+- The witness log is not a SCITT Transparency Service: no COSE Receipts (RFC 9942), no SCRAPI.

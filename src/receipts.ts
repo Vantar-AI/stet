@@ -193,7 +193,7 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
 export interface VerifyResult {
   ok: boolean;
   count: number;
-  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" }[];
+  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | import("./witness").WitnessProblem; detail?: string }[];
 }
 
 /** Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md). */
