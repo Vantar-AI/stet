@@ -341,3 +341,16 @@ Limits:
 - A Merkle root does not encode its tree size. The consistency proof binds the old root to the new root; the sizes are bound by the operator's checkpoint signature. An operator who signs a wrong size for its own root gets a witness entry that its real log can never match (`truncated` or `witness_mismatch`): this harms only the operator.
 - Verifiers must pin the witness public key and the receipt key. Keys taken from the log or the folder prove nothing.
 - The witness log is not a SCITT Transparency Service: no COSE Receipts (RFC 9942), no SCRAPI.
+
+## Audit record export (draft)
+
+```bash
+stet receipts export --format audit-record [--file receipts.jsonl --key public.pem] [--out records.jsonl] [--principal <id>]
+stet receipts verify --format audit-record records.jsonl [--strict] [--file receipts.jsonl --key public.pem]
+```
+
+Export writes each `act` receipt as one record of the [Tamper-Evident Audit Record Contract](https://github.com/notboatanchor/audit-record-contract) (canonical form `audit-record-contract/1`): the contract's core fields, an `outcome` of `allowed` (the call ran: `ok`, `error`, `unknown`) or `denied` (`blocked`), and the Stet evidence in a proposed `stet-mandate` extension (decision, amount, approval signer, argument and result hashes, `receipt_sha256`). Other receipt kinds are skipped. The records form their own SHA-256 chain, with an attestation manifest next to them. Export refuses a log that does not verify.
+
+Verify runs the contract's procedure (every `event_hash`, every `previous_hash`) and its record checks. With `--file` it also checks that each record matches its signed receipt and that every `act` receipt has a record.
+
+The receipt log stays the source of truth: records carry no signature, and a record set can be rewritten and sealed again without a key. Only the check against the receipts (`--file`) finds that. `stet-mandate` is not a registered type id yet, so a strict contract verifier (`--strict`) rejects the records under C-REC-1. Field mapping, lossy points, gaps and the 30 conformance vectors: [docs/audit-record-mapping.md](docs/audit-record-mapping.md).
