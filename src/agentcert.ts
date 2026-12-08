@@ -15,12 +15,13 @@ import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import { isPinnedArk } from "./tee-roots";
 import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
-import { hardwareShapeProblems, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
+import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
   loadRevocations,
   appendLog,
+  withStateLock,
   nowIso,
   SERIAL_RE,
   signerFor,
@@ -446,6 +447,7 @@ export interface IssueOptions {
   accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
   attestPolicy?: AttestPolicy; // since 0.13: verify the request's attestation under this policy and set `hardware`
   extraRoot?: string; // since 0.14: sha256 of a vendor root key the issuer trusts beyond the pinned ones (--trust-extra-root, logged)
+  recordNonce?: boolean; // since 0.14: put hardware.nonce_sha256 in the certificate (--record-nonce; needs verifiers >= 0.14)
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -473,7 +475,8 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     if (!req.attestation) throw new Error("--attest-policy was given, but the request has no attestation (stet agent attest)");
     const a = verifyAttestation(req.attestation, req.agent.receipt_key, req.agent.build?.sha256, o.attestPolicy, new Date(issued), o.extraRoot ? [o.extraRoot] : []);
     if (!a.ok) throw new Error(`the attestation does not verify: ${a.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
-    hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256! };
+    const n = req.attestation.nonce;
+    hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256!, ...(n && o.recordNonce ? { nonce_sha256: nonceSha256(n.nonce) } : {}) };
     checks.push({ id: "attestation", result: "pass", on: day, method: `${req.attestation.platform} report, chain to vendor root ${a.root_sha256!.slice(0, 16)}…, report data = receipt key + build`, evidence_sha256: req.attestation.evidence_sha256 });
   }
   const body = {
@@ -508,8 +511,15 @@ function nextSerial(state: string, year: string): string {
   return `sac_${year}_${String(n).padStart(6, "0")}`;
 }
 
-/** Issue into the issuer state folder: certificate file, log line, and an (empty) signed revocation list on first use. */
+/**
+ * Issue into the issuer state folder: certificate file, log line, and an (empty) signed revocation list on first use.
+ * Holds the state lock from the reuse checks to the log line (review M-3): two issues of one report, one succeeds.
+ */
 export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial"> & { serial?: string }): AgentCert {
+  return withStateLock(state, () => issueIntoStateLocked(state, req, o));
+}
+
+function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial"> & { serial?: string }): AgentCert {
   const keyDoc = signerFor(state, o.priv);
   const issuer = loadIssuer(state);
   const issued = o.issued ?? nowIso();
@@ -585,18 +595,46 @@ export function attestStateFields(state: string, req: AgentRequest, policy: Atte
     const age = Date.parse(issued) - Date.parse(n.issued);
     if (age < 0) throw new Error(`the attestation does not verify: nonce_invalid (the nonce is from ${n.issued}, after the issue time ${issued})`);
     if (snp?.max_age_days !== undefined && age > snp.max_age_days * 86_400_000) throw new Error(`the attestation does not verify: nonce_expired (the nonce is from ${n.issued}, older than max_age_days ${snp.max_age_days}: get a new one with stet issuer attest-nonce)`);
+    // A nonce made for one agent or receipt key (review M-2) is not valid for another.
+    if (n.agent !== undefined && n.agent !== req.agent?.id) throw new Error(`the attestation does not verify: nonce_wrong_subject (the nonce is for ${n.agent}, the request for ${req.agent?.id})`);
+    if (n.receipt_key_sha256 !== undefined) {
+      let fp: string | undefined;
+      try {
+        fp = keyFingerprint(req.agent.receipt_key);
+      } catch {
+        fp = undefined;
+      }
+      if (n.receipt_key_sha256 !== fp) throw new Error(`the attestation does not verify: nonce_wrong_subject (the nonce is for receipt key ${n.receipt_key_sha256.slice(0, 16)}…, not this request's receipt key)`);
+    }
     if (!reuse) {
       const used = entries.find((e) => e.attest_nonce === n.nonce);
       if (used) throw new Error(`the attestation does not verify: nonce_reused (log line ${used.seq} used this nonce: get a new one with stet issuer attest-nonce)`);
+      // Also every certificate in the state (review M-1): a log that lost lines or a copied certificate still counts.
+      const nsha = nonceSha256(n.nonce);
+      const cert = listCerts(state).find((c) => c.hardware?.nonce_sha256 === nsha);
+      if (cert) throw new Error(`the attestation does not verify: nonce_reused (${cert.serial} used this nonce: get a new one with stet issuer attest-nonce)`);
     }
   }
   return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) };
 }
 
-/** A fresh nonce for an operator's attestation (stet issuer attest-nonce), signed by an issuing or auditor key. */
-export function makeAttestNonce(state: string, priv: KeyObject, issued = nowIso()): AttestNonce {
+/**
+ * A fresh nonce for an operator's attestation (stet issuer attest-nonce), signed by an issuing or auditor key.
+ * Since 0.14 it can name the agent and/or the receipt key it is for (review M-2); issue checks them.
+ */
+export function makeAttestNonce(state: string, priv: KeyObject, issued = nowIso(), subject: { agent?: string; receiptKeySha256?: string } = {}): AttestNonce {
   const keyDoc = signerFor(state, priv);
-  return sealWith(priv, { v: 1 as const, type: "stet-attest-nonce" as const, nonce: randomBytes(32).toString("hex"), issued, key_id: keyDoc.key_id }) as AttestNonce;
+  if (subject.agent !== undefined && !AGENT_ID_RE.test(subject.agent)) throw new Error("--agent must be agent:<domain>/<name>");
+  if (subject.receiptKeySha256 !== undefined && !/^[0-9a-f]{64}$/.test(subject.receiptKeySha256)) throw new Error("the receipt key sha256 must be 64 hex characters");
+  return sealWith(priv, {
+    v: 1 as const,
+    type: "stet-attest-nonce" as const,
+    nonce: randomBytes(32).toString("hex"),
+    issued,
+    key_id: keyDoc.key_id,
+    ...(subject.agent !== undefined ? { agent: subject.agent } : {}),
+    ...(subject.receiptKeySha256 !== undefined ? { receipt_key_sha256: subject.receiptKeySha256 } : {}),
+  }) as AttestNonce;
 }
 
 /** The log field for a certificate whose attestation chain ends in an extra root (--trust-extra-root), not a pinned one. */
@@ -605,13 +643,14 @@ function extraRootField(cert: AgentCert, extraRoot: string | undefined): Pick<Lo
   return r && extraRoot && r === extraRoot && !isPinnedArk(r) ? { extra_root_sha256: r } : {};
 }
 
-/** Replace a certificate: a new serial, a renew line in the log that names the old serial. */
-export function renewIntoState(
-  state: string,
-  oldSerial: string,
-  req: AgentRequest,
-  o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial" | "level"> & { reason: RenewReason; level?: "verified" | "audited" },
-): { cert: AgentCert; change: "none" | "minor" | "material" } {
+type RenewOptions = Omit<IssueOptions, "keyDoc" | "issuerName" | "serial" | "level"> & { reason: RenewReason; level?: "verified" | "audited" };
+
+/** Replace a certificate: a new serial, a renew line in the log that names the old serial. Under the state lock (M-3). */
+export function renewIntoState(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): { cert: AgentCert; change: "none" | "minor" | "material" } {
+  return withStateLock(state, () => renewIntoStateLocked(state, oldSerial, req, o));
+}
+
+function renewIntoStateLocked(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): { cert: AgentCert; change: "none" | "minor" | "material" } {
   if (!RENEW_REASONS.includes(o.reason)) throw new Error(`--reason must be one of ${RENEW_REASONS.join(", ")}`);
   if (!SERIAL_RE.test(oldSerial)) throw new Error("bad serial");
   const p = statePaths(state);

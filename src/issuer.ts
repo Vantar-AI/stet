@@ -1,8 +1,9 @@
 // The Stet issuer side: root and issuing keys, key documents, the issuance log and the revocation list.
 // SECURITY CODE (rope 1). Format: AGENT-CERT.md. The code is public; it is useless without the Stet keys.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
-import type { KeyObject } from "node:crypto";
+import { randomBytes, type KeyObject } from "node:crypto";
 import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { today } from "./spec";
 
@@ -247,12 +248,163 @@ export function readLogLines(state: string): string[] {
 
 /** Append one signed, hash-chained line to the issuance log. */
 export function appendLog(state: string, priv: KeyObject, keyId: string, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts = nowIso()): LogEntry {
-  const lines = readLogLines(state);
-  const last = lines[lines.length - 1];
-  const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
+  // Under the state lock: two writers must not read the same last line and both append a line with the same seq.
+  return withStateLock(state, () => {
+    const lines = readLogLines(state);
+    const last = lines[lines.length - 1];
+    const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
+    mkdirSync(state, { recursive: true });
+    appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
+    return entry;
+  });
+}
+
+// ---------- state lock (review M-3, L-1, L-2) ----------
+
+export const LOCK_FILE = ".lock";
+const BREAK_FILE = ".lock.break"; // short guard: every removal of .lock happens under it, after an identity check
+const LOCK_TIMEOUT_MS = 15_000;
+const LOCK_STALE_MS = 120_000;
+const BREAK_STALE_MS = 10_000;
+const held = new Map<string, { token: string; ino: number; depth: number }>();
+
+interface LockDoc {
+  pid: number;
+  host: string;
+  ts: number; // ms since 1970
+  token: string;
+}
+
+const sleepMs = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** The lock file's identity and content: inode plus the parsed document (undefined when unreadable). */
+function readLockAt(path: string): { ino: number; mtimeMs: number; doc?: LockDoc } | undefined {
+  let st;
+  try {
+    st = statSync(path);
+  } catch {
+    return undefined;
+  }
+  let doc: LockDoc | undefined;
+  try {
+    const d = JSON.parse(readFileSync(path, "utf8")) as LockDoc;
+    if (typeof d?.token === "string" && Number.isInteger(d.pid) && typeof d.ts === "number" && typeof d.host === "string") doc = d;
+  } catch {}
+  return { ino: st.ino, mtimeMs: st.mtimeMs, doc };
+}
+
+/**
+ * Why a lock is stale, or undefined while its holder may still run (review L-1). On this host only a gone process
+ * makes it stale: a slow live holder keeps its lock however old. The age counts only for a lock from another host
+ * (its process cannot be checked) or an unreadable one (a holder that died while writing it).
+ */
+function staleWhy(l: { mtimeMs: number; doc?: LockDoc }, staleMs: number, now: number): string | undefined {
+  const d = l.doc;
+  if (!d) return now - l.mtimeMs > staleMs ? "unreadable and old" : undefined;
+  if (d.host === hostname()) return d.pid !== process.pid && !pidAlive(d.pid) ? `process ${d.pid} is gone` : undefined;
+  return now - d.ts > staleMs ? `from ${d.host}, older than ${staleMs} ms` : undefined;
+}
+
+function createExclusive(path: string, doc: LockDoc): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
+  }
+  try {
+    writeSync(fd, JSON.stringify(doc));
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+
+/**
+ * Run `remove` under the break guard (<state>/.lock.break, O_EXCL). Only code under the guard ever unlinks .lock,
+ * and only after it checked that .lock is still the file it means (same inode and token): so a lock that another
+ * process made in the meantime is never removed or replaced (review L-2). The guard is held for microseconds; a
+ * guard whose process is gone (or, from another host, older than 10 s) is removed.
+ */
+function underBreakGuard(state: string, timeoutMs: number, remove: () => void): void {
+  const guard = join(state, BREAK_FILE);
+  const me: LockDoc = { pid: process.pid, host: hostname(), ts: Date.now(), token: randomBytes(16).toString("hex") };
+  const start = Date.now();
+  while (!createExclusive(guard, me)) {
+    const g = readLockAt(guard);
+    if (g && staleWhy(g, BREAK_STALE_MS, Date.now())) {
+      try {
+        if (readLockAt(guard)?.ino === g.ino) unlinkSync(guard);
+      } catch {}
+      continue;
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is busy (${guard}): try again; if no stet issuer command runs, remove ${guard}`);
+    sleepMs(5);
+  }
+  try {
+    remove();
+  } finally {
+    if (readLockAt(guard)?.doc?.token === me.token) unlinkSync(guard);
+  }
+}
+
+/** Remove .lock only if it is still exactly `seen` (inode and token), under the break guard. */
+function removeIfSame(state: string, path: string, seen: { ino: number; doc?: LockDoc }, timeoutMs: number): void {
+  underBreakGuard(state, timeoutMs, () => {
+    const now = readLockAt(path);
+    if (now && now.ino === seen.ino && (now.doc?.token ?? null) === (seen.doc?.token ?? null)) unlinkSync(path);
+  });
+}
+
+/**
+ * Run `fn` holding the issuer state lock (<state>/.lock, created with O_EXCL). Reentrant in one process. Waits up to
+ * timeoutMs for another holder. A lock is broken only when stale (see staleWhy) and only if it is still the same
+ * file. Issue and renew hold it from the reuse checks to the log line (review M-3), appendLog always.
+ */
+export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: number; staleMs?: number } = {}): T {
   mkdirSync(state, { recursive: true });
-  appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
-  return entry;
+  const path = join(state, LOCK_FILE);
+  const mine = held.get(path);
+  if (mine) {
+    mine.depth++;
+    try {
+      return fn();
+    } finally {
+      mine.depth--;
+    }
+  }
+  const timeoutMs = o.timeoutMs ?? LOCK_TIMEOUT_MS;
+  const staleMs = o.staleMs ?? LOCK_STALE_MS;
+  const token = randomBytes(16).toString("hex");
+  const start = Date.now();
+  for (;;) {
+    if (createExclusive(path, { pid: process.pid, host: hostname(), ts: Date.now(), token })) break;
+    const l = readLockAt(path);
+    if (l && staleWhy(l, staleMs, Date.now())) {
+      removeIfSame(state, path, l, timeoutMs);
+      continue;
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is locked by another stet process${l?.doc ? ` (pid ${l.doc.pid} on ${l.doc.host})` : ""}: try again; if no stet issuer command runs, remove ${path}`);
+    sleepMs(25 + Math.floor(Math.random() * 25));
+  }
+  const ino = readLockAt(path)!.ino;
+  held.set(path, { token, ino, depth: 1 });
+  try {
+    return fn();
+  } finally {
+    held.delete(path);
+    removeIfSame(state, path, { ino, doc: { pid: process.pid, host: hostname(), ts: 0, token } }, timeoutMs);
+  }
 }
 
 /** Write a new key pair. The private key file is mode 0600; move it into a password manager and delete it. */

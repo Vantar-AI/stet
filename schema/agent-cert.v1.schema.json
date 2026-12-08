@@ -424,6 +424,11 @@
         "root_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
+        },
+        "nonce_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Since 0.14: sha256 of the 32 bytes of the issuer nonce in the attestation binding, when there was one."
         }
       }
     },
