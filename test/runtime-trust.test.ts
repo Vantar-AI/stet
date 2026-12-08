@@ -742,14 +742,36 @@ test("N1: a call may run at most 24 h: record refuses an older --started-at, ver
   expect(actProblemsAll({ actions: ["lookup"] }, [stretched])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "started_at is more than 24 h before ts" }));
 });
 
-test("N-4: started_at may not reach back before the previous receipt (approval expiry)", () => {
+test("N-4: parallel calls without approval: both receipts are written, no order problem", () => {
+  const startA = new Date(Date.now() - 2000).toISOString();
+  const startB = new Date(Date.now() - 1000).toISOString();
+  const a = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: startA });
+  const b = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: startB });
+  // b started before a's receipt was written: honest overlap
+  const overlap = { ...b, started_at: new Date(Date.parse(a.ts) - 500).toISOString() };
+  expect(readReceipts(tmp)).toHaveLength(2);
+  expect(actProblemsAll({ actions: ["lookup"] }, [a, overlap]).map((x) => x.problem)).not.toContain("bad_act");
+});
+
+test("N-4: an approved call that starts before the previous receipt is written, does not count, and is bad_act", () => {
+  const { ApprovalNotCounted } = require("../src/act");
   const first = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow" });
-  const earlier = new Date(Date.parse(first.ts) - 60_000).toISOString();
-  expect(() => recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: earlier })).toThrow("previous receipt");
-  const r = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: first.ts });
-  expect(actProblemsAll({ actions: ["lookup"] }, [first, r]).map((x) => x.problem)).not.toContain("bad_act");
-  const back = { ...r, started_at: earlier };
-  expect(actProblemsAll({ actions: ["lookup"] }, [first, back])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "started_at is before the previous receipt's ts" }));
-  // the first receipt in a chain has no previous one: only the 24 h cap applies
-  expect(actProblemsAll({ actions: ["lookup"] }, [back]).map((x) => x.problem)).not.toContain("bad_act");
+  const early = new Date(Date.parse(first.ts) - 1000).toISOString();
+  let err: unknown;
+  try {
+    rec({ approval: approve(), startedAt: early });
+  } catch (e) {
+    err = e;
+  }
+  expect(err).toBeInstanceOf(ApprovalNotCounted);
+  expect((err as InstanceType<typeof ApprovalNotCounted>).problems.join()).toContain("approved call started before the previous receipt");
+  const all = readReceipts(tmp).map((x) => x.receipt);
+  expect(all).toHaveLength(2); // written
+  expect(all[1]!.approved_by).toBeUndefined();
+  // a receipt that claims the approval anyway (hand-made): verify reports bad_act
+  const forged = { ...all[1]!, approved_by: JANE };
+  expect(actProblemsAll({ actions: ["issue_refund", "lookup"], approvers: approvers() }, [first, forged])).toContainEqual(expect.objectContaining({ problem: "bad_act", detail: "approved call started before the previous receipt" }));
+  // in start order it counts
+  const ok = rec({ approval: approve() });
+  expect(ok.approved_by).toBe(JANE);
 });
