@@ -250,7 +250,7 @@ Export writes one file per receipt line (`<line number>-<receipt id>.cose`, defa
 
 Export first checks the whole log with the folder key. It refuses a log that does not verify, and a line the folder key did not sign: only the key that wrote a receipt can export it.
 
-Verify checks each statement: a tagged, deterministic COSE_Sign1; the header values above; `kid` is the given key; the COSE signature; the payload is a receipt signed by the same key; `sub` and `iat` match the receipt; and the payload is byte for byte the line with that id in the JSONL log (`--file`, else the folder's log). For a directory, every line must have a statement. Problems: `scitt_bad_cose`, `scitt_bad_header`, `scitt_wrong_key`, `scitt_bad_signature`, `scitt_bad_receipt`, `scitt_claims_mismatch`, `scitt_payload_mismatch`, `scitt_duplicate`, `scitt_missing`.
+Verify checks each statement: a tagged, deterministic COSE_Sign1; the header values above; `kid` is the given key; the COSE signature; the payload is a receipt signed by the same key; `sub` and `iat` match the receipt; and the payload is byte for byte the line with that id in the JSONL log (`--file`, else the folder's log). The log itself must verify too (signatures and hash chain, as in [Verify](#verify-for-auditors-and-other-tools)), so its own problems (`bad_signature`, `broken_chain`, `bad_json`) are listed as well. For a directory, every line must have a statement. Only the protected header labels 1, 3, 4 and 15 and the CWT claims 1, 2 and 6 are allowed: anything else, `crit` included, is `scitt_bad_header`. Problems: `scitt_bad_cose`, `scitt_bad_header`, `scitt_wrong_key`, `scitt_bad_signature`, `scitt_bad_receipt`, `scitt_claims_mismatch`, `scitt_payload_mismatch`, `scitt_duplicate`, `scitt_missing`.
 
 Any COSE library can check the signature with the public key (tested with python `pycose`). The field mapping to draft-thaha-scitt-agent-execution-evidence-03 and the gaps are in [docs/scitt-mapping.md](docs/scitt-mapping.md). In short: the envelope follows SCITT, the payload is a Stet receipt, not that draft's `execution-receipt`.
 
@@ -261,10 +261,20 @@ A checkpoint signed by the operator does not stop the operator from rewriting th
 ```bash
 stet witness keygen --out ~/witness-keys                       # the witness, once
 stet receipts anchor --witness witness.jsonl --witness-key ~/witness-keys/witness.pem
-stet receipts verify --witness witness.jsonl --witness-pub witness.pub.pem   # later, anyone
+stet receipts verify --witness witness.jsonl --witness-pub witness.pub.pem --key public.pem   # later, anyone
 ```
 
-`anchor` checks the log, signs a `stet-receipt-checkpoint` over it (see [Proof for one receipt](#proof-for-one-receipt-since-010): `size`, RFC 9162 `root`, `last` = sha256 of line `size`), and sends `{v, type: "stet-witness-request", agent, key, checkpoint}` to the witness. `agent` comes from `--issuer` or `.stet/agent/request.json`; `key` is the receipt public key (SPKI PEM).
+`anchor` checks the log, signs a `stet-receipt-checkpoint` over it (see [Proof for one receipt](#proof-for-one-receipt-since-010): `size`, RFC 9162 `root`, `last` = sha256 of line `size`), and sends a request to the witness:
+
+| Field | Meaning |
+|---|---|
+| `v`, `type` | `1`, `stet-witness-request` |
+| `agent` | `--issuer`, else the agent id in `.stet/agent/request.json` |
+| `key` | the receipt public key (SPKI PEM) |
+| `checkpoint` | the signed checkpoint, exactly the fields `v, type, size, root, last, ts, sig` |
+| `consistency` | `{from_size, path}`: an RFC 9162 section 2.1.4 consistency proof from the last size this witness signed for `key` to `checkpoint.size`. Required when the witness has a smaller checkpoint for `key` |
+
+Unknown fields are refused. `size` is a whole number from 1 to 2^53 - 1.
 
 The witness log is JSONL, append only. Each line (`stet-witness-entry` v1):
 
@@ -279,24 +289,42 @@ The witness log is JSONL, append only. Each line (`stet-witness-entry` v1):
 | `witness_key_sha256` | sha256 of the witness public key |
 | `sig` | Ed25519 by the witness key over the canonical JSON of all other fields (same rules as [Signature](#signature)) |
 
-Before it appends, the witness checks its own log, the checkpoint signature against `key`, and refuses a checkpoint smaller than the last one for the same key, or of the same size with another `root` or `last`.
+Each line is `JSON.stringify` of the entry with the fields in the order above, with nothing else. A line in another form (spaces, escapes) is `witness_bad`.
 
-Witness kinds: a file (`--witness <file>`; whoever runs `anchor` needs `--witness-key`, so the witness runs it or the file lives with the witness), or a URL (`--witness <https url>`): `anchor` POSTs the request as JSON and gets the entry back (checked with `--witness-pub` when given); `verify` GETs the log as JSONL. The Stet registry can host such a URL later.
+Before it appends, the witness checks its own log, the request, and the checkpoint signature against `key`. It refuses:
+1. a checkpoint smaller than the last one for the same key (the log went back);
+2. the same size with another `root` or `last`;
+3. a larger size without a consistency proof from the last witnessed size that verifies (a fork or a rewrite);
+4. a new `key` for an `agent` it already holds under another key (`witness_key_changed`);
+5. a log whose last line is incomplete (a torn write): the witness fixes it by hand first.
 
-`stet receipts verify --witness <file|url> --witness-pub <pem>` (with or without `--file … --key …`) checks the witness log (chain and signatures with the pinned witness key, and each checkpoint signature), then every checkpoint for this receipt key against the log:
+A lock file `<log>.lock` (pid and time) keeps two writers apart. A lock whose process is gone, or that is older than a minute, is removed.
+
+**Key rotation.** A witness log binds an agent to one receipt key. After a key rotation, start a new witness log (or a new URL) for the new key. Keep the old log and the old public key: they still verify the old receipts. Verify reports `witness_key_changed` when one log has the same agent under two keys, so a silent key swap (new key, rewritten history, anchored again) is visible.
+
+Witness kinds:
+- A file (`--witness <file>`). Whoever runs `anchor` needs `--witness-key`, so the witness runs it, or the file lives with the witness.
+- A URL (`--witness <url>`). `anchor` POSTs the request as JSON and gets the entry back; `verify` GETs the log as JSONL and the witness's signed head from `<url>/head` (`{v: 1, type: "stet-witness-head", count, head_sha256, ts, witness_key_sha256, sig}`, `head_sha256` = sha256 of line `count`). Rules: `https` only (`http` only to localhost), no redirects, 15 s timeout, at most 1 MB for an entry or head and 32 MB for a log (`--witness-max-bytes`). The witness key must be pinned (`--witness-pub`), and every field of the returned entry is checked against the request. The Stet registry can host such a URL later.
+
+`anchor` keeps each returned entry in `.stet/witness/<witness key sha256>.jsonl`. `verify` on the folder then checks that the witness log still has each of them at its place.
+
+`stet receipts verify --witness <file|url> --witness-pub <pem> --key <receipt public.pem>` (with or without `--file`) needs both keys pinned. A key read from the folder or from the witness log proves nothing. It checks the log's signatures and chain with `--key`, the witness log (chain and signatures with the witness key, and each checkpoint signature), and every checkpoint for this receipt key against the log. A verifier who saw the witness log before can pin it: `--witness-head <sha256 of a line>` (that line must still be there) or `--witness-min-entries N`.
 
 | Problem | When |
 |---|---|
 | `witness_mismatch` | line `size` or the Merkle root of the first `size` lines differs from a witnessed checkpoint: history was rewritten after anchoring |
 | `truncated` | the log is shorter than a witnessed `size` |
-| `witness_bad` | a witness entry is not JSON, or a witness or checkpoint signature does not verify |
+| `witness_key_changed` | the witness log has the same agent under another receipt key |
+| `witness_truncated` | the witness log is shorter than `--witness-head`, `--witness-min-entries`, the witness's signed head, or an entry saved by `anchor` |
+| `witness_bad` | a witness entry is not JSON, not in its one serialized form, or a witness or checkpoint signature does not verify |
 | `witness_broken_chain` | a witness entry's `prev` or `seq` does not follow the line before it |
 | `witness_none` | no entry in the witness log is for this receipt key |
 
 A witnessed checkpoint is also a normal checkpoint: `stet receipts prove` reuses it, so a proof for one receipt points to a root a third party has seen.
 
 Limits:
-- The witness only sees checkpoints, not receipts. It can refuse a smaller or contradicting checkpoint, but not check that a later checkpoint extends an earlier one (no consistency proof yet). Verify finds that afterwards, because every witnessed checkpoint must still match the log.
 - Lines written after the last anchor are protected only by the operator's own signature. Anchor often.
-- A file witness is only as independent as the person who holds the witness key and the file. Verifiers must pin the witness public key (`--witness-pub`); a key taken from the log itself proves nothing.
+- A file witness log can lose its last entries without a trace unless the verifier pins a head or a minimum (`--witness-head`, `--witness-min-entries`) or has the entries `anchor` saved. Someone who can rewrite the file and holds the witness key can do anything: a file witness is only as independent as the person who holds the witness key and the file.
+- A URL witness that serves an old log together with an old signed head is not detected without a pinned head.
+- Verifiers must pin the witness public key and the receipt key. Keys taken from the log or the folder prove nothing.
 - The witness log is not a SCITT Transparency Service: no COSE Receipts (RFC 9942), no SCRAPI.

@@ -73,7 +73,7 @@ AEE `execution-receipt` fields Stet does not have: `parent_seq` (5), `principal`
 | `ts`, `sig` (Ed25519 over canonical JSON) | Signed Statement around the epoch | partial: JSON, not COSE |
 | agent in the witness entry | `agent_id` (2) | partial |
 
-The witness log (`stet receipts anchor --witness`) is an append-only, hash-chained JSONL file in which each entry is signed by a witness key. It gives what AEE asks of the Transparency Service for epochs ("Epochs of one chain MUST NOT overlap and MUST be registered in order"; a later epoch must continue the last one), but it is not a SCITT Transparency Service: no COSE Receipts (RFC 9942), no SCRAPI, no registration policy statement.
+The witness log (`stet receipts anchor --witness`) is an append-only, hash-chained JSONL file in which each entry is signed by a witness key. A new checkpoint must come with an RFC 9162 consistency proof from the last witnessed size. A new checkpoint must come with an RFC 9162 consistency proof from the last witnessed size. It gives what AEE asks of the Transparency Service for epochs ("Epochs of one chain MUST NOT overlap and MUST be registered in order"; a later epoch must continue the last one), but it is not a SCITT Transparency Service: no COSE Receipts (RFC 9942), no SCRAPI, no registration policy statement.
 
 ## Gaps, both ways
 

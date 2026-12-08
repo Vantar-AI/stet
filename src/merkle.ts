@@ -58,3 +58,47 @@ export function rootFromPath(line: string, index: number, size: number, path: st
   }
   return sn === 0 ? r.toString("hex") : null;
 }
+
+/** Consistency proof between the trees of the first m and all n lines (RFC 9162 2.1.4.1), hex. 0 < m <= n. */
+export function consistencyPath(lines: string[], m: number): string[] {
+  const n = lines.length;
+  if (!Number.isInteger(m) || m < 1 || m > n) throw new Error(`size ${m} is outside 1..${n}`);
+  const sub = (mm: number, leaves: Buffer[], b: boolean): Buffer[] => {
+    if (mm === leaves.length) return b ? [] : [mth(leaves)];
+    const k = split(leaves.length);
+    return mm <= k ? [...sub(mm, leaves.slice(0, k), b), mth(leaves.slice(k))] : [...sub(mm - k, leaves.slice(k), false), mth(leaves.slice(0, k))];
+  };
+  return sub(m, lines.map(leafHash), true).map((x) => x.toString("hex"));
+}
+
+/** Check a consistency proof (RFC 9162 2.1.4.2): the tree of size `first` with root `firstRoot` is a prefix of the tree of size `second`. */
+export function verifyConsistency(first: number, second: number, firstRoot: string, secondRoot: string, path: string[]): boolean {
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(second) || first < 1 || first > second) return false;
+  if (!Array.isArray(path) || !path.every((p) => typeof p === "string" && /^[0-9a-f]{64}$/.test(p))) return false;
+  if (first === second) return path.length === 0 && firstRoot === secondRoot;
+  if (path.length === 0) return false;
+  let p = path.map((x) => Buffer.from(x, "hex"));
+  if ((first & (first - 1)) === 0) p = [Buffer.from(firstRoot, "hex"), ...p];
+  let fn = first - 1;
+  let sn = second - 1;
+  while (fn % 2 === 1) {
+    fn = Math.floor(fn / 2);
+    sn = Math.floor(sn / 2);
+  }
+  let fr = p[0]!;
+  let sr = p[0]!;
+  for (const c of p.slice(1)) {
+    if (sn === 0) return false;
+    if (fn % 2 === 1 || fn === sn) {
+      fr = nodeHash(c, fr);
+      sr = nodeHash(c, sr);
+      while (fn % 2 === 0 && fn !== 0) {
+        fn = Math.floor(fn / 2);
+        sn = Math.floor(sn / 2);
+      }
+    } else sr = nodeHash(sr, c);
+    fn = Math.floor(fn / 2);
+    sn = Math.floor(sn / 2);
+  }
+  return sn === 0 && fr.toString("hex") === firstRoot && sr.toString("hex") === secondRoot;
+}

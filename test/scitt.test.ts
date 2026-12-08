@@ -167,7 +167,7 @@ test("verify: tampered payload, header and key, a line changed in the log, a mis
   expect(problemsOf([{ name: "x", bytes: unprot }, ...items.slice(1)])).toContain("scitt_bad_header");
 
   // key: verify with another key, and a statement signed by another key
-  expect(verifyStatements(items, generateEd25519().publicPem, lines).problems.every((p) => p.problem === "scitt_wrong_key")).toBe(true);
+  expect(verifyStatements(items, generateEd25519().publicPem, lines).problems.filter((p) => p.problem.startsWith("scitt_")).every((p) => p.problem === "scitt_wrong_key")).toBe(true);
   const otherKey = createPrivateKey(generateEd25519().privatePem);
   const forged = signSign1(otherKey, s0.protected, s0.payload!);
   expect(problemsOf([{ name: "x", bytes: forged }, ...items.slice(1)])).toContain("scitt_bad_signature");
@@ -175,7 +175,7 @@ test("verify: tampered payload, header and key, a line changed in the log, a mis
   // the JSONL log was rewritten after export: the statement no longer matches its line
   const rewritten = [...lines];
   rewritten[2] = rewritten[2]!.replace('"search"', '"get"');
-  expect(problemsOf(items, rewritten)).toEqual(["scitt_payload_mismatch"]);
+  expect(problemsOf(items, rewritten)).toEqual(["scitt_payload_mismatch", "bad_signature"]);
 
   // not CBOR / not deterministic / untagged
   expect(problemsOf([{ name: "x", bytes: Buffer.from("not cbor") }], lines, false)).toEqual(["scitt_bad_cose"]);
@@ -206,4 +206,52 @@ test("CLI: export to a directory and verify it, then a tampered file fails", asy
   const bad = run(["receipts", "verify", "--format", "scitt", out]);
   expect(bad.exitCode).toBe(1);
   expect(JSON.parse(bad.stdout.toString()).problems[0].problem).toBe("scitt_bad_signature");
+});
+
+test("F-6: unknown protected header labels (crit) and unknown CWT claims are refused, even when signed", () => {
+  write(1);
+  const line = readReceipts(root)[0]!.line;
+  const priv = folderPrivateKey(root);
+  const s = parseSign1(statementFor(line, priv, "agent:x"));
+  const withLabel = (label: CborValue, value: CborValue, inClaims = false) => {
+    const p = new Map(s.protected);
+    if (inClaims) p.set(15, new Map([...(s.protected.get(15) as Map<CborValue, CborValue>), [label, value]]));
+    else p.set(label, value);
+    return signSign1(priv, p, s.payload!);
+  };
+  for (const bytes of [withLabel(2, [99]), withLabel(99, "x"), withLabel("note", "x"), withLabel(4, 1, true)]) {
+    expect(verifyStatements([{ name: "x", bytes }], publicKeyPem(root), [line]).problems.map((p) => p.problem)).toEqual(["scitt_bad_header"]);
+  }
+});
+
+test("F-5: verify --format scitt also checks the log's hash chain (a line dropped from log and statements)", () => {
+  write(4);
+  const cli = join(import.meta.dir, "..", "src", "cli.ts");
+  const run = (args: string[]) => Bun.spawnSync(["bun", cli, ...args, "--root", root, "--json"], { env: { ...process.env, STET_STATE_DIR: join(root, "state") } });
+  const out = join(root, "out");
+  expect(run(["receipts", "export", "--format", "scitt", "--out", out, "--issuer", "agent:t"]).exitCode).toBe(0);
+  const lines = readReceipts(root).map((r) => r.line);
+  const cut = join(root, "cut.jsonl");
+  writeFileSync(cut, [lines[0], lines[2], lines[3]].join("\n") + "\n");
+  rmSync(join(out, readdirSync(out).sort()[1]!));
+  const r = run(["receipts", "verify", "--format", "scitt", out, "--key", join(root, ".stet", "keys", "public.pem"), "--file", cut]);
+  expect(r.exitCode).toBe(1);
+  expect(JSON.parse(r.stdout.toString()).problems.map((p: { problem: string }) => p.problem)).toEqual(["broken_chain"]);
+});
+
+test("RFC 9162 consistency proofs: every pair of sizes up to 40 verifies, a changed old leaf does not", async () => {
+  const { consistencyPath, merkleRoot, verifyConsistency } = await import("../src/merkle");
+  for (let n = 1; n <= 40; n++) {
+    const L = Array.from({ length: n }, (_, i) => `l${i}`);
+    for (let m = 1; m <= n; m++) {
+      const p = consistencyPath(L, m);
+      expect(verifyConsistency(m, n, merkleRoot(L.slice(0, m)), merkleRoot(L), p)).toBe(true);
+      if (m < n) {
+        const F = [...L];
+        F[m - 1] = "x";
+        expect(verifyConsistency(m, n, merkleRoot(F.slice(0, m)), merkleRoot(L), p)).toBe(false);
+      }
+    }
+  }
+  expect(verifyConsistency(0, 1, "", "", [])).toBe(false);
 });

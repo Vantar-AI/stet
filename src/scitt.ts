@@ -8,7 +8,7 @@ import type { CborValue } from "./cbor";
 import { ALG_EDDSA, CWT, H, parseSign1, signSign1, verifySign1 } from "./cose";
 import { stetDir } from "./config";
 import { keyFingerprint, publicPemOf, verifyWith } from "./keys";
-import type { Receipt } from "./receipts";
+import { verifyLines, type Receipt } from "./receipts";
 
 /** Content type (COSE header label 3) of the payload: one Stet receipt line, the exact UTF-8 bytes. */
 export const SCITT_CONTENT_TYPE = "application/vnd.stet.receipt.v1+json";
@@ -84,8 +84,13 @@ export interface ScittResult {
   ok: boolean;
   count: number;
   issuer?: string[];
-  problems: { id: string; problem: ScittProblem; detail?: string }[];
+  // plus the JSONL log's own problems (bad_signature, broken_chain, bad_json), merged by the CLI
+  problems: { id: string; problem: ScittProblem | import("./receipts").VerifyResult["problems"][number]["problem"]; detail?: string }[];
 }
+
+// Only these protected header labels and CWT claims are allowed: anything else (crit, unknown labels) is refused.
+const PROTECTED_LABELS = new Set<CborValue>([H.alg, H.content_type, H.kid, H.cwt_claims]);
+const CWT_KEYS = new Set<CborValue>([CWT.iss, CWT.sub, CWT.iat]);
 
 /**
  * Verify statements against a public key and, when `lines` is given, against the JSONL log they came from.
@@ -125,6 +130,10 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
     const claims = s.protected.get(H.cwt_claims);
     const ct = s.protected.get(H.content_type);
     const k = s.protected.get(H.kid);
+    if ([...s.protected.keys()].some((l) => !PROTECTED_LABELS.has(l)) || (claims instanceof Map && [...claims.keys()].some((l) => !CWT_KEYS.has(l)))) {
+      bad("scitt_bad_header", "unknown protected header label or CWT claim (crit is not supported)");
+      continue;
+    }
     if (s.protected.get(H.alg) !== ALG_EDDSA || ct !== SCITT_CONTENT_TYPE || !(k instanceof Uint8Array) || !(claims instanceof Map) || typeof claims.get(CWT.iss) !== "string" || typeof claims.get(CWT.sub) !== "string" || s.payload === null || s.unprotected.size !== 0) {
       bad("scitt_bad_header", "needs alg -8, content type, kid, CWT claims with iss and sub, an attached payload and an empty unprotected header");
       continue;
@@ -158,6 +167,8 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
     if (lines && byId.get(r.id) !== line) bad("scitt_payload_mismatch", byId.has(r.id) ? "the log has another line for this id" : "no line with this id in the log", r.id);
   }
   if (lines && complete) for (const id of byId.keys()) if (!seen.has(id)) problems.push({ id, problem: "scitt_missing" });
+  // The log the statements are matched against must itself be intact: signatures and hash chain.
+  if (lines) problems.push(...verifyLines(lines, publicPem).problems);
   return { ok: problems.length === 0, count: items.length, issuer: [...issuers], problems };
 }
 
