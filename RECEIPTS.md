@@ -39,7 +39,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12) and `approval` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval` and `started_at` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -54,7 +54,8 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `outcome` | yes | `ok`, `error` or `blocked` (the call did not run) |
 | `decision` | yes | The mandate check before the call: `allow`, `ask` (a person had to approve) or `deny` |
 | `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
-| `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. `approved_by` then equals its `approver`. See [Signed approvals](#signed-approvals-since-013). |
+| `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. When it counts, `approved_by` equals its `approver`. When it does not count, `approved_by` is left out and the approval stays as evidence. See [Signed approvals](#signed-approvals-since-013). |
+| `started_at` | no | (0.13) ISO time in UTC when the call started (the time of `stet act check`). Not after `ts`. Approvals are checked at this time. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -78,6 +79,9 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency. When the mandate lists `approvers` (0.13): `ask` without a valid `approval` |
 | `approval_bad` | (0.13) The `approval` does not verify: see [Signed approvals](#signed-approvals-since-013) |
 | `approval_reused` | (0.13) An earlier receipt carries an approval with the same `nonce` |
+| `ts_backwards` | (0.13) The receipt's `ts` is earlier than the `ts` of a receipt before it in the chain |
+| `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, or is after `ts` |
+| `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
 
 Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
@@ -125,7 +129,11 @@ Who may approve: the mandate field `approvers: [{ "id": "person:jane@acme.com", 
 4. `approver` is listed, a listed key for that person has the fingerprint `key_sha256`, and `sig` verifies with that key.
 5. No receipt in the folder has an approval with the same `nonce`.
 
-`--approval` needs `--decision ask`. If a check fails, `stet act record` writes nothing and exits 2. `stet act check --approval` exits 0 for an `ask` with a valid approval (the decision stays `ask`), else 4.
+`stet act check --approval` exits 0 for an `ask` with a valid approval (the decision stays `ask`), else 4. A valid approval is then reserved for this call: `stet act check` creates `.stet/approvals/<nonce>` (exclusive create). A second check with the same approval, for example for a parallel call, gets exit 4.
+
+`stet act record` checks the approval at `--started-at` (the check time; default now), so a call that runs past `expires_at` keeps its approval. A call that ran always gets its receipt. When the approval does not count (it does not match, has expired, was used before, `--decision` is not `ask`, the approvers cannot be loaded, or the file cannot be read), the receipt is written without `approved_by`, the approval stays in it as evidence when it has a valid form, and the command exits 1 with `written: true`. Verify then reports the call as `unapproved` (and `approval_bad` or `approval_reused`).
+
+With a mandate (`--mandate` or `STET_MANDATE`), the approvers come only from it. The mandate must be a local `stet-mandate` v1 with `approvers`, else the approval does not count. `.stet/people.yml` is used only when no mandate is given.
 
 `stet agent verify --receipts` checks every receipt with an `approval` against the certificate's mandate summary, with the receipt `ts` as the time of the call (rules 1 to 4). It also reports `approval_bad` when `approved_by` is not the `approver` or the decision is not `ask`, and `approval_reused` for the second and later use of a `nonce`.
 
@@ -136,25 +144,33 @@ Who may approve: the mandate field `approvers: [{ "id": "person:jane@acme.com", 
 
 Verifiers before 0.13 ignore `approval` and `approvers`: they check the signature and chain of the receipt and use `approved_by` as before.
 
+Limits of signed approvals:
+- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window, or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (0.13 part D) closes more of this.
+- A nonce is unique only in one receipt log. The same approval used by two agents with two logs is not detected (the approval names one agent, so the other agent's verify reports `approval_bad`).
+
 ## Kill switch (since 0.13)
 
 `stet act check` denies (exit 3, `kill_switch: true` in the JSON) before the mandate decision when:
 
 1. `.stet/agent/STOP` exists (`stet act stop [--reason ..]`; `stet act resume` removes it), or `STET_STOP` is set to anything but `0`.
 2. `--cert <file | serial | agent id>` (or `STET_CERT`) is given, and the certificate is not good: revoked, expired, not yet valid, bad signature, untrusted issuer, not in the log, superseded, another receipt key than this folder's key, or, with `--receipts <file>`, `build_changed`. Earlier mandate problems in those receipts are a warning, not a deny.
-3. The status is unknown: the registry cannot be read and there is no fresh cached status.
+3. A certificate looked up by serial or agent id is not the one asked for (another serial or agent id), or is self-declared. A lookup always needs a Stet certificate, from the registry and from the cache.
+4. The status is unknown: the registry cannot be read and there is no fresh cached status, or the check itself fails (`status_unchecked`).
+5. The revocation list is stale (`status_stale`): later than its `next_update` plus 5 minutes, or, for a list without `next_update`, older than `--status-max-age`. See [AGENT-CERT.md](AGENT-CERT.md#revocation) for the window.
+6. Possible rollback (`status_rollback`): the registry serves an issuer document without a key or key revocation the cache has seen, an older list or a shorter log that no longer verifies with the served issuer document, or a log that is not an extension of the cached log.
 
 These denies apply with `--observe` too.
 
 Status: the issuer document, the signed revocation list and the issuance log from the registry (`--registry`, `STET_REGISTRY`, the certificate's `status_uri`, else the Stet registry). The check is the one `stet agent verify` does. Online, a missing list or log is a deny, and a `revoke` line in the log counts even when the list does not show it.
 
-Cache: `.stet/cache/status.json` keeps the three files as fetched, plus certificates looked up by serial or agent id. Within `--status-max-age` seconds (default 300) the cache is used without reading the registry. Signatures are checked again every time the cache is read, so an edited list or log gives a deny. When the registry later serves an older signed list or a shorter log than the cache holds, the newer ones stay. `--offline` uses the cache only: no cache, or a cache older than `--status-max-age`, is a deny.
+Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issuer document), plus certificates looked up by serial or agent id. Within `--status-max-age` seconds (default 300) the cache is used without reading the registry. Signatures are checked again every time the cache is read, so an edited list or log gives a deny, and `next_update` bounds how long a cached list counts. When the registry later serves an older signed list or a shorter log than the cache holds, the newer ones stay when they still verify with the served issuer document; else the check denies (`status_rollback`). `--offline` uses the cache only: no cache, or a cache older than `--status-max-age`, is a deny.
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
 Limits:
 - A revocation takes up to `--status-max-age` seconds to stop the agent.
-- `fetched_at` in the cache is not signed. Someone who can write to `.stet/` can keep an old cache fresh, or delete the STOP file. They cannot remove a revocation from a list or log the cache has seen. The kill switch stops an agent that runs its hooks. It does not stop someone who can change the hooks or the folder.
+- Someone who can replay an old registry snapshot keeps a revoked agent running until the old list's `next_update` plus 5 minutes, at most (24 hours by default), also with no cache.
+- `fetched_at` in the cache is not signed. Someone who can write to `.stet/` can keep an old cache in use until its list's `next_update`, or delete the STOP file. They cannot remove a revocation from a list or log the cache has seen. The kill switch stops an agent that runs its hooks. It does not stop someone who can change the hooks or the folder.
 
 ## Signature
 

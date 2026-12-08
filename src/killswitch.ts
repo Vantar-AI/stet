@@ -80,20 +80,55 @@ function writeCache(root: string, c: StatusCache) {
   if (!text.split("\n").includes("cache/")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}cache/\n`);
 }
 
+const ids = (xs: unknown, k: string) => new Set((Array.isArray(xs) ? xs : []).map((x) => (x as Record<string, unknown>)?.[k]).filter((v): v is string => typeof v === "string"));
+
 /**
- * Never go back: a signed list or log seen before stays when the registry now serves an older one.
- * Without this, serving an old revocation list (from before a revocation) would unrevoke a certificate.
+ * Never go back. The cache keeps the issuer document, list and log it has seen (each checked against the cached
+ * issuer document). When the registry now serves an issuer document with fewer keys or key revocations, an older
+ * list, or a shorter or different log, that is a possible rollback: keep the newer cached item when it still
+ * verifies with the served issuer document, else deny. A cached item is never dropped silently.
  */
-function keepNewest(fetched: StatusDocs, cached: StatusCache | undefined, roots: string[]): StatusDocs {
-  if (!cached || !fetched.issuer) return fetched;
+function mergeWithCache(fetched: Required<StatusDocs>, cached: StatusCache | undefined, roots: string[]): { docs: Required<StatusDocs> } | { rollback: string } {
+  if (!cached?.issuer) return { docs: fetched };
+  const ci = cached.issuer;
+  const fi = fetched.issuer;
+  const lostKeys = [...ids(ci.keys, "key_id")].filter((k) => !ids(fi.keys, "key_id").has(k));
+  const lostRevs = [...ids(ci.revoked_keys, "key_id")].filter((k) => !ids(fi.revoked_keys, "key_id").has(k));
+  if (lostKeys.length || lostRevs.length) return { rollback: `the registry's issuer document lacks ${[...lostKeys.map((k) => `key ${k}`), ...lostRevs.map((k) => `the revocation of key ${k}`)].join(", ")} that this folder has seen before (possible rollback)` };
   const out = { ...fetched };
-  if (cached.revoked && fetched.revoked && verifyRevocations(cached.revoked, fetched.issuer, roots).ok && verifyRevocations(fetched.revoked, fetched.issuer, roots).ok) {
-    if (Date.parse(cached.revoked.updated) > Date.parse(fetched.revoked.updated)) out.revoked = cached.revoked;
+  if (cached.revoked && verifyRevocations(cached.revoked, ci, roots).ok && Date.parse(cached.revoked.updated) > Date.parse(fetched.revoked.updated)) {
+    if (!verifyRevocations(cached.revoked, fi, roots).ok) return { rollback: `the registry serves a revocation list from ${fetched.revoked.updated}, older than the one seen before (${cached.revoked.updated}) (possible rollback)` };
+    out.revoked = cached.revoked;
   }
-  if (Array.isArray(cached.log) && fetched.log && cached.log.length > fetched.log.length && fetched.log.every((l, i) => cached.log![i] === l) && verifyLog(cached.log, fetched.issuer, roots).ok) {
-    out.log = cached.log;
+  if (Array.isArray(cached.log) && cached.log.length && verifyLog(cached.log, ci, roots).ok) {
+    const c = cached.log;
+    const f = fetched.log;
+    const extends_ = f.length >= c.length && c.every((l, i) => f[i] === l);
+    const prefix = f.length < c.length && f.every((l, i) => c[i] === l);
+    if (!extends_) {
+      if (!prefix) return { rollback: "the registry log differs from the log seen before (possible rollback)" };
+      if (!verifyLog(c, fi, roots).ok) return { rollback: `the registry log has ${f.length} lines, ${c.length} were seen before (possible rollback)` };
+      out.log = c;
+    }
   }
-  return out;
+  return { docs: out };
+}
+
+export const NEXT_UPDATE_SKEW_MS = 5 * 60 * 1000;
+
+/** Why a signed revocation list is too old to stop a revoked agent, or undefined. */
+function staleness(list: RevocationList | undefined, nowMs: number, maxAge: number): string | undefined {
+  if (!list) return undefined;
+  if (list.next_update !== undefined) {
+    const nu = Date.parse(String(list.next_update));
+    if (typeof list.next_update !== "string" || Number.isNaN(nu) || nu <= Date.parse(list.updated)) return "the revocation list has a bad next_update";
+    if (nowMs > nu + NEXT_UPDATE_SKEW_MS) return `the revocation list was due for an update at ${list.next_update}`;
+    return undefined;
+  }
+  // A list without next_update (registries before 0.13) is fresh only for --status-max-age after it was signed.
+  const up = Date.parse(list.updated);
+  if (Number.isNaN(up) || nowMs - up > maxAge * 1000) return `the revocation list has no next_update and was signed at ${list.updated}, more than ${maxAge} s ago`;
+  return undefined;
 }
 
 export interface CertStatusOptions {
@@ -127,11 +162,21 @@ function unwrap(v: unknown): AgentCert {
 /** Reasons that stop the agent. bad_receipts (a past call broke the mandate) is a warning here: verify reports it. */
 const WARN_ONLY: Reason[] = ["bad_receipts", "self_declared", "domain_mismatch"];
 
+/** A failure inside the status check is a deny, never an allow (fail closed). */
+
 /**
  * The status of the agent's own certificate before an action. ok false means deny.
  * `ref`: a certificate file, a serial or an agent id (looked up in the registry).
  */
 export async function certStatus(root: string, ref: string, o: CertStatusOptions = {}): Promise<CertStatus> {
+  try {
+    return await certStatusInner(root, ref, o);
+  } catch (e) {
+    return { ok: false, why: `status check failed: ${(e as Error).message}`, reasons: ["status_unchecked"], source: "none", warnings: [] };
+  }
+}
+
+async function certStatusInner(root: string, ref: string, o: CertStatusOptions): Promise<CertStatus> {
   const now = o.now ?? new Date();
   const maxAge = o.maxAge ?? DEFAULT_STATUS_MAX_AGE;
   const warnings: string[] = [];
@@ -171,14 +216,17 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
   const decide = (docs: StatusDocs, source: CertStatus["source"], age_s?: number): CertStatus => {
     const wrong = ownKey();
     if (wrong) return deny(wrong, { ...base(), source, age_s });
-    const r = verifyCert(cert!, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, receipts, on: o.on ?? today() });
+    const r = verifyCert(cert!, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, receipts, on: o.on ?? today(), now });
     warnings.push(...r.warnings.filter((w) => w !== "domain not checked"));
-    const stop = r.reasons.filter((x) => !WARN_ONLY.includes(x));
+    const stop: string[] = r.reasons.filter((x) => !WARN_ONLY.includes(x));
     if (r.reasons.includes("bad_receipts")) warnings.push("bad_receipts: earlier calls broke the mandate; run stet agent verify --receipts");
     // Self-declared: signature, dates and key only (no registry). Others fail closed without a list and a log.
     if (cert!.level !== "self_declared" && (!docs.revoked || !docs.log)) stop.push("status_unchecked");
+    const stale = cert!.level !== "self_declared" ? staleness(docs.revoked, now.getTime(), maxAge) : undefined;
+    if (stale) stop.push("status_stale");
     if (stop.length) {
       const details = r.details.filter((d) => stop.some((s) => d.startsWith(`${s}:`)));
+      if (stale) details.push(`status_stale: ${stale}`);
       return deny(`certificate ${cert!.serial ?? "?"}: ${stop.join(", ")}${details.length ? ` (${details.join("; ")})` : ""}`, { ...base(), reasons: stop, source, age_s });
     }
     return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, warnings };
@@ -186,11 +234,24 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
 
   if (cert?.level === "self_declared") return decide({}, "self_declared");
 
+  // A certificate looked up by serial or agent id must be that certificate, and Stet issued (never self-declared).
+  const bound = (c: AgentCert | undefined): string | undefined => {
+    if (!c || typeof c !== "object") return `no certificate for ${ref}`;
+    if (c.level === "self_declared") return `the registry entry for ${ref} is a self-declared certificate: a lookup by serial or agent id needs a Stet certificate`;
+    if (SERIAL_RE.test(ref) && c.serial !== ref) return `the registry entry for ${ref} is the certificate ${String(c.serial)}`;
+    if (AGENT_ID_RE.test(ref) && c.agent?.id !== ref) return `the registry entry for ${ref} is for ${String(c.agent?.id)}`;
+    return undefined;
+  };
+
   const fresh = cached && cached.registry === registry ? (now.getTime() - Date.parse(cached.fetched_at)) / 1000 : NaN;
   const useCache = cached && cached.registry === registry && fresh >= 0 && fresh <= maxAge;
   if (useCache) {
-    if (byRef) cert = cached!.certs?.[ref];
-    if (cert) return cert.level === "self_declared" ? decide({}, "self_declared") : decide(cached!, "cache", Math.round(fresh));
+    if (byRef) {
+      cert = cached!.certs?.[ref];
+      const wrong = cert ? bound(cert) : undefined;
+      if (wrong) return deny(wrong, { source: "cache" });
+    }
+    if (cert) return decide(cached!, "cache", Math.round(fresh));
     if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`);
   } else if (o.offline) {
     return deny(cached && cached.registry === registry ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${statusCachePath(root)}`);
@@ -216,6 +277,8 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
       const doc = await json<unknown>(PATHS.agent(serial));
       if (!doc) return deny(`${serial} is not in the registry ${registry}`);
       cert = unwrap(doc);
+      const wrong = bound(cert) ?? (AGENT_ID_RE.test(ref) && cert.serial !== serial ? `the registry index names ${serial} for ${ref}, the entry is ${String(cert.serial)}` : undefined);
+      if (wrong) return deny(wrong);
       certs[ref] = cert;
     }
     docs.issuer = await json<IssuerDoc>(PATHS.issuer);
@@ -229,7 +292,8 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
     const missing = [!docs.issuer && "issuer document", !docs.revoked && "revocation list", !docs.log && "issuance log"].filter(Boolean).join(", ");
     return deny(`status unknown: no ${missing} at ${registry}`, { ...base(), reasons: ["status_unchecked"] });
   }
-  const kept = keepNewest(docs, cached?.registry === registry ? cached : undefined, roots.roots);
-  writeCache(root, { v: 1, type: "stet-status-cache", registry, fetched_at: now.toISOString(), ...kept, certs });
-  return decide(kept, "registry", 0);
+  const merged = mergeWithCache(docs as Required<StatusDocs>, cached?.registry === registry ? cached : undefined, roots.roots);
+  if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}`, { ...base(), reasons: ["status_rollback"] });
+  writeCache(root, { v: 1, type: "stet-status-cache", registry, fetched_at: now.toISOString(), ...merged.docs, certs });
+  return decide(merged.docs, "registry", 0);
 }

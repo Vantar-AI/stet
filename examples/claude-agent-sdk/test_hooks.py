@@ -120,6 +120,10 @@ async def main():
             return await g.sign_approval(action, args, "person:jane@acme.com", os.path.join(keydir, "person.pem"))
         if args.get("order") == "C-3":   # signed for another amount: must not run
             return await g.sign_approval(action, dict(args, amount="101.00"), "person:jane@acme.com", os.path.join(keydir, "person.pem"))
+        if args.get("order") == "C-5":   # the same approval for two calls: only the first may run
+            if "C-5" not in guard_ref:
+                guard_ref["C-5"] = await g.sign_approval(action, args, "person:jane@acme.com", os.path.join(keydir, "person.pem"))
+            return guard_ref["C-5"]
         return "person:jane@acme.com"    # a name only: runs, but verify says unapproved (the mandate lists approvers)
 
     from stet_hooks import StetGuard
@@ -130,6 +134,13 @@ async def main():
     check("signed approval -> runs", await call(hooks, 2, "issue_refund", {"order": "C-2", "amount": "150.00", "currency": "USD"}) == "allow")
     check("approval for another amount -> blocked", await call(hooks, 3, "issue_refund", {"order": "C-3", "amount": "150.00", "currency": "USD"}) == "deny")
     check("name-only approval still runs (old path)", await call(hooks, 4, "issue_refund", {"order": "C-4", "amount": "150.00", "currency": "USD"}) == "allow")
+    check("one approval, first call -> runs", await call(hooks, 41, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"}) == "allow")
+    check("one approval, second call -> blocked (nonce reserved)", await call(hooks, 42, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"}) == "deny")
+    # A call without a tool_use_id never shares a pending entry: its record counts as unchecked (deny).
+    g = guard_ref["g"]
+    runs, _ = await g.before("mcp__shop__search_kb", {"q": "no id"}, "")
+    await g.after("mcp__shop__search_kb", {"q": "no id"}, "", result="x")
+    check("no tool_use_id -> the record is unchecked (deny), no shared entry", runs and "" not in g.pending)
     run3("act", "stop", "--reason", "incident")
     observe = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, observe=True)
     check("stopped -> denied, even in observe mode", await call(observe, 5, "search_kb", {"q": "y"}) == "deny")
@@ -141,12 +152,15 @@ async def main():
     del os.environ["STET_CERT"]
     lines = [json.loads(l) for l in receipts(d3).splitlines()]
     signed = [l for l in lines if l.get("approval")]
-    check("one receipt carries the signed approval", len(signed) == 1 and signed[0]["approved_by"] == "person:jane@acme.com")
+    check("two receipts carry a signed approval (C-2, first C-5)", len(signed) == 2 and all(l["approved_by"] == "person:jane@acme.com" for l in signed))
     r = verify(d3, run3)
     probs = r.get("receipts", {}).get("problems", [])
     print("  verify:", r["status"], r["reasons"], probs)
     name_only = [l["id"] for l in lines if l.get("approved_by") and not l.get("approval") and l["outcome"] == "ok"]
-    check("verify: only the name-only approval is unapproved", [(p["id"], p["problem"]) for p in probs] == [(name_only[0], "unapproved")])
+    unchecked = [l["id"] for l in lines if l["action"] == "search_kb" and l["decision"] == "deny" and l["outcome"] == "ok"]
+    check("verify: only the name-only approval and the call without id are unapproved",
+          sorted((p["id"], p["problem"]) for p in probs) == sorted([(name_only[0], "unapproved"), (unchecked[0], "unapproved")]))
+    check("every receipt has started_at", all(l.get("started_at") for l in lines))
 
     print(f"\n{'OK' if not fails else 'FAILED'}: {len(fails)} failed")
     sys.exit(1 if fails else 0)

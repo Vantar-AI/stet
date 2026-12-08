@@ -154,7 +154,7 @@ stet act record ... --decision ask --approval approval.json
 
 With `approvers` in the mandate, verify accepts no other approval. See [RECEIPTS.md](RECEIPTS.md#signed-approvals-since-013).
 
-Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`). These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
+Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
 
 - PraisonAI hooks: [examples/praisonai](examples/praisonai/)
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)

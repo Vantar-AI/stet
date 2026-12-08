@@ -21,7 +21,7 @@ import { today } from "./spec";
 import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
 import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
-import { delegate, keygen, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
+import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
@@ -77,15 +77,17 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]]
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
-                               An ask with a valid signed approval (--approval) exits 0; the decision stays ask.
+                               An ask with a valid signed approval (--approval) exits 0 and reserves the approval for
+                               this call; the decision stays ask.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
                                is revoked, expired, not trusted or its status is unknown. These denies also apply with --observe.
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
-             [--approved-by person:<email> | --approval <approval.json>]
+             [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
                                Signed receipt for one tool call (hashes of arguments and result only).
-                               --approval: a signed approval; it must match the call and a key in the mandate's approvers
-                               (or .stet/people.yml), else nothing is written
+                               --approval: a signed approval; it must match the call (at --started-at) and a key in the
+                               mandate's approvers (no mandate: .stet/people.yml). If not, the receipt is still written
+                               without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- | --args-sha256 h]
              --by person:<email> --key <person.pem>|- [--ttl 15m] [--mandate f] [--out f]
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
@@ -121,7 +123,9 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
   issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
-  issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir>
+  issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir> [--next-update 24h]
+  issuer refresh-status --key - --state <dir> [--next-update 24h]   Sign the revocation list again (new next_update).
+                               Run it and publish the registry before next_update, else kill switches deny (status_stale)
   issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
   issuer registry verify <dir|url>
@@ -140,7 +144,9 @@ function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a.startsWith("--")) {
-      const [k, inline] = a.slice(2).split("=", 2) as [string, string | undefined];
+      // Split at the first "=" only: a value may contain "=" (review: --approval=a=b.json).
+      const eq = a.indexOf("=");
+      const [k, inline] = (eq < 0 ? [a.slice(2), undefined] : [a.slice(2, eq), a.slice(eq + 1)]) as [string, string | undefined];
       // A flag given twice is an error: a later copy must never override an earlier one (review G-001).
       if (k in flags) repeated.push(k);
       if (inline !== undefined) flags[k] = inline;
@@ -615,7 +621,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
   // A value flag without a value (--amount --observe) is an error, never a boolean (review G-001).
-  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason"]) {
+  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   // Kill switch: stop and resume need no action.
@@ -650,12 +656,16 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (certRef) {
         const maxAge = str(flags, "status-max-age");
         if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) fail("BAD_ARGS", "--status-max-age must be a number of seconds", flags);
-        cert = await K.certStatus(root, certRef, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") });
+        try {
+          cert = await K.certStatus(root, certRef, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") });
+        } catch (e) {
+          return halt(`status check failed: ${(e as Error).message}`); // fail closed, also in observe mode
+        }
         if (!cert.ok) return halt(cert.why, { cert });
       }
       const r = A.checkAction(root, input, str(flags, "mandate"));
       // --approval: a signed approval for an ask. Valid: exit 0, the decision stays ask (record it with --approval).
-      let approval: { approved_by?: string; problems?: string[] } | undefined;
+      let approval: { approved_by?: string; reserved?: boolean; problems?: string[] } | undefined;
       const approvalFile = str(flags, "approval");
       if (approvalFile && r.decision === "ask") {
         const agent = str(flags, "agent") ?? fail("BAD_ARGS", "--approval needs --agent agent:<id>", flags);
@@ -667,8 +677,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           fail("BAD_ARGS", `--approval: cannot read ${approvalFile}: ${(e as Error).message}`, flags);
         }
         const { sha } = await import("./keys");
-        const p = A.checkApproval(root, doc, { agent: agent!, ...input, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), at: new Date().toISOString() }, str(flags, "mandate"));
-        approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver };
+        // Valid: the nonce is reserved for this call (.stet/approvals/<nonce>), so a parallel call cannot use it too.
+        const p = A.checkAndReserve(root, doc, { agent: agent!, ...input, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), at: new Date().toISOString() }, str(flags, "mandate"));
+        approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver, reserved: true };
       }
       // --observe: report the decision but never block (shadow mode before you enforce).
       if (!observe) process.exitCode = r.decision === "allow" || (r.decision === "ask" && approval?.approved_by) ? 0 : r.decision === "ask" ? 4 : 3;
@@ -710,24 +721,33 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (approvalFile) {
         try {
           approval = JSON.parse(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
-        } catch (e) {
-          fail("BAD_ARGS", `--approval: cannot read ${approvalFile}: ${(e as Error).message}`, flags);
+        } catch {
+          approval = null; // the call ran: still write its receipt; the approval does not count (exit 1)
         }
       }
-      const r = A.recordAction(root, {
-        ...input,
-        agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
-        tool: str(flags, "tool"),
-        args: readArg("args"),
-        result: readArg("result"),
-        argsSha256: str(flags, "args-sha256"),
-        resultSha256: str(flags, "result-sha256"),
-        outcome: (str(flags, "outcome") ?? "ok") as import("./act").Outcome,
-        decision: (str(flags, "decision") ?? fail("BAD_ARGS", "--decision allow|ask|deny is required (the result of stet act check)", flags)) as import("./act").Decision,
-        approvedBy: str(flags, "approved-by"),
-        approval,
-        mandateFile: str(flags, "mandate"),
-      });
+      let r: import("./receipts").Receipt;
+      try {
+        r = A.recordAction(root, {
+          ...input,
+          agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
+          tool: str(flags, "tool"),
+          args: readArg("args"),
+          result: readArg("result"),
+          argsSha256: str(flags, "args-sha256"),
+          resultSha256: str(flags, "result-sha256"),
+          outcome: (str(flags, "outcome") ?? "ok") as import("./act").Outcome,
+          decision: (str(flags, "decision") ?? fail("BAD_ARGS", "--decision allow|ask|deny is required (the result of stet act check)", flags)) as import("./act").Decision,
+          approvedBy: str(flags, "approved-by"),
+          approval,
+          mandateFile: str(flags, "mandate"),
+          startedAt: str(flags, "started-at"),
+        });
+      } catch (e) {
+        // The receipt is written, but the approval did not count: exit 1 so the caller sees it.
+        if (!(e instanceof A.ApprovalNotCounted)) throw e;
+        process.exitCode = 1;
+        return out({ ok: false, written: true, id: e.receipt.id, ts: e.receipt.ts, approval_problems: e.problems }, () => `Receipt ${e.receipt.id} written for ${action}, but the approval does not count: ${e.problems.join("; ")}`, flags);
+      }
       return out({ ok: true, id: r.id, ts: r.ts, ...(r.approval ? { approved_by: r.approved_by, approval_nonce: r.approval.nonce } : {}) }, () => `Receipt ${r.id} for ${action} (${r.outcome}, ${r.decision}${r.approval ? `, signed approval by ${r.approved_by}` : ""})`, flags);
     }
   } catch (e) {
@@ -1025,8 +1045,12 @@ async function issuerCommand(pos: string[], flags: Flags) {
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);
-      const list = revokeCert(state(), loadPrivateKey(need("key")), serial, need("reason") as CertRevokeReason);
+      const list = revokeCert(state(), loadPrivateKey(need("key")), serial, need("reason") as CertRevokeReason, undefined, parseNextUpdate(str(flags, "next-update")));
       return out({ ok: true, serial, revoked: list.entries.length }, () => `Revoked ${serial}. Rebuild and publish the registry now.`, flags);
+    }
+    case "refresh-status": {
+      const list = refreshRevocations(state(), loadPrivateKey(need("key")), undefined, parseNextUpdate(str(flags, "next-update")));
+      return out({ ok: true, updated: list.updated, next_update: list.next_update, revoked: list.entries.length }, () => `Signed the revocation list again: valid until ${list.next_update}. Rebuild and publish the registry now, and again before that time.`, flags);
     }
     case "revoke-key": {
       const keyId = pos[1] ?? fail("BAD_ARGS", "missing <key-id>", flags);

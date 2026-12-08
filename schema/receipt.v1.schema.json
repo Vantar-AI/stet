@@ -164,6 +164,11 @@
       "type": "string",
       "pattern": "^person:.+"
     },
+    "started_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Since 0.13, kind act: when the call started (the check time). Not after ts."
+    },
     "approval": {
       "type": "object",
       "description": "Since 0.13, kind act with decision ask: the signed stet-approval (RECEIPTS.md, Signed approvals).",

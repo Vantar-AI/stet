@@ -45,7 +45,7 @@ async def approve(action, args, why):
     return await signer.sign_approval(action, args, "person:jane@acme.com", "/path/to/jane/person.pem")
 ```
 
-`approve` may return the approval as a dict or as the path of its file. The hook checks it with `stet act check --approval` before the tool runs: another amount, other arguments, an expired or reused approval, or an unlisted key blocks the call. The receipt then carries the approval. A name (`"person:…"`) still works, but with `approvers` in the mandate verify reports that call as `unapproved`.
+`approve` may return the approval as a dict or as the path of its file. The hook checks it with `stet act check --approval` before the tool runs: another amount, other arguments, an expired or reused approval, or an unlisted key blocks the call. The check also reserves the approval, so one approval runs one call. Every receipt records when the call started (`--started-at`), and the approval is checked at that time, so a slow tool keeps its approval. If `stet act record` still finds the approval not valid, it writes the receipt without counting the approval, and the hook warns loudly. The receipt then carries the approval. A name (`"person:…"`) still works, but with `approvers` in the mandate verify reports that call as `unapproved`.
 
 ## Kill switch
 

@@ -155,27 +155,79 @@ test("record: a matching approval is embedded, approved_by is the approver", () 
   expect(verifyLines(readReceipts(tmp).map((x) => x.line), readFileSync(join(tmp, ".stet", "keys", "public.pem"), "utf8")).ok).toBe(true);
 });
 
-test("record: a mismatch, a reused nonce, a wrong decision or no key list writes nothing", () => {
+test("record: a bad approval never drops the receipt; it is written without counting (review 4, 5)", () => {
+  const { ApprovalNotCounted } = require("../src/act");
   const a = approve();
-  expect(() => rec({ approval: a, amount: "200.00" })).toThrow("does not cover this call");
-  expect(() => rec({ approval: a, args: '{"order":"A-2"}' })).toThrow("args_sha256");
-  expect(() => rec({ approval: a, decision: "allow" })).toThrow("--decision ask");
-  expect(() => rec({ approval: a, approvedBy: "person:bob@acme.com" })).toThrow("is not the approver");
-  expect(() => rec({ approval: approve({ ttl: "1s" }, janeKey(), new Date(Date.now() - 10_000)) })).toThrow("expired");
-  expect(() => rec({ approval: a, mandateFile: join(tmp, "mandate-old.json") })).toThrow("no .stet/people.yml");
-  expect(readReceipts(tmp)).toHaveLength(0);
-  rec({ approval: a });
-  expect(() => rec({ approval: a })).toThrow("used already");
-  expect(readReceipts(tmp)).toHaveLength(1);
+  const notCounted = (over: Partial<Parameters<typeof recordAction>[1]>, text: string) => {
+    const before = readReceipts(tmp).length;
+    let err: any;
+    try {
+      rec(over);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ApprovalNotCounted);
+    expect(err.problems.join(" ")).toContain(text);
+    expect(readReceipts(tmp)).toHaveLength(before + 1); // the call ran: its receipt is there
+    expect(err.receipt.approved_by).toBeUndefined(); // ... but nobody counts as approver
+    return err.receipt as Receipt;
+  };
+  // Each failing case gets a fresh approval: a failed one is kept as evidence, so its nonce is used up too.
+  notCounted({ approval: approve(), amount: "200.00" }, "amount");
+  notCounted({ approval: approve(), args: '{"order":"A-2"}' }, "args_sha256");
+  notCounted({ approval: approve(), decision: "allow" }, "--decision ask");
+  notCounted({ approval: approve(), approvedBy: "person:bob@acme.com" }, "is not the approver");
+  notCounted({ approval: approve({ ttl: "1s" }, janeKey(), new Date(Date.now() - 10_000)) }, "expired");
+  notCounted({ approval: approve(), mandateFile: join(tmp, "mandate-old.json") }, "lists no approvers");
+  expect(notCounted({ approval: { nonsense: true } }, "not a stet-approval").approval).toBeUndefined();
+  expect(rec({ approval: a }).approved_by).toBe(JANE);
+  notCounted({ approval: a }, "used already");
+  // verify then reports every one of them
+  const p = checkReceipts(cert(), readReceipts(tmp).map((x) => x.line)).problems;
+  const counted = readReceipts(tmp).find((x) => x.receipt.approved_by === JANE)!.receipt.id;
+  for (const { receipt } of readReceipts(tmp)) {
+    if (receipt.id === counted) expect(p.filter((x) => x.id === receipt.id)).toEqual([]);
+    else expect(p.some((x) => x.id === receipt.id && x.problem === "unapproved")).toBe(true);
+  }
 });
 
-test("record: without approvers in the mandate, .stet/people.yml lists the keys", () => {
+test("record: --started-at is when the approval is checked, so a long call past expiry keeps its approval (review 5)", () => {
+  const started = new Date(Date.now() - 5_000);
+  const a = approve({ ttl: "2s" }, janeKey(), new Date(started.getTime() - 500));
+  const r = rec({ approval: a, startedAt: started.toISOString() }); // now is past expires_at, the start was not
+  expect(r.started_at).toBe(started.toISOString());
+  expect(r.approved_by).toBe(JANE);
+  expect(checkReceipts(cert(), readReceipts(tmp).map((x) => x.line)).problems).toEqual([]);
+  expect(() => rec({ startedAt: "yesterday" })).toThrow("--started-at");
+  expect(() => rec({ startedAt: new Date(Date.now() + 3_600_000).toISOString() })).toThrow("--started-at");
+  // verify: started_at after ts is bad_act
+  const id = raw({ started_at: new Date(Date.now() + 3_600_000).toISOString(), approved_by: JANE });
+  expect(problems(cert()).byId(id)).toContain("bad_act");
+});
+
+test("record: an approval is reserved once; a second check for a parallel call fails (review 4)", () => {
+  const { checkAndReserve } = require("../src/act");
+  const a = approve();
+  const exp = { ...call(), at: new Date().toISOString() };
+  expect(checkAndReserve(tmp, a, exp, join(tmp, "mandate.json"))).toEqual([]);
+  expect(existsSync(join(tmp, ".stet", "approvals", a.nonce))).toBe(true);
+  expect(checkAndReserve(tmp, a, exp, join(tmp, "mandate.json")).join()).toContain("reserved by another call");
+  expect(rec({ approval: a }).approved_by).toBe(JANE); // the record of the reserved call still counts
+});
+
+test("record: with a mandate, only its approvers; without one, .stet/people.yml (review 10)", () => {
   const { addPerson } = require("../src/people");
   process.env.STET_STATE_DIR = join(tmp, "state");
   mkdirSync(join(tmp, ".stet"), { recursive: true });
   addPerson(tmp, JANE, jane.publicPem);
-  expect(rec({ approval: approve(), mandateFile: join(tmp, "mandate-old.json") }).approved_by).toBe(JANE);
-  expect(() => rec({ approval: approve({}, privateKeyFromPem(other.privatePem)), mandateFile: join(tmp, "mandate-old.json") })).toThrow("not listed");
+  expect(rec({ approval: approve(), mandateFile: undefined }).approved_by).toBe(JANE);
+  expect(() => rec({ approval: approve({}, privateKeyFromPem(other.privatePem)), mandateFile: undefined })).toThrow("not listed");
+  // A mandate without approvers, or one that cannot be loaded, never falls back to people.yml.
+  expect(() => rec({ approval: approve(), mandateFile: join(tmp, "mandate-old.json") })).toThrow("lists no approvers");
+  expect(() => rec({ approval: approve(), mandateFile: join(tmp, "missing.json") })).toThrow("no such mandate file");
+  process.env.STET_MANDATE = "https://acme.com/mandate";
+  expect(() => rec({ approval: approve(), mandateFile: undefined })).toThrow("no such mandate file");
+  delete process.env.STET_MANDATE;
 });
 
 // ---------- verify ----------
@@ -307,7 +359,8 @@ function registrySetup() {
     revokeCert(state, privateKeyFromPem(issuing.privatePem), c.serial, "key_compromise");
     buildRegistry(state, reg, { url: "https://registry.test" });
   };
-  return { state, reg, op, cert: c, certFile, roots, revoke, root };
+  writeFileSync(join(tmp, "issuing.pem"), issuing.privatePem);
+  return { state, reg, op, cert: c, certFile, roots, revoke, root, rootPriv: root.privatePem };
 }
 
 test("cert status: valid, cached, revoked after the cache ends, and fail closed when the registry is gone", async () => {
@@ -403,7 +456,7 @@ const cli = (args: string[], env: Record<string, string> = {}, cwd = tmp) => {
   return { code: p.exitCode, json, text, err: p.stderr.toString() };
 };
 
-test("CLI: act approve, record --approval, reuse and mismatch fail with exit 2", () => {
+test("CLI: act approve, record --approval; reuse and mismatch still write the receipt, exit 1", () => {
   cli(["init"]);
   const key = join(tmp, "jane.pem");
   writeFileSync(key, jane.privatePem);
@@ -426,8 +479,9 @@ test("CLI: act approve, record --approval, reuse and mismatch fail with exit 2",
   expect(ok.code).toBe(0);
   expect(ok.json).toMatchObject({ ok: true, approved_by: JANE });
   const again = cli(record);
-  expect(again.code).toBe(2);
-  expect(again.json.error.message).toContain("used already");
+  expect(again.code).toBe(1);
+  expect(again.json).toMatchObject({ ok: false, written: true });
+  expect(again.json.approval_problems.join()).toContain("used already");
   const other2 = cli(["act", "approve", ...base, "--by", JANE, "--key", key, "--out", "ap2.json"]);
   expect(other2.code).toBe(0);
   // act check --approval: a valid approval turns the ask into exit 0 before the call runs; the decision stays ask.
@@ -442,10 +496,31 @@ test("CLI: act approve, record --approval, reuse and mismatch fail with exit 2",
   expect(otherArgs.code).toBe(4);
   expect(otherArgs.json.approval.problems.join()).toContain("args_sha256");
   const wrong = cli(["act", "record", ...base.map((x) => (x === "150.00" ? "151.00" : x)), "--decision", "ask", "--mandate", "mandate.json", "--approval", "ap2.json"]);
-  expect(wrong.code).toBe(2);
-  expect(wrong.json.error.message).toContain("amount");
-  expect(readReceipts(tmp)).toHaveLength(1);
+  expect(wrong.code).toBe(1);
+  expect(wrong.json.approval_problems.join()).toContain("amount");
+  expect(readReceipts(tmp)).toHaveLength(3); // every call that ran has its receipt
+  expect(readReceipts(tmp).filter((x) => x.receipt.approved_by)).toHaveLength(1); // only one approval counts
+  // An unreadable approval file: the receipt is still written.
+  const unreadable = cli(["act", "record", ...base, "--decision", "ask", "--mandate", "mandate.json", "--approval", "nope.json"]);
+  expect(unreadable.code).toBe(1);
+  expect(readReceipts(tmp)).toHaveLength(4);
   expect(cli(["act", "record", ...base, "--decision", "ask", "--approval"]).code).toBe(2); // --approval needs a value
+});
+
+test("CLI: two checks with one approval (parallel calls): the second is refused (review 4); '=' in a value (review 8)", () => {
+  cli(["init"]);
+  const key = join(tmp, "jane.pem");
+  writeFileSync(key, jane.privatePem);
+  writeFileSync(join(tmp, "args.json"), ARGS);
+  const base = ["--agent", AGENT, "--action", "issue_refund", "--amount", "150.00", "--currency", "USD", "--args-file", "args.json"];
+  expect(cli(["act", "approve", ...base, "--by", JANE, "--key", key, "--out", "a=b.json"]).code).toBe(0);
+  const check = ["act", "check", ...base, "--mandate", "mandate.json"];
+  const first = cli([...check, "--approval=a=b.json"]); // the value keeps its "="
+  expect(first.code).toBe(0);
+  expect(first.json.approval).toMatchObject({ approved_by: JANE, reserved: true });
+  const second = cli([...check, "--approval=a=b.json"]);
+  expect(second.code).toBe(4);
+  expect(second.json.approval.problems.join()).toContain("reserved by another call");
 });
 
 test("CLI: act stop and STET_STOP deny with exit 3, also in observe mode; act resume undoes it", () => {
@@ -508,4 +583,152 @@ test("cert status: with --receipts, a changed build denies; past mandate problem
 test("record: a malformed approvers list in the mandate is an error, never a fallback to people.yml", () => {
   writeFileSync(join(tmp, "bad.json"), JSON.stringify({ ...mandateDoc(), approvers: [{ id: JANE, key: "x" }] }));
   expect(() => rec({ approval: approve(), mandateFile: join(tmp, "bad.json") })).toThrow("approvers[0]");
+});
+
+// ---------- review fixes: kill switch ----------
+
+test("review 1: a lookup by serial or agent id never accepts a self-declared or another certificate", async () => {
+  const s = registrySetup();
+  const o = { registry: s.reg, roots: s.roots, maxAge: 0 };
+  const self = selfDeclare(s.op, buildRequest(s.op, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: join(tmp, "mandate.json") }), {});
+  s.revoke();
+  const entry = join(s.reg, "v1", "agents", `${s.cert.serial}.json`);
+  const honest = readFileSync(entry, "utf8");
+  writeFileSync(entry, JSON.stringify({ certificate: self })); // the attacker serves the operator's own self-declared certificate
+  for (const ref of [s.cert.serial, AGENT]) {
+    const r = await certStatus(s.op, ref, o);
+    expect(r.ok).toBe(false);
+    expect(r.why).toContain("self-declared");
+  }
+  // Another (valid) certificate under this serial: refused too.
+  const other = JSON.parse(honest);
+  writeFileSync(entry, JSON.stringify({ ...other, certificate: { ...other.certificate, serial: "sac_2026_000999" } }));
+  expect((await certStatus(s.op, s.cert.serial, o)).why).toContain("is the certificate sac_2026_000999");
+  // A cache that holds a self-declared certificate for the serial is refused as well.
+  writeFileSync(entry, honest);
+  await certStatus(s.op, s.cert.serial, { ...o, maxAge: 300 });
+  const cachePath = statusCachePath(s.op);
+  if (existsSync(cachePath)) {
+    const c = JSON.parse(readFileSync(cachePath, "utf8"));
+    c.certs = { [s.cert.serial]: self };
+    c.fetched_at = new Date().toISOString();
+    writeFileSync(cachePath, JSON.stringify(c));
+    const cached = await certStatus(s.op, s.cert.serial, { ...o, maxAge: 300, offline: true });
+    expect(cached.ok).toBe(false);
+    expect(cached.why).toContain("self-declared");
+  }
+});
+
+test("review 2: an old signed list is stale after next_update, also with no cache; a list without next_update after max age", async () => {
+  const s = registrySetup();
+  const old = join(tmp, "registry-before");
+  cpSync(s.reg, old, { recursive: true });
+  s.revoke();
+  const list = JSON.parse(readFileSync(join(old, "v1", "revoked.json"), "utf8"));
+  expect(Date.parse(list.next_update) - Date.parse(list.updated)).toBe(24 * 3600_000);
+  // No cache, replay of the snapshot from before the revocation: valid only until next_update (+5 min skew).
+  const replay = (now: Date) => certStatus(s.op, s.certFile, { registry: old, roots: s.roots, maxAge: 0, now });
+  expect((await replay(new Date())).ok).toBe(true); // inside the window (documented)
+  rmSync(statusCachePath(s.op), { force: true });
+  const late = await replay(new Date(Date.parse(list.next_update) + 6 * 60_000));
+  expect(late.ok).toBe(false);
+  expect(late.reasons).toContain("status_stale");
+  // A list without next_update (registry before 0.13): fresh only for --status-max-age after it was signed.
+  const { sealWith } = require("../src/keys");
+  const { readJson } = require("../src/issuer");
+  const cur = readJson(join(s.state, "revoked.json"));
+  const { sig: _s, next_update: _n, ...body } = cur;
+  rmSync(statusCachePath(s.op), { force: true });
+  const legacy = join(tmp, "legacy");
+  cpSync(s.reg, legacy, { recursive: true });
+  const issuingPem = readFileSync(join(tmp, "issuing.pem"), "utf8");
+  writeFileSync(join(legacy, "v1", "revoked.json"), JSON.stringify(sealWith(privateKeyFromPem(issuingPem), { ...body, entries: [] })));
+  const r = await certStatus(s.op, s.certFile, { registry: legacy, roots: s.roots, maxAge: 0, now: new Date(Date.parse(cur.updated) + 1000) });
+  expect(r.reasons).toContain("status_stale");
+  // Refreshed by the issuer: fresh again.
+  const { refreshRevocations } = require("../src/issuer");
+  const fresh = refreshRevocations(s.state, privateKeyFromPem(issuingPem), undefined, 48);
+  expect(Date.parse(fresh.next_update) - Date.parse(fresh.updated)).toBe(48 * 3600_000);
+  expect(fresh.entries).toHaveLength(1);
+});
+
+test("review 3: replaying an old snapshot with an old issuer document, or a different log, denies", async () => {
+  const s = registrySetup();
+  const old = join(tmp, "registry-before");
+  cpSync(s.reg, old, { recursive: true });
+  const o = { registry: s.reg, roots: s.roots, maxAge: 0 };
+  expect((await certStatus(s.op, s.certFile, o)).ok).toBe(true);
+  // A second issuing key is delegated; the folder sees the new issuer document.
+  delegate(s.state, privateKeyFromPem(s.rootPriv), { publicPem: generateEd25519().publicPem, role: "issuing", keyId: "t-issuing-2", validUntil: "2027-12-31" });
+  buildRegistry(s.state, s.reg, { url: "https://registry.test" });
+  expect((await certStatus(s.op, s.certFile, o)).ok).toBe(true);
+  // Now the whole old snapshot is served again (old issuer document without the new key).
+  rmSync(s.reg, { recursive: true });
+  cpSync(old, s.reg, { recursive: true });
+  const rolled = await certStatus(s.op, s.certFile, o);
+  expect(rolled.ok).toBe(false);
+  expect(rolled.reasons).toContain("status_rollback");
+  // A log that is not an extension of the cached one.
+  const cachePath = statusCachePath(s.op);
+  const c = JSON.parse(readFileSync(cachePath, "utf8"));
+  rmSync(s.reg, { recursive: true });
+  buildRegistry(s.state, s.reg, { url: "https://registry.test" });
+  c.log = [...c.log, c.log[0]]; // the cache claims a line the registry does not have (and that does not verify)
+  writeFileSync(cachePath, JSON.stringify(c));
+  expect((await certStatus(s.op, s.certFile, o)).ok).toBe(true); // a cached log that does not verify is ignored
+});
+
+test("review 7: a failure in the status check denies, also in observe mode", () => {
+  const s = registrySetup();
+  writeFileSync(join(s.op, "mandate.json"), JSON.stringify(mandateDoc()));
+  writeFileSync(join(tmp, "root.pem"), s.root.publicPem);
+  const r = cli(["act", "check", "--action", "answer", "--mandate", "mandate.json", "--registry", s.reg, "--cert", s.certFile, "--receipts", "/nonexistent.jsonl", "--observe"], { STET_TEST: "1", STET_TRUST_ROOTS: join(tmp, "root.pem") }, s.op);
+  expect(r.code).toBe(3);
+  expect(r.json).toMatchObject({ decision: "deny", kill_switch: true });
+});
+
+// ---------- review fixes: verify ----------
+
+test("review 6: hidden mandate fields make the receipts check fail closed unless disclosed", async () => {
+  const { applyDisclosures } = require("../src/disclose");
+  const { verifyCert } = require("../src/agentcert");
+  const s = registrySetup();
+  let disc: string[] = [];
+  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const req = buildRequest(s.op, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: join(tmp, "mandate.json") });
+  const hidden = issueIntoState(s.state, req, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(readFileSync(join(tmp, "issuing.pem"), "utf8")), hide: ["mandate.summary.human_approval_over"], onDisclosures: (d: string[]) => (disc = d) });
+  recordAction(s.op, { agent: AGENT, action: "issue_refund", amount: "200.00", currency: "USD", decision: "allow", outcome: "ok" }); // over 100.00 USD, no approval
+  const lines = readReceipts(s.op).map((x) => x.line);
+  const noView = verifyCert(hidden, { roots: s.roots.roots, receipts: lines });
+  expect(noView.receipts.problems.map((p: any) => p.problem)).toEqual(["mandate_hidden"]);
+  expect(noView.reasons).toContain("bad_receipts");
+  const a = applyDisclosures(hidden, disc);
+  const withView = verifyCert(hidden, { roots: s.roots.roots, receipts: lines, mandate: { summary: a.view.mandate.summary, hidden: a.hidden } });
+  expect(withView.receipts.problems.map((p: any) => p.problem)).toEqual(["unapproved"]);
+  // Through agent verify with a presentation that reveals the field.
+  const { verifyTarget } = require("../src/agentverify");
+  const { present } = require("../src/disclose");
+  writeFileSync(join(tmp, "pres.json"), JSON.stringify(present(hidden, disc, ["mandate.summary.human_approval_over"])));
+  writeFileSync(join(tmp, "r.jsonl"), lines.join("\n") + "\n");
+  const v = await verifyTarget(join(tmp, "pres.json"), { offline: true, roots: s.roots, receiptsFile: join(tmp, "r.jsonl") });
+  expect(v.results[0].receipts.problems.map((p: any) => p.problem)).toEqual(["unapproved"]);
+});
+
+test("review 9: a receipt earlier than one before it is ts_backwards; no amount under a limit is over_limit", () => {
+  const c = cert();
+  const first = raw({ approved_by: JANE, decision: "allow", amount: "10.00" });
+  const back = raw({ decision: "allow", amount: "10.00", ts: new Date(Date.now() - 60_000).toISOString() } as Partial<Receipt>); // same day file, one minute back
+  const noAmount = raw({ decision: "allow", amount: undefined, currency: undefined });
+  const p = problems(c);
+  expect(p.all.filter((x) => x.id === first)).toEqual([]);
+  expect(p.byId(back)).toContain("ts_backwards");
+  expect(p.byId(noAmount)).toContain("over_limit");
+});
+
+test("review 2: CLI issuer refresh-status re-signs the list with a new next_update", () => {
+  const s = registrySetup();
+  const r = cli(["issuer", "refresh-status", "--key", join(tmp, "issuing.pem"), "--state", s.state, "--next-update", "2h"]);
+  expect(r.code).toBe(0);
+  expect(Date.parse(r.json.next_update) - Date.parse(r.json.updated)).toBe(2 * 3600_000);
+  expect(cli(["issuer", "refresh-status", "--key", join(tmp, "issuing.pem"), "--state", s.state, "--next-update", "90d"]).code).not.toBe(0);
 });

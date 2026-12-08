@@ -144,6 +144,10 @@ async def main():
             return await ref["g"].sign_approval(tool, args, "person:jane@acme.com", key)
         if args.get("order") == "C-3":   # signed for another amount: must not run
             return await ref["g"].sign_approval(tool, dict(args, amount="101.00"), "person:jane@acme.com", key)
+        if args.get("order") == "C-5":   # the same approval for two calls: only the first may run
+            if "C-5" not in ref:
+                ref["C-5"] = await ref["g"].sign_approval(tool, args, "person:jane@acme.com", key)
+            return ref["C-5"]
         return "person:jane@acme.com"    # a name only: runs, but verify says unapproved (the mandate lists approvers)
 
     ref["g"] = StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, approve=approve_signed)
@@ -155,6 +159,9 @@ async def main():
     out = await call(agent, 3, "issue_refund", {"order": "C-3", "amount": "150.00", "currency": "USD"})
     check("approval for another amount -> model gets the reason", out.startswith("stet: the approval is not valid"))
     await call(agent, 4, "issue_refund", {"order": "C-4", "amount": "150.00", "currency": "USD"})
+    await call(agent, 41, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"})
+    out = await call(agent, 42, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"})
+    check("one approval, second call -> rejected", out.startswith("stet: the approval is not valid"))
     run3("act", "stop", "--reason", "incident")
     out = await call(make_agent(StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, observe=True)), 5, "search_kb", {"q": "y"})
     check("stopped -> rejected, even in observe mode", "stopped by the operator" in out)
@@ -164,10 +171,11 @@ async def main():
     out = await call(make_agent(StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3)), 7, "search_kb", {"q": "w"})
     check("unreadable certificate -> rejected", out.startswith("stet: --cert"))
     del os.environ["STET_CERT"]
-    check("only the allowed, signed and name-only calls ran", ran == ["x", "C-2", "C-4", "z"])
+    check("only the allowed, signed and name-only calls ran", ran == ["x", "C-2", "C-4", "C-5", "z"])
     lines = [json.loads(l) for l in receipts(d3).splitlines()]
     signed = [l for l in lines if l.get("approval")]
-    check("one receipt carries the signed approval", len(signed) == 1 and signed[0]["approved_by"] == "person:jane@acme.com")
+    check("two receipts carry a signed approval (C-2, first C-5)", len(signed) == 2 and all(l["approved_by"] == "person:jane@acme.com" for l in signed))
+    check("every receipt has started_at", all(l.get("started_at") for l in lines))
     r = verify(d3, run3)
     probs = r.get("receipts", {}).get("problems", [])
     print("  verify:", r["status"], r["reasons"], probs)
