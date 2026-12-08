@@ -51,6 +51,9 @@ function attested(dir: string, req: AgentRequest, chain: ReturnType<typeof makeC
   return sealWith(folderPrivateKey(dir), { ...body, attestation }) as AgentRequest;
 }
 
+/** The fake chain's ARK: not a pinned AMD root, so tests name it as an extra root (--trust-extra-root). */
+const arkOf = (chain: ReturnType<typeof makeChain>) => keyFingerprint(new X509Certificate(chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
+
 function policyFor(chain: ReturnType<typeof makeChain>, extra: Record<string, unknown> = {}): AttestPolicy {
   const arkSha = keyFingerprint(new X509Certificate(chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
   return { v: 1, type: "stet-attest-policy", "sev-snp": { ark_sha256: [arkSha], measurements: [MEASUREMENT.toString("hex")], min_tcb: chain.tcb, ...extra } };
@@ -66,26 +69,32 @@ function issuerState() {
 
 // ---------- M-1 ----------
 
-test("M-1: hardware.nonce_sha256 is set when a nonce was used, and a nonce in any certificate counts as used", () => {
+test("M-1: hardware.nonce_sha256 only with --record-nonce (review B-1); a nonce in any certificate counts as used", () => {
   const is = issuerState();
   const op = join(tmp, "op");
   const req = operator(op);
   const chain = makeChain();
   const pol = policyFor(chain, { requires_nonce: true });
+  // Default: nothing new in the certificate (0.13 verifiers reject unknown fields); the log still records the nonce.
+  const n0 = makeAttestNonce(is.state, is.key, "2026-12-09T12:00:00.000Z");
+  const c0 = issueIntoState(is.state, attested(op, req, chain, n0), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: ISSUED });
+  expect(c0.hardware!.nonce_sha256).toBeUndefined();
+  expect(JSON.parse(readLogLines(is.state).at(-1)!).attest_nonce).toBe(n0.nonce);
+  expect(() => issueIntoState(is.state, attested(op, req, chain, n0), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: ISSUED })).toThrow(/nonce_reused \(log line/);
   const nonce = makeAttestNonce(is.state, is.key, "2026-12-09T12:00:00.000Z");
-  const cert = issueIntoState(is.state, attested(op, req, chain, nonce), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: ISSUED });
+  const cert = issueIntoState(is.state, attested(op, req, chain, nonce), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), recordNonce: true, issued: ISSUED });
   expect(cert.hardware!.nonce_sha256).toBe(sha(Buffer.from(nonce.nonce, "hex")));
   expect(nonceSha256(nonce.nonce)).toBe(cert.hardware!.nonce_sha256!);
   expect(certShapeProblems(cert)).toEqual([]);
   // Without a nonce there is no nonce_sha256.
-  const plain = issueIntoState(is.state, attested(op, req, chain), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policyFor(chain), issued: ISSUED });
+  const plain = issueIntoState(is.state, attested(op, req, chain), { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: policyFor(chain), extraRoot: arkOf(chain), recordNonce: true, issued: ISSUED });
   expect(plain.hardware!.nonce_sha256).toBeUndefined();
   // The log loses its last lines (a truncated copy still verifies as a prefix): the certificates still count.
   const log = statePaths(is.state).log;
   const lines = readLogLines(is.state);
-  writeFileSync(log, lines.slice(0, 1).map((l) => `${l}\n`).join(""));
+  writeFileSync(log, lines.slice(0, 1).map((l) => `${l}\n`).join("")); // keeps only the key line
   const again = attested(op, req, chain, nonce); // a new report with the same nonce
-  expect(() => issueIntoState(is.state, again, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: ISSUED })).toThrow(new RegExp(`nonce_reused \\(${cert.serial} used this nonce`));
+  expect(() => issueIntoState(is.state, again, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: ISSUED })).toThrow(new RegExp(`nonce_reused \\(${cert.serial} used this nonce`));
   // Shape.
   expect(hardwareShapeProblems({ ...cert.hardware, nonce_sha256: "x" }).join()).toContain("nonce_sha256");
 });
@@ -100,7 +109,7 @@ test("M-2: a nonce bound to an agent id and/or receipt key is refused for anothe
   const req2 = operator(op2, "agent:acme.example/other");
   const chain = makeChain();
   const pol = policyFor(chain, { requires_nonce: true });
-  const issue = (r: AgentRequest) => issueIntoState(is.state, r, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: ISSUED });
+  const issue = (r: AgentRequest) => issueIntoState(is.state, r, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), recordNonce: true, issued: ISSUED });
   const at = "2026-12-09T12:00:00.000Z";
   // Bound to the agent id.
   const forAgent = makeAttestNonce(is.state, is.key, at, { agent: req.agent.id });
@@ -154,9 +163,10 @@ test("M-3: two concurrent issues of the same evidence: exactly one succeeds", as
   const req = attested(op, operator(op), chain);
   writeFileSync(join(tmp, "req.json"), JSON.stringify(req));
   writeFileSync(join(tmp, "policy.json"), JSON.stringify(policyFor(chain)));
+  writeFileSync(join(tmp, "ark.pem"), chain.pems[2]!);
   writeFileSync(join(tmp, "checks.yml"), CHECKS.map((c) => `- id: ${c.id}\n  result: pass\n`).join(""));
   const spawn = () =>
-    Bun.spawn(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--attest-policy", join(tmp, "policy.json"), "--json"], {
+    Bun.spawn(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--attest-policy", join(tmp, "policy.json"), "--trust-extra-root", join(tmp, "ark.pem"), "--json"], {
       env: { ...process.env },
       stdin: new Blob([is.keyPem]),
       stdout: "pipe",
@@ -187,6 +197,11 @@ test("M-3: the state lock waits for a live holder, breaks a stale one, and is re
   writeFileSync(lock, JSON.stringify({ pid: 2 ** 22 + 12345, host: hostname(), ts: Date.now(), token: "dead" }));
   expect(withStateLock(state, () => 2, { timeoutMs: 150 })).toBe(2);
   expect(existsSync(lock)).toBe(false);
+  // L-1: on this host a live holder keeps its lock however old.
+  writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname(), ts: Date.now() - 10 * 3_600_000, token: "slow" }));
+  expect(() => withStateLock(state, () => 0, { timeoutMs: 150, staleMs: 10 })).toThrow(/locked/);
+  expect(JSON.parse(readFileSync(lock, "utf8")).token).toBe("slow");
+  rmSync(lock);
   // Too old (another host, so its process cannot be checked): stale.
   writeFileSync(lock, JSON.stringify({ pid: 1, host: "elsewhere", ts: Date.now() - 10_000, token: "old" }));
   expect(withStateLock(state, () => 3, { timeoutMs: 150, staleMs: 5_000 })).toBe(3);
@@ -208,9 +223,29 @@ test("M-3: renew holds the lock too (a renewal with a used report is refused)", 
   const chain = makeChain();
   const req = attested(op, operator(op), chain);
   const pol = policyFor(chain);
-  const cert = issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: ISSUED });
-  expect(() => renewIntoState(is.state, cert.serial, req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: "2026-12-11T00:00:00.000Z" })).toThrow(/evidence_reused/);
+  const cert = issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: ISSUED });
+  expect(() => renewIntoState(is.state, cert.serial, req, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: "2026-12-11T00:00:00.000Z" })).toThrow(/evidence_reused/);
   const fresh = attested(op, req, chain);
-  expect(renewIntoState(is.state, cert.serial, fresh, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: pol, issued: "2026-12-11T00:00:00.000Z" }).cert.hardware).toBeDefined();
+  expect(renewIntoState(is.state, cert.serial, fresh, { reason: "scheduled", checks: CHECKS, priv: is.key, attestPolicy: pol, extraRoot: arkOf(chain), issued: "2026-12-11T00:00:00.000Z" }).cert.hardware).toBeDefined();
   expect(existsSync(join(is.state, LOCK_FILE))).toBe(false);
 });
+
+test("L-1/L-2: a slow live holder in another process keeps its lock: the second caller waits, even with a tiny staleMs", async () => {
+  const state = join(tmp, "slow");
+  mkdirSync(state);
+  const marker = join(tmp, "holder-done");
+  const issuerTs = join(import.meta.dir, "..", "src", "issuer.ts");
+  const script = `const { withStateLock } = await import(${JSON.stringify(issuerTs)});
+withStateLock(${JSON.stringify(state)}, () => { console.log("held"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500); require("node:fs").writeFileSync(${JSON.stringify(marker)}, "x"); });`;
+  const holder = Bun.spawn(["bun", "-e", script], { stdout: "pipe", stderr: "pipe" });
+  const reader = holder.stdout.getReader();
+  const first = await reader.read();
+  expect(new TextDecoder().decode(first.value)).toContain("held");
+  const t0 = Date.now();
+  // staleMs 1: an age rule would break the live lock at once; on this host only a gone process counts.
+  const sawMarker = withStateLock(state, () => existsSync(marker), { staleMs: 1, timeoutMs: 10_000 });
+  expect(sawMarker).toBe(true);
+  expect(Date.now() - t0).toBeGreaterThan(500);
+  expect(await holder.exited).toBe(0);
+  expect(existsSync(join(state, LOCK_FILE))).toBe(false);
+}, 30_000);

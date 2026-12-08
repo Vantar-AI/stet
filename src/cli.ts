@@ -176,6 +176,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
                                fails when it does not verify, or when the evidence or nonce is already in the state. Warns
                                when the policy has no min_tcb
              [--trust-extra-root root.pem]   Also trust this vendor root (not pinned): warns, logged as extra_root_sha256
+             [--record-nonce]   (0.14) also put hardware.nonce_sha256 in the certificate (needs verifiers 0.14 or later);
+                               single use of a nonce is checked against the log either way
   issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
                                (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
              [--agent agent:<id>] [--receipt-key <public.pem>]   (0.14) the nonce is valid only for this agent and/or
@@ -1505,6 +1507,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
         ...attestTrust(flags),
+        recordNonce: flags["record-nonce"] === true,
         hide: (str(flags, "hide") ?? "").split(",").map((x) => x.trim()).filter(Boolean),
         onDisclosures: (d) => {
           const f = resolve(str(flags, "disclosures-out") ?? fail("BAD_ARGS", "--hide needs --disclosures-out <file> (send that file to the operator, never publish it)", flags));
@@ -1530,6 +1533,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY,
         license: str(flags, "license"),
         ...attestTrust(flags),
+        recordNonce: flags["record-nonce"] === true,
       });
       return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }

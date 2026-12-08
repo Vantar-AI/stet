@@ -447,6 +447,7 @@ export interface IssueOptions {
   accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
   attestPolicy?: AttestPolicy; // since 0.13: verify the request's attestation under this policy and set `hardware`
   extraRoot?: string; // since 0.14: sha256 of a vendor root key the issuer trusts beyond the pinned ones (--trust-extra-root, logged)
+  recordNonce?: boolean; // since 0.14: put hardware.nonce_sha256 in the certificate (--record-nonce; needs verifiers >= 0.14)
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -475,7 +476,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     const a = verifyAttestation(req.attestation, req.agent.receipt_key, req.agent.build?.sha256, o.attestPolicy, new Date(issued), o.extraRoot ? [o.extraRoot] : []);
     if (!a.ok) throw new Error(`the attestation does not verify: ${a.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
     const n = req.attestation.nonce;
-    hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256!, ...(n ? { nonce_sha256: nonceSha256(n.nonce) } : {}) };
+    hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256!, ...(n && o.recordNonce ? { nonce_sha256: nonceSha256(n.nonce) } : {}) };
     checks.push({ id: "attestation", result: "pass", on: day, method: `${req.attestation.platform} report, chain to vendor root ${a.root_sha256!.slice(0, 16)}…, report data = receipt key + build`, evidence_sha256: req.attestation.evidence_sha256 });
   }
   const body = {

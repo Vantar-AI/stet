@@ -1,6 +1,6 @@
 // The Stet issuer side: root and issuing keys, key documents, the issuance log and the revocation list.
 // SECURITY CODE (rope 1). Format: AGENT-CERT.md. The code is public; it is useless without the Stet keys.
-import { appendFileSync, closeSync, existsSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { randomBytes, type KeyObject } from "node:crypto";
@@ -259,12 +259,14 @@ export function appendLog(state: string, priv: KeyObject, keyId: string, e: Omit
   });
 }
 
-// ---------- state lock (review M-3) ----------
+// ---------- state lock (review M-3, L-1, L-2) ----------
 
 export const LOCK_FILE = ".lock";
+const BREAK_FILE = ".lock.break"; // short guard: every removal of .lock happens under it, after an identity check
 const LOCK_TIMEOUT_MS = 15_000;
 const LOCK_STALE_MS = 120_000;
-const held = new Map<string, { token: string; depth: number }>();
+const BREAK_STALE_MS = 10_000;
+const held = new Map<string, { token: string; ino: number; depth: number }>();
 
 interface LockDoc {
   pid: number;
@@ -284,56 +286,90 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function readLock(path: string): LockDoc | undefined {
+/** The lock file's identity and content: inode plus the parsed document (undefined when unreadable). */
+function readLockAt(path: string): { ino: number; mtimeMs: number; doc?: LockDoc } | undefined {
+  let st;
   try {
-    const d = JSON.parse(readFileSync(path, "utf8")) as LockDoc;
-    return typeof d?.token === "string" && Number.isInteger(d.pid) && typeof d.ts === "number" && typeof d.host === "string" ? d : undefined;
+    st = statSync(path);
   } catch {
     return undefined;
   }
+  let doc: LockDoc | undefined;
+  try {
+    const d = JSON.parse(readFileSync(path, "utf8")) as LockDoc;
+    if (typeof d?.token === "string" && Number.isInteger(d.pid) && typeof d.ts === "number" && typeof d.host === "string") doc = d;
+  } catch {}
+  return { ino: st.ino, mtimeMs: st.mtimeMs, doc };
 }
 
 /**
- * Why a lock file is stale, or undefined when its holder may still run: older than staleMs, or its process is gone
- * (same host only). An unreadable lock counts by its file time (a holder that died while writing it).
+ * Why a lock is stale, or undefined while its holder may still run (review L-1). On this host only a gone process
+ * makes it stale: a slow live holder keeps its lock however old. The age counts only for a lock from another host
+ * (its process cannot be checked) or an unreadable one (a holder that died while writing it).
  */
-function staleWhy(path: string, d: LockDoc | undefined, staleMs: number, now: number): string | undefined {
-  if (!d) {
-    try {
-      return now - statSync(path).mtimeMs > staleMs ? "unreadable and old" : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  if (now - d.ts > staleMs) return `older than ${staleMs} ms`;
-  if (d.host === hostname() && d.pid !== process.pid && !pidAlive(d.pid)) return `process ${d.pid} is gone`;
-  return undefined;
+function staleWhy(l: { mtimeMs: number; doc?: LockDoc }, staleMs: number, now: number): string | undefined {
+  const d = l.doc;
+  if (!d) return now - l.mtimeMs > staleMs ? "unreadable and old" : undefined;
+  if (d.host === hostname()) return d.pid !== process.pid && !pidAlive(d.pid) ? `process ${d.pid} is gone` : undefined;
+  return now - d.ts > staleMs ? `from ${d.host}, older than ${staleMs} ms` : undefined;
 }
 
-/** Remove a stale lock only if it is still the one we judged stale (another process may have replaced it). */
-function breakStaleLock(path: string, seen: LockDoc | undefined): void {
-  const aside = `${path}.stale-${randomBytes(6).toString("hex")}`;
+function createExclusive(path: string, doc: LockDoc): boolean {
+  let fd: number;
   try {
-    renameSync(path, aside);
-  } catch {
-    return; // gone already
+    fd = openSync(path, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
   }
-  const got = readLock(aside);
-  if ((got?.token ?? null) === (seen?.token ?? null)) {
-    unlinkSync(aside);
-    return;
-  }
-  // We moved a fresh lock: put it back unless a new one is there already.
   try {
-    linkSync(aside, path);
-  } catch {}
-  unlinkSync(aside);
+    writeSync(fd, JSON.stringify(doc));
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+
+/**
+ * Run `remove` under the break guard (<state>/.lock.break, O_EXCL). Only code under the guard ever unlinks .lock,
+ * and only after it checked that .lock is still the file it means (same inode and token): so a lock that another
+ * process made in the meantime is never removed or replaced (review L-2). The guard is held for microseconds; a
+ * guard whose process is gone (or, from another host, older than 10 s) is removed.
+ */
+function underBreakGuard(state: string, timeoutMs: number, remove: () => void): void {
+  const guard = join(state, BREAK_FILE);
+  const me: LockDoc = { pid: process.pid, host: hostname(), ts: Date.now(), token: randomBytes(16).toString("hex") };
+  const start = Date.now();
+  while (!createExclusive(guard, me)) {
+    const g = readLockAt(guard);
+    if (g && staleWhy(g, BREAK_STALE_MS, Date.now())) {
+      try {
+        if (readLockAt(guard)?.ino === g.ino) unlinkSync(guard);
+      } catch {}
+      continue;
+    }
+    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is busy (${guard}): try again; if no stet issuer command runs, remove ${guard}`);
+    sleepMs(5);
+  }
+  try {
+    remove();
+  } finally {
+    if (readLockAt(guard)?.doc?.token === me.token) unlinkSync(guard);
+  }
+}
+
+/** Remove .lock only if it is still exactly `seen` (inode and token), under the break guard. */
+function removeIfSame(state: string, path: string, seen: { ino: number; doc?: LockDoc }, timeoutMs: number): void {
+  underBreakGuard(state, timeoutMs, () => {
+    const now = readLockAt(path);
+    if (now && now.ino === seen.ino && (now.doc?.token ?? null) === (seen.doc?.token ?? null)) unlinkSync(path);
+  });
 }
 
 /**
  * Run `fn` holding the issuer state lock (<state>/.lock, created with O_EXCL). Reentrant in one process. Waits up to
- * timeoutMs for another holder; breaks a stale lock (older than staleMs, or its process is gone on this host).
- * Issue and renew hold it from the reuse checks to the log line (review M-3), appendLog always.
+ * timeoutMs for another holder. A lock is broken only when stale (see staleWhy) and only if it is still the same
+ * file. Issue and renew hold it from the reuse checks to the log line (review M-3), appendLog always.
  */
 export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: number; staleMs?: number } = {}): T {
   mkdirSync(state, { recursive: true });
@@ -352,31 +388,22 @@ export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: nu
   const token = randomBytes(16).toString("hex");
   const start = Date.now();
   for (;;) {
-    try {
-      const fd = openSync(path, "wx", 0o600);
-      try {
-        writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), ts: Date.now(), token } satisfies LockDoc));
-      } finally {
-        closeSync(fd);
-      }
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    const d = readLock(path);
-    if (staleWhy(path, d, staleMs, Date.now())) {
-      breakStaleLock(path, d);
+    if (createExclusive(path, { pid: process.pid, host: hostname(), ts: Date.now(), token })) break;
+    const l = readLockAt(path);
+    if (l && staleWhy(l, staleMs, Date.now())) {
+      removeIfSame(state, path, l, timeoutMs);
       continue;
     }
-    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is locked by another stet process${d ? ` (pid ${d.pid} on ${d.host})` : ""}: try again; if no stet issuer command runs, remove ${path}`);
+    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is locked by another stet process${l?.doc ? ` (pid ${l.doc.pid} on ${l.doc.host})` : ""}: try again; if no stet issuer command runs, remove ${path}`);
     sleepMs(25 + Math.floor(Math.random() * 25));
   }
-  held.set(path, { token, depth: 1 });
+  const ino = readLockAt(path)!.ino;
+  held.set(path, { token, ino, depth: 1 });
   try {
     return fn();
   } finally {
     held.delete(path);
-    if (readLock(path)?.token === token) unlinkSync(path);
+    removeIfSame(state, path, { ino, doc: { pid: process.pid, host: hostname(), ts: 0, token } }, timeoutMs);
   }
 }
 
