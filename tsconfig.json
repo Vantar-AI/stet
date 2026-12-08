@@ -25,5 +25,8 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
-  }
+  },
+  // Upstream audit-record-contract vectors, kept unchanged: they do not pass noUncheckedIndexedAccess.
+  // test/auditrecord.test.ts loads them at run time and bun runs them.
+  "exclude": ["node_modules", "test/vectors/audit-record-contract"]
 }

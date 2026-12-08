@@ -60,6 +60,10 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
   receipts export --format scitt [--file f.jsonl] [--out dir] [--issuer id]   Each receipt as a SCITT signed statement (COSE_Sign1, EdDSA)
   receipts verify --format scitt <dir|file.cose> [--key public.pem] [--file f.jsonl]   COSE signatures + payload = the receipt line
+  receipts export --format audit-record [--file f.jsonl] [--key public.pem] [--gateway-key pem] [--out records.jsonl] [--principal id]
+                               Each act receipt as an audit-record-contract/1 record (docs/audit-record-mapping.md)
+  receipts verify --format audit-record <records.jsonl> [--manifest m.json] [--strict] [--file f.jsonl --key public.pem [--principal id]]
+                               §2.6 hashes + chain, record shape; --file: each record matches its signed receipt
   receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
   receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
                                Also check the log against witnessed checkpoints (both keys pinned)
@@ -431,6 +435,42 @@ async function main() {
         return out(r, () => [...r.facts.map((f) => `${f.valid ? "✓" : "⚠"} ${f.file}${f.reason ? ` (${f.reason})` : ""}\n  ${(f.snippet ?? "").replace(/\s+/g, " ").slice(0, 160)}`), r.withheld.length ? `\n${r.withheld.length} matching facts withheld (not valid): ${r.withheld.map((w) => `${w.file} [${w.reason}]`).join(", ")}` : ""].join("\n"), flags);
       }
       case "receipts": {
+        if (pos[0] === "verify" && str(flags, "format") === "audit-record") {
+          // Tamper-Evident Audit Record Contract (docs/audit-record-mapping.md): §2.6 over the records, plus C-REC-1 and C-REC-7.
+          const target = pos[1] ?? fail("BAD_ARGS", "missing <records.jsonl>", flags);
+          const abs = resolve(target!);
+          if (!existsSync(abs)) fail("NOT_FOUND", `not found: ${target}`, flags);
+          const AR = await import("./auditrecord");
+          const parsed = AR.parseRecordLines(readFileSync(abs));
+          if (parsed.error) fail("BAD_ARGS", `${target}: ${parsed.error}`, flags);
+          const manifestFile = str(flags, "manifest") ?? (existsSync(abs.replace(/\.jsonl$/, "") + ".manifest.json") ? abs.replace(/\.jsonl$/, "") + ".manifest.json" : undefined);
+          if (manifestFile && !existsSync(manifestFile)) fail("NOT_FOUND", `manifest not found: ${manifestFile}`, flags);
+          let manifest: unknown;
+          if (manifestFile) {
+            try {
+              manifest = JSON.parse(readFileSync(manifestFile, "utf8"));
+            } catch {
+              manifest = null; // reported as bad_manifest
+            }
+          }
+          let receipts: { lines: string[]; publicPem: string; gatewayPem?: string; principal?: string } | undefined;
+          const file = str(flags, "file");
+          if (file) {
+            if (!existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+            const keyFile = str(flags, "key");
+            if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
+            const gwFile = str(flags, "gateway-key");
+            if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
+            const publicPem = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) ? readFileSync(join(stetDir(root), "keys", "public.pem"), "utf8") : fail("BAD_ARGS", "--file needs --key <public.pem> outside the folder that wrote the receipts", flags);
+            if (flags.principal === true) fail("BAD_ARGS", "--principal needs a value", flags);
+            receipts = { lines: readFileSync(file, "utf8").split("\n").filter(Boolean), publicPem: publicPem!, gatewayPem: gwFile ? readFileSync(gwFile, "utf8") : undefined, principal: str(flags, "principal") };
+          }
+          const v = AR.verifyRecords(parsed.lines, { strict: flags.strict === true, manifest, receipts });
+          const warn = v.warnings.length ? `\n${v.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
+          out(v, () => (v.ok ? `✓ ${v.count} audit records (${AR.CANONICAL_FORM}): every event_hash recomputes, the chain is continuous${receipts ? ", each record matches its signed receipt" : ""}${v.proposed_extensions.length ? `\n  not conformant under C-REC-1 yet: ${v.proposed_extensions.join(", ")} not registered (--strict fails)` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
+          process.exitCode = v.ok ? 0 : 1;
+          return;
+        }
         if (pos[0] === "verify" && str(flags, "format") === "scitt") {
           // SCITT signed statements (RECEIPTS.md, SCITT export and witness): COSE signature + payload = the JSONL line.
           const target = pos[1] ?? fail("BAD_ARGS", "missing <dir|file.cose>", flags);
@@ -518,8 +558,41 @@ async function main() {
           process.exitCode = v.ok ? 0 : 1;
           return;
         }
+        if (pos[0] === "export" && str(flags, "format") === "audit-record") {
+          // One audit-record-contract/1 record per act receipt (docs/audit-record-mapping.md). Writes no signature.
+          const AR = await import("./auditrecord");
+          const file = str(flags, "file");
+          if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+          const keyFile = str(flags, "key");
+          if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
+          const keyDir = join(stetDir(root), "keys");
+          const publicPem = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) ? readFileSync(join(keyDir, "public.pem"), "utf8") : fail("BAD_ARGS", "--key <public.pem> is required outside the folder that wrote the receipts", flags);
+          const gwFile = str(flags, "gateway-key") ?? (!keyFile && existsSync(join(keyDir, "gateway.pub.pem")) ? join(keyDir, "gateway.pub.pem") : undefined);
+          if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
+          if (flags.principal === true) fail("BAD_ARGS", "--principal needs a value", flags);
+          if (!file) {
+            // The folder's own log: also the head kept outside the folder (truncation).
+            const folder = verifyReceipts(root);
+            if (!folder.ok) fail("BAD_ARGS", `the receipt log does not verify (${folder.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`, flags);
+          }
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceipts(root).map((r) => r.line);
+          let x: ReturnType<typeof AR.exportRecords>;
+          try {
+            x = AR.exportRecords(lines, { publicPem: publicPem!, gatewayPem: gwFile ? readFileSync(gwFile, "utf8") : undefined, principal: str(flags, "principal") });
+          } catch (e) {
+            return fail("BAD_ARGS", (e as Error).message, flags);
+          }
+          if (!x.records.length) fail("NOT_FOUND", `no act receipts to export (${lines.length} receipts, none of kind act)`, flags);
+          const target = resolve(str(flags, "out") ?? join(stetDir(root), "audit-records.jsonl"));
+          const manifestFile = target.replace(/\.jsonl$/, "") + ".manifest.json";
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, x.lines.map((l) => l + "\n").join(""));
+          writeFileSync(manifestFile, JSON.stringify(AR.manifestFor(), null, 2) + "\n");
+          const head = x.records[x.records.length - 1]!.event_hash;
+          return out({ ok: true, file: target, manifest: manifestFile, count: x.records.length, head, skipped: x.skipped, canonical_form: AR.CANONICAL_FORM }, () => `Wrote ${x.records.length} audit records (${AR.CANONICAL_FORM}, extension ${AR.STET_EXTENSION}) to ${target}\n  head ${head}${x.skipped.length ? `\n  skipped (not act): ${x.skipped.map((s) => `${s.count} ${s.kind}`).join(", ")}` : ""}\n  Manifest: ${manifestFile}\n  Check them with: stet receipts verify --format audit-record ${target} --file receipts.jsonl --key public.pem`, flags);
+        }
         if (pos[0] === "export") {
-          if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt is the only export format", flags);
+          if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt or --format audit-record", flags);
           const { defaultIssuer, exportStatements, statementFile } = await import("./scitt");
           const { folderPrivateKey } = await import("./receipts");
           if (!hasFolderKey(root)) fail("NOT_FOUND", "no folder key in .stet/keys: only the folder that wrote the receipts can sign statements", flags);
