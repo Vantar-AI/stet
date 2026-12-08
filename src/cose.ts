@@ -1,10 +1,17 @@
-// COSE_Sign1 (RFC 9052 section 4.2) with EdDSA / Ed25519 (alg -8, RFC 9053 section 2.2) only.
+// COSE_Sign1 (RFC 9052 section 4.2) with EdDSA / Ed25519 (alg -8, RFC 9053 section 2.2) or, since 0.13,
+// ES256 / ECDSA P-256 with SHA-256 (alg -7, RFC 9053 section 2.1: raw r||s, 64 bytes; Stet also requires low S).
 // SECURITY CODE (rope 1): Stet's SCITT signed statements are signed and checked here.
-import { createPublicKey, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
+import { createPublicKey, type KeyObject } from "node:crypto";
 import { decode, encode, Tagged, type CborValue } from "./cbor";
+import { isSigner, keyAlgOf, signBytes, verifyBytes, type KeyAlg, type SigningKey } from "./keys";
 
 export const COSE_SIGN1_TAG = 18;
 export const ALG_EDDSA = -8;
+export const ALG_ES256 = -7;
+
+/** The COSE alg for a key algorithm: -8 for Ed25519, -7 for P-256. The key decides, never the header. */
+export const coseAlgFor = (alg: KeyAlg | undefined) => (alg === "ed25519" ? ALG_EDDSA : alg === "p256" ? ALG_ES256 : undefined);
+const signingAlg = (k: SigningKey): KeyAlg | undefined => (isSigner(k) ? k.alg : keyAlgOf(k));
 // Header labels (IANA COSE Header Parameters) and CWT claim keys (RFC 8392) used by SCITT (RFC 9943 section 6).
 export const H = { alg: 1, content_type: 3, kid: 4, cwt_claims: 15 } as const;
 export const CWT = { iss: 1, sub: 2, iat: 6 } as const;
@@ -22,12 +29,13 @@ export function toBeSigned(protectedBytes: Uint8Array, payload: Uint8Array, exte
   return encode(["Signature1", protectedBytes, externalAad, payload]);
 }
 
-/** Sign `payload` with an Ed25519 key. Returns the tagged COSE_Sign1 (tag 18) bytes. */
-export function signSign1(priv: KeyObject, protectedHeader: Map<CborValue, CborValue>, payload: Uint8Array, unprotected = new Map<CborValue, CborValue>()): Buffer {
-  if (priv.asymmetricKeyType !== "ed25519") throw new Error("COSE: only Ed25519 keys (alg EdDSA -8)");
-  if (protectedHeader.get(H.alg) !== ALG_EDDSA) throw new Error("COSE: protected header must have alg -8");
+/** Sign `payload` with an Ed25519 or P-256 key. Returns the tagged COSE_Sign1 (tag 18) bytes. */
+export function signSign1(priv: SigningKey, protectedHeader: Map<CborValue, CborValue>, payload: Uint8Array, unprotected = new Map<CborValue, CborValue>()): Buffer {
+  const alg = coseAlgFor(signingAlg(priv));
+  if (alg === undefined) throw new Error("COSE: only Ed25519 (alg -8) and P-256 (alg -7) keys");
+  if (protectedHeader.get(H.alg) !== alg) throw new Error(`COSE: protected header must have alg ${alg} for this key`);
   const protectedBytes = encode(protectedHeader);
-  const signature = edSign(null, toBeSigned(protectedBytes, payload), priv);
+  const signature = signBytes(priv, toBeSigned(protectedBytes, payload));
   return encode(new Tagged(COSE_SIGN1_TAG, [protectedBytes, unprotected, payload, signature]));
 }
 
@@ -49,17 +57,17 @@ export function parseSign1(bytes: Uint8Array): Sign1 {
 }
 
 /**
- * Check the signature of a COSE_Sign1 with an Ed25519 public key (SPKI PEM or KeyObject).
- * The alg must be -8 in the protected header. A detached payload is passed as `detached`. Never throws.
+ * Check the signature of a COSE_Sign1 with an Ed25519 or P-256 public key (SPKI PEM or KeyObject).
+ * The protected alg must be the key's alg (-8 or -7). A detached payload is passed as `detached`. Never throws.
  */
 export function verifySign1(s: Sign1, publicKey: string | KeyObject, detached?: Uint8Array): boolean {
   try {
     const key = typeof publicKey === "string" ? createPublicKey(publicKey) : publicKey;
-    if (key.asymmetricKeyType !== "ed25519") return false;
-    if (s.protected.get(H.alg) !== ALG_EDDSA) return false;
+    const alg = coseAlgFor(keyAlgOf(key));
+    if (alg === undefined || s.protected.get(H.alg) !== alg) return false;
     const payload = s.payload ?? detached;
     if (!payload || s.signature.length !== 64) return false;
-    return edVerify(null, toBeSigned(s.protectedBytes, payload), key, s.signature);
+    return verifyBytes(key, toBeSigned(s.protectedBytes, payload), s.signature);
   } catch {
     return false;
   }

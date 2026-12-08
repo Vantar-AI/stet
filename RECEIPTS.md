@@ -37,7 +37,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `build_prompts_sha256` | no | `prompts_sha256` of that build |
 | `build_error` | no | (0.12) `agent.build` is set, but the build could not be computed, for example an unpinned model or a missing prompt file. The value is the error code. The receipt is still written; a verifier treats it as `build_changed`. |
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
-| `sig` | yes | Ed25519 signature, base64 |
+| `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
 Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval`, `started_at` and `checked_by` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
@@ -182,6 +182,14 @@ Limits:
 
 The public key is an Ed25519 key in SPKI PEM (`.stet/keys/public.pem`). Commit or publish the public key. Never the private key.
 
+**ECDSA P-256 (ES256, since 0.13).** The folder (receipt) key and the gateway key may also be ECDSA P-256, so they can live in a Secure Enclave, TPM or PKCS#11 token (most do not do Ed25519). There is no `alg` field: the SPKI public key decides the algorithm, so a signature can never be checked with another algorithm than its key's. For P-256:
+
+- Hash the canonical JSON bytes with SHA-256 and sign with ECDSA.
+- `sig` is the raw 64-byte `r || s` (IEEE P1363, each 32 bytes big-endian), base64. DER-encoded ECDSA is refused.
+- `s` must be low: `0 < s <= n/2` (n is the P-256 group order). A signer that gets a high `s` replaces it with `n - s`. A verifier refuses a high `s`, so every signature still has exactly one encoding. `0 < r < n`.
+
+Create a P-256 file key with `stet keys new --alg p256`, a hardware key with `stet keys hardware --kind secure-enclave`. People's keys, issuer keys, tester keys and witness keys stay Ed25519. Stet before 0.13 does not verify P-256 receipts. Vectors: `test/vectors/receipts/p256/` (`valid.jsonl`, `tampered.jsonl`, and `high-s.jsonl` with the first line's `s` replaced by `n - s`: valid ECDSA, `bad_signature` in Stet; `bun scripts/make-p256-receipt-vectors.ts`).
+
 ## Verify (for auditors and other tools)
 
 For each line, in order:
@@ -242,7 +250,7 @@ Export writes one file per receipt line (`<line number>-<receipt id>.cose`, defa
 
 | Part | Value |
 |---|---|
-| `alg` (1) | -8 (EdDSA, Ed25519) |
+| `alg` (1) | -8 (EdDSA, Ed25519); -7 (ES256) for a P-256 receipt key, since 0.13 |
 | content type (3) | `application/vnd.stet.receipt.v1+json` |
 | `kid` (4) | sha256 of the receipt public key (SPKI DER), 32 bytes |
 | CWT Claims (15) | `iss` (1): `--issuer`, else the agent id in `.stet/agent/request.json`. `sub` (2): the receipt's `agent`. `iat` (6): the receipt's `ts` in seconds |

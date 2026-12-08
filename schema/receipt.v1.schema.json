@@ -105,7 +105,7 @@
     },
     "sig": {
       "type": "string",
-      "description": "Ed25519 signature (base64) over the canonical JSON of all other fields."
+      "description": "Ed25519 or (since 0.13, P-256 keys) ES256 raw r||s low-S signature (base64, 64 bytes) over the canonical JSON of all other fields. The key decides the algorithm."
     },
     "build_sha256": {
       "type": "string",

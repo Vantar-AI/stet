@@ -1,0 +1,15 @@
+Real AMD SEV-SNP sample (Milan), used to test src/tee.ts against vendor data.
+
+report.bin   = verify/testdata/attestation.bin  (1184-byte attestation report, version 2)
+vcek.pem     = verify/testdata/vcek.testcer      (VCEK, DER converted to PEM with openssl x509)
+ask-ark.pem  = verify/testdata/milan.testcer     (ASK + ARK-Milan, identical to
+               https://kdsintf.amd.com/vcek/v1/Milan/cert_chain on 2026-12-08)
+
+Source: https://github.com/google/go-sev-guest, commit 609f29a271138914d1e241d3bd45309eacb42d47
+Copyright 2022 Google LLC. Licensed under the Apache License, Version 2.0:
+https://www.apache.org/licenses/LICENSE-2.0
+The files are unchanged except the VCEK encoding (DER to PEM).
+
+The report's REPORT_DATA is 0102030405 followed by zeros, so it is not bound to any Stet key: tests use it to
+check the chain and the signature, and expect report_data_mismatch. The guest policy allows debugging (bit 19).
+ARK-Milan key sha256 (SPKI DER): 9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9

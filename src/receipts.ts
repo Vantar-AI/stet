@@ -1,6 +1,7 @@
 import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import type { Approval } from "./approval";
-import { canonical, privateKeyFromPem, sha, signWith, verifyWith } from "./keys";
+import { canonical, privateKeyFromPem, sha, signWith, verifyWith, type SigningKey } from "./keys";
+import { hardwarePath, loadHardwareSigner } from "./hwkeys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { advanceHead, readHead } from "./anchor";
@@ -61,6 +62,8 @@ function keyPaths(root: string) {
 export function ensureKeys(root: string): { created: boolean; pub: string } {
   const k = keyPaths(root);
   if (existsSync(k.priv) && existsSync(k.pub)) return { created: false, pub: k.pub };
+  // Since 0.13 the folder key may be a hardware key (hwkeys.ts): never make a file key next to it.
+  if (existsSync(hardwarePath(k.dir)) && existsSync(k.pub)) return { created: false, pub: k.pub };
   mkdirSync(k.dir, { recursive: true });
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   writeFileSync(k.priv, privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
@@ -98,18 +101,22 @@ export function lastLine(root: string): string | null {
 
 /** Sign the canonical JSON of `body` (all fields except `sig`) with the folder key. */
 export function signCanonical(root: string, body: object): string {
-  ensureKeys(root);
-  return signWith(privateKeyFromPem(readFileSync(keyPaths(root).priv, "utf8")), body);
+  return signWith(folderPrivateKey(root), body);
 }
 
 export function verifyCanonical(body: object, sig: string | undefined, publicPem: string): boolean {
   return verifyWith(publicPem, body, sig);
 }
 
-/** The folder's private key (receipt key). Used to sign agent requests and self-declared certificates. */
-export function folderPrivateKey(root: string) {
+/**
+ * The folder's private key (receipt key). Used to sign agent requests and self-declared certificates.
+ * A file key (Ed25519, or P-256 since 0.13) or, with .stet/keys/hardware.json, a hardware Signer (hwkeys.ts).
+ */
+export function folderPrivateKey(root: string): SigningKey {
   ensureKeys(root);
-  return privateKeyFromPem(readFileSync(keyPaths(root).priv, "utf8"));
+  const k = keyPaths(root);
+  if (!existsSync(k.priv) && existsSync(hardwarePath(k.dir))) return loadHardwareSigner(k.dir);
+  return privateKeyFromPem(readFileSync(k.priv, "utf8"), { allowP256: true });
 }
 
 export function publicKeyPem(root: string): string {

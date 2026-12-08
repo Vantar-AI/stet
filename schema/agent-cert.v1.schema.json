@@ -75,11 +75,11 @@
         },
         "receipt_key": {
           "type": "string",
-          "description": "Ed25519 SPKI PEM that signs this agent's receipts (RECEIPTS.md)."
+          "description": "Ed25519 SPKI PEM, or (since 0.13) ECDSA P-256 SPKI PEM (ES256 receipts, for hardware keys), that signs this agent's receipts."
         },
         "gateway_key": {
           "type": "string",
-          "description": "Since 0.13, optional: Ed25519 SPKI PEM of the stet gateway that checks this agent's tool calls outside the agent (GATEWAY.md). Must differ from receipt_key."
+          "description": "Since 0.13, optional: Ed25519 or ECDSA P-256 SPKI PEM of the stet gateway that checks this agent's tool calls outside the agent (GATEWAY.md). Must differ from receipt_key."
         },
         "runtime": {
           "type": "object",
@@ -359,6 +359,45 @@
           "expires": {
             "$ref": "#/$defs/date"
           }
+        }
+      }
+    },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "platform",
+        "measurement",
+        "verified_on",
+        "evidence_sha256",
+        "root_sha256"
+      ],
+      "description": "Since 0.13, optional: set by the issuer only after it verified platform attestation for agent.receipt_key and agent.build (proof level 'attested'). Never in a self-declared certificate.",
+      "properties": {
+        "kind": {
+          "const": "tee"
+        },
+        "platform": {
+          "enum": [
+            "sev-snp"
+          ]
+        },
+        "measurement": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{2,256}$"
+        },
+        "verified_on": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "evidence_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "root_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       }
     },

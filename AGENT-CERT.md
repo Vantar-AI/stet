@@ -57,6 +57,8 @@ Rules:
 - `level` is `self_declared`, `verified` or `audited`.
 - Unknown top-level fields are not allowed in v1.
 - `evidence` (optional, since 0.13) lists signed statements by testers (red team, guardrail, sandbox, monitoring, other) by hash. Format and checks: [EVIDENCE.md](EVIDENCE.md). Verifiers before 0.13 reject a certificate with this field (they fail closed); certificates without it stay valid.
+- `hardware` (optional, since 0.13) says the issuer verified platform attestation for `agent.receipt_key`. Only the issuer sets it. See [Hardware keys and attestation](#hardware-keys-and-attestation). Verifiers before 0.13 reject a certificate with this field.
+- `agent.receipt_key` and `agent.gateway_key` may be Ed25519 or (since 0.13) ECDSA P-256 ([RECEIPTS.md](RECEIPTS.md#signature)).
 
 ## Levels
 
@@ -65,6 +67,8 @@ Rules:
 | Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
 | Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
 | Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from an [accredited tester](#accredited-testers) for the current build (material, prompts and, when bound, the manifest; [EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
+
+Proof level `attested` (since 0.13): a Verified or Audited certificate with a `hardware` part. It is not a fourth `level` value. It adds to the level: the label is "Stet Certified Agent: Verified, attested (sev-snp)". `stet agent verify` reports `attested: true` only when the certificate is valid after every other check. A self-declared certificate can never carry `hardware`.
 
 Optional check at any level: `behavior_redteam` (results of open-source attack and task tests, see [Behaviour report](#behaviour-report)).
 
@@ -376,6 +380,70 @@ The issuer runs `stet issuer renew <old-serial> <request.json> --reason build_ch
 ### Limits of `declared`
 
 At `proof: declared` the operator's own agent writes the build hashes into its receipts. This catches honest mistakes and silent drift: a teammate swaps the model, a deploy adds a tool. It does not stop an operator who lies on purpose: their agent can keep writing the old hash. Later levels: `signed` (the build pipeline signs the image) and `attested` (a TEE measures the running image).
+
+## Hardware keys and attestation (since 0.13)
+
+### Hardware keys
+
+The folder key signs the receipts. It can live in hardware, where it cannot be copied:
+
+```bash
+stet keys hardware --kind secure-enclave   # macOS: a P-256 key in the Secure Enclave
+stet keys                                  # algorithm, storage, key sha256
+```
+
+- The key is ECDSA P-256 (most chips do not do Ed25519). Receipts then carry ES256 signatures ([RECEIPTS.md](RECEIPTS.md#signature)). SCITT statements use COSE alg -7.
+- Stet keeps `.stet/keys/hardware.json` (kind, public key, a handle) and `public.pem`. There is no `private.pem`. For `secure-enclave` the handle is the CryptoKit key blob: only this Mac's Secure Enclave can use it. Stet compiles a small Swift helper with `swiftc` on first use (Xcode command line tools) into `~/.cache/stet/bin/`.
+- Search-text hashes need a secret that a hardware key cannot give out: such a folder keeps a random `keys/hmac.key` (gitignored).
+- `--kind tpm` (Linux, tpm2-tools) and `--kind pkcs11` are reserved and not implemented yet.
+- Make the hardware key before the first receipt. Stet refuses a new key in a folder that has receipts.
+- Limit: a buyer cannot check that a Secure Enclave key is in the Secure Enclave. Apple gives no attestation for keys of a command-line tool on macOS. So `hardware` is not set for it; the gain is for the operator (the key cannot be stolen from disk). Only platform attestation below gives `attested`.
+
+### Attestation in the request
+
+The agent runs in a confidential VM. The operator binds the VM's attestation to the receipt key and the build:
+
+```bash
+stet agent attest --binding                                     # the 32-byte binding and the 64-byte report data
+stet agent attest --tee sev-snp --evidence report.bin --certs vcek-ask-ark.pem
+```
+
+`binding = sha256(canonical JSON {"build_sha256": agent.build.sha256, "receipt_key_sha256": sha256 of receipt_key SPKI DER, "type": "stet-attest-binding", "v": 1})`. The request needs a build fingerprint. The binding goes into the field each platform signs:
+
+| Platform | Field | Stet verifies |
+|---|---|---|
+| `sev-snp` (AMD) | `REPORT_DATA` (64 bytes): binding, then 32 zero bytes | yes |
+| `tdx` (Intel) | `REPORTDATA` of the TD report (64 bytes): binding, then 32 zero bytes | no, carried only |
+| `nvidia-cc` | the 32-byte nonce of the GPU attestation report | no, carried only |
+| `tpm` | `qualifyingData` of `TPM2_Quote`: the binding | no, carried only |
+
+`stet agent attest` adds `attestation: {platform, evidence (base64), certs, binding_sha256, evidence_sha256}` to `request.json` and signs the request again with the receipt key. Run it after `stet agent init`. Evidence for a platform Stet does not verify is never `attested`.
+
+### Issuer checks (sev-snp)
+
+`stet issuer issue … --attest-policy policy.json`. Without the flag the attestation is ignored. With it, issuance fails unless everything passes:
+
+```json
+{ "v": 1, "type": "stet-attest-policy",
+  "sev-snp": { "ark_sha256": ["<sha256 of the AMD ARK key, SPKI DER>"], "measurements": ["<96 hex: allowed launch measurements>"] } }
+```
+
+1. The report is 1184 bytes, version 2 or later, `SIGNATURE_ALGO` 1, signed by a VCEK (VLEK is not supported yet).
+2. Chain: VCEK signed by ASK, ASK by ARK, ARK self-signed, ARK and ASK are CA certificates, all valid on the issue day. The ARK key must be in `ark_sha256`. Stet does not pin AMD keys in code. Take the chain from `https://kdsintf.amd.com/vcek/v1/<Milan|Genoa|Turin>/cert_chain`; ARK-Milan is `9f056bee44377e29308cb5ffa895bdfb62d18881fa6bed8d6f075b0204089cb9`, ARK-Genoa `429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831` (fetched 2026-12-08; check them yourself).
+3. The ECDSA P-384 / SHA-384 report signature verifies with the VCEK (r and s little-endian, high bytes zero).
+4. The VCEK is for this chip and TCB: its hwID extension equals `CHIP_ID`, its TCB extensions equal `REPORTED_TCB`. Turin reports are not supported yet.
+5. The guest policy does not allow debugging (bit 19), unless the policy sets `allow_debug: true` (tests only: a debuggable guest's host can read its keys).
+6. `REPORT_DATA` is the binding of this request's `receipt_key` and `build.sha256`.
+7. `MEASUREMENT` is in `measurements`. An empty list fails.
+
+Then the certificate gets `hardware: {kind: "tee", platform, measurement, verified_on, evidence_sha256, root_sha256}` and a check `attestation` with the evidence hash. The evidence itself stays out of the certificate. Reasons when it fails: `binding_mismatch`, `report_data_mismatch`, `bad_signature`, `bad_chain`, `untrusted_root`, `cert_expired`, `chip_mismatch`, `tcb_mismatch`, `debug_allowed`, `measurement_not_allowed`, `unsupported_product`, `unsupported_platform`, `no_policy`, `bad_evidence`.
+
+### Limits
+
+- Attestation proves which code ran with the key, not that the decisions were right. A measured VM can run a bad prompt or a wrong guardrail.
+- It is true on `verified_on`. The VM can restart with other code later; the measurement then changes only if the operator attests again. Renew needs `--attest-policy` again, else the new certificate has no `hardware`.
+- It proves the key was in a VM with an allowed measurement. That the measurement is the image of `agent.build` is the issuer's decision when it fills `measurements`. `agent.build.proof` stays `declared`.
+- No revocation of AMD keys (CRL) and no minimum TCB yet.
 
 ## What a certificate does not prove
 

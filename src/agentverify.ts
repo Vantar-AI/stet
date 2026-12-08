@@ -102,7 +102,10 @@ async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: st
 async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
   const ctx: EvidenceCtx = {};
   const r = await checkOneInner(cert, o, roots, known, ctx);
-  return withDisclosures(await withEvidence(r, cert, o, roots, ctx), cert, known.disclosures);
+  const done = withDisclosures(await withEvidence(r, cert, o, roots, ctx), cert, known.disclosures);
+  // "attested" (since 0.13) only for a certificate that is valid after every check.
+  if (!done.valid) delete done.attested;
+  return done;
 }
 
 /** What the evidence step needs from the certificate check: the issuer document and the verified log. */
