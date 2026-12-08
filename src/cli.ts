@@ -135,6 +135,8 @@ Certified agents (see AGENT-CERT.md):
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
              [--gateway-key <gateway.pub.pem>]   (0.13) the stet gateway's key: verify then knows which calls it checked
+             [--key-storage file|secure-enclave|tpm|pkcs11|other]   (0.14) where the receipt key is kept; default: the kind in
+                               hardware.json; a key file adds it only with this flag. proof: declared, shown as a claim only
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
   agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
                                --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
@@ -828,6 +830,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
   if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
+  if (r.key_storage) lines.push(`  key storage: ${r.key_storage.kind} (declared by the operator, not checked: a claim, not proof)`);
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
@@ -1279,6 +1282,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         wbaKey: str(flags, "wba-key") ? readFileSync(str(flags, "wba-key")!, "utf8") : undefined,
         gatewayKey: str(flags, "gateway-key") ? readFileSync(str(flags, "gateway-key")!, "utf8") : undefined,
         buildFile: str(flags, "build") ? resolve(str(flags, "build")!) : undefined,
+        keyStorage: str(flags, "key-storage"),
       });
       const path = writeRequest(root, req);
       return out({ ok: true, request: path, agent: req.agent.id, mandate_sha256: req.mandate.sha256, build_material_sha256: req.agent.build?.material_sha256, evidence: req.evidence ?? [], warnings }, () => `Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…${req.agent.build ? `, build ${req.agent.build.material_sha256.slice(0, 12)}…` : "\n  no build fingerprint: run stet agent build, then agent init again, so the certificate notices when the agent changes"}${req.evidence ? `\n  evidence: ${req.evidence.map((e) => `${e.kind} by ${e.issuer}`).join(", ")} (send the files in .stet/agent/evidence/ with the request)` : ""}${warnings.map((w) => `\n  warning: ${w}`).join("")}\n  Send it to Stet to get Verified, or run: stet agent self-declare`, flags);

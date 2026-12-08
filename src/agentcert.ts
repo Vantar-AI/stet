@@ -14,6 +14,7 @@ import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import { isPinnedArk } from "./tee-roots";
+import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
 import { hardwareShapeProblems, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
@@ -75,6 +76,54 @@ export interface AgentPart {
   web_bot_auth?: { keyid: string; directory: string };
   // Build fingerprint (AGENT-CERT.md): hashes of the stet-build manifest. proof says who vouches for it.
   build?: AgentBuild;
+  // Since 0.14: where the operator says the receipt key is kept. A claim (proof "declared"), never proof.
+  key_storage?: KeyStorage;
+}
+
+export const KEY_STORAGE_KINDS = ["file", "secure-enclave", "tpm", "pkcs11", "other"] as const;
+export type KeyStorageKind = (typeof KEY_STORAGE_KINDS)[number];
+
+/**
+ * Where the receipt key is kept (since 0.14). Only "declared" is defined: the operator says so, nobody checked it.
+ * "attested" is reserved for key attestation by the platform (Apple Managed Device Attestation, TPM key attestation,
+ * YubiKey PIV attestation, Android Key Attestation) and is refused until Stet verifies one of them.
+ */
+export interface KeyStorage {
+  kind: KeyStorageKind;
+  proof: "declared";
+}
+
+/** Shape problems of agent.key_storage. */
+export function keyStorageProblems(k: unknown): string[] {
+  const x = k as Record<string, unknown> | null;
+  if (!x || typeof x !== "object" || Array.isArray(x)) return ["agent.key_storage must be an object"];
+  const p: string[] = [];
+  for (const f of Object.keys(x)) if (!["kind", "proof"].includes(f)) p.push(`unknown field agent.key_storage.${f}`);
+  if (!KEY_STORAGE_KINDS.includes(x.kind as KeyStorageKind)) p.push(`agent.key_storage.kind must be one of ${KEY_STORAGE_KINDS.join(", ")}`);
+  if (x.proof === "attested") p.push("agent.key_storage.proof attested is reserved (no key attestation is verified yet): only declared");
+  else if (x.proof !== "declared") p.push("agent.key_storage.proof must be declared");
+  return p;
+}
+
+/**
+ * The key storage of a folder's receipt key, as the operator declares it. hardware.json gives its kind
+ * (secure-enclave, tpm, pkcs11; another kind is "other"). A key file gives nothing unless `claimed` is set: verifiers
+ * before 0.14 reject a certificate with the field, so a plain file key does not add it by default. `claimed`
+ * (--key-storage) may name the kind, but never contradict the folder: no "file" for a hardware key, no hardware kind
+ * for a key file.
+ */
+export function folderKeyStorage(root: string, claimed?: string): KeyStorage | undefined {
+  const keys = join(stetDir(root), "keys");
+  if (claimed !== undefined && !KEY_STORAGE_KINDS.includes(claimed as KeyStorageKind)) throw new Error(`--key-storage must be one of ${KEY_STORAGE_KINDS.join(", ")}`);
+  if (existsSync(hardwarePath(keys))) {
+    const hk = readHardwareKeyFile(keys).kind;
+    if (claimed === "file") throw new Error("--key-storage file: this folder's key is a hardware key (.stet/keys/hardware.json)");
+    const kind = (claimed ?? (KEY_STORAGE_KINDS.includes(hk as KeyStorageKind) && hk !== "file" ? hk : "other")) as KeyStorageKind;
+    return { kind, proof: "declared" };
+  }
+  if (claimed === undefined) return undefined;
+  if (existsSync(join(keys, "private.pem")) && claimed !== "file") throw new Error(`--key-storage ${claimed}: this folder's key is a file (.stet/keys/private.pem)`);
+  return { kind: claimed as KeyStorageKind, proof: "declared" };
 }
 
 export interface AgentBuild {
@@ -186,6 +235,7 @@ export interface RequestInput {
   wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
   gatewayKey?: string; // since 0.13: Ed25519 public key PEM of the stet gateway (GATEWAY.md); not the receipt key
   buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
+  keyStorage?: string; // since 0.14: --key-storage <kind>; default from the folder (hardware.json or private.pem)
   warnings?: string[]; // receives notes, for example evidence statements that were left out
 }
 
@@ -240,12 +290,13 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
   }
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
   const build = requestBuild(root, input.buildFile, mandate.sha256);
+  const key_storage = folderKeyStorage(root, input.keyStorage);
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
   const body = {
     v: 1 as const,
     type: "stet-agent-request" as const,
     created,
-    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, gateway_key, runtime, autonomy, web_bot_auth, build },
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, gateway_key, runtime, autonomy, web_bot_auth, build, key_storage },
     operator: {
       legal_name: input.operator.trim(),
       jurisdiction: input.jurisdiction,
@@ -320,9 +371,18 @@ function certBody(req: AgentRequest) {
   return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links, evidence: req.evidence };
 }
 
+/** The issuer copies agent.key_storage only as declared: "attested" is reserved and refused (since 0.14). */
+function requestKeyStorageCheck(req: AgentRequest): void {
+  const k = req.agent?.key_storage;
+  if (k === undefined) return;
+  const p = keyStorageProblems(k);
+  if (p.length) throw new Error(`request: ${p.join("; ")}`);
+}
+
 /** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. */
 export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
+  requestKeyStorageCheck(req);
   const priv = folderPrivateKey(root);
   if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
   const issued = opts.issued ?? nowIso();
@@ -390,6 +450,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (!AGENT_ID_RE.test(req.agent.id) || AGENT_ID_RE.exec(req.agent.id)![1] !== req.operator.domain) throw new Error("request: agent id and operator domain do not match");
   if (o.level !== "verified" && o.level !== "audited") throw new Error("--level must be verified or audited");
   if (!SERIAL_RE.test(o.serial)) throw new Error("bad serial");
+  requestKeyStorageCheck(req);
   const checks = [...o.checks];
   if (!checks.some((c) => c.id === "key_possession")) checks.push({ id: "key_possession", result: "pass", method: "request signed with agent.receipt_key" });
   const failed = checks.filter((c) => c.result !== "pass").map((c) => c.id);
@@ -608,7 +669,8 @@ export function renewIntoState(
 
 /** The parts of a certificate body that a minor renewal must keep: all but agent.build and the receipts head. */
 function renewComparable(b: ReturnType<typeof certBody>) {
-  const { build: _b, ...agent } = b.agent as AgentPart;
+  // key_storage (since 0.14) is a declared claim about the same receipt key: adding or changing it is not material.
+  const { build: _b, key_storage: _k, ...agent } = b.agent as AgentPart;
   return clean({ agent, operator: b.operator, mandate: b.mandate, facts: b.facts, links: b.links });
 }
 
@@ -657,6 +719,7 @@ export interface CertCheck {
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
   hardware?: HardwarePart; // since 0.13: the issuer verified platform attestation for the receipt key
+  key_storage?: KeyStorage; // since 0.14: where the operator says the receipt key is kept (declared, not checked)
   attested?: boolean; // since 0.13: valid and carries hardware (proof level "attested" on top of the level)
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
 }
@@ -675,7 +738,7 @@ export interface VerifyOptions {
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
 }
 
-const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build"];
+const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build", "key_storage"];
 
 /** Why a gateway key cannot be named in a certificate, or undefined. Ed25519 or (since 0.13) P-256, not the receipt key. */
 export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | undefined {
@@ -727,6 +790,7 @@ export function certShapeProblems(c: unknown): string[] {
       for (const k of Object.keys(b)) if (!["sha256", "material_sha256", "prompts_sha256", "prompts_material", "proof"].includes(k)) p.push(`unknown field agent.build.${k}`);
     }
   }
+  if (a && typeof a === "object" && a.key_storage !== undefined) p.push(...keyStorageProblems(a.key_storage));
   const o = x.operator as OperatorPart | undefined;
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
@@ -912,6 +976,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     expires: cert.expires,
     issuer: cert.issuer.name,
     ...(cert.hardware ? { hardware: cert.hardware } : {}),
+    // A claim of the operator (since 0.14), shown as such: it never changes valid, level or attested.
+    ...(cert.agent.key_storage ? { key_storage: cert.agent.key_storage } : {}),
   };
   if (on < cert.not_before) add("not_yet_valid", `valid from ${cert.not_before}`);
   if (on > cert.expires) add("expired", `expired after ${cert.expires}`);

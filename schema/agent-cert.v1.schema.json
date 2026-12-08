@@ -153,6 +153,32 @@
               "description": "Who vouches for the build: declared = the operator's own receipts."
             }
           }
+        },
+        "key_storage": {
+          "type": "object",
+          "description": "Since 0.14: where the operator says the receipt key is kept. A claim, never proof: it does not change the level or attested. See AGENT-CERT.md, Key storage claim.",
+          "required": [
+            "kind",
+            "proof"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "file",
+                "secure-enclave",
+                "tpm",
+                "pkcs11",
+                "other"
+              ]
+            },
+            "proof": {
+              "enum": [
+                "declared"
+              ],
+              "description": "declared = the operator says so, nobody checked it. attested is reserved for platform key attestation and refused for now."
+            }
+          }
         }
       }
     },
