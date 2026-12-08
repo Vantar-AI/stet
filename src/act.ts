@@ -1,10 +1,13 @@
 // Actions (RECEIPTS.md, "Actions"): check a tool call against the mandate before it runs, and write a
 // signed `act` receipt after it ran. Made for framework hooks (before_tool / after_tool). Stores hashes only.
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
+import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval, type ApprovalExpect, type Approver } from "./approval";
 import { compareDecimal } from "./deal";
 import { sha } from "./keys";
+import { loadPeople } from "./people";
 import { readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
@@ -85,6 +88,7 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
       actions: (d.actions as unknown[]).filter((x): x is string => typeof x === "string"),
       limits: Array.isArray(d.limits) ? (d.limits as MandateLimit[]) : undefined,
       human_approval_over: typeof d.human_approval_over === "string" ? d.human_approval_over : undefined,
+      approvers: parseApprovers(d.approvers, path),
       expires: typeof d.expires === "string" ? d.expires : undefined,
     },
   };
@@ -117,6 +121,79 @@ export interface RecordInput extends ActInput {
   outcome: Outcome;
   decision: Decision;
   approvedBy?: string;
+  approval?: unknown; // a stet-approval (parsed JSON), checked before the receipt is written
+  mandateFile?: string; // where the approvers list comes from; default STET_MANDATE
+  startedAt?: string; // ISO time the call started (the check time); approvals are checked at this time
+}
+
+const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const SKEW_MS = 60_000;
+
+/**
+ * Who may approve: with a mandate (--mandate or STET_MANDATE), only its `approvers`; the mandate must load and
+ * list them. Without a mandate: the folder's .stet/people.yml. Anything else throws (never a silent fallback).
+ */
+export function approversFor(root: string, mandateFile?: string): { approvers: Approver[]; from: string } {
+  const path = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
+  if (path) {
+    const doc = loadMandate(path).doc; // throws when it is not a local stet-mandate v1
+    if (!doc.approvers) throw new Error(`cannot check the approval: ${path} lists no approvers`);
+    return { approvers: doc.approvers, from: path };
+  }
+  const people = loadPeople(root);
+  if (people) return { approvers: [...people].map(([id, key]) => ({ id, key })), from: ".stet/people.yml" };
+  throw new Error("cannot check the approval: no mandate with approvers and no .stet/people.yml");
+}
+
+export const approvalsDir = (root: string) => join(stetDir(root), "approvals");
+
+/**
+ * Reserve an approval's nonce for one call (an O_EXCL file in .stet/approvals/). A second reservation of the
+ * same nonce fails, so one approval cannot let two parallel calls run. Returns false when it was reserved before.
+ */
+export function reserveNonce(root: string, nonce: string, info: object): boolean {
+  if (!/^[0-9a-f]{32}$/.test(nonce)) return false;
+  mkdirSync(approvalsDir(root), { recursive: true });
+  try {
+    writeFileSync(join(approvalsDir(root), nonce), JSON.stringify({ nonce, reserved_at: new Date().toISOString(), ...info }) + "\n", { flag: "wx" });
+    return true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw e;
+  }
+}
+
+/**
+ * Why `approval` does not approve this call here: fields, times, the signer (mandate approvers or people.yml),
+ * and a nonce already used in this folder's receipts. Empty means approved. Never throws.
+ */
+export function checkApproval(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: string): string[] {
+  let list: { approvers: Approver[]; from: string };
+  try {
+    list = approversFor(root, mandateFile);
+  } catch (e) {
+    return [(e as Error).message];
+  }
+  const p = approvalProblems(approval, exp, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
+  const nonce = (approval as { nonce?: unknown } | null)?.nonce;
+  if (typeof nonce === "string" && readReceipts(root).some(({ receipt: r }) => r.approval?.nonce === nonce)) p.push("this approval was used already (same nonce): ask the person again");
+  return p;
+}
+
+/** `act check --approval`: check the approval and reserve its nonce for this call. Empty means approved. */
+export function checkAndReserve(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: string): string[] {
+  const p = checkApproval(root, approval, exp, mandateFile);
+  if (p.length) return p;
+  const nonce = (approval as Approval).nonce;
+  if (!reserveNonce(root, nonce, { agent: exp.agent, action: exp.action, args_sha256: exp.args_sha256 })) return ["this approval is reserved by another call already (same nonce): ask the person again"];
+  return [];
+}
+
+/** Thrown after the receipt was written when the approval did not count (verify will report it). */
+export class ApprovalNotCounted extends Error {
+  constructor(public receipt: Receipt, public problems: string[]) {
+    super(`receipt ${receipt.id} written, but the approval does not count: ${problems.join("; ")}`);
+  }
 }
 
 export function recordAction(root: string, i: RecordInput): Receipt {
@@ -128,8 +205,26 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
   for (const [k, v] of [["--args-sha256", i.argsSha256], ["--result-sha256", i.resultSha256]] as const) if (v !== undefined && !/^[0-9a-f]{64}$/.test(v)) throw new Error(`${k} must be a sha256 hex digest`);
   if (i.approvedBy !== undefined && !/^person:.+/.test(i.approvedBy)) throw new Error("--approved-by must be person:<email>");
+  const now = Date.now();
+  if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)) || Date.parse(i.startedAt) > now + SKEW_MS)) throw new Error("--started-at must be an ISO time in UTC, not in the future");
+  const args_sha256 = i.args !== undefined ? sha(i.args) : i.argsSha256;
+  // The call ran (or was blocked): its receipt is always written. An approval that does not hold is kept as
+  // evidence but does not count: approved_by stays empty, so verify reports the call as unapproved.
+  let approval: Approval | undefined;
+  let problems: string[] = [];
+  if (i.approval !== undefined) {
+    problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, amount: i.amount, currency: i.currency, args_sha256, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
+    if (i.decision !== "ask") problems.push("--approval goes with --decision ask");
+    const shapeOk = !approvalShapeProblems(i.approval).length;
+    if (shapeOk && i.approvedBy !== undefined && i.approvedBy.toLowerCase() !== (i.approval as Approval).approver.toLowerCase()) problems.push(`--approved-by ${i.approvedBy} is not the approver ${(i.approval as Approval).approver}`);
+    if (shapeOk) {
+      approval = i.approval as Approval;
+      if (!problems.length) reserveNonce(root, approval.nonce, { agent: i.agent, action: i.action, args_sha256 }); // may exist from act check
+    }
+  }
+  const counted = approval !== undefined && !problems.length;
   // ask + ok without an approver is written as it happened (observe mode); verify reports it as unapproved.
-  return writeReceipt(root, {
+  const receipt = writeReceipt(root, {
     kind: "act",
     agent: i.agent,
     tool: i.tool ?? i.action,
@@ -137,35 +232,73 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     action: i.action,
     amount: i.amount,
     currency: i.currency,
-    args_sha256: i.args !== undefined ? sha(i.args) : i.argsSha256,
+    args_sha256,
     result_sha256: i.result !== undefined ? sha(i.result) : i.resultSha256,
     outcome: i.outcome,
     decision: i.decision,
-    approved_by: i.approvedBy,
+    started_at: i.startedAt,
+    approved_by: counted ? approval!.approver : i.approval !== undefined ? undefined : i.approvedBy,
+    approval,
   });
+  if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
+  return receipt;
 }
 
 /**
  * Problems of `act` receipts against a certificate's mandate summary (used by stet agent verify, review G-006).
  * Checks each receipt that ran (outcome ok or error), and the daily sum per action and UTC day.
  */
-export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[]): { id: string; problem: string }[] {
-  const out: { id: string; problem: string }[] = [];
+export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = []): { id: string; problem: string; detail?: string }[] {
+  const out: { id: string; problem: string; detail?: string }[] = [];
   const day = new Map<string, string>(); // action|currency|YYYY-MM-DD -> sum of ok amounts
   const hao = m?.human_approval_over !== undefined ? parseApproval(m.human_approval_over) : undefined;
+  // Since 0.13: with approvers in the mandate, only a signed approval counts; a typed name does not.
+  const approvers = Array.isArray(m?.approvers) ? m!.approvers : undefined;
+  const nonces = new Set<string>();
+  let nameOnly = 0;
+  let unchecked = 0;
+  let latest = -Infinity; // the latest ts so far in log order
   for (const r of receipts) {
+    const t = typeof r?.ts === "string" ? Date.parse(r.ts) : NaN;
+    const backwards = !Number.isNaN(t) && t < latest;
+    if (!Number.isNaN(t)) latest = Math.max(latest, t);
     if (r.kind !== "act") continue;
-    const add = (problem: string) => {
-      if (!out.some((x) => x.id === r.id && x.problem === problem)) out.push({ id: r.id, problem });
+    const add = (problem: string, detail?: string) => {
+      if (!out.some((x) => x.id === r.id && x.problem === problem)) out.push({ id: r.id, problem, ...(detail ? { detail } : {}) });
     };
+    // A receipt that is earlier than one before it in the chain: its time cannot be trusted (expiry, daily sums).
+    if (backwards) add("ts_backwards", `${r.ts} is before an earlier receipt in the chain`);
+    if (r.started_at !== undefined && (typeof r.started_at !== "string" || !ISO_UTC.test(r.started_at) || Number.isNaN(Date.parse(r.started_at)) || Number.isNaN(t) || Date.parse(r.started_at) > t)) add("bad_act", "started_at must be an ISO time in UTC, not after ts");
     if (!r.action || !OUTCOMES.includes(r.outcome as Outcome) || !DECISIONS.includes(r.decision as Decision)) {
       add("bad_act");
       continue;
     }
     if (r.amount !== undefined && (!AMOUNT_RE.test(r.amount) || !r.currency || !CURRENCY_RE.test(r.currency))) add("bad_act");
+    // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
+    let approved = false;
+    if (r.approval !== undefined) {
+      const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) && Date.parse(r.started_at) <= t ? r.started_at : r.ts;
+      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, at }, approvers);
+      const a = r.approval as Partial<Approval>;
+      if (r.decision !== "ask") p.push(`an approval on a receipt with decision ${r.decision}`);
+      if (!approvalShapeProblems(a).length && (typeof r.approved_by !== "string" || r.approved_by.toLowerCase() !== a.approver!.toLowerCase())) p.push(`approved_by (${r.approved_by ?? "none"}) is not the approver ${a.approver}`);
+      if (p.length) add("approval_bad", p.join("; "));
+      const nonce = typeof a?.nonce === "string" ? a.nonce : undefined;
+      const reused = nonce !== undefined && nonces.has(nonce);
+      if (nonce !== undefined) nonces.add(nonce);
+      if (reused) add("approval_reused", `nonce ${nonce} was used by an earlier receipt`);
+      approved = !p.length && !reused && !!approvers;
+      if (!p.length && !reused && !approvers) unchecked++;
+    }
     if (r.outcome === "blocked") continue; // the call did not run: evidence that the guard worked
     if (m && !m.actions.includes(r.action)) add("action_outside_mandate");
-    if (r.decision === "deny" || (r.decision === "ask" && !r.approved_by)) add("unapproved");
+    if (r.decision === "deny") add("unapproved");
+    if (r.decision === "ask") {
+      if (approvers) {
+        if (!approved) add("unapproved", r.approval === undefined ? "the mandate lists approvers: an ask needs a signed approval" : "the approval is not valid");
+      } else if (!r.approved_by) add("unapproved");
+      else if (r.approval === undefined) nameOnly++;
+    }
     const okAmount = r.amount !== undefined && AMOUNT_RE.test(r.amount);
     if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
     const lim = m?.limits?.find((l) => l.action === r.action);
@@ -182,5 +315,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       if (compareDecimal(sum, lim.max_per_day) > 0) add("over_limit");
     }
   }
+  if (nameOnly) warnings.push(`approval_unsigned: ${nameOnly} receipt${nameOnly === 1 ? "" : "s"} with decision ask name${nameOnly === 1 ? "s" : ""} an approver without a signed approval (the mandate lists no approvers, so a typed name counts)`);
+  if (unchecked) warnings.push(`approval_unsigned: ${unchecked} signed approval${unchecked === 1 ? " was" : "s were"} not checked against a key (the mandate lists no approvers)`);
   return out;
 }

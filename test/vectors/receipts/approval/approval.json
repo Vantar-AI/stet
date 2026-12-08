@@ -1,0 +1,15 @@
+{
+  "type": "stet-approval",
+  "v": 1,
+  "agent": "agent:acme.example/support-bot",
+  "action": "issue_refund",
+  "amount": "150.00",
+  "currency": "USD",
+  "args_sha256": "f7b07433b6e942edd75b2b43408e69f839d6831a794823583928504ae75f2653",
+  "approver": "person:anna@acme.example",
+  "approved_at": "2026-12-08T03:26:30.870Z",
+  "expires_at": "2026-12-08T03:41:30.870Z",
+  "nonce": "142ba8641bd9228eb654f9714c2bcc52",
+  "key_sha256": "8608d0b24efed2c0d834692bb4c1950123edf3c589c2ec1707cb40e094aed423",
+  "sig": "0BP1bcJV1rMwdUcLCr0Jr1PKIAXY5IzUuz7D4rFw8UvPK42g3fypq+1dpzykQ5Ou5MaXOxqHwLsRKM2gyZXABA=="
+}

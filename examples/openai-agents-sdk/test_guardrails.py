@@ -127,6 +127,61 @@ async def main():
     check("verify flags the over-limit call", "bad_receipts" in r["reasons"] and {"over_limit", "unapproved"} <= {p["problem"] for p in probs})
     check("verify flags only that call", len({p["id"] for p in probs}) == 1)
 
+    # 3. Signed approvals (the mandate lists approvers) and the kill switch (STET_CERT, stet act stop).
+    d3, run3 = stet_folder()
+    keydir = tempfile.mkdtemp(prefix="stet-jane-")
+    run3("person", "keygen", "--out", keydir)
+    m = dict(MANDATE, approvers=[{"id": "person:jane@acme.com", "key": open(os.path.join(keydir, "person.pub.pem")).read()}])
+    json.dump(m, open(os.path.join(d3, "mandate.json"), "w"))
+    run3("agent", "init", "--id", AGENT, "--operator", "Acme", "--domain", "acme.com", "--mandate", "mandate.json")
+    assert run3("agent", "self-declare").returncode == 0
+    os.environ["STET_CERT"] = ".stet/agent/self-declared.json"
+    ref = {}
+
+    async def approve_signed(tool, args, why):
+        key = os.path.join(keydir, "person.pem")
+        if args.get("order") == "C-2":   # the person signs exactly this call
+            return await ref["g"].sign_approval(tool, args, "person:jane@acme.com", key)
+        if args.get("order") == "C-3":   # signed for another amount: must not run
+            return await ref["g"].sign_approval(tool, dict(args, amount="101.00"), "person:jane@acme.com", key)
+        if args.get("order") == "C-5":   # the same approval for two calls: only the first may run
+            if "C-5" not in ref:
+                ref["C-5"] = await ref["g"].sign_approval(tool, args, "person:jane@acme.com", key)
+            return ref["C-5"]
+        return "person:jane@acme.com"    # a name only: runs, but verify says unapproved (the mandate lists approvers)
+
+    ref["g"] = StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, approve=approve_signed)
+    agent = make_agent(ref["g"])
+    ran.clear()
+    print("signed approvals + kill switch:")
+    await call(agent, 1, "search_kb", {"q": "x"})
+    await call(agent, 2, "issue_refund", {"order": "C-2", "amount": "150.00", "currency": "USD"})
+    out = await call(agent, 3, "issue_refund", {"order": "C-3", "amount": "150.00", "currency": "USD"})
+    check("approval for another amount -> model gets the reason", out.startswith("stet: the approval is not valid"))
+    await call(agent, 4, "issue_refund", {"order": "C-4", "amount": "150.00", "currency": "USD"})
+    await call(agent, 41, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"})
+    out = await call(agent, 42, "issue_refund", {"order": "C-5", "amount": "150.00", "currency": "USD"})
+    check("one approval, second call -> rejected", out.startswith("stet: the approval is not valid"))
+    run3("act", "stop", "--reason", "incident")
+    out = await call(make_agent(StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, observe=True)), 5, "search_kb", {"q": "y"})
+    check("stopped -> rejected, even in observe mode", "stopped by the operator" in out)
+    run3("act", "resume")
+    await call(agent, 6, "search_kb", {"q": "z"})
+    os.environ["STET_CERT"] = os.path.join(d3, "missing.json")
+    out = await call(make_agent(StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3)), 7, "search_kb", {"q": "w"})
+    check("unreadable certificate -> rejected", out.startswith("stet: --cert"))
+    del os.environ["STET_CERT"]
+    check("only the allowed, signed and name-only calls ran", ran == ["x", "C-2", "C-4", "C-5", "z"])
+    lines = [json.loads(l) for l in receipts(d3).splitlines()]
+    signed = [l for l in lines if l.get("approval")]
+    check("two receipts carry a signed approval (C-2, first C-5)", len(signed) == 2 and all(l["approved_by"] == "person:jane@acme.com" for l in signed))
+    check("every receipt has started_at", all(l.get("started_at") for l in lines))
+    r = verify(d3, run3)
+    probs = r.get("receipts", {}).get("problems", [])
+    print("  verify:", r["status"], r["reasons"], probs)
+    name_only = [l["id"] for l in lines if l.get("approved_by") and not l.get("approval") and l["outcome"] == "ok"]
+    check("verify: only the name-only approval is unapproved", [(p["id"], p["problem"]) for p in probs] == [(name_only[0], "unapproved")])
+
     print(f"\n{'OK' if not fails else 'FAILED'}: {len(fails)} failed")
     sys.exit(1 if fails else 0)
 

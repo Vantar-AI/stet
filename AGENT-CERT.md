@@ -4,7 +4,7 @@ Stet Standard. (c) Vantar Group LLC. You may implement this format. "Stet" and "
 
 A Stet agent certificate is one signed JSON file per agent. It says who owns the agent, what the agent may do and up to which amount, where its checked facts are, and which key signs its receipts. Anyone can verify it with one command. Only certificates that chain to the Stet root are "Stet Certified".
 
-Status: draft v1 (stet 0.12.0). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
+Status: draft v1 (stet 0.12.0, plus the optional `approvers` field of 0.13). Schemas: [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json), [`schema/behavior-report.v1.schema.json`](schema/behavior-report.v1.schema.json), [`schema/mandate.v1.schema.json`](schema/mandate.v1.schema.json), [`schema/issuer.v1.schema.json`](schema/issuer.v1.schema.json), [`schema/log-entry.v1.schema.json`](schema/log-entry.v1.schema.json). Test vectors: [`test/vectors/agent-cert/`](test/vectors/agent-cert/) (made with a test root, never the real one).
 
 ## Certificate
 
@@ -71,7 +71,9 @@ The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type 
 
 ## Mandate
 
-A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+
+`approvers` (optional, since 0.13) is a list of `{ "id": "person:<email>", "key": "<Ed25519 SPKI PEM>" }`: the people who may sign approvals for `ask` actions ([RECEIPTS.md](RECEIPTS.md#signed-approvals-since-013)). The summary in the certificate carries the same list, so the issuer signs who may approve. With it, `stet agent verify --receipts` counts an `ask` as approved only with a valid signed approval. A malformed list makes the certificate `bad_format`. Verifiers before 0.13 ignore the field.
 
 ## Trust chain
 
@@ -100,7 +102,7 @@ Stet root (pinned in the verifier)
 | If `agent.web_bot_auth` is set (online only): the operator's key directory lists that key | `wba_key_missing` |
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
-| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256` | `bad_receipts` |
+| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)) | `bad_receipts` |
 | Level is self-declared | `self_declared` |
 
 `valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid.
@@ -111,7 +113,14 @@ Online, a check fails closed (since 0.7): when the revocation list or the issuan
 
 ## Revocation
 
-`/v1/revoked.json` (type `stet-revocations`): `updated`, `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, and `sig` by an issuing key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour.
+`/v1/revoked.json` (type `stet-revocations`): `updated`, `next_update` (since 0.13), `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, and `sig` by an issuing key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour.
+
+`next_update` (optional, since 0.13) is an ISO time, by default 24 hours after `updated` (`--next-update 24h` on `stet issuer revoke` and `stet issuer refresh-status`, 1 hour to 31 days). It is signed with the list. After it, the list is stale: a newer list with more revocations may exist. The issuer must re-sign the list with `stet issuer refresh-status` and publish the registry before `next_update`, also when nothing was revoked.
+
+- `stet agent verify` reports a stale list as a warning `status_stale`. The certificate stays valid.
+- The kill switch (`stet act check --cert`, [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)) denies with `status_stale` when the time is later than `next_update` plus 5 minutes (clock skew). A list without `next_update` (registries before 0.13) counts as fresh only for `--status-max-age` seconds after `updated`.
+
+The window: someone who can replay an old registry snapshot (the list and log from before a revocation) can keep a revoked agent running until that old list's `next_update` plus 5 minutes, at most. This holds also for a fresh folder with no cache. A shorter `--next-update` makes the window shorter and makes the issuer re-sign more often. Verifiers before 0.13 ignore `next_update`.
 
 Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `license_end`, `retired`. Every certificate signed by a revoked key then fails with `untrusted_issuer`, so its active certificates must be re-issued with another key.
 
@@ -195,6 +204,9 @@ An operator may not want every site to see the full mandate or the responsible p
 - Deals fail closed: with no visible limit for the action and any field still hidden, the deal fails (`limit_hidden`) until the party presents the limit. Hidden actions fail (`action_not_in_mandate`) until presented. A changed or foreign disclosure fails the deal (`bad_disclosure`).
 - The digest is sha-256 over the UTF-8 bytes of the disclosure string. A disclosure with any character outside base64url is refused.
 - Verifiers before 0.11 reject a certificate with `_sd` (unknown field). They fail closed.
+
+
+With `--receipts`, every hidden field must be disclosed (since 0.13). A hidden field may be `actions`, a limit or `human_approval_over`, and the receipts cannot be checked against a mandate the verifier cannot see. A certificate with undisclosed hidden fields gets the receipt problem `mandate_hidden` (so `bad_receipts`, not valid). Verify a presentation that reveals all hidden fields, with the disclosures the operator gives you. The revealed values are then used for the receipt checks.
 
 ## Behaviour report
 

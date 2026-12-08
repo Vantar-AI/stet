@@ -1,7 +1,7 @@
 // `stet agent verify <target>`: find a certificate (file, URL, serial, agent id or domain), then check it.
 import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
-import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
 import { SERIAL_RE, type IssuerDoc, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
@@ -96,6 +96,14 @@ async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoot
   return withDisclosures(await checkOneInner(cert, o, roots, known), cert, known.disclosures);
 }
 
+/** The mandate the receipts are checked against: the disclosed view, and how many fields stay hidden. */
+function mandateView(cert: AgentCert, disclosures: string[] | undefined): VerifyOptions["mandate"] {
+  const sd = (cert as unknown as { _sd?: unknown })?._sd;
+  if (!Array.isArray(sd) || !sd.length) return undefined;
+  const a = applyDisclosures(cert, disclosures ?? []);
+  return { summary: a.view.mandate?.summary, hidden: a.problems.length ? sd.length : a.hidden };
+}
+
 /** Put revealed fields into the report. The signature was checked on the certificate as issued. */
 function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | undefined): CertCheck {
   const sd = (cert as unknown as { _sd?: unknown })?._sd;
@@ -117,10 +125,11 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
   return r;
 }
 
-async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[] }): Promise<CertCheck> {
+async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }): Promise<CertCheck> {
   const warnings: string[] = [];
   const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
-  if (cert?.level === "self_declared") return verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on });
+  const mandate = receipts ? mandateView(cert, known.disclosures) : undefined;
+  if (cert?.level === "self_declared") return verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate });
 
   // Where the issuer document, revocation list and log come from. Trust comes from the pinned roots, not from the location.
   let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
@@ -140,7 +149,7 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   }
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
   const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
-  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on });
+  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on, mandate });
   // Web Bot Auth: the request-signing key named in the certificate must be in the operator's key directory.
   const wba = cert?.agent?.web_bot_auth;
   if (wba && r.status !== "self_declared") {

@@ -11,6 +11,7 @@ import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
+import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import {
   loadIssuer,
   loadRevocations,
@@ -22,6 +23,7 @@ import {
   trustedKey,
   verifyLog,
   verifyRevocations,
+  signRevocations,
   writeJson,
   readJson,
   type IssuerDoc,
@@ -51,6 +53,7 @@ export interface MandateSummary {
   limits?: MandateLimit[];
   counterparties?: string;
   human_approval_over?: string;
+  approvers?: Approver[]; // since 0.13: who may sign approvals (RECEIPTS.md, Signed approvals)
 }
 
 export interface AgentPart {
@@ -192,6 +195,7 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
       limits: Array.isArray(doc.limits) ? (doc.limits as MandateLimit[]) : undefined,
       counterparties: typeof doc.counterparties === "string" ? doc.counterparties : undefined,
       human_approval_over: typeof doc.human_approval_over === "string" ? doc.human_approval_over : undefined,
+      approvers: parseApprovers(doc.approvers, "stet mandate"),
     };
   }
   return { summary, uri, sha256: sha(bytes), format: fmt, signed_by: isStet && typeof doc?.signed_by === "string" ? doc.signed_by : undefined };
@@ -415,7 +419,7 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   mkdirSync(p.certs, { recursive: true });
   writeJson(join(p.certs, `${serial}.json`), cert);
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
-    writeJson(p.revoked, sealWith(o.priv, { v: 1 as const, type: "stet-revocations" as const, updated: issued, key_id: keyDoc.key_id, entries: [] }));
+    writeJson(p.revoked, signRevocations(o.priv, keyDoc.key_id, [], issued));
   }
   appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert) }, issued);
   return cert;
@@ -551,7 +555,7 @@ export interface CertCheck {
   reasons: Reason[];
   details: string[];
   warnings: string[];
-  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string }[] };
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[] };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
 }
@@ -565,6 +569,8 @@ export interface VerifyOptions {
   domainSerials?: string[]; // serials listed at https://<domain>/.well-known/stet-agent.json
   receipts?: string[]; // receipt lines to check against agent.receipt_key and the mandate hash
   on?: string;
+  now?: Date; // for next_update of the revocation list; default the clock
+  mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
 }
 
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "runtime", "autonomy", "web_bot_auth", "build"];
@@ -606,6 +612,7 @@ export function certShapeProblems(c: unknown): string[] {
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
+  if (m?.summary && typeof m.summary === "object") p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
   const i = x.issuer as AgentCert["issuer"] | undefined;
   if (!i || typeof i.key_id !== "string") p.push("issuer needs key_id");
@@ -616,9 +623,17 @@ export function certShapeProblems(c: unknown): string[] {
 }
 
 /** Check receipt lines against a certificate: signatures with agent.receipt_key, the chain, and the mandate hash. */
-export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<CertCheck["receipts"]> {
+/**
+ * `view`: the disclosed mandate (disclose.ts) and how many fields stay hidden. Without it, every hidden field counts
+ * as undisclosed. Hidden fields may be mandate fields (actions, limits, human_approval_over), so the receipts cannot
+ * be checked against the full mandate: problem mandate_hidden (fail closed).
+ */
+export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }): NonNullable<CertCheck["receipts"]> {
+  const sd = (cert as unknown as { _sd?: unknown })._sd;
+  const hidden = view ? view.hidden : Array.isArray(sd) ? sd.length : 0;
+  const summary = view ? view.summary : cert.mandate.summary;
   const v = verifyLines(lines, cert.agent.receipt_key);
-  const problems: { id: string; problem: string }[] = [...v.problems];
+  const problems: { id: string; problem: string; detail?: string }[] = [...v.problems];
   const acts: Receipt[] = [];
   for (const line of lines) {
     try {
@@ -627,8 +642,10 @@ export function checkReceipts(cert: AgentCert, lines: string[]): NonNullable<Cer
       acts.push(r);
     } catch {}
   }
-  problems.push(...actProblemsAll(cert.mandate.summary, acts));
-  return { ok: problems.length === 0, count: v.count, problems };
+  const warnings: string[] = [];
+  problems.push(...actProblemsAll(summary, acts, warnings));
+  if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
+  return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}) };
 }
 
 export interface BuildCheck {
@@ -744,8 +761,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   let receipts: CertCheck["receipts"];
   let retest_due = false;
   if (o.receipts) {
-    receipts = checkReceipts(cert, o.receipts);
+    receipts = checkReceipts(cert, o.receipts, o.mandate);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
+    warnings.push(...(receipts.warnings ?? []));
     const bc = checkBuild(cert, o.receipts, new Set(receipts.problems.filter((x) => x.problem !== "mandate_mismatch").map((x) => x.id)));
     bc.reasons.forEach((r) => add(r.reason, r.detail));
     warnings.push(...bc.warnings);
@@ -772,6 +790,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     else {
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
       if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
+      const nu = o.revoked.next_update;
+      const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
+      if (typeof nu === "string" && nowMs > Date.parse(nu)) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
     }
   } else warnings.push("revocation not checked");
 

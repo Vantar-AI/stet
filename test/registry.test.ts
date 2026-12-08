@@ -96,7 +96,8 @@ test("verify by serial, agent id, domain and URL against a served registry", asy
     const r = await verifyTarget(target, opts());
     expect(r.valid).toBe(true);
     expect(r.results[0]).toMatchObject({ valid: true, serial: cert.serial, reasons: [] });
-    expect(r.results[0]!.warnings).toEqual(["trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root"]);
+    // The list was signed on 2026-12-01 with next_update a day later; on 2026-12-10 it is stale (0.13: a warning only).
+    expect(r.results[0]!.warnings).toEqual(["trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root", "status_stale: the revocation list was due for an update at 2026-12-02T00:00:00.000Z; a newer revocation may be missing"]);
   }
   // a file with an explicit registry verifies; a plain-http status_uri is never followed on its own
   const file = join(tmp, "cert.json");

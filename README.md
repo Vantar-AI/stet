@@ -144,6 +144,18 @@ stet act record --action issue_refund --agent agent:acme.com/bot --decision ask 
 
 The receipt keeps only hashes of the arguments and the result. `stet agent verify --receipts` then flags any call that ran outside the mandate, over a limit, or without the needed approval. `--observe` reports without blocking, so you can watch first and enforce later. Format: [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012).
 
+A name in `--approved-by` is only a claim. For a real approval, list the people in the mandate (`approvers`, with their public keys). The person then signs the one call with their own key, and the receipt carries the signature:
+
+```bash
+stet act approve --agent agent:acme.com/bot --action issue_refund --amount 150.00 --currency USD --args-file args.json \
+  --by person:jane@acme.com --key ~/.stet-person/person.pem --out approval.json    # valid 15 minutes, for one call
+stet act record ... --decision ask --approval approval.json
+```
+
+With `approvers` in the mandate, verify accepts no other approval. See [RECEIPTS.md](RECEIPTS.md#signed-approvals-since-013).
+
+Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
+
 - PraisonAI hooks: [examples/praisonai](examples/praisonai/)
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
 - OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
@@ -174,6 +186,8 @@ stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/per
 ```
 
 With `.stet/people.yml` in the folder, a high-risk fact is valid only with a signature from the listed key. A hand edit of the price or the expiry date breaks it.
+
+The same personal key signs approvals for agent actions (`stet act approve`, see [Guard every tool call](#guard-every-tool-call)).
 
 `stet person add` also pins this policy outside the folder. If someone deletes or edits `people.yml` later, Stet serves nothing until a person runs `stet pin`. List paths that are always high risk in `.stet/config.yml` (`risk.high_paths: ["pricing/**"]`), so a hand edit to `risk: low` does not help either.
 

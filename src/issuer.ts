@@ -64,9 +64,29 @@ export interface RevocationList {
   v: 1;
   type: "stet-revocations";
   updated: string;
+  next_update?: string; // since 0.13: ISO time; after it the list is stale and must not be trusted for a kill switch
   key_id: string; // issuing key (or "root") that signed the list
   entries: RevocationEntry[];
   sig: string;
+}
+
+/** Default time from `updated` to `next_update`: the issuer re-signs the list at least this often (stet issuer refresh-status). */
+export const DEFAULT_NEXT_UPDATE_HOURS = 24;
+
+/** "24h" / "7d" → hours. Between 1 hour and 31 days. */
+export function parseNextUpdate(v: string | undefined): number {
+  if (v === undefined) return DEFAULT_NEXT_UPDATE_HOURS;
+  const m = /^(\d{1,4})(h|d)$/.exec(v.trim());
+  const h = m ? Number(m[1]) * (m[2] === "d" ? 24 : 1) : NaN;
+  if (!m || h < 1 || h > 31 * 24) throw new Error("--next-update must look like 24h or 7d (1 hour to 31 days)");
+  return h;
+}
+
+export const nextUpdateAfter = (ts: string, hours = DEFAULT_NEXT_UPDATE_HOURS) => new Date(Date.parse(ts) + hours * 3_600_000).toISOString();
+
+/** A signed revocation list with `updated` and `next_update`. */
+export function signRevocations(priv: KeyObject, keyId: string, entries: RevocationEntry[], ts: string, hours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
+  return sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, next_update: nextUpdateAfter(ts, hours), key_id: keyId, entries });
 }
 
 export type LogEvent = "issue" | "renew" | "revoke" | "key";
@@ -296,16 +316,28 @@ export function signerFor(state: string, priv: KeyObject, roles: KeyRole[] = ["i
 }
 
 /** Revoke a certificate: add it to the signed revocation list and the log. */
-export function revokeCert(state: string, priv: KeyObject, serial: string, reason: CertRevokeReason, ts = nowIso()): RevocationList {
+export function revokeCert(state: string, priv: KeyObject, serial: string, reason: CertRevokeReason, ts = nowIso(), nextUpdateHours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
   if (!CERT_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${CERT_REVOKE_REASONS.join(", ")}`);
   if (!SERIAL_RE.test(serial) || !existsSync(join(statePaths(state).certs, `${serial}.json`))) throw new Error(`no certificate ${serial} in ${state}`);
   const signer = signerFor(state, priv, ["issuing"]);
   const old = loadRevocations(state);
   if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
   const entries = [...(old?.entries ?? []), { serial, reason, revoked_at: ts }].sort((a, b) => a.serial.localeCompare(b.serial));
-  const list = sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, key_id: signer.key_id, entries });
+  const list = signRevocations(priv, signer.key_id, entries, ts, nextUpdateHours);
   writeJson(statePaths(state).revoked, list);
   appendLog(state, priv, signer.key_id, { event: "revoke", serial, reason }, ts);
+  return list;
+}
+
+/**
+ * Sign the revocation list again with the same entries and a new `updated` and `next_update`. Run it (and publish
+ * the registry) before `next_update`, else every kill switch that uses this registry denies (status_stale).
+ */
+export function refreshRevocations(state: string, priv: KeyObject, ts = nowIso(), nextUpdateHours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
+  const signer = signerFor(state, priv, ["issuing"]);
+  const old = loadRevocations(state);
+  const list = signRevocations(priv, signer.key_id, old?.entries ?? [], ts, nextUpdateHours);
+  writeJson(statePaths(state).revoked, list);
   return list;
 }
 

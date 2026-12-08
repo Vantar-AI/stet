@@ -31,6 +31,26 @@ stet agent verify .stet/agent/certificate.json --receipts .stet/receipts/2026-12
 
 In observe mode every call runs and the receipt keeps the real decision, so verify lists what enforcing would stop (`over_limit`, `unapproved`).
 
+## Signed approvals
+
+A name returned by `approve` is a claim. For a real approval, list the people in the mandate (`approvers`, with their public keys from `stet person keygen`) and let `approve` return the signed approval:
+
+```python
+from stet_hooks import StetGuard
+signer = StetGuard("agent:acme.com/support-bot", "mandate.json")
+
+async def approve(action, args, why):
+    # The person runs this on their machine with their own key. signer.approval_flags(action, args)
+    # gives the matching flags: stet act approve --agent .. --action .. --amount .. --args-sha256 ..
+    return await signer.sign_approval(action, args, "person:jane@acme.com", "/path/to/jane/person.pem")
+```
+
+`approve` may return the approval as a dict or as the path of its file. The hook checks it with `stet act check --approval` before the tool runs: another amount, other arguments, an expired or reused approval, or an unlisted key blocks the call. The check also reserves the approval, so one approval runs one call. Every receipt records when the call started (`--started-at`), and the approval is checked at that time, so a slow tool keeps its approval. If `stet act record` still finds the approval not valid, it writes the receipt without counting the approval, and the hook warns loudly. The receipt then carries the approval. A name (`"person:…"`) still works, but with `approvers` in the mandate verify reports that call as `unapproved`.
+
+## Kill switch
+
+Set `STET_CERT` (or pass `cert=`) to the agent's certificate. Every check then also checks the certificate: revoked, expired or status unknown means deny. `stet act stop` (or `STET_STOP=1`) denies every call until `stet act resume`. Both deny in observe mode too.
+
 ## Test
 
 Tested with `claude-agent-sdk` 0.2.190 (bundled Claude Code CLI 2.1.337), Python 3.12. Neither test uses a model or an API key.
@@ -41,7 +61,7 @@ python examples/claude-agent-sdk/test_hooks.py      # the hook callbacks with SD
 python examples/claude-agent-sdk/test_sdk_run.py    # a full query() run against a local stand-in for the Messages API
 ```
 
-`test_hooks.py`: allow, approved and refused asks, over limit, an action outside the mandate, a failed call, argument injection (`amount="--observe"`). `stet agent verify --receipts` passes the enforced receipts. A second run in observe mode lets the 900.00 USD refund run, and verify flags that one call as `over_limit` and `unapproved`.
+`test_hooks.py`: allow, approved and refused asks, over limit, an action outside the mandate, a failed call, argument injection (`amount="--observe"`). A third run with `approvers` in the mandate: a signed approval runs, an approval for another amount is blocked, `stet act stop` blocks in observe mode, a missing `STET_CERT` file blocks, and verify flags only the name-only approval. `stet agent verify --receipts` passes the enforced receipts. A second run in observe mode lets the 900.00 USD refund run, and verify flags that one call as `over_limit` and `unapproved`.
 
 `test_sdk_run.py`: `query()` starts the bundled CLI, which sends three refund calls to an in-process MCP tool. The 50.00 and the approved 150.00 refund run, and the CLI blocks the 900.00 refund on the hook's `deny`.
 
