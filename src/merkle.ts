@@ -58,3 +58,53 @@ export function rootFromPath(line: string, index: number, size: number, path: st
   }
   return sn === 0 ? r.toString("hex") : null;
 }
+
+/** Consistency proof between the trees of the first m and all n lines (RFC 9162 2.1.4.1), hex. 0 < m <= n. */
+export function consistencyPath(lines: string[], m: number): string[] {
+  const n = lines.length;
+  if (!Number.isInteger(m) || m < 1 || m > n) throw new Error(`size ${m} is outside 1..${n}`);
+  const sub = (mm: number, leaves: Buffer[], b: boolean): Buffer[] => {
+    if (mm === leaves.length) return b ? [] : [mth(leaves)];
+    const k = split(leaves.length);
+    return mm <= k ? [...sub(mm, leaves.slice(0, k), b), mth(leaves.slice(k))] : [...sub(mm - k, leaves.slice(k), false), mth(leaves.slice(0, k))];
+  };
+  return sub(m, lines.map(leafHash), true).map((x) => x.toString("hex"));
+}
+
+/**
+ * Check a consistency proof: the tree of size `first` with root `firstRoot` is a prefix of the tree of size
+ * `second` with root `secondRoot`. Same result as RFC 9162 2.1.4.2, computed by walking the SUBPROOF
+ * structure of 2.1.4.1 for exactly (first, second): the path must have the length and order that structure
+ * gives, be fully used, and lead to both roots. No 32-bit operators: sizes up to 2^53 - 1.
+ * Note: a Merkle root does not encode its tree size. Where a size-n tree and a size-n+1 tree have the same
+ * shape for this path, one proof fits both; the size is bound by the signed checkpoint, not by the proof.
+ */
+export function verifyConsistency(first: number, second: number, firstRoot: string, secondRoot: string, path: string[]): boolean {
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(second) || first < 1 || first > second) return false;
+  if (!/^[0-9a-f]{64}$/.test(firstRoot) || !/^[0-9a-f]{64}$/.test(secondRoot)) return false;
+  if (!Array.isArray(path) || path.length > 128 || !path.every((p) => typeof p === "string" && /^[0-9a-f]{64}$/.test(p))) return false;
+  const stack = path.map((x) => Buffer.from(x, "hex"));
+  const first0 = Buffer.from(firstRoot, "hex");
+  const pop = () => stack.pop();
+  // Mirrors SUBPROOF(m, D[n], b): the last path element belongs to the top level, so it is taken first.
+  const rec = (m: number, n: number, b: boolean): { old: Buffer; next: Buffer } | null => {
+    if (m === n) {
+      if (b) return { old: first0, next: first0 };
+      const h = pop();
+      return h ? { old: h, next: h } : null;
+    }
+    const k = split(n);
+    if (m <= k) {
+      const right = pop();
+      if (!right) return null;
+      const r = rec(m, k, b);
+      return r && { old: r.old, next: nodeHash(r.next, right) };
+    }
+    const left = pop();
+    if (!left) return null;
+    const r = rec(m - k, n - k, false);
+    return r && { old: nodeHash(left, r.old), next: nodeHash(left, r.next) };
+  };
+  const r = rec(first, second, true);
+  return !!r && stack.length === 0 && r.old.equals(first0) && r.next.toString("hex") === secondRoot;
+}

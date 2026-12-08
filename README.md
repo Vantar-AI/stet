@@ -119,6 +119,10 @@ Every read, fetch, attest and sign leaves a signed, hash-chained receipt. The fo
 stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
+`stet receipts export --format scitt` writes each receipt as a SCITT signed statement (COSE_Sign1, EdDSA), so any COSE tool can check it.
+`stet receipts anchor --witness <file|url>` gives a signed checkpoint of the log to a witness; `stet receipts verify --witness … --key public.pem` then shows any history rewritten after that (`witness_mismatch`).
+Format and the mapping to the IETF agent-evidence draft: [RECEIPTS.md](RECEIPTS.md#scitt-export-and-witness-since-013), [docs/scitt-mapping.md](docs/scitt-mapping.md).
+
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
 
 ## Verify an agent

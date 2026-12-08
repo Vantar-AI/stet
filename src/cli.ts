@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
@@ -56,6 +56,12 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
   receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
+  receipts export --format scitt [--file f.jsonl] [--out dir] [--issuer id]   Each receipt as a SCITT signed statement (COSE_Sign1, EdDSA)
+  receipts verify --format scitt <dir|file.cose> [--key public.pem] [--file f.jsonl]   COSE signatures + payload = the receipt line
+  receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
+  receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
+                               Also check the log against witnessed checkpoints (both keys pinned)
+  witness keygen --out <dir>       Key for a file-based witness log (run by the witness, not the operator)
   publish --origin <domain> [--out <dir>] [--headers]   Write signed .well-known/stet.json (valid facts marked public: true),
                                stet-head.html (<link> + JSON-LD for your <head>), a line in llms.txt if it exists, _headers with --headers
   value <subject>              Print the value of the one valid fact with this subject (for site builds). Exit 1 if none or a conflict.
@@ -245,6 +251,33 @@ function githubReport(root: string, findings: Finding[], s: ReturnType<typeof st
   return lines.join("\n");
 }
 
+/** Witness entries saved by `receipts anchor` (.stet/witness/<witness key sha256>.jsonl). */
+function saveWitnessEntry(root: string, e: import("./witness").WitnessEntry) {
+  const dir = join(stetDir(root), "witness");
+  mkdirSync(dir, { recursive: true });
+  appendFileSync(join(dir, `${e.witness_key_sha256}.jsonl`), JSON.stringify(e) + "\n");
+}
+
+function savedWitnessEntries(root: string, witnessPublicPem: string): import("./witness").WitnessEntry[] {
+  let fp: string;
+  try {
+    fp = keyFingerprint(witnessPublicPem);
+  } catch {
+    return [];
+  }
+  const f = join(stetDir(root), "witness", `${fp}.jsonl`);
+  if (!existsSync(f)) return [];
+  const out: import("./witness").WitnessEntry[] = [];
+  for (const l of readFileSync(f, "utf8").split("\n").filter(Boolean)) {
+    try {
+      out.push(JSON.parse(l));
+    } catch {
+      // a torn local copy: skip the line
+    }
+  }
+  return out;
+}
+
 async function main() {
   const { cmd, pos, flags, repeated } = parseArgs(process.argv.slice(2));
   if (repeated.length) fail("BAD_ARGS", `flag given twice: --${repeated.join(", --")}`, flags);
@@ -374,15 +407,150 @@ async function main() {
         return out(r, () => [...r.facts.map((f) => `${f.valid ? "✓" : "⚠"} ${f.file}${f.reason ? ` (${f.reason})` : ""}\n  ${(f.snippet ?? "").replace(/\s+/g, " ").slice(0, 160)}`), r.withheld.length ? `\n${r.withheld.length} matching facts withheld (not valid): ${r.withheld.map((w) => `${w.file} [${w.reason}]`).join(", ")}` : ""].join("\n"), flags);
       }
       case "receipts": {
+        if (pos[0] === "verify" && str(flags, "format") === "scitt") {
+          // SCITT signed statements (RECEIPTS.md, SCITT export and witness): COSE signature + payload = the JSONL line.
+          const target = pos[1] ?? fail("BAD_ARGS", "missing <dir|file.cose>", flags);
+          const abs = resolve(target!);
+          if (!existsSync(abs)) fail("NOT_FOUND", `not found: ${target}`, flags);
+          const keyFile = str(flags, "key");
+          if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
+          const file = str(flags, "file");
+          if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+          const { verifyStatements } = await import("./scitt");
+          const isDir = statSync(abs).isDirectory();
+          const items = (isDir ? readdirSync(abs).filter((f) => f.endsWith(".cose")).sort().map((f) => join(abs, f)) : [abs]).map((p) => ({ name: basename(p), bytes: readFileSync(p) }));
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceipts(root).map((r) => r.line);
+          const pub = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) ? readFileSync(join(stetDir(root), "keys", "public.pem"), "utf8") : fail("BAD_ARGS", "--key <public.pem> is required outside the folder that wrote the receipts", flags);
+          const v = verifyStatements(items, pub, lines, isDir); // also checks the log's own signatures and chain
+          out(v, () => (v.ok ? `✓ ${v.count} SCITT statements: COSE signatures intact, each payload is its receipt line, the log's chain is intact` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`), flags);
+          process.exitCode = v.ok ? 0 : 1;
+          return;
+        }
         if (pos[0] === "verify") {
           const file = str(flags, "file");
           const keyFile = str(flags, "key");
           if (file && !keyFile) fail("BAD_ARGS", "--file needs --key <public.pem>", flags);
-          if (file && (!existsSync(file) || !existsSync(keyFile!))) fail("NOT_FOUND", "receipt file or key not found", flags);
-          const v = file ? verifyLines(readFileSync(file, "utf8").split("\n").filter(Boolean), readFileSync(keyFile!, "utf8")) : verifyReceipts(root);
-          out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}`).join("\n")}`), flags);
+          if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+          if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
+          const witness = str(flags, "witness");
+          const witnessPub = str(flags, "witness-pub");
+          if (witness && !witnessPub) fail("BAD_ARGS", "--witness needs --witness-pub <witness public.pem> (the witness key you trust)", flags);
+          if (witness && !keyFile) fail("BAD_ARGS", "--witness needs --key <receipt public.pem>: the receipt key you trust. The folder's own key proves nothing after a key swap", flags);
+          if (witnessPub && !witness) fail("BAD_ARGS", "--witness-pub needs --witness <file|url>", flags);
+          if (witnessPub && !existsSync(witnessPub)) fail("NOT_FOUND", `witness key not found: ${witnessPub}`, flags);
+          const keyPem = keyFile ? readFileSync(keyFile, "utf8") : undefined;
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : undefined;
+          let v: import("./receipts").VerifyResult & { witness?: import("./witness").WitnessCheck; witness_pinned?: boolean };
+          if (lines) v = verifyLines(lines, keyPem!);
+          else if (keyPem) {
+            // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
+            const folder = verifyReceipts(root);
+            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem);
+            v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
+            v.ok = v.problems.length === 0;
+          } else v = verifyReceipts(root);
+          if (witness) {
+            const W = await import("./witness");
+            const receiptLines = lines ?? readReceipts(root).map((r) => r.line);
+            const wpub = readFileSync(witnessPub!, "utf8");
+            const pins: import("./witness").WitnessPins = {};
+            const head = str(flags, "witness-head");
+            if (head !== undefined && !/^[0-9a-f]{64}$/.test(head)) fail("BAD_ARGS", "--witness-head must be a sha256 (64 hex characters)", flags);
+            if (head) pins.head = head;
+            const minEntries = str(flags, "witness-min-entries");
+            if (minEntries !== undefined) {
+              if (!/^\d+$/.test(minEntries)) fail("BAD_ARGS", "--witness-min-entries must be a whole number", flags);
+              pins.minEntries = Number(minEntries);
+            }
+            const maxAge = str(flags, "witness-head-max-age");
+            if (maxAge !== undefined) {
+              if (!/^\d+$/.test(maxAge)) fail("BAD_ARGS", "--witness-head-max-age must be a whole number of seconds", flags);
+              pins.headMaxAgeSeconds = Number(maxAge);
+            }
+            const maxBytes = str(flags, "witness-max-bytes");
+            if (maxBytes !== undefined && !/^\d+$/.test(maxBytes)) fail("BAD_ARGS", "--witness-max-bytes must be a whole number", flags);
+            let text: string;
+            try {
+              text = await W.readWitness(witness!, maxBytes ? Number(maxBytes) : undefined);
+              if (W.isUrl(witness!)) pins.signedHead = await W.readWitnessHead(witness!, wpub);
+            } catch (e) {
+              return fail("NOT_FOUND", `cannot read the witness log: ${(e as Error).message}`, flags);
+            }
+            if (!lines) pins.known = savedWitnessEntries(root, wpub);
+            const w = W.checkAgainstWitness(receiptLines, keyPem!, text, wpub, pins);
+            v.witness = w;
+            v.witness_pinned = w.witness_pinned;
+            if (!w.ok) {
+              v.ok = false;
+              for (const p of w.problems) v.problems.push({ id: p.id, problem: p.problem, ...(p.detail ? { detail: p.detail } : {}) });
+            }
+          }
+          const warn = v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
+          out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
+        }
+        if (pos[0] === "export") {
+          if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt is the only export format", flags);
+          const { defaultIssuer, exportStatements, statementFile } = await import("./scitt");
+          const { folderPrivateKey } = await import("./receipts");
+          if (!hasFolderKey(root)) fail("NOT_FOUND", "no folder key in .stet/keys: only the folder that wrote the receipts can sign statements", flags);
+          const issuer = defaultIssuer(root, str(flags, "issuer")) ?? fail("BAD_ARGS", "--issuer <agent id or URL> is required (no agent id in .stet/agent/request.json)", flags);
+          const file = str(flags, "file");
+          if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceipts(root).map((r) => r.line);
+          const chain = verifyLines(lines, readFileSync(join(stetDir(root), "keys", "public.pem"), "utf8"));
+          if (!chain.ok) fail("BAD_ARGS", `the receipt log does not verify (${chain.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`, flags);
+          let stmts: ReturnType<typeof exportStatements>;
+          try {
+            stmts = exportStatements(lines, folderPrivateKey(root), issuer!);
+          } catch (e) {
+            return fail("BAD_ARGS", (e as Error).message, flags);
+          }
+          const dir = resolve(str(flags, "out") ?? join(stetDir(root), "scitt"));
+          mkdirSync(dir, { recursive: true });
+          for (const s of stmts) writeFileSync(join(dir, statementFile(s)), s.bytes);
+          return out({ ok: true, dir, count: stmts.length, issuer }, () => `Wrote ${stmts.length} SCITT signed statements (COSE_Sign1, EdDSA) to ${dir}\n  Check them with: stet receipts verify --format scitt ${dir} --key public.pem --file receipts.jsonl`, flags);
+        }
+        if (pos[0] === "anchor") {
+          const witness = str(flags, "witness") ?? fail("BAD_ARGS", "--witness <file|url> is required", flags);
+          const { defaultIssuer } = await import("./scitt");
+          const agentId = defaultIssuer(root, str(flags, "issuer")) ?? fail("BAD_ARGS", "--issuer <agent id> is required (no agent id in .stet/agent/request.json)", flags);
+          if (!hasFolderKey(root)) fail("NOT_FOUND", "no folder key in .stet/keys", flags);
+          const chain = verifyReceipts(root);
+          if (!chain.ok) fail("BAD_ARGS", `the receipt log does not verify (${chain.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): not anchoring it`, flags);
+          if (!chain.count) fail("BAD_ARGS", "no receipts yet", flags);
+          const W = await import("./witness");
+          const url = W.isUrl(witness!);
+          const wpubFile = str(flags, "witness-pub");
+          const wkeyFile = str(flags, "witness-key");
+          if (url && !wpubFile) fail("BAD_ARGS", "a URL witness needs --witness-pub <witness public.pem> (the witness key you trust)", flags);
+          if (!url && !wkeyFile) fail("BAD_ARGS", "a file witness needs --witness-key <witness private.pem> (stet witness keygen --out <dir>)", flags);
+          for (const f of [wpubFile, wkeyFile]) if (f && f !== "-" && !existsSync(f)) fail("NOT_FOUND", `key not found: ${f}`, flags);
+          const { writeCheckpoint } = await import("./proofs");
+          const { publicKeyPem } = await import("./receipts");
+          const { consistencyPath } = await import("./merkle");
+          const { publicPemOf } = await import("./keys");
+          let entry: import("./witness").WitnessEntry;
+          let wpub: string;
+          try {
+            const wkey = wkeyFile ? loadPrivateKey(wkeyFile) : undefined;
+            wpub = url ? readFileSync(wpubFile!, "utf8") : publicPemOf(wkey!);
+            const key = publicKeyPem(root);
+            const lines = readReceipts(root).map((r) => r.line);
+            // The last size this witness signed for our key: the new checkpoint must extend it (consistency proof).
+            const text = url ? await W.readWitness(witness!) : existsSync(resolve(witness!)) ? readFileSync(resolve(witness!), "utf8") : "";
+            const last = W.lastFor(text, wpub, key);
+            if (last && last.checkpoint.size > lines.length) throw new Error(`the witness has ${last.checkpoint.size} receipts, this log only ${lines.length} (truncated)`);
+            const checkpoint = writeCheckpoint(root);
+            const req: import("./witness").WitnessRequest = { v: 1, type: "stet-witness-request", agent: agentId!, key, checkpoint };
+            if (last && checkpoint.size > last.checkpoint.size) req.consistency = { from_size: last.checkpoint.size, path: consistencyPath(lines.slice(0, checkpoint.size), last.checkpoint.size) };
+            entry = url ? await W.submitWitness(witness!, req, wpub) : W.appendWitness(resolve(witness!), req, wkey!);
+          } catch (e) {
+            return fail("WITNESS", (e as Error).message, flags);
+          }
+          saveWitnessEntry(root, entry);
+          return out({ ok: true, witness, seq: entry.seq, size: entry.checkpoint.size, root: entry.checkpoint.root, last: entry.checkpoint.last, witness_entry_sha256: sha(JSON.stringify(entry)) }, () => `✓ anchored ${entry.checkpoint.size} receipts (head ${entry.checkpoint.last.slice(0, 16)}…) as witness entry ${entry.seq + 1}\n  Check later with: stet receipts verify --witness ${witness} --witness-pub <witness public.pem> --key <receipt public.pem>`, flags);
         }
         if (pos[0] === "checkpoint") {
           const { writeCheckpoint } = await import("./proofs");
@@ -480,6 +648,19 @@ async function main() {
         const p = writePin(root);
         if (!p) fail("NOT_FOUND", "this folder has no key yet: run stet init", flags);
         return out({ ok: true, ...p }, () => `✓ pinned the signing policy ${p!.policy_sha256.slice(0, 16)}… in ${p!.path}\n  For CI or a server, set STET_POLICY_SHA256=${p!.policy_sha256}`, flags);
+      }
+      case "witness": {
+        if (pos[0] !== "keygen") return fail("BAD_ARGS", "witness commands: keygen", flags);
+        const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the witness key away from the operator's folder)", flags));
+        if (isInside(dir, root)) fail("BAD_ARGS", "--out must be outside the fact folder: the private key must never be committed", flags);
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const priv = join(dir, "witness.pem");
+        const pub = join(dir, "witness.pub.pem");
+        if (existsSync(priv)) fail("BAD_ARGS", `${priv} exists: not overwriting a key`, flags);
+        const k = generateEd25519();
+        writeFileSync(priv, k.privatePem, { mode: 0o600 });
+        writeFileSync(pub, k.publicPem);
+        return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem) }, () => `Wrote ${priv} (keep it private) and ${pub}\n  Give ${pub} to whoever verifies the receipts.`, flags);
       }
       case "person": {
         const sub = pos[0];
