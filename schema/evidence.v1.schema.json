@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/evidence.v1.schema.json",
+  "title": "Stet evidence statement v1",
+  "description": "A tester's signed statement about one agent build. See EVIDENCE.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "subject",
+    "kind",
+    "issuer",
+    "issued",
+    "expires",
+    "report_sha256",
+    "summary",
+    "key_sha256",
+    "sig"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "const": "stet-evidence"
+    },
+    "subject": {
+      "type": "object",
+      "required": [
+        "agent",
+        "build_sha256",
+        "prompts_sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string",
+          "pattern": "^agent:[a-z0-9-]+(?:\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$"
+        },
+        "build_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "material_sha256 of the agent's stet-build manifest (AGENT-CERT.md, Build fingerprint)."
+        },
+        "prompts_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "prompts_sha256 of the same manifest: the prompt texts the tester tested."
+        },
+        "manifest_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Optional: sha256 of the whole manifest (covers the code). When present it must equal the certificate's agent.build.sha256."
+        }
+      }
+    },
+    "kind": {
+      "enum": [
+        "redteam",
+        "guardrail",
+        "sandbox",
+        "monitoring",
+        "other"
+      ]
+    },
+    "issuer": {
+      "type": "string",
+      "pattern": "^org:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+      "description": "org:<domain>. The keys are served at https://<domain>/.well-known/stet-evidence-keys.json."
+    },
+    "issued": {
+      "type": "string",
+      "description": "ISO time in UTC."
+    },
+    "expires": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+      "description": "Last valid day. At most one year after issued; 90 days recommended."
+    },
+    "report_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "sha256 of the report file's bytes."
+    },
+    "report_uri": {
+      "type": "string",
+      "pattern": "^https://"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "tests",
+        "pass",
+        "fail",
+        "framework_ids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pass": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "framework_ids": {
+          "type": "array",
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(?:AML\\.T\\d{4}(?:\\.\\d{3})?|AML\\.M\\d{4}|[A-F]\\d{3})$"
+          },
+          "description": "MITRE ATLAS technique or mitigation ids and AIUC-1 control ids."
+        }
+      }
+    },
+    "key_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "sha256 of the signing key's SPKI DER bytes."
+    },
+    "sig": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9+/]{86}==$",
+      "description": "Ed25519 over the canonical JSON of all other fields (RECEIPTS.md, Signature)."
+    }
+  }
+}

@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, issueIntoState, renewIntoState, verifyCert, type AgentRequest } from "../src/agentcert";
 import { buildManifest, writeManifest, type BuildInput } from "../src/build";
-import { delegate, loadIssuer, readLogLines, revokeCert } from "../src/issuer";
+import { addTester, delegate, loadIssuer, readLogLines, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { buildRegistry, verifyRegistry } from "../src/registry";
+import { addKey, signStatement, storeStatement, type EvidenceKeys, type EvidenceStatement } from "../src/evidence";
 
 const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
 const AUDIT = ["receipts_review", "limits_sandbox", "facts_strict", "behavior_facts"].map((id) => ({ id, result: "pass" as const }));
@@ -24,6 +25,7 @@ beforeEach(() => {
   root = generateEd25519();
   key = generateEd25519();
   delegate(state, privateKeyFromPem(root.privatePem), { publicPem: key.publicPem, role: "issuing", keyId: "iss-1", validFrom: "2026-01-01", validUntil: "2027-12-31", ts: "2026-11-01T00:00:00.000Z" });
+  addTester(state, privateKeyFromPem(root.privatePem), { domain: "redteam.example", kinds: ["redteam"], notAfter: "2030-01-01", ts: "2026-11-01T00:00:00.000Z" });
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -33,6 +35,19 @@ function req(o: Partial<BuildInput> = {}): AgentRequest {
   const sha = buildRequest(op, RI()).mandate.sha256;
   const f = writeManifest(op, buildManifest(op, input(o), sha), join(tmp, `b-${Math.random()}.json`));
   return buildRequest(op, { ...RI(), buildFile: f });
+}
+
+// Audited needs a tester's red-team statement for the request's build (EVIDENCE.md, since 0.13).
+const tester = generateEd25519();
+const statements: EvidenceStatement[] = [];
+const testerKeys = (): Map<string, EvidenceKeys> => new Map([["redteam.example", addKey(undefined, "redteam.example", tester.publicPem, "2030-01-01")]]);
+const ev = () => ({ statements: [...statements], keys: testerKeys(), keysSource: new Map([["redteam.example", "online" as const]]) });
+function redteam(o: Partial<BuildInput> = {}): AgentRequest {
+  const b = req(o).agent.build!;
+  const st = signStatement(privateKeyFromPem(tester.privatePem), { agent: "agent:acme.com/bot", build: b.material_sha256, prompts: b.prompts_sha256, kind: "redteam", by: "org:redteam.example", reportBytes: Buffer.from("report"), expires: "2027-12-01", summary: { tests: 10, pass: 10, fail: 0, framework_ids: ["AML.T0051.000"] } });
+  statements.push(st);
+  storeStatement(join(op, ".stet", "agent", "evidence"), st);
+  return req(o);
 }
 
 test("minor build change: same expiry, needs behavior_retest, old one superseded in verify and registry", () => {
@@ -66,12 +81,14 @@ test("material change needs all checks and gets a full term; audited also needs 
   expect(r.agents.find((a) => a.serial === cert.serial)?.status).toBe("active");
   expect(JSON.parse(require("node:fs").readFileSync(join(out, "v1", "index.json"), "utf8")).agents["agent:acme.com/bot"]).toBe(cert.serial);
   // audited
-  const a = issueIntoState(state, req(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: priv() });
+  const a = issueIntoState(state, redteam(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: priv(), evidence: ev() });
   const aNext = req({ tools: [{ name: "refund", version: "1.1.0" }] });
   expect(() => renewIntoState(state, a.serial, aNext, { reason: "build_change", checks: [...CHECKS, ...AUDIT], priv: priv() })).toThrow("build_review");
   // at audited a prompt change is material, too
   writeFileSync(join(op, "prompts", "s.md"), "Answer refunds kindly.\n");
-  expect(renewIntoState(state, a.serial, req(), { reason: "build_change", checks: [...CHECKS, ...AUDIT, { id: "build_review", result: "pass" }], priv: priv() }).change).toBe("material");
+  // the old red-team statement covers the old prompts: at audited the tester signs the new build (review F-2)
+  expect(() => renewIntoState(state, a.serial, req(), { reason: "build_change", checks: [...CHECKS, ...AUDIT, { id: "build_review", result: "pass" }], priv: priv(), evidence: ev() })).toThrow("accredited tester");
+  expect(renewIntoState(state, a.serial, redteam(), { reason: "build_change", checks: [...CHECKS, ...AUDIT, { id: "build_review", result: "pass" }], priv: priv(), evidence: ev() }).change).toBe("material");
 });
 
 test("renew refuses another agent, another key, a revoked or unchanged certificate", () => {
@@ -107,7 +124,7 @@ test("G-003: a minor renewal that also changes the mandate needs all checks", ()
 });
 
 test("G-010: scheduled with a material change at audited needs build_review; a revoke in the log blocks renew", () => {
-  const a = issueIntoState(state, req(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: priv() });
+  const a = issueIntoState(state, redteam(), { level: "audited", checks: [...CHECKS, ...AUDIT], priv: priv(), evidence: ev() });
   const next = req({ tools: [{ name: "refund", version: "2.0.0" }] });
   expect(() => renewIntoState(state, a.serial, next, { reason: "scheduled", checks: [...CHECKS, ...AUDIT], priv: priv() })).toThrow("build_review");
   const { appendLog } = require("../src/issuer");

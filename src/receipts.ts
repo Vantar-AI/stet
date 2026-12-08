@@ -84,7 +84,7 @@ function receiptDir(root: string) {
   return join(stetDir(root), "receipts");
 }
 
-function lastLine(root: string): string | null {
+export function lastLine(root: string): string | null {
   const dir = receiptDir(root);
   if (!existsSync(dir)) return null;
   const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();

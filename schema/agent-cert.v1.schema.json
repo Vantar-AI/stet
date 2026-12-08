@@ -321,6 +321,43 @@
         }
       }
     },
+    "evidence": {
+      "type": "array",
+      "maxItems": 20,
+      "description": "Since 0.13: signed tester statements (EVIDENCE.md). Each entry names a stet-evidence statement by the sha256 of its canonical JSON, sig included.",
+      "items": {
+        "type": "object",
+        "required": [
+          "kind",
+          "issuer",
+          "sha256",
+          "expires"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "redteam",
+              "guardrail",
+              "sandbox",
+              "monitoring",
+              "other"
+            ]
+          },
+          "issuer": {
+            "type": "string",
+            "pattern": "^org:(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+            "description": "org:<domain>. The keys are served at https://<domain>/.well-known/stet-evidence-keys.json."
+          },
+          "sha256": {
+            "$ref": "#/$defs/sha256"
+          },
+          "expires": {
+            "$ref": "#/$defs/date"
+          }
+        }
+      }
+    },
     "checks": {
       "type": "array",
       "items": {

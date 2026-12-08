@@ -46,6 +46,24 @@
     "name": { "type": "string" },
     "root": { "type": "string", "description": "Root public key, Ed25519 SPKI PEM. Must equal a root pinned in the verifier." },
     "keys": { "type": "array", "items": { "$ref": "#/$defs/keyDoc" } },
-    "revoked_keys": { "type": "array", "items": { "$ref": "#/$defs/keyRevocation" } }
+    "revoked_keys": { "type": "array", "items": { "$ref": "#/$defs/keyRevocation" } },
+    "accredited_testers": {
+      "type": "array",
+      "description": "Since 0.13: testers whose evidence counts for audited (AGENT-CERT.md, Accredited testers). Each entry is signed by the root.",
+      "items": {
+        "type": "object",
+        "required": ["v", "type", "domain", "kinds", "not_after", "root_sha256", "sig"],
+        "additionalProperties": false,
+        "properties": {
+          "v": { "const": 1 },
+          "type": { "const": "stet-tester" },
+          "domain": { "type": "string" },
+          "kinds": { "type": "array", "items": { "enum": ["redteam", "guardrail", "sandbox", "monitoring", "other"] } },
+          "not_after": { "$ref": "#/$defs/date" },
+          "root_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "sig": { "type": "string" }
+        }
+      }
+    }
   }
 }

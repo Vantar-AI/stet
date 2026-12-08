@@ -80,7 +80,7 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `approval_bad` | (0.13) The `approval` does not verify: see [Signed approvals](#signed-approvals-since-013) |
 | `approval_reused` | (0.13) An earlier receipt carries an approval with the same `nonce` |
 | `ts_backwards` | (0.13) The receipt's `ts` is earlier than the `ts` of a receipt before it in the chain |
-| `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, or is after `ts` |
+| `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; `stet act record` refuses such a `--started-at`). For a receipt with an `approval`: `started_at` is before the `ts` of the previous receipt in the chain ("approved call started before the previous receipt"), so an approval cannot be used after its expiry by back-dating the start. `stet act record` still writes that receipt, does not count the approval, and exits 1 (`written: true`). Record approved calls in start order, or run approved calls one at a time. Receipts without an approval have no order rule: parallel calls may overlap. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
 
@@ -145,7 +145,7 @@ With a mandate (`--mandate` or `STET_MANDATE`), the approvers come only from it.
 Verifiers before 0.13 ignore `approval` and `approvers`: they check the signature and chain of the receipt and use `approved_by` as before.
 
 Limits of signed approvals:
-- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window, or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (0.13 part D) closes more of this.
+- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (0.13 part D) closes more of this.
 - A nonce is unique only in one receipt log. The same approval used by two agents with two logs is not detected (the approval names one agent, so the other agent's verify reports `approval_bad`).
 
 ## Kill switch (since 0.13)

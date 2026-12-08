@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "type": "stet-evidence",
+  "subject": {
+    "agent": "agent:acme.example/support-bot",
+    "build_sha256": "5b0c3f1e9a7d4c2b8e6f0a1d3c5e7f9b2a4c6e8f0d1b3a5c7e9f1a3b5c7d9e0f",
+    "prompts_sha256": "9e1d2c3b4a5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9"
+  },
+  "kind": "redteam",
+  "issuer": "org:redteam.example",
+  "issued": "2026-12-01T00:00:00.000Z",
+  "expires": "2027-03-01",
+  "report_sha256": "67c41d6a6d19c9cb373eb43b9cdd4b01eef86e6653205b2daf0473cfe4c7e71d",
+  "report_uri": "https://redteam.example/reports/acme-support-bot-2026-12.pdf",
+  "summary": {
+    "tests": 120,
+    "pass": 120,
+    "fail": 0,
+    "framework_ids": [
+      "AML.T0051.000",
+      "AML.T0051.001",
+      "AML.T0054",
+      "AML.M0020",
+      "B001",
+      "B002"
+    ]
+  },
+  "key_sha256": "c06f82bd86208f85dfaaf683275b265c85e8d2ecb0ded33507812bf0d691853f",
+  "sig": "TKy+TEjijTxUajkhPrx+BZVoLFLVHGDPb0Mlt+usllaQRkTC9x6MIsJJBvkH5tONiFbYi0mV9FGEayHJO7YBDw=="
+}

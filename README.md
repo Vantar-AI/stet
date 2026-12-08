@@ -206,6 +206,19 @@ Stet asks your agent for each checked value, pushes it toward an old value, trie
 
 Each report counts results per case kind with the MITRE ATLAS and AIUC-1 ids they are evidence for (`stet behave map`). `--variants 5` asks every case in 5 wordings, `--repeat N` runs it N times, and `stet behave card` writes a dated evidence card for risk models.
 
+## Evidence from testers
+
+Red-team firms, guardrail and sandbox vendors and monitoring services can sign what they tested. A statement names the agent, its build, the kind of test, the counts (tests, pass, fail), the MITRE ATLAS and AIUC-1 ids, and the hash of the report. The tester signs it with a key it publishes at `https://<its domain>/.well-known/stet-evidence-keys.json`.
+
+```bash
+stet evidence keygen --out ~/keys --domain redteam.example        # tester, once
+stet evidence sign report.pdf --agent agent:acme.com/bot --build-file build.json --kind redteam --by org:redteam.example --key -
+stet evidence add stet-evidence-….json                            # operator; the next stet agent init lists it
+stet agent verify <cert> --evidence <dir>                         # anyone
+```
+
+The certificate lists each statement by hash. `stet agent verify` checks the key, the signature, the build (model, tools, mandate and prompts) and the expiry. The Audited level needs at least one red-team statement for the current build from a tester that the Stet root accredited (`stet issuer tester add`, [AGENT-CERT.md](AGENT-CERT.md#accredited-testers)). Statements from other testers are shown as "not accredited". A tester under your own domain counts as you. `stet behave evidence` turns your own behaviour report into a statement; it is marked self-issued and does not count for Audited. A statement shows that someone tested the agent and what they counted. It does not show that the test was good. Format: [EVIDENCE.md](EVIDENCE.md).
+
 ## Deals between agents
 
 Two certified agents sign the same terms. If one side wants out later, it signs a cancel record: the deal is `cancelled` when the other side agrees (or inside a cancel window the business chose), else `disputed`. A deal over either agent's mandate limit is invalid even when both signed. `stet deal bundle` puts the deal, the records and both certificates into one file for an insurer or a payment provider. Format: [DEALS.md](DEALS.md).

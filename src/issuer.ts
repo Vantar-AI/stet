@@ -3,7 +3,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
-import { generateEd25519, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { canonical, generateEd25519, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
 import { today } from "./spec";
 
 export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
@@ -52,6 +52,18 @@ export interface IssuerDoc {
   root: string; // root public key, SPKI PEM
   keys: KeyDoc[];
   revoked_keys: KeyRevocation[];
+  accredited_testers?: TesterDoc[]; // since 0.13: testers whose evidence counts for audited (EVIDENCE.md)
+}
+
+/** An accredited tester (since 0.13): the root says whose red-team (or other) evidence counts for audited. */
+export interface TesterDoc {
+  v: 1;
+  type: "stet-tester";
+  domain: string;
+  kinds: string[];
+  not_after: string; // YYYY-MM-DD
+  root_sha256: string;
+  sig: string;
 }
 
 export interface RevocationEntry {
@@ -89,7 +101,7 @@ export function signRevocations(priv: KeyObject, keyId: string, entries: Revocat
   return sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, next_update: nextUpdateAfter(ts, hours), key_id: keyId, entries });
 }
 
-export type LogEvent = "issue" | "renew" | "revoke" | "key";
+export type LogEvent = "issue" | "renew" | "revoke" | "key" | "tester";
 
 export interface LogEntry {
   v: 1;
@@ -100,7 +112,8 @@ export interface LogEntry {
   cert_sha256?: string; // issue, renew: sha256 of the canonical JSON of the full certificate
   reason?: string; // revoke, key revocation; renew: build_change or scheduled
   renews?: string; // renew: the serial this certificate replaces
-  key_ref?: string; // key: the key_id that was delegated or revoked
+  key_ref?: string; // key: the key_id that was delegated or revoked; tester: the tester's domain
+  tester_sha256?: string; // tester: sha256 of the canonical JSON of the root-signed tester entry (absent on removal)
   key_id: string; // key that signed this line ("root" for key events)
   prev: string | null; // sha256 of the previous raw line
   sig: string;
@@ -188,6 +201,8 @@ export function verifyLog(lines: string[], issuer: IssuerDoc | undefined, roots:
     if (e.prev !== (prev === null ? null : sha(prev))) problems.push({ seq: i, problem: "broken_chain" });
     const why = typeof e.key_id === "string" ? signedByTrusted(e, e.key_id, issuer, roots, { on: typeof e.ts === "string" ? e.ts.slice(0, 10) : undefined, roles: ["issuing", "auditor"] }) : "no key_id";
     if (why) problems.push({ seq: i, problem: `bad_signature: ${why}` });
+    // Key and tester events are root decisions: an issuing or auditor key must not write them.
+    else if ((e.event === "key" || e.event === "tester") && e.key_id !== "root") problems.push({ seq: i, problem: `bad_signature: a ${e.event} event must be signed by the root, not ${e.key_id}` });
     entries.push(e);
     prev = line;
   }
@@ -287,6 +302,57 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
   writeJson(p.issuer, issuer);
   appendLog(state, rootPriv, "root", { event: "key", key_ref: input.keyId }, input.ts);
   return doc;
+}
+
+/** sha256 of the canonical JSON of a tester entry (sig included): the root's log line names it. */
+export const testerSha = (t: TesterDoc) => sha(canonical(t));
+
+/**
+ * Is `domain` an accredited tester for `kind` on day `on`? The entry must be signed by a trusted root. With a
+ * verified issuance log (pass its entries only when it verifies), the newest root-signed `tester` line for the
+ * domain decides: a removal ends the accreditation, and an accreditation counts only when the issuer document's
+ * entry is exactly the one that line names (tester_sha256). So an older issuer document cannot bring back a
+ * removed tester or a wider entry, as long as the verifier sees the newer log. Without a signed log head, an old
+ * issuer document served together with an older valid log prefix is still accepted (AGENT-CERT.md).
+ */
+export function testerAccredited(issuer: IssuerDoc | undefined, roots: string[], domain: string, kind: string, on: string, logEntries?: LogEntry[]): { ok: boolean; why?: string } {
+  if (!issuer || !roots.length || !rootTrusted(issuer, roots)) return { ok: false, why: "no trusted issuer document" };
+  const fp = rootFp(issuer);
+  const t = (issuer.accredited_testers ?? []).find((x) => x?.domain === domain && x.type === "stet-tester" && x.root_sha256 === fp && verifySealed(issuer.root, x));
+  if (!t) return { ok: false, why: `${domain} is not an accredited tester` };
+  if (!Array.isArray(t.kinds) || !t.kinds.includes(kind)) return { ok: false, why: `${domain} is accredited for ${(t.kinds ?? []).join(", ")}, not ${kind}` };
+  if (on > t.not_after) return { ok: false, why: `${domain} was accredited until ${t.not_after}` };
+  const last = [...(logEntries ?? [])].reverse().find((e) => e.event === "tester" && e.key_ref === domain && e.key_id === "root");
+  if (last && last.reason === "removed") return { ok: false, why: `${domain} was removed from the accredited testers on ${last.ts.slice(0, 10)}` };
+  if (last && last.tester_sha256 !== testerSha(t)) return { ok: false, why: `the issuer document's entry for ${domain} is not the root's latest (log line ${last.seq}): the issuer document is out of date` };
+  return { ok: true };
+}
+
+const TESTER_DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+export const TESTER_KINDS = ["redteam", "guardrail", "sandbox", "monitoring", "other"];
+
+/** The root accredits a tester (or replaces its entry): signed entry in issuer.json and a `tester` log line. */
+export function addTester(state: string, rootPriv: KeyObject, input: { domain: string; kinds: string[]; notAfter: string; ts?: string }): TesterDoc {
+  if (!TESTER_DOMAIN_RE.test(input.domain)) throw new Error("the tester domain must be a lowercase DNS name like redteam.example");
+  if (!input.kinds.length || input.kinds.some((k) => !TESTER_KINDS.includes(k))) throw new Error(`--kinds must be a list of ${TESTER_KINDS.join(", ")}`);
+  if (!DATE_RE.test(input.notAfter)) throw new Error("--not-after must be YYYY-MM-DD");
+  const issuer = loadIssuer(state);
+  if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
+  const doc = sealWith(rootPriv, { v: 1 as const, type: "stet-tester" as const, domain: input.domain, kinds: [...new Set(input.kinds)].sort(), not_after: input.notAfter, root_sha256: keyFingerprint(issuer.root) });
+  issuer.accredited_testers = [...(issuer.accredited_testers ?? []).filter((t) => t.domain !== input.domain), doc].sort((a, b) => (a.domain < b.domain ? -1 : 1));
+  writeJson(statePaths(state).issuer, issuer);
+  appendLog(state, rootPriv, "root", { event: "tester", key_ref: input.domain, tester_sha256: testerSha(doc), reason: `accredited: ${doc.kinds.join(",")} until ${doc.not_after}` }, input.ts);
+  return doc;
+}
+
+/** The root removes a tester: the entry leaves issuer.json and a `tester` log line with reason `removed` stays. */
+export function removeTester(state: string, rootPriv: KeyObject, domain: string, ts?: string): void {
+  const issuer = loadIssuer(state);
+  if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
+  if (!(issuer.accredited_testers ?? []).some((t) => t.domain === domain)) throw new Error(`${domain} is not an accredited tester`);
+  issuer.accredited_testers = (issuer.accredited_testers ?? []).filter((t) => t.domain !== domain);
+  writeJson(statePaths(state).issuer, issuer);
+  appendLog(state, rootPriv, "root", { event: "tester", key_ref: domain, reason: "removed" }, ts);
 }
 
 /** The root revokes an issuing or auditor key (compromise, license end). */

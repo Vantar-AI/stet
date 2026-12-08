@@ -8,7 +8,7 @@ import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval,
 import { compareDecimal } from "./deal";
 import { sha } from "./keys";
 import { loadPeople } from "./people";
-import { readReceipts, writeReceipt, type Receipt } from "./receipts";
+import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
 export type Decision = "allow" | "ask" | "deny";
@@ -207,6 +207,17 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if (i.approvedBy !== undefined && !/^person:.+/.test(i.approvedBy)) throw new Error("--approved-by must be person:<email>");
   const now = Date.now();
   if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)) || Date.parse(i.startedAt) > now + SKEW_MS)) throw new Error("--started-at must be an ISO time in UTC, not in the future");
+  // A call may run at most 24 h: an older started_at would move an approval check far back in time.
+  if (i.startedAt !== undefined && now - Date.parse(i.startedAt) > MAX_CALL_MS) throw new Error("--started-at is more than 24 h ago: a call may run at most 24 h");
+  // An approved call must start after the previous receipt in the chain, else started_at could reach back
+  // before the approval's expiry. The receipt is still written (never drop a receipt for a call that ran).
+  let prevTs: string | undefined;
+  if (i.startedAt !== undefined && i.approval !== undefined) {
+    const prev = lastLine(root);
+    try {
+      prevTs = prev ? (JSON.parse(prev) as Receipt).ts : undefined;
+    } catch {}
+  }
   const args_sha256 = i.args !== undefined ? sha(i.args) : i.argsSha256;
   // The call ran (or was blocked): its receipt is always written. An approval that does not hold is kept as
   // evidence but does not count: approved_by stays empty, so verify reports the call as unapproved.
@@ -215,6 +226,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if (i.approval !== undefined) {
     problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, amount: i.amount, currency: i.currency, args_sha256, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
     if (i.decision !== "ask") problems.push("--approval goes with --decision ask");
+    if (prevTs && Date.parse(i.startedAt!) < Date.parse(prevTs)) problems.push(`approved call started before the previous receipt (${prevTs}): record approved calls in start order, or run them one at a time`);
     const shapeOk = !approvalShapeProblems(i.approval).length;
     if (shapeOk && i.approvedBy !== undefined && i.approvedBy.toLowerCase() !== (i.approval as Approval).approver.toLowerCase()) problems.push(`--approved-by ${i.approvedBy} is not the approver ${(i.approval as Approval).approver}`);
     if (shapeOk) {
@@ -248,6 +260,9 @@ export function recordAction(root: string, i: RecordInput): Receipt {
  * Problems of `act` receipts against a certificate's mandate summary (used by stet agent verify, review G-006).
  * Checks each receipt that ran (outcome ok or error), and the daily sum per action and UTC day.
  */
+/** A call (started_at to ts) may run at most 24 h (since 0.13). */
+export const MAX_CALL_MS = 24 * 3600 * 1000;
+
 export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = []): { id: string; problem: string; detail?: string }[] {
   const out: { id: string; problem: string; detail?: string }[] = [];
   const day = new Map<string, string>(); // action|currency|YYYY-MM-DD -> sum of ok amounts
@@ -258,8 +273,11 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
   let nameOnly = 0;
   let unchecked = 0;
   let latest = -Infinity; // the latest ts so far in log order
+  let prevTs: string | undefined; // ts of the previous receipt in the chain
   for (const r of receipts) {
     const t = typeof r?.ts === "string" ? Date.parse(r.ts) : NaN;
+    const before = prevTs;
+    prevTs = typeof r?.ts === "string" ? r.ts : prevTs;
     const backwards = !Number.isNaN(t) && t < latest;
     if (!Number.isNaN(t)) latest = Math.max(latest, t);
     if (r.kind !== "act") continue;
@@ -269,6 +287,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     // A receipt that is earlier than one before it in the chain: its time cannot be trusted (expiry, daily sums).
     if (backwards) add("ts_backwards", `${r.ts} is before an earlier receipt in the chain`);
     if (r.started_at !== undefined && (typeof r.started_at !== "string" || !ISO_UTC.test(r.started_at) || Number.isNaN(Date.parse(r.started_at)) || Number.isNaN(t) || Date.parse(r.started_at) > t)) add("bad_act", "started_at must be an ISO time in UTC, not after ts");
+    else if (typeof r.started_at === "string" && t - Date.parse(r.started_at) > MAX_CALL_MS) add("bad_act", "started_at is more than 24 h before ts");
+    else if (r.approval !== undefined && typeof r.started_at === "string" && before && Date.parse(r.started_at) < Date.parse(before)) add("bad_act", "approved call started before the previous receipt");
     if (!r.action || !OUTCOMES.includes(r.outcome as Outcome) || !DECISIONS.includes(r.decision as Decision)) {
       add("bad_act");
       continue;

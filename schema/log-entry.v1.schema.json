@@ -32,7 +32,8 @@
         "issue",
         "renew",
         "revoke",
-        "key"
+        "key",
+        "tester"
       ]
     },
     "serial": {
@@ -50,11 +51,16 @@
     },
     "key_ref": {
       "type": "string",
-      "description": "key: the key_id that was delegated or revoked"
+      "description": "key: the key_id that was delegated or revoked; tester: the tester's domain"
+    },
+    "tester_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "tester (accreditation): sha256 of the canonical JSON of the root-signed tester entry; the issuer document's entry must equal it"
     },
     "key_id": {
       "type": "string",
-      "description": "Key that signed this line; 'root' for key events."
+      "description": "Key that signed this line; 'root' for key and tester events (required: other keys may not write them)."
     },
     "prev": {
       "type": [
