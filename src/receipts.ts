@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
 import type { Approval } from "./approval";
 import { canonical, privateKeyFromPem, sha, signWith, verifyWith } from "./keys";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -40,11 +40,12 @@ export interface Receipt {
   currency?: string;
   args_sha256?: string;
   result_sha256?: string;
-  outcome?: "ok" | "error" | "blocked";
+  outcome?: "ok" | "error" | "blocked" | "unknown";
   decision?: "allow" | "ask" | "deny";
   approved_by?: string;
   started_at?: string; // since 0.13, kind act: when the call started (the check time)
   approval?: Approval; // since 0.13: the signed approval for an ask (RECEIPTS.md, Signed approvals)
+  checked_by?: "gateway"; // since 0.13, kind act: checked by stet gateway, signed with agent.gateway_key (GATEWAY.md)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }
@@ -165,11 +166,12 @@ export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "buil
   return existsSync(buildPath(root)) ? fromFile(buildPath(root)) : {};
 }
 
-export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "sig">): Receipt {
+/** `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md). */
+export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "sig">, key?: KeyObject): Receipt {
   ensureKeys(root);
   const prevLine = lastLine(root);
   const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...currentMandate(), ...currentBuild(root), ...r };
-  body.sig = signCanonical(root, body);
+  body.sig = key ? signWith(key, body) : signCanonical(root, body);
   const dir = receiptDir(root);
   mkdirSync(dir, { recursive: true });
   const line = JSON.stringify(body);
@@ -196,8 +198,11 @@ export interface VerifyResult {
   problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | import("./witness").WitnessProblem; detail?: string }[];
 }
 
-/** Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md). */
-export function verifyLines(lines: string[], publicPem: string): VerifyResult {
+/**
+ * Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md).
+ * `gatewayPem` (since 0.13, GATEWAY.md): also accept an `act` receipt with checked_by "gateway" signed by this key.
+ */
+export function verifyLines(lines: string[], publicPem: string, gatewayPem?: string): VerifyResult {
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
   let count = 0;
@@ -212,7 +217,8 @@ export function verifyLines(lines: string[], publicPem: string): VerifyResult {
       continue;
     }
     const { sig, ...rest } = receipt;
-    if (!verifyCanonical(rest, sig, publicPem)) problems.push({ id: receipt.id, problem: "bad_signature" });
+    const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem);
+    if (!verifyCanonical(rest, sig, publicPem) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     prevLine = line;
   }
@@ -222,7 +228,9 @@ export function verifyLines(lines: string[], publicPem: string): VerifyResult {
 export function verifyReceipts(root: string): VerifyResult {
   const all = readReceipts(root);
   const head = readHead(root);
-  const r = all.length ? verifyLines(all.map((x) => x.line), readFileSync(keyPaths(root).pub, "utf8")) : { ok: true, count: 0, problems: [] as VerifyResult["problems"] };
+  // A folder that stet gateway writes to also holds the gateway's public key (GATEWAY.md).
+  const gw = join(keyPaths(root).dir, "gateway.pub.pem");
+  const r = all.length ? verifyLines(all.map((x) => x.line), readFileSync(keyPaths(root).pub, "utf8"), existsSync(gw) ? readFileSync(gw, "utf8") : undefined) : { ok: true, count: 0, problems: [] as VerifyResult["problems"] };
   // The head kept outside the folder: lines at the end cannot be deleted or rewritten unnoticed.
   if (head && (all.length < head.count || sha(all[head.count - 1]!.line) !== head.last_sha256)) {
     r.problems.push({ id: `head ${head.count}`, problem: "truncated" });

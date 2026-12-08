@@ -53,6 +53,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+                               [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
   receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
@@ -89,7 +90,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
                                this call; the decision stays ask.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
                                is revoked, expired, not trusted or its status is unknown. These denies also apply with --observe.
-  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked]
+  act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
                                Signed receipt for one tool call (hashes of arguments and result only).
@@ -101,6 +102,15 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
   act stop [--reason ".."]     Kill switch: every stet act check denies until stet act resume. STET_STOP=1 does the same
   act resume                   Remove the stop
+
+Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy in front of the real server
+  gateway (--upstream-cmd "<cmd args>" | --upstream-url <http(s) MCP endpoint>) --mandate <file> --cert <file|serial|agent id>
+          [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
+          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30]
+          [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
+                               Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
+                               and gets an act receipt signed with the gateway key (checked_by: gateway)
+  gateway keygen --out <dir>   The gateway key (gateway.pem, gateway.pub.pem); name it with stet agent init --gateway-key
   deal offer --terms <terms.json> [--role buyer] [--cert <cert.json>] [--out f]   Sign deal terms as this agent (DEALS.md)
   deal accept <offer.json> [--role seller] [--cert f] [--out f]   Add this agent's signature to another agent's offer
   deal cancel <deal.json> --reason "…" [--cert f] [--out f]       Ask to cancel. The deal stays; the record says who and why
@@ -113,6 +123,7 @@ Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
+             [--gateway-key <gateway.pub.pem>]   (0.13) the stet gateway's key: verify then knows which calls it checked
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
   agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
                                --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one
@@ -439,13 +450,17 @@ async function main() {
           if (witnessPub && !witness) fail("BAD_ARGS", "--witness-pub needs --witness <file|url>", flags);
           if (witnessPub && !existsSync(witnessPub)) fail("NOT_FOUND", `witness key not found: ${witnessPub}`, flags);
           const keyPem = keyFile ? readFileSync(keyFile, "utf8") : undefined;
+          // stet gateway (GATEWAY.md): its act receipts (checked_by gateway) are signed by the gateway key.
+          const gwFile = str(flags, "gateway-key");
+          if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
+          const gwPem = gwFile ? readFileSync(gwFile, "utf8") : undefined;
           const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : undefined;
           let v: import("./receipts").VerifyResult & { witness?: import("./witness").WitnessCheck; witness_pinned?: boolean };
-          if (lines) v = verifyLines(lines, keyPem!);
+          if (lines) v = verifyLines(lines, keyPem!, gwPem);
           else if (keyPem) {
             // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
             const folder = verifyReceipts(root);
-            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem);
+            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem, gwPem);
             v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
             v.ok = v.problems.length === 0;
           } else v = verifyReceipts(root);
@@ -695,6 +710,8 @@ async function main() {
         return await evidenceCommand(root, pos, flags);
       case "issuer":
         return await issuerCommand(pos, flags);
+      case "gateway":
+        return await gatewayCommand(root, pos, flags);
       case "mcp": {
         const { startMcp } = await import("./mcp");
         return void (await startMcp(root));
@@ -844,6 +861,65 @@ function saveDisclosures(root: string, d: string[], file = join(stetDir(root), "
   const text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
   if (file.startsWith(stetDir(root)) && !text.split("\n").includes("agent/disclosures.json")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}agent/disclosures.json\n`);
   return file;
+}
+
+// stet gateway (GATEWAY.md). In stdio mode stdout is the MCP channel: errors go to stderr only.
+async function gatewayCommand(root: string, pos: string[], flags: Flags) {
+  const G = await import("./gateway");
+  for (const k of ["upstream-cmd", "upstream-url", "mandate", "cert", "approvals-dir", "key", "listen", "agent", "registry", "status-max-age", "out", "cancel-grace", "max-sessions", "session-idle"]) {
+    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
+  if (pos[0] === "keygen") {
+    const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the gateway key away from the agent and out of the fact folder)", flags));
+    if (isInside(dir, root)) fail("BAD_ARGS", "--out must be outside the fact folder: the private key must never be committed", flags);
+    try {
+      const k = G.gatewayKeygen(dir, generateEd25519);
+      const fp = keyFingerprint(readFileSync(k.public, "utf8"));
+      return out({ ok: true, ...k, fingerprint: fp }, () => `Wrote ${k.private} (keep it where the agent cannot read it) and ${k.public}\n  Next: stet agent init ... --gateway-key ${k.public}, then get the certificate issued (or self-declare) again`, flags);
+    } catch (e) {
+      return fail("BAD_ARGS", (e as Error).message, flags);
+    }
+  }
+  if (pos[0] !== undefined) fail("BAD_ARGS", "usage: stet gateway [keygen] … (see stet help)", flags);
+  const die = (m: string): never => {
+    process.stderr.write(`stet gateway: ${m}\n`);
+    process.exit(2);
+  };
+  const mandate = str(flags, "mandate") ?? die("--mandate <file> is required (a local stet-mandate v1)");
+  const cert = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined) ?? die("--cert <file|serial|agent id> is required (or STET_CERT)");
+  const keyPath = str(flags, "key");
+  const listen = str(flags, "listen") ?? "stdio";
+  if (keyPath === "-" && listen === "stdio") die("--key - reads stdin, which is the MCP channel in stdio mode: pass a file");
+  const maxAge = str(flags, "status-max-age");
+  if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) die("--status-max-age must be a number of seconds");
+  const int = (k: string, min: number) => {
+    const v = str(flags, k);
+    if (v === undefined) return undefined;
+    if (!/^\d{1,9}$/.test(v) || Number(v) < min) die(`--${k} must be a whole number, at least ${min}`);
+    return Number(v);
+  };
+  const grace = int("cancel-grace", 0);
+  const maxSessions = int("max-sessions", 1);
+  const idle = int("session-idle", 1);
+  try {
+    const g = await G.Gateway.open({
+      root,
+      mandateFile: resolve(mandate),
+      cert: existsSync(cert) ? resolve(cert) : cert,
+      approvalsDir: str(flags, "approvals-dir") ? resolve(str(flags, "approvals-dir")!) : undefined,
+      key: keyPath ? loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath)) : undefined,
+      observe: flags.observe === true,
+      hideUnmapped: flags["hide-unmapped"] === true,
+      agent: str(flags, "agent"),
+      status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) },
+      cancelGraceMs: grace === undefined ? undefined : grace * 1000,
+    });
+    if ((str(flags, "upstream-cmd") === undefined) === (str(flags, "upstream-url") === undefined)) die("pass exactly one of --upstream-cmd or --upstream-url");
+    await G.serveGateway(g, { upstreamCmd: str(flags, "upstream-cmd"), upstreamUrl: str(flags, "upstream-url"), listen, maxSessions, sessionIdleMs: idle === undefined ? undefined : idle * 1000 });
+  } catch (e) {
+    die((e as Error).message);
+  }
+  process.exit(0); // the client went away: receipts are written synchronously, nothing is pending
 }
 
 // Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
@@ -1103,6 +1179,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         host: str(flags, "host"),
         receiptsUri: str(flags, "receipts-uri"),
         wbaKey: str(flags, "wba-key") ? readFileSync(str(flags, "wba-key")!, "utf8") : undefined,
+        gatewayKey: str(flags, "gateway-key") ? readFileSync(str(flags, "gateway-key")!, "utf8") : undefined,
         buildFile: str(flags, "build") ? resolve(str(flags, "build")!) : undefined,
       });
       const path = writeRequest(root, req);

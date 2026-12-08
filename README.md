@@ -164,6 +164,19 @@ Kill switch: `stet act stop` makes every `stet act check` deny until `stet act r
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
 - OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
 
+## Run the check outside the agent
+
+A hook runs inside the agent, so a compromised agent can skip it. `stet gateway` is an MCP proxy in front of the real MCP server. Point the agent at the gateway instead of the server. Every `tools/call` then gets the kill switch, the mandate check and, for an `ask`, a signed approval before it reaches the server. Everything else passes through unchanged.
+
+```bash
+stet gateway keygen --out ~/.stet-gateway
+stet agent init ... --gateway-key ~/.stet-gateway/gateway.pub.pem     # the certificate names the gateway key
+stet gateway --upstream-cmd "npx -y @acme/shop-mcp" --mandate mandate.json --cert certificate.json \
+  --key ~/.stet-gateway/gateway.pem --root /srv/stet-gateway
+```
+
+A blocked call gets a tool error that says why. For an `ask` it includes the exact `stet act approve` command for a person. Each call gets a receipt signed with the gateway key (`checked_by: "gateway"`). When the certificate names a gateway key, `stet agent verify --receipts` reports calls that did not go through the gateway (`not_via_gateway`). Optional `tool_map` in the mandate maps tool names to actions and names the amount arguments. See [GATEWAY.md](GATEWAY.md) and the Claude Desktop / Claude Code config in [examples/gateway](examples/gateway/).
+
 ## Agents that sign their web requests (Web Bot Auth)
 
 Cloudflare and the IETF webbotauth group let agents sign HTTP requests with an Ed25519 key. That tells a site who sends a request. A Stet certificate that names the same key (`stet agent init --wba-key web.pub.pem`) adds who owns the agent, what it may do and what it did. The registry also serves a Signature Agent Card list. See [AGENT-CERT.md](AGENT-CERT.md#web-bot-auth).

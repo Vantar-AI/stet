@@ -150,8 +150,10 @@
       "enum": [
         "ok",
         "error",
-        "blocked"
-      ]
+        "blocked",
+        "unknown"
+      ],
+      "description": "unknown (since 0.13): the call may have run, its result is not known (cancel, timeout, upstream gone). Counts toward max_per_day like ok."
     },
     "decision": {
       "enum": [
@@ -168,6 +170,11 @@
       "type": "string",
       "format": "date-time",
       "description": "Since 0.13, kind act: when the call started (the check time). Not after ts."
+    },
+    "checked_by": {
+      "type": "string",
+      "enum": ["gateway"],
+      "description": "Since 0.13, kind act: the mandate check ran in stet gateway, outside the agent (GATEWAY.md). Signed with the certificate's agent.gateway_key."
     },
     "approval": {
       "type": "object",

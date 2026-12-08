@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/support-bot",
+  "actions": ["answer", "refund"],
+  "limits": [{ "action": "refund", "max_per_action": "250.00", "max_per_day": "1000.00", "currency": "USD" }],
+  "human_approval_over": "100.00 USD",
+  "tool_map": {
+    "issue_refund": { "action": "refund", "amount_arg": "amount", "currency_arg": "currency" }
+  },
+  "signed_by": "person:jane@acme.example"
+}

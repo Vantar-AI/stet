@@ -4,7 +4,8 @@ import { join } from "node:path";
 import type { KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
-import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { createPublicKey } from "node:crypto";
+import { canonical, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
@@ -63,6 +64,7 @@ export interface AgentPart {
   name?: string;
   purpose?: string; // declared by the operator
   receipt_key: string; // Ed25519 SPKI PEM that signs this agent's receipts
+  gateway_key?: string; // since 0.13: Ed25519 SPKI PEM of the stet gateway that checks the agent's calls (GATEWAY.md)
   runtime?: { model?: string; host?: string }; // declared
   autonomy: Autonomy;
   // Web Bot Auth: the key this agent signs its HTTP requests with (RFC 7638 thumbprint) and where it is published.
@@ -176,6 +178,7 @@ export interface RequestInput {
   host?: string;
   receiptsUri?: string;
   wbaKey?: string; // Ed25519 public key PEM the agent signs HTTP requests with (Web Bot Auth); not the receipt key
+  gatewayKey?: string; // since 0.13: Ed25519 public key PEM of the stet gateway (GATEWAY.md); not the receipt key
   buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
   warnings?: string[]; // receives notes, for example evidence statements that were left out
 }
@@ -223,6 +226,12 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     if (samePublicKey(input.wbaKey, receiptKey)) throw new Error("--wba-key must be another key than the folder (receipt) key: a leaked web key must not sign receipts");
     web_bot_auth = { keyid: jwkThumbprint(jwkFromPem(input.wbaKey)), directory: wbaDirectoryUrl(input.domain) };
   }
+  let gateway_key: string | undefined;
+  if (input.gatewayKey !== undefined) {
+    const p = gatewayKeyProblem(input.gatewayKey, receiptKey);
+    if (p) throw new Error(`--gateway-key: ${p}`);
+    gateway_key = createPublicKey(input.gatewayKey).export({ type: "spki", format: "pem" }).toString();
+  }
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
   const build = requestBuild(root, input.buildFile, mandate.sha256);
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
@@ -230,7 +239,7 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     v: 1 as const,
     type: "stet-agent-request" as const,
     created,
-    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, runtime, autonomy, web_bot_auth, build },
+    agent: { id: input.id, name: input.name, purpose: input.purpose ? `declared: ${input.purpose}` : undefined, receipt_key: receiptKey, gateway_key, runtime, autonomy, web_bot_auth, build },
     operator: {
       legal_name: input.operator.trim(),
       jurisdiction: input.jurisdiction,
@@ -577,7 +586,7 @@ export interface CertCheck {
   reasons: Reason[];
   details: string[];
   warnings: string[];
-  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[] };
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
@@ -596,7 +605,20 @@ export interface VerifyOptions {
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
 }
 
-const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "runtime", "autonomy", "web_bot_auth", "build"];
+const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build"];
+
+/** Why a gateway key cannot be named in a certificate, or undefined. It must be Ed25519 and not the receipt key. */
+export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | undefined {
+  if (typeof key !== "string") return "must be an Ed25519 public key (SPKI PEM)";
+  try {
+    if (createPublicKey(key).asymmetricKeyType !== "ed25519") return "must be an Ed25519 key";
+  } catch {
+    return "is not a valid public key PEM";
+  }
+  // The agent holds the receipt key: a gateway key equal to it would prove nothing (GATEWAY.md).
+  if (typeof receiptKey === "string" && samePublicKey(key, receiptKey)) return "must be another key than the receipt key";
+  return undefined;
+}
 const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
@@ -614,6 +636,10 @@ export function certShapeProblems(c: unknown): string[] {
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
   // Unknown agent fields fail closed, so a future field is never silently ignored (review F-002).
   if (a && typeof a === "object") for (const k of Object.keys(a)) if (!AGENT_KEYS.includes(k)) p.push(`unknown field agent.${k}`);
+  if (a && typeof a === "object" && a.gateway_key !== undefined) {
+    const g = gatewayKeyProblem(a.gateway_key, a.receipt_key);
+    if (g) p.push(`agent.gateway_key ${g}`);
+  }
   if (a?.web_bot_auth !== undefined) {
     const w = a.web_bot_auth;
     if (!w || typeof w.keyid !== "string" || !KEYID_RE.test(w.keyid)) p.push("agent.web_bot_auth.keyid must be a base64url SHA-256 JWK thumbprint");
@@ -656,20 +682,54 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
   const sd = (cert as unknown as { _sd?: unknown })._sd;
   const hidden = view ? view.hidden : Array.isArray(sd) ? sd.length : 0;
   const summary = view ? view.summary : cert.mandate.summary;
+  // Signatures: each line by agent.receipt_key, or (since 0.13) an act receipt by agent.gateway_key (GATEWAY.md).
   const v = verifyLines(lines, cert.agent.receipt_key);
-  const problems: { id: string; problem: string; detail?: string }[] = [...v.problems];
+  const problems: { id: string; problem: string; detail?: string }[] = v.problems.filter((x) => x.problem !== "bad_signature");
+  const gk = cert.agent.gateway_key;
   const acts: Receipt[] = [];
+  const by = { gateway: 0, agent: 0 };
+  let unproven = 0;
+  const notVia: string[] = [];
   for (const line of lines) {
+    let r: Receipt;
     try {
-      const r = JSON.parse(line) as Receipt;
-      if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
-      acts.push(r);
-    } catch {}
+      r = JSON.parse(line) as Receipt;
+    } catch {
+      continue;
+    }
+    if (!r || typeof r !== "object") continue;
+    const signer = receiptSigner(cert, r);
+    if (!signer) problems.push({ id: r.id, problem: "bad_signature" });
+    else if (signer === "gateway" && (r.kind !== "act" || r.checked_by !== "gateway")) problems.push({ id: r.id, problem: "bad_signature", detail: "the gateway key signs only act receipts with checked_by gateway" });
+    if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
+    acts.push(r);
+    if (r.kind !== "act" || !signer) continue;
+    if (signer === "gateway") by.gateway++;
+    else {
+      by.agent++;
+      if (r.checked_by === "gateway") unproven++;
+      // With a gateway key in the certificate, a call that ran without it skipped the gateway.
+      if (gk && (r.outcome === "ok" || r.outcome === "error" || r.outcome === "unknown")) notVia.push(r.id);
+    }
   }
   const warnings: string[] = [];
+  if (notVia.length) {
+    const d = "the certificate names a gateway key, but this call was not checked by the gateway";
+    if (cert.level === "audited") for (const id of notVia) problems.push({ id, problem: "not_via_gateway", detail: d });
+    else warnings.push(`not_via_gateway: ${notVia.length} act receipt${notVia.length === 1 ? "" : "s"} that ran were not signed by the gateway key (first ${notVia[0]})`);
+  }
+  if (unproven) warnings.push(`gateway_unproven: ${unproven} act receipt${unproven === 1 ? " says" : "s say"} checked_by gateway but ${unproven === 1 ? "is" : "are"} signed by the receipt key${gk ? "" : " (the certificate names no gateway key)"}`);
   problems.push(...actProblemsAll(summary, acts, warnings));
   if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
-  return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}) };
+  return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}) };
+}
+
+/** Which certificate key signed a receipt: "agent" (receipt_key), "gateway" (gateway_key, since 0.13) or undefined. */
+export function receiptSigner(cert: AgentCert, r: Receipt): "agent" | "gateway" | undefined {
+  const { sig, ...rest } = r;
+  if (verifyWith(cert.agent.receipt_key, rest, sig)) return "agent";
+  if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig)) return "gateway";
+  return undefined;
 }
 
 export interface BuildCheck {
@@ -788,7 +848,16 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     receipts = checkReceipts(cert, o.receipts, o.mandate);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
-    const bc = checkBuild(cert, o.receipts, new Set(receipts.problems.filter((x) => x.problem !== "mandate_mismatch").map((x) => x.id)));
+    // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
+    const forBuild = o.receipts.filter((line) => {
+      try {
+        const r = JSON.parse(line) as Receipt;
+        return !(r && typeof r === "object" && !r.build_sha256 && !r.build_material_sha256 && !r.build_error && receiptSigner(cert, r) === "gateway");
+      } catch {
+        return true;
+      }
+    });
+    const bc = checkBuild(cert, forBuild, new Set(receipts.problems.filter((x) => x.problem !== "mandate_mismatch" && x.problem !== "not_via_gateway").map((x) => x.id)));
     bc.reasons.forEach((r) => add(r.reason, r.detail));
     warnings.push(...bc.warnings);
     if (bc.retest_due) retest_due = true;

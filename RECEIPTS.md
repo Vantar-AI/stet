@@ -39,7 +39,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 signature, base64 |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval` and `started_at` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), and `approval`, `started_at` and `checked_by` (0.13). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -51,11 +51,12 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `amount`, `currency` | no | A decimal string like `"480.00"` and an ISO 4217 code, when the action moves money |
 | `args_sha256` | no | sha256 of the tool arguments as the caller passed them |
 | `result_sha256` | no | sha256 of the tool result |
-| `outcome` | yes | `ok`, `error` or `blocked` (the call did not run) |
+| `outcome` | yes | `ok`, `error` (the tool answered with an error), `blocked` (the call did not run) or, since 0.13, `unknown` (the call may have run, its result is not known: for example a cancel, a timeout or an upstream that went away after the call was sent) |
 | `decision` | yes | The mandate check before the call: `allow`, `ask` (a person had to approve) or `deny` |
 | `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
 | `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. When it counts, `approved_by` equals its `approver`. When it does not count, `approved_by` is left out and the approval stays as evidence. See [Signed approvals](#signed-approvals-since-013). |
 | `started_at` | no | (0.13) ISO time in UTC when the call started (the time of `stet act check`). Not after `ts`. Approvals are checked at this time. |
+| `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -64,13 +65,13 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 1. The mandate has expired (`expires` before today): `deny`.
 2. The action is not in `actions`: `deny`.
 3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`.
-4. Today's `act` receipts for the action with outcome `ok`, plus this amount, are over `max_per_day`: `deny`.
+4. Today's `act` receipts for the action with outcome `ok` or `unknown`, plus this amount, are over `max_per_day`: `deny`. `unknown` (since 0.13) counts because the call may have run. `error` and `blocked` do not count, as before 0.13.
 5. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse gives `deny`.
 6. Else `allow`.
 
-An action that moves money under a limit needs `--amount` and `--currency`; without them the check gives `deny`.
+An action that moves money under a limit needs `--amount` and `--currency`; without them the check gives `deny`. Since 0.13 the same holds for an action that the mandate's `tool_map` maps with `amount_arg` ([GATEWAY.md](GATEWAY.md#mapping)): without an amount it would skip `human_approval_over`.
 
-`stet agent verify --receipts` checks every `act` receipt against the certificate's mandate summary. A `blocked` receipt only needs a valid shape: the call did not run, so it is evidence that the check worked. For calls that ran (`ok` or `error`):
+`stet agent verify --receipts` checks every `act` receipt against the certificate's mandate summary. A `blocked` receipt only needs a valid shape: the call did not run, so it is evidence that the check worked. For calls that ran or may have run (`ok`, `error` or `unknown`):
 
 | Problem | When |
 |---|---|
@@ -82,7 +83,7 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `ts_backwards` | (0.13) The receipt's `ts` is earlier than the `ts` of a receipt before it in the chain |
 | `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; `stet act record` refuses such a `--started-at`). For a receipt with an `approval`: `started_at` is before the `ts` of the previous receipt in the chain ("approved call started before the previous receipt"), so an approval cannot be used after its expiry by back-dating the start. `stet act record` still writes that receipt, does not count the approval, and exits 1 (`written: true`). Record approved calls in start order, or run approved calls one at a time. Receipts without an approval have no order rule: parallel calls may overlap. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
-| `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` amounts over `max_per_day` |
+| `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` and `unknown` amounts over `max_per_day` (`error` does not count) |
 
 Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
 
@@ -145,7 +146,7 @@ With a mandate (`--mandate` or `STET_MANDATE`), the approvers come only from it.
 Verifiers before 0.13 ignore `approval` and `approvers`: they check the signature and chain of the receipt and use `approved_by` as before.
 
 Limits of signed approvals:
-- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (0.13 part D) closes more of this.
+- The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (`stet gateway`, [GATEWAY.md](GATEWAY.md)) closes more of this.
 - A nonce is unique only in one receipt log. The same approval used by two agents with two logs is not detected (the approval names one agent, so the other agent's verify reports `approval_bad`).
 
 ## Kill switch (since 0.13)

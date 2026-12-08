@@ -14,3 +14,4 @@ dist/
 !test/vectors/agent-cert/*.pub.pem
 !test/vectors/receipts/approval/public.pem
 !test/vectors/receipts/approval/approver.pub.pem
+!test/vectors/receipts/gateway/*.pub.pem

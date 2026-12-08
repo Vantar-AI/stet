@@ -139,6 +139,7 @@ export interface CertStatusOptions {
   roots?: TrustRoots;
   now?: Date;
   on?: string;
+  gatewayKey?: string; // stet gateway (GATEWAY.md): the certificate must name this key as agent.gateway_key
 }
 
 export interface CertStatus {
@@ -147,6 +148,7 @@ export interface CertStatus {
   serial?: string;
   level?: string;
   agent?: string;
+  mandate_sha256?: string; // the certificate's mandate hash (stet gateway compares it with its --mandate)
   reasons: string[];
   source: "self_declared" | "cache" | "registry" | "none";
   age_s?: number;
@@ -207,12 +209,16 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
 
   // The folder writes the receipts: the certificate must name its key, else it is someone else's certificate.
   const ownKey = () => {
+    if (o.gatewayKey !== undefined) {
+      if (!cert || typeof cert.agent?.gateway_key !== "string") return "the certificate names no gateway key (agent.gateway_key): stet agent init --gateway-key, then get it issued again";
+      return samePublicKey(cert.agent.gateway_key, o.gatewayKey) ? undefined : "the certificate names another gateway key than this gateway's key";
+    }
     const pub = join(stetDir(root), "keys", "public.pem");
     if (!existsSync(pub)) return "this folder has no signing key (run stet init)";
     if (!cert || typeof cert.agent?.receipt_key !== "string" || !samePublicKey(cert.agent.receipt_key, readFileSync(pub, "utf8"))) return "the certificate names another receipt key than this folder's key";
     return undefined;
   };
-  const base = () => ({ serial: cert?.serial, level: cert?.level, agent: cert?.agent?.id });
+  const base = () => ({ serial: cert?.serial, level: cert?.level, agent: cert?.agent?.id, mandate_sha256: typeof cert?.mandate?.sha256 === "string" ? cert.mandate.sha256 : undefined });
   const decide = (docs: StatusDocs, source: CertStatus["source"], age_s?: number): CertStatus => {
     const wrong = ownKey();
     if (wrong) return deny(wrong, { ...base(), source, age_s });
