@@ -1,6 +1,7 @@
 {
   "name": "@stetdev/stet",
-  "version": "0.12.0",
+  "mcpName": "xyz.vantar/stet",
+  "version": "0.12.1",
   "description": "Certificates for the facts your AI agents use, and certified agents. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
   "type": "module",

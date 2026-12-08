@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "xyz.vantar/stet",
+  "title": "Stet",
+  "description": "Certificates for AI agents and their facts. Agents read only checked facts, with signed receipts.",
+  "version": "0.12.1",
+  "websiteUrl": "https://www.vantar.xyz/stet",
+  "repository": {
+    "url": "https://github.com/Vantar-AI/stet",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@stetdev/stet",
+      "version": "0.12.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        },
+        {
+          "type": "named",
+          "name": "--root",
+          "description": "Folder of Markdown facts to serve",
+          "isRequired": true,
+          "format": "filepath"
+        }
+      ]
+    }
+  ]
+}
