@@ -135,8 +135,8 @@ Certified agents (see AGENT-CERT.md):
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
              [--gateway-key <gateway.pub.pem>]   (0.13) the stet gateway's key: verify then knows which calls it checked
-             [--key-storage file|secure-enclave|tpm|pkcs11|other]   (0.14) where the receipt key is kept; default: the kind in
-                               hardware.json; a key file adds it only with this flag. proof: declared, shown as a claim only
+             [--key-storage file|secure-enclave|tpm|pkcs11|other]   (0.14) where the receipt key is kept; only with this flag
+                               (verifiers before 0.14 reject it). proof: declared, shown as a claim only
                                Write .stet/agent/request.json, signed with the folder key (= the agent's receipt key)
   agent diff [<cert.json>] [--mandate <file>] [--enforce [minor]]  What changed since the certificate's build and the next step
                                --enforce: exit 3 on a material change (CI deploy gate); --enforce minor: also on a minor one

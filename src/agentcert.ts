@@ -105,24 +105,27 @@ export function keyStorageProblems(k: unknown): string[] {
   return p;
 }
 
+/** The kind a folder's key would declare: the kind in hardware.json (an unknown kind is "other"), else "file". */
+export function folderKeyKind(root: string): KeyStorageKind {
+  const keys = join(stetDir(root), "keys");
+  if (!existsSync(hardwarePath(keys))) return "file";
+  const hk = readHardwareKeyFile(keys).kind;
+  return KEY_STORAGE_KINDS.includes(hk as KeyStorageKind) && hk !== "file" ? (hk as KeyStorageKind) : "other";
+}
+
 /**
- * The key storage of a folder's receipt key, as the operator declares it. hardware.json gives its kind
- * (secure-enclave, tpm, pkcs11; another kind is "other"). A key file gives nothing unless `claimed` is set: verifiers
- * before 0.14 reject a certificate with the field, so a plain file key does not add it by default. `claimed`
- * (--key-storage) may name the kind, but never contradict the folder: no "file" for a hardware key, no hardware kind
- * for a key file.
+ * agent.key_storage for a request: only when the operator names it (--key-storage, review B-1). Verifiers before
+ * 0.14 reject a certificate with the field, so nothing is added by default, also not for a hardware.json folder.
+ * The claim may not contradict the folder: no "file" for a hardware key, no hardware kind for a key file.
  */
 export function folderKeyStorage(root: string, claimed?: string): KeyStorage | undefined {
-  const keys = join(stetDir(root), "keys");
-  if (claimed !== undefined && !KEY_STORAGE_KINDS.includes(claimed as KeyStorageKind)) throw new Error(`--key-storage must be one of ${KEY_STORAGE_KINDS.join(", ")}`);
-  if (existsSync(hardwarePath(keys))) {
-    const hk = readHardwareKeyFile(keys).kind;
-    if (claimed === "file") throw new Error("--key-storage file: this folder's key is a hardware key (.stet/keys/hardware.json)");
-    const kind = (claimed ?? (KEY_STORAGE_KINDS.includes(hk as KeyStorageKind) && hk !== "file" ? hk : "other")) as KeyStorageKind;
-    return { kind, proof: "declared" };
-  }
   if (claimed === undefined) return undefined;
-  if (existsSync(join(keys, "private.pem")) && claimed !== "file") throw new Error(`--key-storage ${claimed}: this folder's key is a file (.stet/keys/private.pem)`);
+  if (!KEY_STORAGE_KINDS.includes(claimed as KeyStorageKind)) throw new Error(`--key-storage must be one of ${KEY_STORAGE_KINDS.join(", ")}`);
+  const keys = join(stetDir(root), "keys");
+  if (existsSync(hardwarePath(keys))) {
+    readHardwareKeyFile(keys); // a bad hardware.json is an error, as when signing
+    if (claimed === "file") throw new Error("--key-storage file: this folder's key is a hardware key (.stet/keys/hardware.json)");
+  } else if (existsSync(join(keys, "private.pem")) && claimed !== "file") throw new Error(`--key-storage ${claimed}: this folder's key is a file (.stet/keys/private.pem)`);
   return { kind: claimed as KeyStorageKind, proof: "declared" };
 }
 
@@ -291,6 +294,7 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
   const build = requestBuild(root, input.buildFile, mandate.sha256);
   const key_storage = folderKeyStorage(root, input.keyStorage);
+  if (!key_storage && folderKeyKind(root) !== "file") input.warnings?.push(`the receipt key is a ${folderKeyKind(root)} hardware key: add --key-storage ${folderKeyKind(root)} to declare it in the certificate (needs verifiers 0.14 or later)`);
   const runtime = input.model || input.host ? { model: input.model ? `declared: ${input.model}` : undefined, host: input.host ? `declared: ${input.host}` : undefined } : undefined;
   const body = {
     v: 1 as const,

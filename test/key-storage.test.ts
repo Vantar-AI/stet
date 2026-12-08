@@ -4,7 +4,7 @@ import { createPrivateKey, sign as nodeSign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, folderKeyStorage, issueIntoState, keyStorageProblems, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, folderKeyKind, folderKeyStorage, issueIntoState, keyStorageProblems, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { createHardwareKey, HARDWARE_BACKENDS } from "../src/hwkeys";
 import { delegate, loadIssuer, loadRevocations, readLogLines } from "../src/issuer";
 import { generateEd25519, generateP256, privateKeyFromPem, sealWith } from "../src/keys";
@@ -51,10 +51,10 @@ function hardwareFolder(dir: string, kind: "secure-enclave" | "test-fake") {
   return dir;
 }
 
-function request(dir: string, keyStorage?: string): AgentRequest {
+function request(dir: string, keyStorage?: string, warnings?: string[]): AgentRequest {
   const mandate = join(dir, "mandate.json");
   writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.example/bot", actions: ["answer_questions"], signed_by: "person:jane@acme.example" }));
-  return buildRequest(dir, { id: "agent:acme.example/bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, keyStorage });
+  return buildRequest(dir, { id: "agent:acme.example/bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, keyStorage, warnings });
 }
 
 function issuerState() {
@@ -68,7 +68,7 @@ function issuerState() {
 /** Change the request body and sign it again with the folder key (an operator can send anything). */
 const resign = (dir: string, req: AgentRequest, agent: Record<string, unknown>) => sealWith(folderPrivateKey(dir), (({ sig: _s, ...b }) => ({ ...b, agent: { ...b.agent, ...agent } }))(req)) as AgentRequest;
 
-test("key_storage from the folder: hardware.json kind (secure-enclave), nothing for a key file unless --key-storage", () => {
+test("key_storage only with --key-storage (review B-1): never by default, also not for hardware.json; never contradicts the folder", () => {
   const f = fileFolder(join(tmp, "file"));
   expect(request(f).agent.key_storage).toBeUndefined();
   expect(request(f, "file").agent.key_storage).toEqual({ kind: "file", proof: "declared" });
@@ -76,13 +76,23 @@ test("key_storage from the folder: hardware.json kind (secure-enclave), nothing 
   expect(() => request(f, "secure-enclave")).toThrow(/is a file/);
   expect(() => request(f, "hsm")).toThrow(/--key-storage must be one of/);
   const se = hardwareFolder(join(tmp, "se"), "secure-enclave");
-  const r = request(se);
+  // Nothing new in a request by default: 0.13 verifiers reject unknown fields. A hint says how to declare it.
+  const warnings: string[] = [];
+  expect(request(se, undefined, warnings).agent.key_storage).toBeUndefined();
+  expect(warnings.join()).toContain("add --key-storage secure-enclave");
+  const fw: string[] = [];
+  request(f, undefined, fw);
+  expect(fw.join()).not.toContain("--key-storage");
+  const r = request(se, "secure-enclave");
   expect(r.agent.key_storage).toEqual({ kind: "secure-enclave", proof: "declared" });
   expect(verifyRequest(r)).toBe(true); // signed by the hardware key with the rest of the request
   expect(() => request(se, "file")).toThrow(/is a hardware key/);
   expect(request(se, "pkcs11").agent.key_storage).toEqual({ kind: "pkcs11", proof: "declared" });
   // A hardware kind Stet does not name is "other".
-  expect(folderKeyStorage(hardwareFolder(join(tmp, "fake"), "test-fake"))).toEqual({ kind: "other", proof: "declared" });
+  const fake = hardwareFolder(join(tmp, "fake"), "test-fake");
+  expect(folderKeyKind(fake)).toBe("other");
+  expect(folderKeyStorage(fake)).toBeUndefined();
+  expect(folderKeyStorage(fake, "other")).toEqual({ kind: "other", proof: "declared" });
 });
 
 test("key_storage shape: kinds, declared only, attested reserved, no unknown fields", () => {
@@ -97,7 +107,7 @@ test("key_storage shape: kinds, declared only, attested reserved, no unknown fie
 test("issuer copies key_storage as declared; verify shows it as a claim; it never changes level, valid or attested", () => {
   process.env.STET_TODAY = "2026-12-10";
   const se = hardwareFolder(join(tmp, "se"), "secure-enclave");
-  const req = request(se);
+  const req = request(se, "secure-enclave");
   const is = issuerState();
   const cert = issueIntoState(is.state, req, { level: "verified", checks: CHECKS, priv: is.key, issued: "2026-12-10T00:00:00.000Z" });
   expect(cert.agent.key_storage).toEqual({ kind: "secure-enclave", proof: "declared" });
@@ -141,7 +151,7 @@ test("a request claiming attested key storage is refused (issue, renew, self-dec
 
 test("self-declared certificates may carry key_storage, declared; verify shows the claim", () => {
   const se = hardwareFolder(join(tmp, "se"), "secure-enclave");
-  const cert = selfDeclare(se, request(se), { issued: "2026-12-10T00:00:00.000Z" });
+  const cert = selfDeclare(se, request(se, "secure-enclave"), { issued: "2026-12-10T00:00:00.000Z" });
   expect(cert.agent.key_storage).toEqual({ kind: "secure-enclave", proof: "declared" });
   expect(certShapeProblems(cert)).toEqual([]);
 });
