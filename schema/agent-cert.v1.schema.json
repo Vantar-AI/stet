@@ -283,6 +283,13 @@
                   }
                 }
               }
+            },
+            "arg_rules": {
+              "type": "object",
+              "description": "Since 0.16: copied from the mandate as written (RECEIPTS.md, Argument rules). Receipts carry its per-action sha256. Verifiers before 0.16 ignore it.",
+              "additionalProperties": {
+                "type": "object"
+              }
             }
           }
         },

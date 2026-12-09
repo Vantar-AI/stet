@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/report-bot",
+  "actions": [
+    "share_report"
+  ],
+  "arg_rules": {
+    "share_report": {
+      "to": {
+        "email_domain": [
+          "acme.example"
+        ]
+      },
+      "cc": {
+        "email_domain": [
+          "acme.example"
+        ],
+        "optional": true
+      }
+    }
+  },
+  "tool_map": {
+    "share_report": {
+      "action": "share_report",
+      "strict_args": true,
+      "allowed_args": [
+        "to",
+        "cc",
+        "report"
+      ]
+    }
+  },
+  "signed_by": "person:jane@acme.example"
+}

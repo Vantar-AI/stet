@@ -13,6 +13,7 @@ import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
+import { parseArgRules } from "./argrules";
 import { isPinnedArk } from "./tee-roots";
 import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
 import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart, type SnpPolicy } from "./tee";
@@ -64,6 +65,7 @@ export interface MandateSummary {
   counterparties?: string;
   human_approval_over?: string;
   approvers?: Approver[]; // since 0.13: who may sign approvals (RECEIPTS.md, Signed approvals)
+  arg_rules?: Record<string, unknown>; // since 0.16: copied from the mandate as written (RECEIPTS.md, Argument rules)
 }
 
 export interface AgentPart {
@@ -269,6 +271,11 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
       human_approval_over: typeof doc.human_approval_over === "string" ? doc.human_approval_over : undefined,
       approvers: parseApprovers(doc.approvers, "stet mandate"),
     };
+    // Since 0.16: a malformed rule fails here, before a certificate names this mandate.
+    if (doc.arg_rules !== undefined) {
+      parseArgRules(doc.arg_rules, "stet mandate");
+      summary.arg_rules = doc.arg_rules as Record<string, unknown>;
+    }
   }
   return { summary, uri, sha256: sha(bytes), format: fmt, signed_by: isStet && typeof doc?.signed_by === "string" ? doc.signed_by : undefined };
 }
@@ -942,6 +949,13 @@ export function certShapeProblems(c: unknown): string[] {
   const m = x.mandate as MandatePart | undefined;
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
   if (m?.summary && typeof m.summary === "object") p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
+  if (m?.summary && typeof m.summary === "object" && (m.summary as MandateSummary).arg_rules !== undefined) {
+    try {
+      parseArgRules((m.summary as MandateSummary).arg_rules, "mandate.summary");
+    } catch (e) {
+      p.push((e as Error).message);
+    }
+  }
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
   p.push(...certEvidenceProblems(x.evidence));
   if (x.hardware !== undefined) {

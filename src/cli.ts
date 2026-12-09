@@ -97,10 +97,12 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   behave card <report.json>    A dated source card for the AIUC catastrophe model (draft for review)
   behave evidence <report.json> [--kind redteam] [--expires YYYY-MM-DD] [--out f]
                                Sign the report as evidence by the operator (self-issued: shown, never counts for audited)
-  act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe]
+  act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe] [--args-file f|-]
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]]
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
+                               --args-file: the call's arguments (JSON object), checked against the mandate's
+                               arg_rules (recipient domains, URL hosts, allowed values). Rules but no arguments: deny.
                                An ask with a valid signed approval (--approval) exits 0 and reserves the approval for
                                this call; the decision stays ask.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
@@ -1128,13 +1130,24 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         }
         if (!cert.ok) return halt(cert.why, { cert });
       }
-      const r = A.checkAction(root, input, str(flags, "mandate"));
+      // The call's arguments (--args-file f|-, or --args '<json>'): read once, for the mandate's arg_rules and the approval.
+      const callArgs = readArg("args");
+      let parsedArgs: Record<string, unknown> | undefined;
+      if (callArgs !== undefined) {
+        try {
+          const v = JSON.parse(Buffer.isBuffer(callArgs) ? callArgs.toString("utf8") : callArgs) as unknown;
+          if (v && typeof v === "object" && !Array.isArray(v)) parsedArgs = v as Record<string, unknown>;
+        } catch {
+          parsedArgs = undefined; // not JSON: an action with argument rules then denies (fail closed)
+        }
+      }
+      const r = A.checkAction(root, { ...input, args: parsedArgs }, str(flags, "mandate"));
       // --approval: a signed approval for an ask. Valid: exit 0, the decision stays ask (record it with --approval).
       let approval: { approved_by?: string; reserved?: boolean; problems?: string[] } | undefined;
       const approvalFile = str(flags, "approval");
       if (approvalFile && r.decision === "ask") {
         const agent = str(flags, "agent") ?? fail("BAD_ARGS", "--approval needs --agent agent:<id>", flags);
-        const args = readArg("args");
+        const args = callArgs;
         let doc: unknown;
         try {
           doc = JSON.parse(readFileSync(resolve(approvalFile), "utf8"));

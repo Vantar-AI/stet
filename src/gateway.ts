@@ -91,9 +91,10 @@ export interface ToolMapEntry {
   currency_arg?: string;
   strict_args?: boolean; // only allowed_args (plus amount_arg and currency_arg) may be passed (review F-5)
   allowed_args?: string[];
+  arg_names?: Record<string, string>; // since 0.16: argument name in the mandate's arg_rules -> the tool's argument name
 }
 
-const ENTRY_KEYS = ["action", "amount_arg", "currency_arg", "strict_args", "allowed_args"];
+const ENTRY_KEYS = ["action", "amount_arg", "currency_arg", "strict_args", "allowed_args", "arg_names"];
 
 /** The mandate's optional tool_map. undefined when absent; throws when it is malformed (never a silent fallback). */
 export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMapEntry> | undefined {
@@ -110,7 +111,13 @@ export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMap
     if (x.strict_args !== undefined && x.strict_args !== true) throw new Error(`${where}: tool_map.${tool}.strict_args must be true or left out`);
     if (x.allowed_args !== undefined && (!Array.isArray(x.allowed_args) || !x.allowed_args.every((a) => typeof a === "string" && a))) throw new Error(`${where}: tool_map.${tool}.allowed_args must be a list of argument names`);
     if ((x.strict_args === true) !== (x.allowed_args !== undefined)) throw new Error(`${where}: tool_map.${tool}: strict_args and allowed_args go together`);
-    out.set(tool, { action: x.action, amount_arg: x.amount_arg as string | undefined, currency_arg: x.currency_arg as string | undefined, ...(x.strict_args ? { strict_args: true, allowed_args: x.allowed_args as string[] } : {}) });
+    let arg_names: Record<string, string> | undefined;
+    if (x.arg_names !== undefined) {
+      const n = x.arg_names;
+      if (!n || typeof n !== "object" || Array.isArray(n) || !Object.entries(n).every(([k, v]) => k && typeof v === "string" && v)) throw new Error(`${where}: tool_map.${tool}.arg_names must be an object { "<rule argument>": "<tool argument>" }`);
+      arg_names = Object.fromEntries(Object.entries(n as Record<string, string>));
+    }
+    out.set(tool, { action: x.action, amount_arg: x.amount_arg as string | undefined, currency_arg: x.currency_arg as string | undefined, ...(x.strict_args ? { strict_args: true, allowed_args: x.allowed_args as string[] } : {}), ...(arg_names ? { arg_names } : {}) });
   }
   // One action, two tools, one with an amount and one without: the second would skip the amount check (review F-4).
   const withAmount = new Map<string, boolean>();
@@ -125,6 +132,19 @@ export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMap
 export type Mapped = { ok: true; action: string; amount?: string; currency?: string } | { ok: false; reason: GatewayReason; why: string; action: string };
 
 /**
+ * The arguments as the mandate's arg_rules name them (since 0.16): own properties only; with arg_names, the rule
+ * name reads the named tool argument instead (and is missing when the call has none).
+ */
+export function ruleArgs(e: ToolMapEntry | undefined, args: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.fromEntries(Object.entries(args));
+  for (const [rule, toolArg] of Object.entries(e?.arg_names ?? {})) {
+    if (Object.prototype.hasOwnProperty.call(args, toolArg)) out[rule] = args[toolArg];
+    else delete out[rule];
+  }
+  return out;
+}
+
+/**
  * Tool name -> action (GATEWAY.md, Mapping). A tool in tool_map: its action; amount and currency only from the named
  * arguments. Any other tool: the action is the tool name, with no amount. A tool that is not in tool_map but has the
  * name of an action that tool_map maps to is denied, so an unmapped twin cannot skip the amount check.
@@ -136,7 +156,7 @@ export function mapTool(toolMap: Map<string, ToolMapEntry> | undefined, tool: st
     return { ok: true, action: tool };
   }
   if (e.strict_args) {
-    const allowed = new Set([...(e.allowed_args ?? []), ...(e.amount_arg ? [e.amount_arg, e.currency_arg!] : [])]);
+    const allowed = new Set([...(e.allowed_args ?? []), ...(e.amount_arg ? [e.amount_arg, e.currency_arg!] : []), ...Object.values(e.arg_names ?? {})]);
     const extra = Object.keys(args).filter((k) => !allowed.has(k));
     if (extra.length) return { ok: false, reason: "bad_arguments", action: e.action, why: `argument${extra.length === 1 ? "" : "s"} ${extra.map((k) => JSON.stringify(k)).join(", ")} not in allowed_args (strict_args)` };
   }
@@ -253,6 +273,11 @@ export class Gateway {
     g.agent = agent;
     if (!s.ok) g.log(`warning: every call will be denied until this is fixed: ${s.why}`);
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
+    // Argument rules see only the arguments they name: other arguments (cc, bcc, a second url) pass unchecked.
+    for (const action of g.mandate.arg_rules?.keys() ?? []) {
+      const tools = [...(g.toolMap ?? [])].filter(([, e]) => e.action === action);
+      if (!tools.length || tools.some(([, e]) => !e.strict_args)) g.log(`warning: ${action} has arg_rules, but ${tools.length ? `tool_map ${tools.filter(([, e]) => !e.strict_args).map(([t]) => t).join(", ")} has no` : "no tool_map entry has"} strict_args: arguments without a rule (cc, bcc, a second address) pass unchecked`);
+    }
     if (g.mandate.human_approval_over !== undefined && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
     if (o.observe) g.log("observe mode: calls run whatever the mandate says (the kill switch still stops them); receipts keep the real decision");
     return g;
@@ -322,8 +347,8 @@ export class Gateway {
       // 3. Decide, with the same code as stet act check.
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
       const spent = input.amount !== undefined ? spentToday(this.root, input.action, input.currency) : "0";
-      const d = decide(this.mandate, input, today(), spent);
-      const full = { ...base, amount: input.amount, currency: input.currency };
+      const d = decide(this.mandate, { ...input, args: ruleArgs(this.toolMap?.get(tool), args) }, today(), spent);
+      const full = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       if (d.decision === "deny") {
         const why = /has a limit: pass --amount/.test(d.why) ? `${input.action} has a limit: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
         return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", why);
@@ -425,6 +450,8 @@ export class Gateway {
         outcome: r.outcome,
         decision: r.decision,
         approval: r.approval,
+        argsChecked: r.args_checked,
+        argsRulesSha256: r.args_rules_sha256,
         mandateFile: this.o.mandateFile,
         startedAt: r.started_at,
         signer: this.o.key,
@@ -445,6 +472,8 @@ interface ReceiptBase {
   currency?: string;
   args_sha256: string;
   started_at: string;
+  args_checked?: string[]; // since 0.16: from decide
+  args_rules_sha256?: string;
 }
 
 function toolError(id: string | number, reason: GatewayReason, decision: Decision, why: string, extra: Record<string, unknown>): Response {

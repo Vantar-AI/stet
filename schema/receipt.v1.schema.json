@@ -171,6 +171,18 @@
       "format": "date-time",
       "description": "Since 0.13, kind act: when the call started (the check time). Not after ts."
     },
+    "args_checked": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Since 0.16, kind act: the names of the mandate's argument rules that passed for this call. With args_rules_sha256."
+    },
+    "args_rules_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Since 0.16, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
+    },
     "checked_by": {
       "type": "string",
       "enum": ["gateway"],

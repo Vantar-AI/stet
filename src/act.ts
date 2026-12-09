@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
+import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
 import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval, type ApprovalExpect, type Approver } from "./approval";
 import { compareDecimal } from "./deal";
 import { sha } from "./keys";
@@ -24,11 +25,21 @@ export interface ActInput {
   action: string;
   amount?: string;
   currency?: string;
+  // The call's arguments (an object), for the mandate's arg_rules (since 0.16). Leave out when the caller has none.
+  args?: Record<string, unknown>;
 }
 
-export interface MandateDoc extends MandateSummary {
+export interface MandateDoc extends Omit<MandateSummary, "arg_rules"> {
   expires?: string;
   amount_actions?: string[]; // actions that tool_map maps with amount_arg (GATEWAY.md): they need an amount
+  arg_rules?: ArgRules; // since 0.16: parsed argument rules per action (RECEIPTS.md, Argument rules)
+  arg_rules_raw?: Record<string, unknown>; // the same, as written in the mandate (hashed into receipts)
+}
+
+/** What the argument rules decided for one call: the rules that passed and the hash of the rule set used. */
+export interface ArgsResult {
+  args_checked?: string[];
+  args_rules_sha256?: string;
 }
 
 /** Add two decimal strings exactly (no floats). */
@@ -47,8 +58,8 @@ export function parseApproval(v: string): { amount: string; currency: string } |
   return m ? { amount: m[1]!, currency: m[2]! } : undefined;
 }
 
-/** The decision for one action (RECEIPTS.md, steps 1 to 6). `spentToday`: the sum of today's ok actions. */
-export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0"): { decision: Decision; why: string } {
+/** The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions. */
+export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0"): { decision: Decision; why: string } & ArgsResult {
   if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
   if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
   if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
@@ -65,17 +76,30 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
       if (compareDecimal(total, lim.max_per_day) > 0) return { decision: "deny", why: `${total} ${a.currency} today would be over the daily limit of ${lim.max_per_day}` };
     }
   }
+  // Argument rules (since 0.16): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
+  let res: ArgsResult = {};
+  let argAsk: string | undefined;
+  const rules = m.arg_rules?.get(a.action);
+  if (rules) {
+    if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)` };
+    const c = checkArgs(rules, a.args);
+    if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})` };
+    res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]) };
+    if (c.ask.length) argAsk = `${c.ask.join("; ")}: a person must approve`;
+  }
   // human_approval_over (review G-005): when it cannot be compared, a person decides; when it does not parse, deny.
   if (m.human_approval_over !== undefined) {
     const h = parseApproval(m.human_approval_over);
     if (!h) return { decision: "deny", why: `human_approval_over "${m.human_approval_over}" is not "<amount> <currency>" like "250.00 USD"` };
+    const ask = (why: string) => ({ decision: "ask" as const, why: argAsk ? `${why}; ${argAsk}` : why, ...res });
     if (a.amount !== undefined) {
-      if (!a.currency) return { decision: "ask", why: `${a.amount} has no currency, so it cannot be compared with ${m.human_approval_over}: a person must approve` };
-      if (a.currency !== h.currency) return { decision: "ask", why: `human approval is set in ${h.currency}, the amount is in ${a.currency}: a person must approve` };
-      if (compareDecimal(a.amount, h.amount) > 0) return { decision: "ask", why: `${a.amount} ${a.currency} is over ${m.human_approval_over}: a person must approve` };
+      if (!a.currency) return ask(`${a.amount} has no currency, so it cannot be compared with ${m.human_approval_over}: a person must approve`);
+      if (a.currency !== h.currency) return ask(`human approval is set in ${h.currency}, the amount is in ${a.currency}: a person must approve`);
+      if (compareDecimal(a.amount, h.amount) > 0) return ask(`${a.amount} ${a.currency} is over ${m.human_approval_over}: a person must approve`);
     }
   }
-  return { decision: "allow", why: "inside the mandate" };
+  if (argAsk) return { decision: "ask", why: argAsk, ...res };
+  return { decision: "allow", why: "inside the mandate", ...res };
 }
 
 /** The local mandate: --mandate <file>, else STET_MANDATE when it is a local stet-mandate v1 file. */
@@ -95,6 +119,9 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
       approvers: parseApprovers(d.approvers, path),
       expires: typeof d.expires === "string" ? d.expires : undefined,
       amount_actions: amountActions(d.tool_map),
+      // Since 0.16: a malformed or unknown rule makes the whole mandate invalid (fail closed).
+      arg_rules: parseArgRules(d.arg_rules, path),
+      arg_rules_raw: d.arg_rules as Record<string, unknown> | undefined,
     },
   };
 }
@@ -126,13 +153,13 @@ export function spentToday(root: string, action: string, currency: string | unde
   return total;
 }
 
-export function checkAction(root: string, a: ActInput, mandateFile?: string): { decision: Decision; why: string; mandate: string; spent_today?: string } {
+export function checkAction(root: string, a: ActInput, mandateFile?: string): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
   const { doc, path } = loadMandate(mandateFile);
   const spent = a.amount !== undefined ? spentToday(root, a.action, a.currency) : "0";
   return { ...decide(doc, a, today(), spent), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
 }
 
-export interface RecordInput extends ActInput {
+export interface RecordInput extends Omit<ActInput, "args"> {
   agent: string;
   tool?: string;
   args?: string | Buffer; // hashed, never stored
@@ -149,6 +176,35 @@ export interface RecordInput extends ActInput {
   signer?: import("node:crypto").KeyObject;
   checkedBy?: "gateway";
   mandate?: { ref: string; sha256: string };
+  // Since 0.16: the argument rules that passed and the hash of the rule set (from decide). Without them, and with
+  // `args` and a mandate that has rules for the action, recordAction checks the rules on `args` itself.
+  argsChecked?: string[];
+  argsRulesSha256?: string;
+}
+
+/** The argument rules result for a recorded call: from the caller, else from the mandate's rules on the raw args. */
+function recordArgsResult(i: RecordInput): ArgsResult {
+  if (i.argsChecked !== undefined || i.argsRulesSha256 !== undefined) {
+    if (!Array.isArray(i.argsChecked) || !i.argsChecked.every((x) => typeof x === "string") || typeof i.argsRulesSha256 !== "string" || !/^[0-9a-f]{64}$/.test(i.argsRulesSha256)) throw new Error("argsChecked (names) and argsRulesSha256 (sha256 hex) go together");
+    return { args_checked: [...i.argsChecked].sort(), args_rules_sha256: i.argsRulesSha256 };
+  }
+  if (i.args === undefined) return {};
+  let doc: MandateDoc;
+  try {
+    doc = loadMandate(i.mandateFile).doc;
+  } catch {
+    return {}; // no usable mandate: nothing checked, verify reports args_unchecked when the certificate has rules
+  }
+  const rules = doc.arg_rules?.get(i.action);
+  if (!rules) return {};
+  let args: unknown;
+  try {
+    args = JSON.parse(Buffer.isBuffer(i.args) ? i.args.toString("utf8") : i.args);
+  } catch {
+    args = undefined;
+  }
+  const checked = args && typeof args === "object" && !Array.isArray(args) ? checkArgs(rules, args as Record<string, unknown>).checked : [];
+  return { args_checked: checked, args_rules_sha256: argRulesHash(doc.arg_rules_raw?.[i.action]) };
 }
 
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
@@ -244,6 +300,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     } catch {}
   }
   const args_sha256 = i.args !== undefined ? sha(i.args) : i.argsSha256;
+  const argsRes = recordArgsResult(i);
   // The call ran (or was blocked): its receipt is always written. An approval that does not hold is kept as
   // evidence but does not count: approved_by stays empty, so verify reports the call as unapproved.
   let approval: Approval | undefined;
@@ -277,6 +334,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     approved_by: counted ? approval!.approver : i.approval !== undefined ? undefined : i.approvedBy,
     approval,
     checked_by: i.checkedBy,
+    ...argsRes,
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
   }, i.signer);
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
@@ -322,6 +380,10 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     }
     if (r.amount !== undefined && (!AMOUNT_RE.test(r.amount) || !r.currency || !CURRENCY_RE.test(r.currency))) add("bad_act");
     if (r.checked_by !== undefined && r.checked_by !== "gateway") add("bad_act", "checked_by must be gateway or left out");
+    // Since 0.16: args_checked (names) and args_rules_sha256 go together.
+    const hasArgs = r.args_checked !== undefined || r.args_rules_sha256 !== undefined;
+    const argsShapeOk = !hasArgs || (Array.isArray(r.args_checked) && r.args_checked.every((x) => typeof x === "string") && typeof r.args_rules_sha256 === "string" && /^[0-9a-f]{64}$/.test(r.args_rules_sha256));
+    if (!argsShapeOk) add("bad_act", "args_checked (a list of argument names) and args_rules_sha256 (sha256 hex) go together");
     // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
     let approved = false;
     if (r.approval !== undefined) {
@@ -340,6 +402,20 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     }
     if (r.outcome === "blocked") continue; // the call did not run: evidence that the guard worked
     if (m && !m.actions.includes(r.action)) add("action_outside_mandate");
+    // Argument rules (since 0.16): receipts keep hashes only, so verify checks what the signer recorded.
+    if (m && argsShapeOk) {
+      const raw = m.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action) ? m.arg_rules[r.action] : undefined;
+      if (raw !== undefined) {
+        const names = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.keys(raw) : [];
+        if (!hasArgs) add("args_unchecked", `the mandate has argument rules for ${r.action}, the receipt does not say they were checked`);
+        else if (r.args_rules_sha256 !== argRulesHash(raw)) add("args_rules_mismatch", "args_rules_sha256 is not the hash of the certificate's arg_rules for this action");
+        else if (r.decision === "allow") {
+          // An ask may carry a failed rule (on_fail ask): the person approved those values. An allow may not.
+          const missing = names.filter((n) => !r.args_checked!.includes(n));
+          if (missing.length) add("args_unchecked", `rule${missing.length === 1 ? "" : "s"} for ${missing.map((n) => JSON.stringify(n)).join(", ")} did not pass, the decision was allow`);
+        }
+      } else if (hasArgs) add("args_rules_mismatch", `the receipt names argument rules, the certificate's mandate has none for ${r.action}`);
+    }
     if (r.decision === "deny") add("unapproved");
     if (r.decision === "ask") {
       if (approvers) {
