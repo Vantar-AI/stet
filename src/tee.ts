@@ -363,16 +363,26 @@ function extInt(ext: Map<string, Buffer>, oid: string): number {
  * AMD root or one of `extraRoots`. Never throws: anything unexpected is bad_evidence.
  */
 export function verifySevSnp(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date, extraRoots: readonly string[] = []): AttestResult {
+  return verifySevSnpReportData(report, certPems, reportData64(binding), policy, at, extraRoots, "REPORT_DATA is not binding || 32 zero bytes for this receipt key and build");
+}
+
+/**
+ * Since 0.15: the same check with the full 64-byte REPORT_DATA the caller expects (attested inference: the provider's
+ * adapter computes it from the inference binding, INFERENCE.md). `mismatch` is the detail of report_data_mismatch.
+ * Never throws: anything unexpected is bad_evidence.
+ */
+export function verifySevSnpReportData(report: Buffer, certPems: string[], expectedReportData: Buffer, policy: SnpPolicy, at: Date, extraRoots: readonly string[] = [], mismatch = "REPORT_DATA is not the expected report data"): AttestResult {
   const pp = attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": policy }, extraRoots);
   if (pp.length) return { ok: false, platform: "sev-snp", problems: [{ problem: "no_policy", detail: `the attestation policy is not valid: ${pp.join("; ")}` }] };
+  if (!Buffer.isBuffer(expectedReportData) || expectedReportData.length !== 64) return { ok: false, platform: "sev-snp", problems: [{ problem: "bad_evidence", detail: "the expected REPORT_DATA must be 64 bytes" }] };
   try {
-    return verifySevSnpInner(report, certPems, binding, policy, at, trustedArks(extraRoots));
+    return verifySevSnpInner(report, certPems, expectedReportData, mismatch, policy, at, trustedArks(extraRoots));
   } catch (e) {
     return { ok: false, platform: "sev-snp", problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
   }
 }
 
-function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, policy: SnpPolicy, at: Date, trusted: string[]): AttestResult {
+function verifySevSnpInner(report: Buffer, certPems: string[], expectedReportData: Buffer, mismatch: string, policy: SnpPolicy, at: Date, trusted: string[]): AttestResult {
   const problems: AttestResult["problems"] = [];
   const add = (problem: AttestProblem, detail: string) => problems.push({ problem, detail });
   const done = (extra: Partial<AttestResult> = {}): AttestResult => ({ ok: problems.length === 0, platform: "sev-snp", ...extra, problems });
@@ -451,7 +461,7 @@ function verifySevSnpInner(report: Buffer, certPems: string[], binding: Buffer, 
     if (low.length) add("tcb_too_old", `REPORTED_TCB ${low.map((k) => `${k} ${got[k]} < ${policy.min_tcb![k]}`).join(", ")}`);
   }
   const rd = report.subarray(SNP.reportData, SNP.reportData + 64);
-  if (!rd.equals(reportData64(binding))) add("report_data_mismatch", "REPORT_DATA is not binding || 32 zero bytes for this receipt key and build");
+  if (!rd.equals(expectedReportData)) add("report_data_mismatch", mismatch);
   const measurement = report.subarray(SNP.measurement, SNP.measurement + 48).toString("hex");
   const allowed = (policy.measurements ?? []).map((m) => m.toLowerCase());
   if (!allowed.includes(measurement)) add("measurement_not_allowed", `measurement ${measurement} is not in the issuer's allowed list${allowed.length ? "" : " (the list is empty)"}`);

@@ -20,10 +20,11 @@ import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
 import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyTarget } from "./agentverify";
-import { BuildError, archivePath, buildManifest, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
+import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
+import { inferenceMinTcbWarnings, inferencePolicyProblems } from "./inference";
 import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -144,6 +145,10 @@ Certified agents (see AGENT-CERT.md):
   agent attest --tee sev-snp|tdx|nvidia-cc|tpm --evidence <report> [--certs <chain.pem>] [--nonce <nonce.json>]   Put platform
                                evidence into request.json, bound to the receipt key, the build and the issuer's nonce.
                                --binding [--nonce <nonce.json>] prints the report data to use
+  agent attest-inference --provider org:<domain> --adapter generic/1 --evidence <doc> [--nonce <nonce.json>] [--build <build.json>]
+                               (0.15) Put an inference provider's attestation document into request.json (attested
+                               inference, INFERENCE.md); one entry per provider, at most 4. No network.
+                               --binding --provider org:<domain> [--nonce <nonce.json>] prints the 32-byte nonce for the provider
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
@@ -178,6 +183,9 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--trust-extra-root root.pem]   Also trust this vendor root (not pinned): warns, logged as extra_root_sha256
              [--record-nonce]   (0.14) also put hardware.nonce_sha256 in the certificate (needs verifiers 0.14 or later);
                                single use of a nonce is checked against the log either way
+             [--inference-policy policy.json]   (0.15) Verify the request's inference attestations (stet-inference-policy:
+                               providers, allowed deployments, platform policy) and add inference to the certificate
+                               (needs verifiers 0.15 or later); fails when any entry does not verify or was used before
   issuer attest-nonce --key - --state <dir> [--out nonce.json]   A signed fresh nonce for an operator's attestation
                                (policy requires_nonce, max_age_days); the operator runs stet agent attest --nonce <file>
              [--agent agent:<id>] [--receipt-key <public.pem>]   (0.14) the nonce is valid only for this agent and/or
@@ -834,6 +842,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
   if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
+  for (const e of r.inference ?? []) lines.push(`  inference: ${r.inference_attested?.includes(e.provider) ? `attested inference (${e.provider.replace(/^org:/, "")})` : `${e.provider} (not counted: ${r.valid ? "root not pinned" : "the certificate is not valid"})`}, ${e.platform}, deployment ${e.deployment_sha256.slice(0, 16)}…, model ${e.model_sha256.slice(0, 16)}…, checked by the issuer on ${e.verified_on} (${e.adapter})`);
   if (r.key_storage) lines.push(`  key storage: ${r.key_storage.kind} (declared by the operator, not checked: a claim, not proof)`);
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
@@ -1391,6 +1400,67 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       const verified = T.VERIFIED_PLATFORMS.includes(tee);
       return out({ ok: true, request: p, platform: tee, evidence_sha256: attestation!.evidence_sha256, binding: binding.toString("hex"), issuer_verifies: verified }, () => `Added ${tee} evidence to ${p} (${attestation!.evidence_sha256.slice(0, 16)}…)${verified ? "" : `\n  warning: Stet ${VERSION} does not verify ${tee} evidence: the issuer cannot certify it as attested yet`}\n  Send the request to the issuer; it checks the chain and the measurement before it sets hardware (attested).`, flags);
     }
+    case "attest-inference": {
+      // Attested inference (since 0.15, INFERENCE.md, AGENT-CERT.md Attested inference). No network: the operator gets
+      // the provider's document with the provider's own tools, using the binding printed by --binding as the nonce.
+      const I = await import("./inference");
+      const T = await import("./tee");
+      const { sealWith, publicPemOf, samePublicKey } = await import("./keys");
+      const { folderPrivateKey } = await import("./receipts");
+      const p = requestPath(root);
+      if (!existsSync(p)) fail("NOT_FOUND", "no .stet/agent/request.json: run stet agent init first", flags);
+      const req = JSON.parse(readFileSync(p, "utf8")) as AgentRequest;
+      if (!verifyRequest(req)) fail("BAD_ARGS", "request.json does not verify: run stet agent init again", flags);
+      const build = req.agent.build?.sha256 ?? fail("BAD_ARGS", "the request has no build fingerprint: run stet agent build, then stet agent init (the binding covers the receipt key, the build and the provider)", flags);
+      const provider = str(flags, "provider") ?? fail("BAD_ARGS", "--provider org:<domain> is required", flags);
+      if (!I.PROVIDER_RE.test(provider!)) fail("BAD_ARGS", "--provider must be org:<domain>, lowercase (for example org:inference.example)", flags);
+      const nonceFile = str(flags, "nonce");
+      if (nonceFile && !existsSync(nonceFile)) fail("NOT_FOUND", `no such file: ${nonceFile}`, flags);
+      let nonce: import("./tee").AttestNonce | undefined;
+      if (nonceFile) {
+        try {
+          nonce = JSON.parse(readFileSync(nonceFile, "utf8")) as import("./tee").AttestNonce;
+        } catch (e) {
+          fail("BAD_ARGS", `${nonceFile}: ${(e as Error).message}`, flags);
+        }
+        const np = T.nonceShapeProblems(nonce);
+        if (np.length) fail("BAD_ARGS", `${nonceFile} is not a stet-attest-nonce: ${np.join("; ")}`, flags);
+        if (nonce!.agent !== undefined && nonce!.agent !== req.agent.id) fail("BAD_ARGS", `${nonceFile} is for ${nonce!.agent}, this request for ${req.agent.id}: ask the issuer for a nonce for this agent`, flags);
+        if (nonce!.receipt_key_sha256 !== undefined && nonce!.receipt_key_sha256 !== keyFingerprint(req.agent.receipt_key)) fail("BAD_ARGS", `${nonceFile} is for another receipt key: ask the issuer for a nonce for this folder's key`, flags);
+      }
+      const binding = I.inferenceBinding(req.agent.receipt_key, build!, provider!, nonce?.nonce);
+      if (flags.binding === true) {
+        return out({ provider, binding: binding.toString("hex") }, () => [`binding  ${binding.toString("hex")}`, `  Give these 32 bytes to ${provider} as the attestation nonce. With generic/1 the report data is`, "  sha256(canonical {type: stet-inference-report-data, v: 1, nonce, deployment_sha256, models sorted}) || 32 zero bytes (INFERENCE.md)."].join("\n"), flags);
+      }
+      const adapterId = str(flags, "adapter") ?? fail("BAD_ARGS", `--adapter is required (known: ${Object.keys(I.INFERENCE_ADAPTERS).join(", ")}), or --binding to print the nonce for the provider`, flags);
+      const ev = str(flags, "evidence") ?? fail("BAD_ARGS", "--evidence <file> is required (the provider's attestation document)", flags);
+      if (!existsSync(ev!)) fail("NOT_FOUND", `no such file: ${ev}`, flags);
+      // The issuer needs the model the build pins: the request carries the full manifest of agent.build.
+      const bf = str(flags, "build") ?? buildPath(root);
+      if (!existsSync(bf)) fail("NOT_FOUND", `no build manifest at ${bf}: run stet agent build (or pass --build <build.json>)`, flags);
+      let manifest: BuildManifest;
+      try {
+        manifest = JSON.parse(readFileSync(bf, "utf8")) as BuildManifest;
+      } catch (e) {
+        return fail("BAD_ARGS", `${bf}: ${(e as Error).message}`, flags);
+      }
+      if (manifestProblems(manifest).length || manifest.sha256 !== build) fail("BAD_ARGS", `${bf} is not the request's build (agent.build.sha256 ${build!.slice(0, 16)}…): run stet agent build, then stet agent init`, flags);
+      const priv = folderPrivateKey(root);
+      if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) fail("BAD_ARGS", "the folder key is not the request's receipt_key", flags);
+      let entry: import("./inference").InferenceAttestation;
+      try {
+        entry = I.makeInferenceAttestation(provider!, adapterId!, readFileSync(ev!), req.agent.receipt_key, manifest!, nonce);
+      } catch (e) {
+        return fail("BAD_ARGS", (e as Error).message, flags);
+      }
+      // One entry per provider: a new document for the same provider replaces the old one.
+      const list = [...(req.inference_attestations ?? []).filter((x) => x.provider !== provider), entry!];
+      if (list.length > I.MAX_INFERENCE) fail("BAD_ARGS", `too_many_inference: at most ${I.MAX_INFERENCE} providers per certificate`, flags);
+      const { sig: _old, ...body } = req;
+      const next = sealWith(priv, { ...body, inference_attestations: list, build_manifest: manifest! }) as AgentRequest;
+      writeRequest(root, next);
+      return out({ ok: true, request: p, provider, adapter: adapterId, evidence_sha256: entry!.evidence_sha256, binding: binding.toString("hex"), entries: list.length }, () => `Added ${provider} inference evidence (${adapterId}) to ${p} (${entry!.evidence_sha256.slice(0, 16)}…)\n  Send the request to the issuer; it checks the chain, the deployment and the model before it sets inference (needs verifiers 0.15 or later).`, flags);
+    }
     case "wba": {
       // Web Bot Auth: the JWKS to publish and the keyid to put in the certificate (stet agent init --wba-key).
       const pub = str(flags, "pub") ?? fail("BAD_ARGS", "--pub <public.pem> is required (the key the agent signs HTTP requests with)", flags);
@@ -1514,7 +1584,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
           writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
         },
       });
-      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}) }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}), ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}${cert.inference ? `, attested inference (${cert.inference.map((e) => e.provider.replace(/^org:/, "")).join(", ")})` : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "renew": {
       const oldSerial = pos[1] ?? fail("BAD_ARGS", "missing <old-serial>", flags);
@@ -1535,7 +1605,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         ...attestTrust(flags),
         recordNonce: flags["record-nonce"] === true,
       });
-      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires, ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);
@@ -1735,11 +1805,30 @@ const publicKeyPemOfFolder = (root: string) => readFileSync(join(stetDir(root), 
  * adds one vendor root beyond the pinned AMD roots: it prints a warning, and the log line of a certificate whose chain
  * ends in it records extra_root_sha256 (AGENT-CERT.md, Pinned roots).
  */
-function attestTrust(flags: Flags): { attestPolicy?: import("./tee").AttestPolicy; extraRoot?: string } {
+function attestTrust(flags: Flags): { attestPolicy?: import("./tee").AttestPolicy; extraRoot?: string; inferencePolicy?: import("./inference").InferencePolicy } {
   const extraRoot = trustExtraRoot(flags);
   const policy = attestPolicy(flags, extraRoot);
-  if (extraRoot && !policy) fail("BAD_ARGS", "--trust-extra-root needs --attest-policy", flags);
-  return { ...(policy ? { attestPolicy: policy } : {}), ...(extraRoot ? { extraRoot } : {}) };
+  const inference = inferencePolicyFlag(flags, extraRoot);
+  if (extraRoot && !policy && !inference) fail("BAD_ARGS", "--trust-extra-root needs --attest-policy or --inference-policy", flags);
+  return { ...(policy ? { attestPolicy: policy } : {}), ...(extraRoot ? { extraRoot } : {}), ...(inference ? { inferencePolicy: inference } : {}) };
+}
+
+/** --inference-policy <file> (since 0.15): the issuer's stet-inference-policy (INFERENCE.md). */
+function inferencePolicyFlag(flags: Flags, extraRoot?: string): import("./inference").InferencePolicy | undefined {
+  if (flags["inference-policy"] === undefined) return undefined;
+  const f = str(flags, "inference-policy") ?? fail("BAD_ARGS", "--inference-policy needs a file", flags);
+  if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
+  let p: unknown;
+  try {
+    p = JSON.parse(readFileSync(f!, "utf8"));
+  } catch (e) {
+    return fail("BAD_ARGS", `${f}: ${(e as Error).message}`, flags);
+  }
+  const problems = inferencePolicyProblems(p, extraRoot ? [extraRoot] : []);
+  if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-inference-policy: ${problems.join("; ")}`, flags);
+  const policy = p as import("./inference").InferencePolicy;
+  for (const w of inferenceMinTcbWarnings(policy, f!)) process.stderr.write(`${w}\n`);
+  return policy;
 }
 
 function trustExtraRoot(flags: Flags): string | undefined {

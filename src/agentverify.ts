@@ -104,7 +104,10 @@ async function checkOne(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoot
   const r = await checkOneInner(cert, o, roots, known, ctx);
   const done = withDisclosures(await withEvidence(r, cert, o, roots, ctx), cert, known.disclosures);
   // "attested" (since 0.13) only for a certificate that is valid after every check.
-  if (!done.valid) delete done.attested;
+  if (!done.valid) {
+    delete done.attested;
+    delete done.inference_attested; // since 0.15: the same rule for attested inference
+  }
   return done;
 }
 

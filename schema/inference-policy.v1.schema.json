@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/schema/inference-policy.v1.schema.json",
+  "title": "stet-inference-policy v1",
+  "description": "Since 0.15: the issuer's policy for attested inference, stet issuer issue|renew --inference-policy (INFERENCE.md, AGENT-CERT.md Attested inference). Fail closed: unknown fields are refused. Each platform entry is a stet-attest-policy sev-snp entry and can only narrow the pinned AMD roots.",
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "providers"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "const": "stet-inference-policy"
+    },
+    "providers": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^org:[a-z0-9-]+(\\.[a-z0-9-]+)+$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "adapter",
+          "deployments",
+          "platforms"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "adapter": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]{0,31}/[1-9][0-9]{0,3}$",
+            "description": "The adapter that parses this provider's document, for example generic/1 (the provider-neutral stet-inference-evidence format)."
+          },
+          "deployments": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "The provider deployments (deployment_sha256) the issuer accepts."
+          },
+          "platforms": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "sev-snp": {
+                "type": "object",
+                "required": [
+                  "measurements"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "ark_sha256": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "description": "Since 0.14 optional. sha256 of AMD ARK keys (SPKI DER) to accept: a subset of the roots pinned in Stet (src/tee-roots.ts), or a root named with --trust-extra-root. It can only narrow trust. Default: all pinned roots."
+                  },
+                  "measurements": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{96}$"
+                    },
+                    "description": "Allowed launch measurements."
+                  },
+                  "vmpl": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 3,
+                    "description": "Required VMPL of the report. Default 0."
+                  },
+                  "min_tcb": {
+                    "type": "object",
+                    "required": [
+                      "bl",
+                      "tee",
+                      "snp",
+                      "ucode"
+                    ],
+                    "additionalProperties": false,
+                    "description": "Oldest accepted REPORTED_TCB, per component. Strongly recommended: without it, issue and renew print a warning and the log line records min_tcb: none.",
+                    "properties": {
+                      "bl": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      },
+                      "tee": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      },
+                      "snp": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      },
+                      "ucode": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255
+                      }
+                    }
+                  },
+                  "allow_debug": {
+                    "type": "boolean",
+                    "description": "Tests only. Default false."
+                  },
+                  "allow_migrate_ma": {
+                    "type": "boolean",
+                    "description": "Accept MIGRATE_MA (guest policy bit 18). Default false."
+                  },
+                  "allow_evidence_reuse": {
+                    "type": "boolean",
+                    "description": "The issuer may take a report (and its nonce) that is already in its certificates or log. Default false."
+                  },
+                  "requires_nonce": {
+                    "type": "boolean",
+                    "description": "The binding must carry a nonce from stet issuer attest-nonce, signed by this issuer and used once. Default false."
+                  },
+                  "max_age_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 366,
+                    "description": "Only with requires_nonce: the nonce may be at most this many days old at issue time. The report itself has no time."
+                  }
+                },
+                "dependentRequired": {
+                  "max_age_days": [
+                    "requires_nonce"
+                  ]
+                },
+                "if": {
+                  "required": [
+                    "max_age_days"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "requires_nonce": {
+                      "const": true
+                    }
+                  }
+                }
+              }
+            },
+            "description": "Per platform: the platform policy for the provider's report. Only sev-snp is verified in 0.15."
+          }
+        }
+      },
+      "description": "Keyed by provider id org:<domain>."
+    }
+  }
+}
