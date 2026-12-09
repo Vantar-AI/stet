@@ -287,6 +287,8 @@ test("CSV: quoting for comma and semicolon locales, no spreadsheet formulas from
   // R2-001: semicolon Excel splits inside quotes; every piece that would start a formula is guarded
   expect(csvCell("x;=HYPERLINK(A1);")).toBe(`"x;'=HYPERLINK(A1);"`);
   expect(csvCell("x; +1\t@y")).toBe(`"x; '+1\t'@y"`);
+  expect(csvCell('x;"=1+1')).toBe(`"x;""'=1+1"`); // R3-002: a quote after the split
+  expect(csvCell('"=1')).toBe(`"'""=1"`);
   expect(csvCell("a,b")).toBe('"a,b"');
   expect(csvCell("a\tb")).toBe('"a\tb"');
   expect(csvCell(["x", "y"])).toBe("x y");
@@ -356,11 +358,19 @@ test("R2-003: a receipt without a usable id is bad_id, and its approval is never
 
 test("R2-004: a renewed (superseded) certificate is a note, not a problem", () => {
   seed();
-  const cert = { valid: false, status: "invalid", label: null, level: "verified", reasons: ["superseded"], details: ["superseded: renewed as serial 2"], warnings: [], receipts: { ok: true, count: 9, problems: [] } } as unknown as CertCheck;
+  const cert = { valid: false, status: "invalid", label: null, level: "verified", reasons: ["superseded"], details: ["superseded: renewed as serial 2 on 2026-11-30: verify that certificate"], warnings: [], receipts: { ok: true, count: 9, problems: [] } } as unknown as CertCheck;
   const r = base({ cert });
   expect(r.problems).toEqual([]);
-  expect(r.notes.join(" ")).toContain("renewed (superseded)");
-  expect(r.log.head!.to).toBe("2026-11-30");
+  expect(r.notes.join(" ")).toContain("renewed on 2026-11-30 (superseded)");
+  expect(r.log.head!.to).toBe("2026-11-30"); // generated 2026-12-09: the period is over
+  // R3-001: calls after the renewal day are outside this certificate
+  const early = base({ cert: { ...cert, details: ["superseded: renewed as serial 2 on 2026-11-04: verify that certificate"] } });
+  expect(early.problems.filter((p) => p.problem === "outside_certificate").map((p) => p.detail!.slice(6, 16))).toEqual(["2026-11-05", "2026-11-06", "2026-11-07"]);
+  // no renewal day known: superseded stays a problem
+  const unknown = base({ cert: { ...cert, details: ["superseded: renewed"] } });
+  expect(unknown.problems.map((p) => p.problem)).toContain("certificate_superseded");
+  // a report made before its period ends prints no period end in the head
+  expect(base({ generated: "2026-11-20T00:00:00Z" }).log.head!.to).toBeUndefined();
 });
 
 test("R2-006: CLI refuses --format without markdown and --seed without --sample", () => {

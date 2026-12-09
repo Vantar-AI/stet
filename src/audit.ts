@@ -309,6 +309,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   const own: Omit<AuditProblem, "in_period" | "scope">[] = [];
   const certValidFrom = i.cert?.not_before;
   const certValidTo = i.cert?.expires;
+  // A renewed certificate covers the calls up to its renewal day (agentcert.ts: "renewed as <serial> on <day>").
+  const renewedOn = i.cert?.reasons.includes("superseded") ? /\bon (\d{4}-\d{2}-\d{2})\b/.exec(i.cert.details.find((d) => d.startsWith("superseded")) ?? "")?.[1] : undefined;
   for (const { index, line, r, day } of period) {
     const id = str(r.id) ?? `line ${index}`;
     bump(kinds, str(r.kind) ?? "(none)");
@@ -332,6 +334,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (r.checked_by === "gateway" && signer === "agent") own.push({ id, problem: "gateway_unproven", detail: "says checked_by gateway, but is signed by the agent's own key" });
     for (const d of actShape(r)) own.push({ id, problem: "bad_act", detail: d });
     if (certValidFrom && day! < certValidFrom) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, before the certificate's not_before ${certValidFrom}` });
+    if (renewedOn && day! > renewedOn) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after this certificate was renewed on ${renewedOn}: check it against the new certificate` });
     if (certValidTo && day! > certValidTo) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after the certificate expired (${certValidTo})` });
 
     const action = typeof r.action === "string" && r.action ? r.action : "(none)";
@@ -429,8 +432,9 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     // reason (signature, issuer, revoked, expired on the check date, build_changed, superseded, …) counts.
     // superseded: a newer certificate replaced this one. That is normal after a renewal; the calls after the renewal
     // date belong to the new certificate (a note, the auditor compares the dates).
-    if (c.reasons.includes("superseded")) notes.push("this certificate was renewed (superseded): it covers the calls up to the renewal; run a report with the new certificate for the days after");
-    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared" && x !== "superseded")) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
+    // With a known renewal day the later calls are outside_certificate above; without one, superseded stays a problem.
+    if (renewedOn) notes.push(`this certificate was renewed on ${renewedOn} (superseded): it covers the calls up to that day; run a report with the new certificate for the days after`);
+    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared" && !(x === "superseded" && renewedOn))) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
     if (c.level === "self_declared") notes.push("self-declared certificate: the operator wrote the mandate and the approver keys itself; Stet did not check them");
     if (warnings.length) notes.push(`${warnings.length} certificate warning${warnings.length === 1 ? "" : "s"} (see Certificate): read them before you rely on the result`);
   } else {
@@ -439,7 +443,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   }
   if (i.certError) add({ id: "certificate", problem: "certificate_unchecked", detail: i.certError }, false);
   if (i.keptHead && i.keptHead.to === undefined) notes.push("the kept head names no period end: back-dated receipts were not checked (use the head as an earlier report prints it, with its end date)");
-  if (gap) notes.push(`${gap} receipts are dated between the end of the earlier report's period (${i.keptHead!.to}) and the start of this one: no report covers them`);
+  if (gap) notes.push(`${gap} receipts are dated between the end of the earlier report's period (${i.keptHead!.to}) and the start of this one: no report covers them, and back-dating into these days is not checked; run a report for those days`);
   if (headUsed === "none") notes.push("no head checked: lines deleted at the end of the log, and back-dated receipts, cannot be found (pass --head from an earlier report)");
   if (period.length === 0) notes.push("no receipts in the period: check that the log you got is the whole log");
   if (i.sample && !strongSeed(i.sample.seed)) notes.push("the sample seed does not look random (use --seed random after you fixed the head): someone who knows it in advance can shape the sample");
@@ -478,7 +482,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     source: i.source,
     log: {
       count: i.lines.length,
-      head: last !== undefined ? { count: i.lines.length, last_sha256: sha(last), to: i.to } : null,
+      // The period end goes into the head only when the period is over: else the next report would flag normal receipts.
+      head: last !== undefined ? { count: i.lines.length, last_sha256: sha(last), ...(generated.slice(0, 10) > i.to ? { to: i.to } : {}) } : null,
       key_sha256: sha(i.publicPem.trim()),
       before_period: before,
       in_period: period.length,
@@ -522,10 +527,10 @@ const CSV_COLUMNS = ["index", "id", "ts", "started_at", "agent", "action", "amou
  */
 export function csvCell(v: unknown): string {
   let s = v === undefined || v === null ? "" : Array.isArray(v) ? v.join(" ") : String(v);
-  if (/^[\s\u3000]*[=+\-@\uff1d\uff0b\uff0d\uff20]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
+  if (/^[\s\u3000"]*[=+\-@\uff1d\uff0b\uff0d\uff20]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
   // Excel with ";" as list separator honours a quote only at the start of a field, so a quoted cell can still split at
   // an inner ";": guard every formula sign that would start such a piece too.
-  s = s.replace(/([;\t\r\n][\s\u3000]*)([=+\-@\uff1d\uff0b\uff0d\uff20])/g, "$1'$2");
+  s = s.replace(/([;\t\r\n][\s\u3000"]*)([=+\-@\uff1d\uff0b\uff0d\uff20])/g, "$1'$2");
   return /[",;\t\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
