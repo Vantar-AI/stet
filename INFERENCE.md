@@ -6,7 +6,7 @@ Many agents do not run their model themselves. They call an inference provider. 
 
 Stet is neutral here. It trusts only the hardware vendors' roots that it pins in code (AMD today). It does not trust a provider's word, and no provider gets other terms than another. Any provider can produce the provider-neutral document below and needs no code in Stet. A provider with its own document format gets a thin adapter that only parses that format; the checks stay the same for everyone.
 
-Status: draft v1 (stet 0.15, unreleased). Schemas: [`schema/inference-policy.v1.schema.json`](schema/inference-policy.v1.schema.json), the `inference` part in [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json). Certificate rules and limits: [AGENT-CERT.md, Attested inference](AGENT-CERT.md#attested-inference-since-015). Code: `src/inference.ts`. Tests: `test/inference.test.ts`.
+Status: draft v1 (stet 0.15, unreleased). Schemas: [`schema/inference-policy.v1.schema.json`](schema/inference-policy.v1.schema.json), the `inference` part in [`schema/agent-cert.v1.schema.json`](schema/agent-cert.v1.schema.json). Certificate rules and limits: [AGENT-CERT.md, Attested inference](AGENT-CERT.md#attested-inference-since-015). Code: `src/inference.ts`, adapters `src/inference-contrast.ts`, operator fetch `src/inference-fetch.ts`. Tests: `test/inference.test.ts`, `test/inference-contrast.test.ts`, opt-in live check `test/inference-live.test.ts` (`STET_LIVE_INFERENCE=1`).
 
 ## Flow
 
@@ -19,7 +19,7 @@ stet issuer issue request.json … --inference-policy inference-policy.json     
 stet agent verify agent:acme.com/bot                                                              # anyone
 ```
 
-Stet makes no network call for this. The operator fetches the provider's document with the provider's own tools.
+The issuer makes no network call for this: it checks the document in the request. The operator gets the document with the provider's own tools, or lets Stet fetch it (see [Fetch](#fetch-operator-side)).
 
 ## Binding
 
@@ -75,8 +75,79 @@ An adapter turns a provider's own document into the same five things: the platfo
 | Adapter | Document |
 |---|---|
 | `generic/1` | `stet-inference-evidence` v1 above |
+| `contrast/1` | The attestation document of a Contrast coordinator ([below](#adapter-contrast1)) |
 
-A provider-specific adapter is added only for a provider whose format cannot carry the generic report data, and under the same rules: the format must be documented in public so anyone can check the adapter.
+A provider-specific adapter is added only for a provider whose format cannot carry the generic report data, and under the same rules: the format must be documented in public so anyone can check the adapter. An adapter is named after the format, not after a provider: any deployment that emits the format can use it.
+
+## Adapter `contrast/1`
+
+[Contrast](https://github.com/edgelesssys/contrast) runs confidential containers. Its coordinator is a measured SEV-SNP VM. It holds a manifest (the hashes of the allowed workload policies and the reference values of the worker VMs) and attests each worker against it before the worker gets a mesh certificate. `contrast/1` reads the coordinator's attestation document. Stet implements the data format below; it contains no Contrast code. The first user is Privatemode (see [Example](#example-privatemode)); any Contrast-based deployment can use the adapter.
+
+The document is JSON (the decoded `AttestationDoc`), at most 4 MiB:
+
+| Field | Rule |
+|---|---|
+| `version` | The coordinator version, for example `v1.27.0`. Recorded only. |
+| `raw_attestation_doc` | Canonical base64 (at most 64 KiB) of a go-sev-guest `sevsnp.Attestation` protobuf: the SEV-SNP report and the VCEK, ASK and ARK certificates (DER). |
+| `attestation_type` | `[1, 3, 9901, 2, 1]` (SEV-SNP). Other types are refused. |
+| `manifests` | Exactly one manifest, canonical base64 of its JSON. |
+| `policies` | The workload policies, canonical base64 each (1 to 256). |
+| `root_ca`, `mesh_ca` | The coordinator's CA certificates, canonical base64 of PEM (at most 16 KiB each). |
+
+No other field, no key twice (at any depth), valid UTF-8.
+
+**Report.** Stet reads the protobuf strictly: varint and length-delimited fields only, known field numbers only, each field once (extras repeated), minimal varints, nothing left over. It rebuilds the raw 1184-byte report as go-sev-guest `ReportToAbiBytes` does (reserved bytes zero; the bytes after r and s in the signature field must be zero) and checks it with the same SEV-SNP code as every other report. If the rebuild differed in one byte from what the chip signed, the AMD signature would fail. A VLEK certificate is refused (VCEK only). `extras` in the certificate chain (for example a CRL the host adds) are read and not used: the checks are the ones of [AGENT-CERT.md, Issuer checks](AGENT-CERT.md#issuer-checks-sev-snp).
+
+**Deployment.** `deployment_sha256 = sha256(manifest bytes)`. The manifest is the deployment: it lists every policy the coordinator accepts and the reference values (launch measurement, TCB, chip IDs) of the worker VMs.
+
+**Report data.** The coordinator computes it itself from its state:
+
+```
+transition  = sha256( sha256(manifest) || 32 zero bytes )
+report_data = sha256( binding || transition || sha256(root_ca) || sha256(mesh_ca) ) || 32 zero bytes
+```
+
+`binding` is the 32-byte inference binding, sent as the coordinator's nonce. The CA certificates are the PEM bytes as sent. The only caller input is the nonce, so a coordinator image meets the [report data rule](#report-data-rule-normative) when its published source computes the report data this way (the issuer still records its finding per deployment).
+
+**One manifest only.** A coordinator that was given a new manifest sends the whole history, and its report data then chains the transitions. `contrast/1` reads only a coordinator with exactly one manifest (previous transition = 32 zero bytes) and refuses a history (`bad_evidence`). A provider that updates its manifest starts a new coordinator, or a later adapter version reads histories.
+
+**Models.** The models come only from the policies, and only from policies the manifest lists:
+
+1. Each policy's sha256 must be a key of `manifest.Policies`, each listed policy must be sent, none twice. Otherwise `bad_evidence`. A manifest with another key that differs from `Policies` only in case is refused (the coordinator reads JSON keys without regard to case).
+2. A policy text is a Kata agent policy: `version = '0.1.0'`, `algorithm = 'sha256'`, one `policy.rego` string (TOML basic string; only the escapes that mean the same in JSON are read). Anything else is refused.
+3. `policy_data` is defined once in the Rego text, as `policy_data := {…}` at the end, strict JSON.
+4. A model is a container argument (`policy_data.containers[].OCI.Process.Args[]`) that is exactly 64 lowercase hex, in a container whose image is pinned by digest (`@sha256:<64 hex>`). The list is deduplicated and sorted, 1 to 64 models.
+
+In a Privatemode deployment these arguments are the dm-verity root hashes of the model disks (the disk mounter gets the root hash as its last argument, the worker's kernel refuses a disk that does not match it). The adapter cannot know what a 64-hex argument means in another deployment. So the issuer checks the deployment before it lists it and should list `models` for it: the model the operator pins must be one of them.
+
+**What Stet trusts here.** The AMD report proves the coordinator's measured code and its state (manifest, CAs). The coordinator attests the GPU worker VMs (SEV-SNP or TDX) against the manifest's reference values, and each worker's Kata agent enforces its policy, which pins the model disk. Stet does not see the worker or GPU evidence: it trusts that step through the measured coordinator, as in [Limits](#limits).
+
+## Fetch (operator side)
+
+```bash
+STET_INFERENCE_TOKEN=<api key> stet agent attest-inference --provider org:<domain> --adapter <adapter> \
+  --fetch https://<provider>/<attest path> [--header "Name: value"]... [--nonce nonce.json]
+```
+
+Stet computes the inference binding and POSTs `{"Nonce": "<base64 of the 32 bytes>"}`. The answer must be exactly `{"AttestationDoc": "<canonical base64 of the document>"}`. Then the entry goes into `request.json` as with `--evidence`. Rules:
+
+- https only, no user name or password in the URL, no redirects, a 60-second timeout. The host must be a public domain name that resolves to public addresses only.
+- The token comes only from `STET_INFERENCE_TOKEN` and is sent as `Authorization: Bearer <token>` (no flag, never printed). Without the variable no `Authorization` header is sent.
+- `--header "Name: value"` adds a header (repeatable, at most 16). `Authorization`, `Cookie`, `Host`, `Content-Type`, `Content-Length`, `Accept` and the hop-by-hop headers cannot be set.
+- The answer is read up to the adapter's size limit (4/3 of it in base64, plus 4 KiB), then the adapter checks the document as for `--evidence`.
+
+The fetch is operator-side only. The issuer never fetches: it checks the document in the request.
+
+### Example: Privatemode
+
+Privatemode runs its models in a Contrast deployment. On 2026-12-09 its coordinator sent a document with 8 policies and 7 model disks (about 2 MB):
+
+```bash
+STET_INFERENCE_TOKEN=<Privatemode API key> stet agent attest-inference --provider org:privatemode.ai --adapter contrast/1 \
+  --fetch https://api.privatemode.ai/privatemode/v1/attest --header "Privatemode-Version: v1.66.0" --nonce nonce.json
+```
+
+The `Privatemode-Version` header is required by that endpoint (older client versions are refused). The test vector `test/vectors/inference/contrast-privatemode-2026-12-09/` holds a captured document: its report verifies against the pinned AMD Genoa root.
 
 ## Issuer checks
 
@@ -104,7 +175,7 @@ For each entry in `inference_attestations` (at most 4, one per provider, no repo
 
 1. The provider is in the policy (`provider_not_in_policy`), the adapter exists in this Stet version and is the one the policy names (`unknown_adapter`).
 2. The adapter parses the document (`bad_evidence`). `evidence_sha256` is the normal-form hash of the report inside it.
-   The document is at most the adapter's size limit (`generic/1`: 64 KiB decoded), with at most 8 certificates of at most 16384 characters each; the whole request is at most 16 MiB (`bad_evidence`, or refused before reading).
+   The document is at most the adapter's size limit (`generic/1`: 64 KiB decoded, `contrast/1`: 4 MiB), with at most 8 certificates of at most 16384 characters each; the whole request is at most 16 MiB (`bad_evidence`, or refused before reading).
 3. The platform is verified by this Stet version (`unsupported_platform`) and the policy has an entry for it (`no_policy`). Unless `requires_nonce: false`, the entry carries a nonce (`nonce_missing`).
 4. The deployment is in the policy's `deployments` for this provider (`deployment_not_allowed`).
 5. The report passes every SEV-SNP check of the hardware attestation (chain to a pinned root, signature, chip, TCB, guest policy, VMPL), and its measurement is one of that deployment's `measurements`: `bad_chain`, `untrusted_root`, `cert_expired`, `bad_signature`, `chip_mismatch`, `tcb_mismatch`, `tcb_too_old`, `debug_allowed`, `migration_agent_allowed`, `vmpl_mismatch`, `measurement_not_allowed`, `unsupported_product`.

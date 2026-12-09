@@ -531,11 +531,13 @@ The agent's model runs at an inference provider in confidential computing hardwa
 ```bash
 stet agent attest-inference --binding --provider org:inference.example [--nonce nonce.json]     # the nonce for the provider
 stet agent attest-inference --provider org:inference.example --adapter generic/1 --evidence doc.json [--nonce nonce.json]
+stet agent attest-inference --provider org:inference.example --adapter contrast/1 --fetch https://… [--header "Name: value"] [--nonce nonce.json]   # token in STET_INFERENCE_TOKEN
 stet issuer issue request.json … --inference-policy inference-policy.json [--trust-extra-root root.pem]
 ```
 
 - The request carries `inference_attestations: [{provider, adapter, evidence (base64), nonce?, evidence_sha256}]` and `build_manifest` (the full manifest of `agent.build`, for its `model.revision`), signed with the rest by the receipt key. Neither goes into the certificate. `stet agent attest-inference` adds an entry (one per provider, a new one replaces the old one) and signs the request again. Run it after `stet agent init`.
 - The certificate gets `inference: [{provider, adapter, platform, deployment_sha256, model_sha256, verified_on, evidence_sha256, root_sha256, nonce_sha256?}]` and one check `inference` per entry. `nonce_sha256` is there whenever the binding had a nonce (the field is new in 0.15, so there is no opt-in flag as for `hardware`).
+- Adapters in 0.15: `generic/1` (the provider-neutral document) and `contrast/1` (a Contrast coordinator's attestation document: the deployment is the manifest hash, the models are the model disks its policies pin, one manifest only). `--fetch` gets the document from the provider on the operator's machine; the issuer never fetches. Details: [INFERENCE.md, Adapter contrast/1](INFERENCE.md#adapter-contrast1).
 - Opt-in: a certificate has `inference` only when the operator added inference attestations and the issuer passed `--inference-policy`. Every entry must verify, else no certificate is issued.
 - `model_sha256` equals `agent.build.model.revision` (it must be `sha256:<64 hex>`; the prefix is removed; plain hex does not bind) and is in the attested deployment's model list. So the model pin of the build fingerprint is no longer only declared for this provider.
 - The issuer log line records per entry `{provider, evidence_sha256, nonce, min_tcb: "none" (no min_tcb in the policy), extra_root_sha256 (chain ends in the --trust-extra-root key)}`. A report or a nonce is used once in the issuer state, also across `hardware` and `inference`. Renew needs a fresh report.

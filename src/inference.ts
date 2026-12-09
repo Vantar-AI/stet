@@ -9,7 +9,12 @@
 import { manifestProblems, type BuildManifest } from "./build";
 import { canonical, keyFingerprint, sha } from "./keys";
 import { isPinnedArk } from "./tee-roots";
+import { parseStrictJson } from "./strict-json";
+import { CONTRAST_ADAPTER_ID, contrastAdapter } from "./inference-contrast";
 import { attestPolicyProblems, evidenceDigest, nonceShapeProblems, TEE_PLATFORMS, VERIFIED_PLATFORMS, verifySevSnpReportData, type AttestNonce, type AttestProblem, type SnpPolicy, type TeePlatform } from "./tee";
+
+// parseStrictJson lives in strict-json.ts (adapters use it without importing this file); re-exported here.
+export { parseStrictJson };
 
 /** At most this many `inference` entries in a request and in a certificate. */
 export const MAX_INFERENCE = 4;
@@ -25,37 +30,6 @@ export const MAX_CERT_PEM_CHARS = 16_384;
 export const MAX_CERTS = 8;
 /** The whole request at the issuer, when it carries inference attestations (all documents together, base64). */
 export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-
-/**
- * JSON.parse that refuses a key twice in one object, at any depth (JSON.parse keeps the last one silently).
- * Used for the inference policy file and the generic/1 document.
- */
-export function parseStrictJson(text: string): unknown {
-  const value = JSON.parse(text) as unknown; // throws on invalid JSON, so the scan below sees valid JSON only
-  const stack: { obj: boolean; keys: Set<string>; expectKey: boolean }[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === "{") stack.push({ obj: true, keys: new Set(), expectKey: true });
-    else if (c === "[") stack.push({ obj: false, keys: new Set(), expectKey: false });
-    else if (c === "}" || c === "]") stack.pop();
-    else if (c === ",") {
-      const top = stack[stack.length - 1];
-      if (top?.obj) top.expectKey = true;
-    } else if (c === '"') {
-      let j = i + 1;
-      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      const top = stack[stack.length - 1];
-      if (top?.obj && top.expectKey) {
-        const key = JSON.parse(text.slice(i, j + 1)) as string; // decode escapes: "\u0061" and "a" are one key
-        if (top.keys.has(key)) throw new Error(`duplicate key ${JSON.stringify(key)}`);
-        top.keys.add(key);
-        top.expectKey = false;
-      }
-      i = j;
-    }
-  }
-  return value;
-}
 
 /** The provider's domain ("org:x.example" -> "x.example"). */
 export const providerDomain = (provider: string): string => PROVIDER_RE.exec(provider)?.[1] ?? provider;
@@ -239,7 +213,7 @@ const genericAdapter: InferenceAdapter = Object.freeze({
 });
 
 /** The adapters this Stet version knows. Frozen: an adapter is code, added by a release, never at run time. */
-export const INFERENCE_ADAPTERS: Readonly<Record<string, InferenceAdapter>> = Object.freeze(Object.assign(Object.create(null) as Record<string, InferenceAdapter>, { [GENERIC_ADAPTER_ID]: genericAdapter }));
+export const INFERENCE_ADAPTERS: Readonly<Record<string, InferenceAdapter>> = Object.freeze(Object.assign(Object.create(null) as Record<string, InferenceAdapter>, { [GENERIC_ADAPTER_ID]: genericAdapter, [CONTRAST_ADAPTER_ID]: contrastAdapter }));
 
 /** The adapter for an id, or undefined. Own keys only. */
 export function inferenceAdapter(id: string, adapters: Readonly<Record<string, InferenceAdapter>> = INFERENCE_ADAPTERS): InferenceAdapter | undefined {
@@ -373,9 +347,11 @@ export function inferenceAttestationShapeProblems(a: unknown): string[] {
   for (const k of Object.keys(x)) if (!["provider", "adapter", "evidence", "nonce", "evidence_sha256"].includes(k)) p.push(`unknown field inference_attestations.${k}`);
   if (typeof x.provider !== "string" || !PROVIDER_RE.test(x.provider)) p.push("provider must be org:<domain>, lowercase");
   if (typeof x.adapter !== "string" || !ADAPTER_RE.test(x.adapter)) p.push("adapter must be an adapter id like generic/1");
-  // Size first, before any base64 decoding (review #42 round 2, R2-3): the adapter's limit, or the largest one.
-  const limit = typeof x.adapter === "string" && Object.hasOwn(INFERENCE_ADAPTERS, x.adapter) ? INFERENCE_ADAPTERS[x.adapter]!.maxDocumentBytes : Math.max(...Object.values(INFERENCE_ADAPTERS).map((d) => d.maxDocumentBytes));
-  if (typeof x.evidence === "string" && x.evidence.length > Math.ceil(limit / 3) * 4) p.push(`evidence is larger than ${limit} bytes, the limit of ${typeof x.adapter === "string" ? x.adapter : "any adapter"}`);
+  // Size first, before any base64 decoding (review #42 round 2, R2-3): the adapter's limit. An adapter this version
+  // does not know gets the smallest limit (since contrast/1, 4 MiB, it is no longer the largest): it is refused anyway.
+  const known = typeof x.adapter === "string" && Object.hasOwn(INFERENCE_ADAPTERS, x.adapter);
+  const limit = known ? INFERENCE_ADAPTERS[x.adapter as string]!.maxDocumentBytes : Math.min(...Object.values(INFERENCE_ADAPTERS).map((d) => d.maxDocumentBytes));
+  if (typeof x.evidence === "string" && x.evidence.length > Math.ceil(limit / 3) * 4) p.push(`evidence is larger than ${limit} bytes, the limit of ${known ? x.adapter : "an adapter this version does not know (the smallest limit)"}`);
   else if (!isCanonicalBase64(x.evidence)) p.push("evidence must be canonical base64");
   if (x.nonce !== undefined) p.push(...nonceShapeProblems(x.nonce));
   if (typeof x.evidence_sha256 !== "string" || !HEX64.test(x.evidence_sha256)) p.push("evidence_sha256 must be 64 hex characters");
