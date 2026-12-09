@@ -284,6 +284,9 @@ export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[
         else seen.add(de.deployment_sha256);
         if (!Array.isArray(de.measurements) || de.measurements.length === 0 || !de.measurements.every((m) => typeof m === "string" && HEX96.test(m))) out.push(`${at}.measurements must be a non-empty list of 96 lowercase hex characters`);
         if (de.models !== undefined) out.push(...modelListProblems(de.models, `${at}.models`));
+        // contrast/1 takes its models from container arguments in the policies (INFERENCE.md, Adapter contrast/1): the
+        // issuer must name the models it checked for the deployment.
+        else if (e.adapter === "contrast/1") out.push(`${at}.models is required for adapter contrast/1: list the model hashes you checked in the deployment's policies`);
         // The issuer's finding that the measured code fills REPORT_DATA itself (INFERENCE.md, Report data rule).
         if (de.report_data_from_measured_code !== true) out.push(`${at}.report_data_from_measured_code must be true: list a deployment only after checking that its measured code computes REPORT_DATA itself and takes only the 32-byte binding from the caller`);
       }

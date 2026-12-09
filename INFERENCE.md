@@ -113,12 +113,12 @@ report_data = sha256( binding || transition || sha256(root_ca) || sha256(mesh_ca
 
 **Models.** The models come only from the policies, and only from policies the manifest lists:
 
-1. Each policy's sha256 must be a key of `manifest.Policies`, each listed policy must be sent, none twice. Otherwise `bad_evidence`. A manifest with another key that differs from `Policies` only in case is refused (the coordinator reads JSON keys without regard to case).
+1. Each policy's sha256 must be a key of `manifest.Policies`, each listed policy must be sent, none twice. Otherwise `bad_evidence`. A manifest key with non-ASCII characters, or another key that differs from `Policies` only in case, is refused (the coordinator reads JSON keys with Unicode case folding).
 2. A policy text is a Kata agent policy: `version = '0.1.0'`, `algorithm = 'sha256'`, one `policy.rego` string (TOML basic string; only the escapes that mean the same in JSON are read). Anything else is refused.
-3. `policy_data` is defined once in the Rego text, as `policy_data := {…}` at the end, strict JSON.
+3. `policy_data` is defined once in the Rego text, as `policy_data := {…}` at the end, strict JSON. A Rego raw string (backtick) before it is refused: it could hide that line from Rego.
 4. A model is a container argument (`policy_data.containers[].OCI.Process.Args[]`) that is exactly 64 lowercase hex, in a container whose image is pinned by digest (`@sha256:<64 hex>`). The list is deduplicated and sorted, 1 to 64 models.
 
-In a Privatemode deployment these arguments are the dm-verity root hashes of the model disks (the disk mounter gets the root hash as its last argument, the worker's kernel refuses a disk that does not match it). The adapter cannot know what a 64-hex argument means in another deployment. So the issuer checks the deployment before it lists it and should list `models` for it: the model the operator pins must be one of them.
+In a Privatemode deployment these arguments are the dm-verity root hashes of the model disks (the disk mounter gets the root hash as its last argument, the worker's kernel refuses a disk that does not match it). The adapter cannot know what a 64-hex argument means in another deployment, and it reads `policy_data`, not the Rego rules that enforce it. So for `contrast/1` the issuer policy must list `models` for each deployment (a deployment without `models` makes the policy invalid). The issuer lists only models it checked in the deployment's policies, and checks that the Rego rules enforce `policy_data` (container arguments compared exactly). The model the operator pins must be in both lists.
 
 **What Stet trusts here.** The AMD report proves the coordinator's measured code and its state (manifest, CAs). The coordinator attests the GPU worker VMs (SEV-SNP or TDX) against the manifest's reference values, and each worker's Kata agent enforces its policy, which pins the model disk. Stet does not see the worker or GPU evidence: it trusts that step through the measured coordinator, as in [Limits](#limits).
 
@@ -132,7 +132,7 @@ STET_INFERENCE_TOKEN=<api key> stet agent attest-inference --provider org:<domai
 Stet computes the inference binding and POSTs `{"Nonce": "<base64 of the 32 bytes>"}`. The answer must be exactly `{"AttestationDoc": "<canonical base64 of the document>"}`. Then the entry goes into `request.json` as with `--evidence`. Rules:
 
 - https only, no user name or password in the URL, no redirects, a 60-second timeout. The host must be a public domain name that resolves to public addresses only.
-- The token comes only from `STET_INFERENCE_TOKEN` and is sent as `Authorization: Bearer <token>` (no flag, never printed). Without the variable no `Authorization` header is sent.
+- The token comes only from `STET_INFERENCE_TOKEN` (printable ASCII, no spaces) and is sent as `Authorization: Bearer <token>` (no flag, never printed). Without the variable no `Authorization` header is sent.
 - `--header "Name: value"` adds a header (repeatable, at most 16). `Authorization`, `Cookie`, `Host`, `Content-Type`, `Content-Length`, `Accept` and the hop-by-hop headers cannot be set.
 - The answer is read up to the adapter's size limit (4/3 of it in base64, plus 4 KiB), then the adapter checks the document as for `--evidence`.
 
@@ -166,7 +166,7 @@ The `Privatemode-Version` header is required by that endpoint (older client vers
 
 The policy is strict: no unknown fields, no key twice in one object (at any depth; also in the `generic/1` document), lowercase hex of the exact length, at least one provider, one deployment and one platform per provider, each deployment once.
 
-- A deployment is a tuple: `deployment_sha256`, the launch `measurements` that serve it, optional `models` (the issuer accepts only these models there), and `report_data_from_measured_code: true` (the [report data rule](#report-data-rule-normative); required). The report's measurement must be one of that deployment's measurements: a measurement listed for another deployment of the same provider does not count.
+- A deployment is a tuple: `deployment_sha256`, the launch `measurements` that serve it, optional `models` (the issuer accepts only these models there; required with adapter `contrast/1`), and `report_data_from_measured_code: true` (the [report data rule](#report-data-rule-normative); required). The report's measurement must be one of that deployment's measurements: a measurement listed for another deployment of the same provider does not count.
 - A platform entry has the settings of a `stet-attest-policy` `sev-snp` entry ([AGENT-CERT.md, Issuer checks](AGENT-CERT.md#issuer-checks-sev-snp)) without `measurements` (they belong to each deployment): `ark_sha256`, `vmpl`, `min_tcb`, `requires_nonce`, `max_age_days`, `allow_migrate_ma`, `allow_evidence_reuse`, `allow_debug`. They hold for every deployment of the provider.
 - `requires_nonce` is `true` when left out (unlike the attest policy): a provider report has no time of its own. `requires_nonce: false` must be written, and issue and renew then print a warning, as for a missing `min_tcb`.
 - `ark_sha256` can only narrow the pinned AMD roots; another root needs `--trust-extra-root`. With `--trust-extra-root`, every provider entry must name `ark_sha256`, so the extra root counts only where the issuer names it. A policy that names a root that is neither pinned nor the extra root is not valid as a whole.

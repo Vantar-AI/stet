@@ -22,7 +22,7 @@ export function parseHeader(h: string): [string, string] {
   const value = h.slice(i + 1).trim();
   if (!TOKEN_RE.test(name)) throw new Error(`--header name ${JSON.stringify(name.slice(0, 80))} is not a valid header name`);
   if (RESERVED_HEADERS.includes(name.toLowerCase())) throw new Error(`--header ${name} is not allowed${name.toLowerCase() === "authorization" ? ": put the token into STET_INFERENCE_TOKEN" : ""}`);
-  if (/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value) || value.length > 1024) throw new Error(`--header ${name}: the value has control characters or is longer than 1024 characters`);
+  if (!/^[\x20-\x7e\t]*$/.test(value) || value.length > 1024) throw new Error(`--header ${name}: the value must be printable ASCII, at most 1024 characters`);
   return [name, value];
 }
 
@@ -65,7 +65,7 @@ export async function fetchInferenceDocument(o: FetchInferenceOptions): Promise<
     headers[name] = value;
   }
   if (o.token !== undefined) {
-    if (!o.token || /[\u0000- \u007f]/.test(o.token)) throw new Error("STET_INFERENCE_TOKEN is empty or has spaces or control characters");
+    if (!/^[\x21-\x7e]+$/.test(o.token)) throw new Error("STET_INFERENCE_TOKEN must be printable ASCII without spaces");
     headers.authorization = `Bearer ${o.token}`;
   }
   const overall = AbortSignal.timeout(o.timeoutMs ?? FETCH_TIMEOUT_MS);
@@ -75,7 +75,7 @@ export async function fetchInferenceDocument(o: FetchInferenceOptions): Promise<
   try {
     res = await (o.fetchImpl ?? fetch)(url.toString(), { method: "POST", headers, body: JSON.stringify({ Nonce: o.binding.toString("base64") }), redirect: "error", signal: overall });
   } catch (e) {
-    throw new Error(`cannot reach ${where} (${["TimeoutError", "AbortError"].includes((e as Error).name) ? "timeout" : `${(e as Error).message.slice(0, 200)}; redirects are not followed`})`);
+    throw new Error(`cannot reach ${where} (${["TimeoutError", "AbortError"].includes((e as Error).name) ? "timeout" : e instanceof TypeError ? "connection error or redirect (redirects are not followed)" : `${(e as Error).message.slice(0, 200)}; redirects are not followed`})`); // a TypeError can quote a header value
   }
   // The answer is JSON with the document in base64: 4 characters per 3 bytes, plus a little for the JSON around it.
   const maxBody = Math.ceil(o.maxDocumentBytes / 3) * 4 + 4096;

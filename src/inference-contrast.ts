@@ -259,6 +259,9 @@ export function policyModels(policy: Buffer, at = "policy"): string[] {
   if (defs.length !== 1) throw new Error(`${at}: policy_data must be defined exactly once (found ${defs.length})`);
   const m = /^policy_data := \{/m.exec(rego);
   if (!m) throw new Error(`${at}: policy_data must be defined as "policy_data := {" at the start of a line`);
+  // The line count above does not know Rego raw strings: a raw string (backticks) before the definition could hide a
+  // "policy_data :=" line from Rego while this reader takes it. Real policies have none; refuse them.
+  if (rego.slice(0, m.index).includes("`")) throw new Error(`${at}: a raw string (backtick) before policy_data is not read`);
   let data: unknown;
   try {
     data = parseStrictJson(rego.slice(m.index + "policy_data := ".length));
@@ -343,6 +346,9 @@ function manifestPolicyHashes(manifest: Buffer): Set<string> {
   if (!isObject(m)) throw new Error("the manifest must be a JSON object");
   // The coordinator reads the manifest with Go encoding/json, which matches keys without regard to case: a
   // "policies" next to "Policies" could be read differently there than here. Refuse it.
+  // Go folds keys with Unicode simple folding ("Policieſ" matches Policies there): refuse any non-ASCII key, so the
+  // ASCII check below is complete.
+  for (const k of Object.keys(m)) if (!/^[\x20-\x7e]*$/.test(k)) throw new Error(`the manifest has a key with non-ASCII characters: ${JSON.stringify(k.slice(0, 80))}`);
   for (const k of Object.keys(m)) if (k !== "Policies" && k.toLowerCase() === "policies") throw new Error(`the manifest has a key ${JSON.stringify(k)} next to Policies`);
   const pol = m.Policies;
   if (!isObject(pol) || Object.keys(pol).length === 0) throw new Error("manifest.Policies must be a non-empty object");

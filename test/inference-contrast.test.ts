@@ -86,8 +86,8 @@ function operator(dir: string, revision = `sha256:${MODEL}`): { req: AgentReques
 }
 
 const arkOf = (chain: ReturnType<typeof makeChain>) => keyFingerprint(new X509Certificate(chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
-const policyFor = (deployment: string, measurement: string, extra: Record<string, unknown> = {}, ark?: string[]): InferencePolicy =>
-  ({ v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: deployment, measurements: [measurement], report_data_from_measured_code: true }], platforms: { "sev-snp": { ...(ark ? { ark_sha256: ark } : {}), requires_nonce: false, ...extra } } } } }) as InferencePolicy;
+const policyFor = (deployment: string, measurement: string, extra: Record<string, unknown> = {}, ark?: string[], models = [MODEL, GPT_OSS]): InferencePolicy =>
+  ({ v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: deployment, measurements: [measurement], models, report_data_from_measured_code: true }], platforms: { "sev-snp": { ...(ark ? { ark_sha256: ark } : {}), requires_nonce: false, ...extra } } } } }) as InferencePolicy;
 const problemsOf = (r: { problems: { problem: string }[] }) => r.problems.map((p) => p.problem);
 
 // ---------- the real document ----------
@@ -216,7 +216,8 @@ test("real: malformed protobuf (truncated varint, wrong wire type, trailing byte
   const m = rp.indexOf(Buffer.concat([Buffer.from([0x62, 0x30]), att.report.subarray(0x90, 0xc0)]));
   const short = Buffer.concat([rp.subarray(0, m), Buffer.from([0x62, 0x2f]), rp.subarray(m + 2, m + 49), rp.subarray(m + 50)]);
   expect(() => snpReportFromProto(short)).toThrow(/field 12 must be 48 bytes, got 47/);
-  expect(() => snpReportFromProto(Buffer.concat([rp, pbKey(21, 0), pbVarint(256)]))).toThrow();
+  const b21 = rp.indexOf(Buffer.from([0xa8, 0x01, att.report[0x1e8]!])); // field 21 (current_build), one-byte value
+  expect(() => snpReportFromProto(Buffer.concat([rp.subarray(0, b21), pbKey(21, 0), pbVarint(256), rp.subarray(b21 + 3)]))).toThrow(/field 21 must fit in a byte/);
 });
 
 // ---------- synthetic documents (the test chain, a Stet binding as the nonce) ----------
@@ -256,6 +257,14 @@ test("issue: a contrast/1 document bound to the Stet binding verifies end to end
   expect(() => makeInferenceAttestation(PROVIDER, "contrast/1", other, req.agent.receipt_key, build, nonce)).toThrow(/model_not_in_deployment/);
   const otherEntry = { ...entry, evidence: other.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", parseContrast(other).report) };
   expect(problemsOf(verifyInference(otherEntry, ctx))).toEqual(["deployment_not_allowed", "model_not_in_deployment"]);
+  // contrast/1 deployments must list their models; another model than the listed ones is refused.
+  const noModels = JSON.parse(JSON.stringify(policy)) as InferencePolicy;
+  delete (noModels.providers[PROVIDER]!.deployments[0] as { models?: string[] }).models;
+  expect(problemsOf(verifyInference(entry, { ...ctx, policy: noModels }))).toEqual(["no_policy"]);
+  expect(verifyInference(entry, { ...ctx, policy: noModels }).problems[0]!.detail).toContain("models is required for adapter contrast/1");
+  const narrow = JSON.parse(JSON.stringify(policy)) as InferencePolicy;
+  narrow.providers[PROVIDER]!.deployments[0]!.models = ["2".repeat(64)];
+  expect(problemsOf(verifyInference(entry, { ...ctx, policy: narrow }))).toEqual(["model_not_in_deployment"]);
   // A policy naming generic/1 for this provider does not take a contrast/1 entry.
   const gp = { ...policy, providers: { [PROVIDER]: { ...policy.providers[PROVIDER]!, adapter: "generic/1" } } } as InferencePolicy;
   expect(problemsOf(verifyInference(entry, { ...ctx, policy: gp }))).toEqual(["unknown_adapter"]);
@@ -273,6 +282,9 @@ test("synthetic: the manifest decides which policies count; Go's case-insensitiv
   expect(parseErr(makeContrastDoc(n, chain, { policies: [a], manifest: (hs) => Buffer.from(`{"Policies":{"${hs[0]}":{},"${hs[0]}":{}}}`) }))).toMatch(/duplicate key/);
   expect(parseErr(makeContrastDoc(n, chain, { policies: [a], manifest: (hs) => Buffer.from(`{"Policies":{"${hs[0]!.toUpperCase()}":{}}}`) }))).toMatch(/not 64 lowercase hex/);
   expect(parseErr(makeContrastDoc(n, chain, { policies: [a], manifest: () => Buffer.from(`{"Policies":{}}`) }))).toMatch(/non-empty object/);
+  // Go matches "Policieſ" (long s) to Policies by Unicode folding: any non-ASCII manifest key is refused.
+  expect(parseErr(makeContrastDoc(n, chain, { policies: [a], manifest: (hs) => Buffer.from(`{"Policies":{"${hs[0]}":{}},"Policie\u017f":{"${hashOf(b)}":{}}}`) }))).toMatch(/non-ASCII/);
+  expect(parseErr(makeContrastDoc(n, chain, { policies: [a], manifest: (hs) => Buffer.from(`{"Policies":{"${hs[0]}":{}},"\u212aey":1}`) }))).toMatch(/non-ASCII/);
 });
 
 test("synthetic: models come only from 64-hex arguments of digest-pinned containers in policy_data", () => {
@@ -291,6 +303,9 @@ test("synthetic: models come only from 64-hex arguments of digest-pinned contain
   expect(() => policyModels(policyText([], { rego: `package p\npolicy_data := ${JSON.stringify(data)}\nallow := true` }))).toThrow(/not one strict JSON object at the end/);
   expect(() => policyModels(policyText([], { rego: `package p\npolicy_data := {"containers": [], "containers": []}` }))).toThrow(/duplicate key/);
   expect(() => policyModels(policyText([], { rego: "package p\nallow := true" }))).toThrow(/defined exactly once \(found 0\)/);
+  // A Rego raw string can hide a "policy_data :=" line from Rego: refused (review F-2).
+  const hidden = `package p\ndefault CreateContainerRequest := true\nx := \`\npolicy_data := ${JSON.stringify({ ...data, z: "\` # " })}`;
+  expect(() => policyModels(policyText([], { rego: hidden }))).toThrow(/raw string \(backtick\) before policy_data/);
   // The TOML wrapper is fixed; escapes JSON does not mean the same way are refused.
   const wrap = (body: string) => Buffer.from(`version = '0.1.0'\nalgorithm = 'sha256'\n\n[data]\n'policy.rego' = "${body}"\n`);
   const ok = JSON.stringify(`package p\npolicy_data := ${JSON.stringify(data)}`).slice(1, -1);
@@ -384,6 +399,9 @@ test("fetch: https only, public host check first, reserved headers, size cap whi
   expect(await err({ fetchImpl: answer("denied", 401) })).toBe("POST https://api.inference.example/a: HTTP 401");
   expect(await err({ url: "https://api.inference.example/a?key=q", fetchImpl: (async () => Promise.reject(new Error("boom"))) as unknown as typeof fetch })).not.toContain("key=q");
   expect(await err({ token: "has space" })).toMatch(/STET_INFERENCE_TOKEN/);
+  expect(await err({ token: "\u0100secret" })).toMatch(/printable ASCII/);
+  expect(await err({ headers: ["X-A: \u0100"] })).toMatch(/printable ASCII/);
+  expect(await err({ fetchImpl: (async () => Promise.reject(new TypeError("Header has invalid value: 'Bearer tok-secret'"))) as unknown as typeof fetch })).not.toContain("tok-secret");
   for (const m of [await err({ fetchImpl: answer("denied", 403) }), await err({ fetchImpl: (async () => Promise.reject(new Error("boom"))) as unknown as typeof fetch })]) expect(m).not.toContain("tok-secret");
   expect(parseHeader("Privatemode-Version: v1.66.0")).toEqual(["Privatemode-Version", "v1.66.0"]);
 });

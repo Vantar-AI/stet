@@ -44,7 +44,7 @@ test.skipIf(!LIVE)(
       expect(parsed.expectedReportData(binding).equals(parsed.report.subarray(0x50, 0x90))).toBe(true);
 
       const entry = makeInferenceAttestation(PROVIDER, "contrast/1", doc, req.agent.receipt_key, build);
-      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
+      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], models: [GPT_OSS], report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
       const r = verifyInference(entry, { receiptKeyPem: req.agent.receipt_key, buildSha256: build.sha256, build, policy, at: new Date() });
       console.log(`live: verifyInference ok=${r.ok} root ${r.root_sha256} problems ${JSON.stringify(r.problems)}`);
       expect(r.problems).toEqual([]);
