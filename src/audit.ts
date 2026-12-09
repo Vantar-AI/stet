@@ -9,7 +9,9 @@ import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_RE = /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
+// At most 18 digits before the point: a longer amount is a bad form, never summed (no BigInt on megabyte strings).
+const AMOUNT_RE = /^\d{1,18}(?:\.\d{1,8})?$/;
+const KINDS = new Set(["read", "attest", "sign", "deal", "act"]);
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const RAN = new Set(["ok", "error", "unknown"]);
 const RESERVED_ID = /^(certificate|line \d+|head \d+)$/;
@@ -145,12 +147,15 @@ export const AUDIT_LIMITS = [
 ];
 
 function addAmount(a: Amounts, amount: string, currency: string): void {
-  a[currency] = addDecimal(a[currency] ?? "0", amount);
+  a[currency] = addDecimal(Object.hasOwn(a, currency) ? a[currency]! : "0", amount);
 }
 
 function bump(m: Record<string, number>, k: string): void {
-  m[k] = (m[k] ?? 0) + 1;
+  m[k] = (Object.hasOwn(m, k) ? m[k]! : 0) + 1;
 }
+
+/** A counter object without a prototype: keys like __proto__ or constructor from a receipt stay plain keys. */
+const counts = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
 
 function str(v: unknown): string | undefined {
   return typeof v === "string" ? v : undefined;
@@ -191,7 +196,7 @@ function actShape(r: Receipt): string[] {
   const hasA = r.amount !== undefined;
   const hasC = r.currency !== undefined;
   if (hasA !== hasC) out.push("amount and currency go together");
-  if (hasA && (typeof r.amount !== "string" || !AMOUNT_RE.test(r.amount))) out.push("amount is not a decimal with at most 8 places");
+  if (hasA && (typeof r.amount !== "string" || !AMOUNT_RE.test(r.amount))) out.push("amount is not a decimal with at most 18 digits before and 8 after the point");
   if (hasC && (typeof r.currency !== "string" || !CURRENCY_RE.test(r.currency))) out.push("currency is not an ISO 4217 code");
   return out;
 }
@@ -296,7 +301,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   const certProblemsById = new Map<string, string[]>();
   for (const p of i.cert?.receipts?.problems ?? []) certProblemsById.set(p.id, [...(certProblemsById.get(p.id) ?? []), p.problem]);
 
-  const kinds: Record<string, number> = {};
+  const kinds = counts<number>();
   const byAction = new Map<string, AuditReport["actions"][number]>();
   const byApprover = new Map<string, PersonApprovals>();
   const byRequester = new Map<string, { calls: number; with_request: number }>();
@@ -314,6 +319,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   for (const { index, line, r, day } of period) {
     const id = str(r.id) ?? `line ${index}`;
     bump(kinds, str(r.kind) ?? "(none)");
+    if (!KINDS.has(r.kind as string)) own.push({ id, problem: "bad_kind", detail: `kind is not ${[...KINDS].join(", ")}` });
+    if (i.cert?.agent && r.agent !== i.cert.agent) own.push({ id, problem: "agent_mismatch", detail: `the receipt names another agent than the certificate (${i.cert.agent})` });
     const b = str(r.build_sha256);
     if (b) {
       const e = builds.get(b) ?? { receipts: 0, first: r.ts, last: r.ts };
@@ -346,7 +353,9 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     // Certificate problems name receipts by id: without a usable id they cannot be tied to this call, so never "valid".
     const idOk = typeof r.id === "string" && r.id !== "" && idCount.get(r.id) === 1;
     const certP = idOk ? (certProblemsById.get(id) ?? []) : [];
-    const approvalState: ActRow["approval"] = approval ? (approvalsChecked && idOk ? (certP.some((x) => APPROVAL_PROBLEMS.has(x)) ? "bad" : "valid") : "unchecked") : undefined;
+    // "valid" only when the certificate check found nothing at all on this receipt: a bad_act stops that check before
+    // the approval is looked at (act.ts), so any other problem leaves the approval unchecked.
+    const approvalState: ActRow["approval"] = approval ? (approvalsChecked && idOk ? (certP.some((x) => APPROVAL_PROBLEMS.has(x)) ? "bad" : certP.length === 0 && actShape(r).length === 0 ? "valid" : "unchecked") : "unchecked") : undefined;
     const amountOk = typeof r.amount === "string" && AMOUNT_RE.test(r.amount) && typeof r.currency === "string" && CURRENCY_RE.test(r.currency);
     const row: ActRow = {
       index,
@@ -369,7 +378,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       problems: [],
     };
     rows.push(row);
-    const a = byAction.get(action) ?? { action, calls: 0, outcomes: {}, decisions: {}, amounts_ran: {}, not_summed: 0 };
+    const a = byAction.get(action) ?? { action, calls: 0, outcomes: counts<number>(), decisions: counts<number>(), amounts_ran: counts<string>(), not_summed: 0 };
     a.calls++;
     bump(a.outcomes, outcome ?? "(none)");
     bump(a.decisions, decision ?? "(none)");
@@ -383,7 +392,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (decision === "ask") {
       if (!approver) askWithout++;
       else {
-        const p = byApprover.get(approver) ?? { approver, calls: 0, ran: 0, valid: 0, bad: 0, unchecked: 0, name_only: 0, amounts_ran: {} };
+        const p = byApprover.get(approver) ?? { approver, calls: 0, ran: 0, valid: 0, bad: 0, unchecked: 0, name_only: 0, amounts_ran: counts<string>() };
         p.calls++;
         if (ran) p.ran++;
         if (approvalState === "valid") p.valid++;
@@ -526,12 +535,15 @@ const CSV_COLUMNS = ["index", "id", "ts", "started_at", "agent", "action", "amou
  * a formula (after leading spaces, also fullwidth signs) gets a leading '.
  */
 export function csvCell(v: unknown): string {
-  let s = v === undefined || v === null ? "" : Array.isArray(v) ? v.join(" ") : String(v);
-  if (/^[\s\u3000"]*[=+\-@\uff1d\uff0b\uff0d\uff20]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
+  // Agent text in one line (no line breaks, controls or bidi: clean), so a cell can never write a line of its own.
+  const s = clean(v === undefined || v === null ? "" : Array.isArray(v) ? v.join(" ") : String(v));
   // Excel with ";" as list separator honours a quote only at the start of a field, so a quoted cell can still split at
-  // an inner ";": guard every formula sign that would start such a piece too.
-  s = s.replace(/([;\t\r\n][\s\u3000"]*)([=+\-@\uff1d\uff0b\uff0d\uff20])/g, "$1'$2");
-  return /[",;\t\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  // an inner ";": guard every piece that could start a formula. One linear pass: split, then an anchored test per piece.
+  const guarded = s
+    .split(";")
+    .map((piece) => (/^[ \u3000"]*[=+\-@\uff1d\uff0b\uff0d\uff20]/.test(piece) ? `'${piece}` : piece))
+    .join(";");
+  return /[",;]/.test(guarded) ? `"${guarded.replace(/"/g, '""')}"` : guarded;
 }
 
 export function renderCsv(rows: ActRow[]): string {
@@ -546,7 +558,8 @@ export function renderCsv(rows: ActRow[]): string {
  * Agent-written text in one line: no control characters (terminal escapes), no bidi overrides, zero-width
  * characters or line separators (text that reads differently than it is).
  */
-export const clean = (s: unknown) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, "?");
+export const clean = (s: unknown) =>
+  String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u3164\ufeff\uffa0\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g, "?");
 const fmtAmounts = (a: Amounts) => Object.entries(a).map(([c, v]) => `${clean(v)} ${clean(c)}`).join(", ") || "-";
 const fmtCounts = (m: Record<string, number>) => Object.entries(m).map(([k, n]) => `${clean(k)} ${n}`).join(", ");
 const approvalText = (x: ActRow) => (x.approval === "valid" ? " (signed, valid)" : x.approval === "bad" ? " (signed, does not count)" : x.approval === "unchecked" ? " (signed, not checked)" : " (name only)");
@@ -611,7 +624,10 @@ export function renderAuditText(r: AuditReport): string {
 }
 
 /** Agent text in markdown: escaped so it cannot break a table, add markup, or form an entity. */
-const md = (s: unknown) => clean(s).replace(/[\\|`*_<>[\]&#~]/g, (c) => `\\${c}`);
+const md = (s: unknown) =>
+  clean(s)
+    .replace(/[\\|`*_<>[\]&#~:@]/g, (c) => `\\${c}`) // ":" and "@" too: no auto-links from agent text (https://, mailto, @name)
+    .replace(/www\./gi, (w) => `${w.slice(0, 3)}\\.`);
 const mdRow = (cells: (string | number)[]) => `| ${cells.map((c) => md(String(c))).join(" | ")} |`;
 
 export function renderAuditMarkdown(r: AuditReport): string {

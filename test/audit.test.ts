@@ -286,11 +286,12 @@ test("CSV: quoting for comma and semicolon locales, no spreadsheet formulas from
   expect(csvCell("＝1")).toBe("'＝1");
   // R2-001: semicolon Excel splits inside quotes; every piece that would start a formula is guarded
   expect(csvCell("x;=HYPERLINK(A1);")).toBe(`"x;'=HYPERLINK(A1);"`);
-  expect(csvCell("x; +1\t@y")).toBe(`"x; '+1\t'@y"`);
-  expect(csvCell('x;"=1+1')).toBe(`"x;""'=1+1"`); // R3-002: a quote after the split
+  expect(csvCell("x; +1\t@y")).toBe(`"x;' +1?@y"`); // tabs and line breaks become ? (one line per row)
+  expect(csvCell('x;"=1+1')).toBe(`"x;'""=1+1"`); // R3-002: a quote after the split
   expect(csvCell('"=1')).toBe(`"'""=1"`);
   expect(csvCell("a,b")).toBe('"a,b"');
-  expect(csvCell("a\tb")).toBe('"a\tb"');
+  expect(csvCell("a\tb")).toBe("a?b");
+  expect(csvCell("a\nssh-ed25519 AAAA\n")).toBe("a?ssh-ed25519 AAAA?"); // S-004: no line of its own
   expect(csvCell(["x", "y"])).toBe("x y");
   expect(csvCell(undefined)).toBe("");
   expect(csvCell(true)).toBe("true");
@@ -381,4 +382,68 @@ test("R2-006: CLI refuses --format without markdown and --seed without --sample"
   expect(run(["--seed", "random"]).exitCode).toBe(2);
   expect(run(["--cert", ""]).exitCode).toBe(2);
   expect(run(["--head", ""]).exitCode).toBe(2);
+});
+
+test("S-001: a forged approval on a receipt of a bad form is never valid", () => {
+  const other = generateEd25519();
+  const ap = makeApproval(privateKeyFromPem(other.privatePem), { agent: AGENT, action: "issue_refund", amount: "240.00", currency: "USD", by: JANE }, new Date("2026-11-03T10:00:00Z"));
+  const id = act("2026-11-03T10:01:00Z", { action: "issue_refund", amount: "240.00", currency: "USD", outcome: "done", decision: "ask", approved_by: JANE, approval: ap } as unknown as Partial<Receipt>).id;
+  // the certificate check stops at bad_act, before the approval: it reports no approval problem
+  const cert = { valid: false, status: "invalid", label: null, level: "verified", reasons: ["bad_receipts"], details: [], warnings: [], agent: AGENT, mandate: { actions: ["issue_refund"], approvers: [{ id: JANE, key: jane.publicPem }] }, receipts: { ok: false, count: 1, problems: [{ id, problem: "bad_act" }] } } as unknown as CertCheck;
+  const r = base({ cert });
+  expect(r.acts[0]!.approval).toBe("unchecked");
+  expect(r.approvals[0]).toMatchObject({ valid: 0, unchecked: 1 });
+  // and without any certificate problem, a bad form alone also keeps it unchecked
+  const r2 = base({ cert: { ...cert, receipts: { ok: true, count: 1, problems: [] } } as unknown as CertCheck });
+  expect(r2.acts[0]!.approval).toBe("unchecked");
+});
+
+test("S-002: a huge amount is a bad form, not a crash", () => {
+  act("2026-11-02T00:00:00Z", { action: "pay", amount: "9".repeat(100_000), currency: "USD", outcome: "ok", decision: "allow" });
+  act("2026-11-02T01:00:00Z", { action: "pay", amount: "1".repeat(18) + ".5", currency: "USD", outcome: "ok", decision: "allow" });
+  const r = base();
+  expect(r.actions[0]!.amounts_ran).toEqual({ USD: "111111111111111111.5" });
+  expect(r.actions[0]!.not_summed).toBe(1);
+  expect(r.problems.map((p) => p.problem)).toContain("bad_act");
+});
+
+test("S-003: CSV of long whitespace runs is linear", () => {
+  const t0 = performance.now();
+  csvCell("a" + "\t".repeat(300_000) + "=1");
+  csvCell("a;" + " ".repeat(300_000) + "x");
+  expect(performance.now() - t0).toBeLessThan(1000);
+});
+
+test("S-006: kind __proto__ or constructor is counted and flagged; a receipt of another agent is agent_mismatch", () => {
+  writeReceipt(tmp, { kind: "__proto__", agent: AGENT, tool: "t", facts: [], ts: "2026-11-02T00:00:00Z" } as unknown as Parameters<typeof writeReceipt>[1]);
+  writeReceipt(tmp, { kind: "constructor", agent: AGENT, tool: "t", facts: [], ts: "2026-11-02T01:00:00Z" } as unknown as Parameters<typeof writeReceipt>[1]);
+  act("2026-11-02T02:00:00Z", { agent: "agent:evil.com/x", action: "pay", outcome: "ok", decision: "allow", outcome_: 1 } as unknown as Partial<Receipt>);
+  const cert = { valid: true, status: "certified", label: "x", level: "verified", reasons: [], details: [], warnings: [], agent: AGENT, receipts: { ok: true, count: 3, problems: [] } } as unknown as CertCheck;
+  const r = base({ cert });
+  expect(r.kinds["__proto__"]).toBe(1);
+  expect(r.kinds["constructor"]).toBe(1);
+  const probs = r.problems.map((p) => p.problem);
+  expect(probs.filter((p) => p === "bad_kind")).toHaveLength(2);
+  expect(probs).toContain("agent_mismatch");
+  expect(r.ok).toBe(false);
+});
+
+test("S-007: invisible characters are replaced and markdown makes no links from agent text", () => {
+  act("2026-11-02T00:00:00Z", { action: "see https://evil.example/fix www.evil.example @boss", approved_by: "person:ja؜ne­ㅤ@acme.com", decision: "ask", outcome: "ok" } as unknown as Partial<Receipt>);
+  const md = renderAuditMarkdown(base());
+  expect(md).not.toContain("https://evil");
+  expect(md).toContain("https\\://evil");
+  expect(md).toContain("www\\.evil");
+  expect(md).toContain("\\@boss");
+  expect(renderAuditText(base())).toContain("person:ja?ne??@acme.com");
+});
+
+test("S-004: --csv never overwrites a file or follows a symlink", () => {
+  seed();
+  const { symlinkSync, existsSync } = require("node:fs");
+  const victim = join(tmp, "victim.txt");
+  symlinkSync(victim, join(tmp, "acts.csv"));
+  const p = Bun.spawnSync(["bun", CLI, "report", "--audit", "--from", "2026-11-01", "--to", "2026-11-30", "--csv", join(tmp, "acts.csv"), "--json", "--root", tmp], { cwd: tmp, env: { ...process.env } });
+  expect(p.exitCode).toBe(2);
+  expect(existsSync(victim)).toBe(false);
 });
