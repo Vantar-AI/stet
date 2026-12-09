@@ -31,6 +31,8 @@ import { addPerson, loadPeople, peoplePath } from "./people";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
+import { processReporter, type TermStateReporter } from "./termstate";
+import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
 const VERSION = "0.13.0";
@@ -42,6 +44,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   init [--agents-file <AGENTS.md|CLAUDE.md>]   Create .stet/ (config, signing key, agent rules); optionally add the rules to your agent file
   brief                        Two lines for the start of an agent session (hook-friendly, always exit 0)
   check [--stats] [--strict] [--format github]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
+  check --watch [--interval <s>]   Re-run the check (default every 2 s, terminal only), print changes, exit 0 once all facts are valid
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
@@ -207,6 +210,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
 
 Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · --no-receipt
         --mandate <id|uri|file> (or STET_MANDATE): the permission the agent acts under, recorded in receipts
+        --term-state (or STET_TERM_STATE=1; auto in Rex; STET_TERM_STATE=0 turns it off): check and renew report
+          working/done/blocked/error to the terminal with OSC 7501, on stderr, only when stdout and stderr are a terminal
 Exit codes: 0 ok · 1 check found errors · 2 usage or input error`;
 
 type Flags = Record<string, string | boolean>;
@@ -248,7 +253,11 @@ function out(data: unknown, human: () => string, flags: Flags) {
   process.stdout.write(asJson ? JSON.stringify(data, null, 2) + "\n" : human() + "\n");
 }
 
+// OSC 7501 terminal state (opt-in, TTY only): set by the commands that report one.
+let termState: TermStateReporter | undefined;
+
 function fail(code: string, message: string, flags: Flags): never {
+  termState?.emit({ state: "error", msg: message });
   const asJson = flags.json === true || !process.stdout.isTTY;
   if (asJson) process.stdout.write(JSON.stringify({ error: { code, message } }, null, 2) + "\n");
   else process.stderr.write(`stet: ${message}\n`);
@@ -334,6 +343,24 @@ function savedWitnessEntries(root: string, witnessPublicPem: string): import("./
   return out;
 }
 
+/** stet check --watch: re-run the check, print only changes, keep the terminal state live, exit 0 once all facts are valid. */
+async function watchCheck(root: string, flags: Flags, ts: TermStateReporter): Promise<void> {
+  if (flags.json === true || !process.stdout.isTTY) fail("BAD_ARGS", "--watch needs a terminal: it does not work with --json or piped output", flags);
+  const interval = str(flags, "interval") === undefined ? 2 : Number(str(flags, "interval"));
+  if (!Number.isFinite(interval) || interval < 0.1 || interval > 3600) fail("BAD_ARGS", "--interval must be seconds between 0.1 and 3600", flags);
+  const time = () => new Date().toTimeString().slice(0, 8);
+  await watchUntilValid(root, {
+    intervalMs: interval * 1000,
+    onRound: (r, changed) => {
+      if (!changed) return;
+      ts.emit(r.state);
+      const lines = r.ok ? ["✓ all facts valid"] : r.errors;
+      process.stdout.write(`${time()}  ${r.state.msg ?? r.state.state}\n${lines.map((l) => `          ${l}`).join("\n")}\n`);
+    },
+  });
+  process.exitCode = 0;
+}
+
 async function main() {
   const { cmd, pos, flags, repeated, multi } = parseArgs(process.argv.slice(2));
   multiFlags = multi;
@@ -363,9 +390,13 @@ async function main() {
         return out({ ok: true, config: cfg, public_key: keys.pub, agent_rules: rulesPath, agents_file: agentsFile ? resolve(agentsFile) : undefined }, () => `Initialized Stet in ${root}\n  config: ${cfg}\n  public key: ${keys.pub} (commit it; private.pem is gitignored)\n  agent rules: ${rulesPath}${agentsFile ? `\n  added the rules to ${resolve(agentsFile)}` : "\n  add them to your AGENTS.md or CLAUDE.md: stet init --agents-file AGENTS.md"}`, flags);
       }
       case "check": {
+        termState = processReporter({ flag: flags["term-state"] === true, json: flags.json === true });
+        if (flags.watch === true) return await watchCheck(root, flags, termState);
+        termState.emit({ state: "working", msg: "checking facts" });
         const cfg = loadConfig(root);
         const files = scan(root);
         const findings = check(files, { strict: flags.strict === true, expiringDays: cfg.expiring_days });
+        termState.emit(checkState(files, findings));
         const s = stats(files, findings);
         const errors = findings.filter((f) => f.level === "error").length;
         const shown = flags.all === true || flags.strict === true ? findings : findings.filter((f) => f.level !== "info");
@@ -415,6 +446,8 @@ async function main() {
         return;
       }
       case "renew": {
+        termState = processReporter({ flag: flags["term-state"] === true, json: flags.json === true });
+        termState.emit({ state: "working", msg: "building the renew queue" });
         const cfg = loadConfig(root);
         const files = scan(root);
         let tasks = renewQueue(files, { expiringDays: cfg.expiring_days, max: num(flags, "max") ?? 20, includeUncertified: flags["skip-uncertified"] !== true });
@@ -424,6 +457,7 @@ async function main() {
           const first = changed.map((r) => sourceTask(byPath.get(r.file)!, r));
           tasks = [...first, ...tasks.filter((t) => !changed.some((c) => c.file === t.file))].slice(0, num(flags, "max") ?? 20);
         }
+        termState.emit(renewState(tasks));
         return out({ on: today(), tasks }, () => tasks.map((t) => `[${t.risk}] ${t.why.padEnd(11)} ${t.file}\n  → ${t.next}`).join("\n") || "Nothing to renew.", flags);
       }
       case "attest": {
