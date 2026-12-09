@@ -146,6 +146,6 @@ Repo rules (AGENTS.md) for this work:
 ## Decisions (Malte, 07.12.2026)
 
 1. **Material:** model, tools, MCP servers, mandate. The prompt is minor at `verified` and material at `audited`. An operator can mark prompts material at any level (`agent.build.prompts_material: true`).
-2. **Price of a re-check:** Verified includes 4 re-checks per year, then USD 150 each. Audited: USD 1,500 per material change (the auditor reviews the diff and the new behaviour report).
+2. **Price of a re-check:** Verified includes 4 re-checks per year; more are quoted. Audited: each material change is quoted (the auditor reviews the diff and the new behaviour report).
 3. **No grace period.** A material change makes the certificate invalid at once. The operator renews before the rollout: `stet agent diff`, renew request, new certificate, then deploy.
 4. **Compatibility:** keep certificate v1 and add the optional field. AGENT-CERT.md says: "Verifiers before 0.12 reject certificates with `agent.build`."
