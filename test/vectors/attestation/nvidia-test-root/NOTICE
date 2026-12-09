@@ -1,0 +1,10 @@
+Synthetic test vectors made by scripts/make-nvidia-vectors.ts under a TEST root ("Stet TEST NVIDIA Device Identity CA
+(not NVIDIA)"). Not NVIDIA material and never trusted by Stet without an explicit extra root.
+
+report.bin  the nvtrust Hopper sample report (../nvidia-hopper, BSD-3-Clause, see its NOTICE) with the requester nonce
+            5e7e7e5700000000000000000000000000000000000000000000000000000001 and re-signed by the test leaf
+chain.pem   leaf, BROM, ICA, "NVIDIA GH100 Identity" (test), root; the leaf FWID is the sample's FWID
+report-other-fwid.bin, chain-other-fwid.pem  the same report signed by a second leaf whose FWID differs (first byte)
+ocsp-*.der  answers for brom / ica / identity with nonce = the report nonce, valid 1 day from generation;
+            ocsp-brom-revoked (status revoked), ocsp-brom-no-nonce, ocsp-brom-no-next-update; ocsp-identity names
+            its responder by name, the others by key
