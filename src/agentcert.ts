@@ -687,8 +687,9 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
     if (change === "minor") {
       if (!pass("behavior_retest")) throw new Error("a minor build change needs a passing behavior_retest check (stet behave on the new build)");
       if (day > old.expires) throw new Error(`${oldSerial} expired on ${old.expires}: use --reason scheduled`);
-      // The old checks stay true for a minor change; the retest replaces an older one.
-      checks = [...old.checks.filter((c) => !o.checks.some((n) => n.id === c.id)), ...o.checks];
+      // The old checks stay true for a minor change; the retest replaces an older one. An attestation check is never
+      // carried: it was true for the old build only. A fresh report (--attest-policy) adds a new one (review PR #42 F-4).
+      checks = [...old.checks.filter((c) => c.id !== "attestation" && !o.checks.some((n) => n.id === c.id)), ...o.checks];
       days = Math.round((Date.parse(`${old.expires}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000);
     } else if (level === "audited" && !pass("build_review")) {
       throw new Error("a material build change at audited needs a passing build_review check (the auditor reviewed the diff and the new behaviour report)");
