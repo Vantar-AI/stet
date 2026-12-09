@@ -14,6 +14,8 @@ npx @stetdev/stet check         # what in this folder cannot be trusted right no
 
 Install it once with `npm i -g @stetdev/stet` (Node 20+) and the command is `stet`. `bunx @stetdev/stet` works too.
 
+**The core is three commands: `stet check`, `stet attest`, `stet renew`.** Everything else (receipts, agent certificates, hardware attestation, deals) is optional and builds on them.
+
 ```
 error EXPIRED                    pricing/pro-plan.md
       expired on 2026-11-01 (29 days ago)
@@ -263,6 +265,19 @@ We ran `stet check --stats` on the 1,088-file memory folder an AI cofounder uses
 - **31** files had broken YAML frontmatter, so their metadata (type, project, status) silently vanished from search filters.
 - **1** file was an old price list. Its own text said SUPERSEDED, but it was still tagged active, so search served it as current.
 - **7** more active files mixed superseded and current sections in one file.
+
+That folder still runs on Stet every day: a session-start hook runs `stet brief`, and the agent reads its facts through `stet mcp`.
+
+## What does not work yet
+
+- **Only AMD SEV-SNP is verified.** Intel TDX, NVIDIA GPU and TPM evidence can be carried in a request, but it never counts as `attested`.
+- **A declared build is only declared.** At `proof: declared` the operator's own agent reports which model, tools and prompts it runs. This catches mistakes and drift, not an operator who lies on purpose.
+- **Hardware keys on a Mac are not provable.** Apple gives no attestation for Secure Enclave keys of a command-line tool, so such a key never gives `attested`.
+- **A behaviour report is a sample on one day.** It does not prove the agent always answers that way.
+- **One company runs the root.** Vantar Group LLC holds the Stet root key and signs the revocation list. Anyone can verify a certificate with the open code, but trust in the root is trust in one issuer.
+- **Attested inference (next release) does not prove who runs the hardware.** It proves a deployment the issuer lists for a provider, not that this provider's company operates it.
+
+Details: [SECURITY.md](SECURITY.md) and [What a certificate does not prove](AGENT-CERT.md#what-a-certificate-does-not-prove).
 
 ## Spec
 
