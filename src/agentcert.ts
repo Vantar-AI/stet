@@ -11,7 +11,8 @@ import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildM
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
-import { actProblemsAll } from "./act";
+import { actProblemsAll, type RequesterView } from "./act";
+import { parseOnBehalf, type ActionMode, type OnBehalfMode } from "./onbehalf";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import { parseArgRules } from "./argrules";
 import { isPinnedArk } from "./tee-roots";
@@ -66,6 +67,10 @@ export interface MandateSummary {
   human_approval_over?: string;
   approvers?: Approver[]; // since 0.13: who may sign approvals (RECEIPTS.md, Signed approvals)
   arg_rules?: Record<string, unknown>; // since 0.16: copied from the mandate as written (RECEIPTS.md, Argument rules)
+  // since 0.16: may this agent act for another agent (RECEIPTS.md, On behalf of another agent). Only when set.
+  on_behalf?: OnBehalfMode;
+  on_behalf_actions?: Record<string, ActionMode>; // signed_only (0.16): see onbehalf.ts
+  on_behalf_requires_signature?: true;
 }
 
 export interface AgentPart {
@@ -270,6 +275,7 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
       counterparties: typeof doc.counterparties === "string" ? doc.counterparties : undefined,
       human_approval_over: typeof doc.human_approval_over === "string" ? doc.human_approval_over : undefined,
       approvers: parseApprovers(doc.approvers, "stet mandate"),
+      ...parseOnBehalf(doc, "stet mandate"),
     };
     // Since 0.16: a malformed rule fails here, before a certificate names this mandate.
     if (doc.arg_rules !== undefined) {
@@ -886,6 +892,7 @@ export interface VerifyOptions {
   now?: Date; // for next_update of the revocation list; default the clock
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
+  requesters?: Map<string, RequesterView>; // since 0.16: certificates of agents that receipts name in on_behalf_of
 }
 
 /** Checks a minor renewal never carries forward: each was true for the old build only. */
@@ -948,7 +955,14 @@ export function certShapeProblems(c: unknown): string[] {
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
-  if (m?.summary && typeof m.summary === "object") p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
+  if (m?.summary && typeof m.summary === "object") {
+    p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
+    try {
+      parseOnBehalf(m.summary as unknown as Record<string, unknown>, "mandate.summary");
+    } catch (e) {
+      p.push((e as Error).message);
+    }
+  }
   if (m?.summary && typeof m.summary === "object" && (m.summary as MandateSummary).arg_rules !== undefined) {
     try {
       parseArgRules((m.summary as MandateSummary).arg_rules, "mandate.summary");
@@ -982,7 +996,7 @@ export function certShapeProblems(c: unknown): string[] {
  * as undisclosed. Hidden fields may be mandate fields (actions, limits, human_approval_over), so the receipts cannot
  * be checked against the full mandate: problem mandate_hidden (fail closed).
  */
-export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }): NonNullable<CertCheck["receipts"]> {
+export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }, requesters?: Map<string, RequesterView>): NonNullable<CertCheck["receipts"]> {
   const sd = (cert as unknown as { _sd?: unknown })._sd;
   const hidden = view ? view.hidden : Array.isArray(sd) ? sd.length : 0;
   const summary = view ? view.summary : cert.mandate.summary;
@@ -1023,7 +1037,11 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     else warnings.push(`not_via_gateway: ${notVia.length} act receipt${notVia.length === 1 ? "" : "s"} that ran were not signed by the gateway key (first ${notVia[0]})`);
   }
   if (unproven) warnings.push(`gateway_unproven: ${unproven} act receipt${unproven === 1 ? " says" : "s say"} checked_by gateway but ${unproven === 1 ? "is" : "are"} signed by the receipt key${gk ? "" : " (the certificate names no gateway key)"}`);
-  problems.push(...actProblemsAll(summary, acts, warnings));
+  const signerKey = (r: Receipt) => {
+    const k = receiptSigner(cert, r);
+    return k === "gateway" ? cert.agent.gateway_key : k === "agent" ? cert.agent.receipt_key : undefined;
+  };
+  problems.push(...actProblemsAll(summary, acts, warnings, requesters, signerKey));
   if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
   return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}) };
 }
@@ -1153,7 +1171,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   let receipts: CertCheck["receipts"];
   let retest_due = false;
   if (o.receipts) {
-    receipts = checkReceipts(cert, o.receipts, o.mandate);
+    receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.

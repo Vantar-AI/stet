@@ -8,12 +8,13 @@ import { join, resolve } from "node:path";
 import { randomUUID, type KeyObject } from "node:crypto";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { ApprovalNotCounted, checkApproval, decide, loadMandate, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
+import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandate, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
 import { stetDir } from "./config";
-import { canonical, publicPemOf, sha } from "./keys";
+import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
 import { certStatus, stopped, type CertStatusOptions } from "./killswitch";
 import { ensureKeys } from "./receipts";
+import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
 
 const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
@@ -83,7 +84,11 @@ export function moneyArg(args: Record<string, unknown>): string | undefined {
 }
 
 /** Reason codes of a blocked call (GATEWAY.md). */
-export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed";
+export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed" | OnBehalfCode;
+
+/** The tools/call params._meta keys a client sets for a call made on behalf of another agent (since 0.16). */
+export const META_ON_BEHALF_OF = "stet/on_behalf_of";
+export const META_ON_BEHALF_REQUEST = "stet/on_behalf_request";
 
 export interface ToolMapEntry {
   action: string;
@@ -236,6 +241,7 @@ export interface GatewayOptions {
   status?: Omit<CertStatusOptions, "gatewayKey">;
   log?: (line: string) => void;
   cancelGraceMs?: number; // a cancelled call waits this long for the upstream's answer (default 30 s)
+  peerCerts?: string[]; // since 0.16: requesters' certificate files; other requesters are looked up in the registry by agent id
 }
 
 /** Answers the gateway makes up when the call was sent but no upstream answer came: outcome unknown. */
@@ -257,6 +263,7 @@ export class Gateway {
   readonly approvalsDir: string;
   agent = "";
   private gatewayPub?: string;
+  private peerCerts = new Map<string, string>(); // requester agent id -> certificate file
   private lock = new RwLock();
   private log: (line: string) => void;
 
@@ -280,6 +287,18 @@ export class Gateway {
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
     this.log = o.log ?? ((l) => process.stderr.write(`stet gateway: ${l}\n`));
     if (o.key) this.gatewayPub = publicPemOf(o.key);
+    for (const f of o.peerCerts ?? []) {
+      let id: unknown;
+      try {
+        const d = JSON.parse(readFileSync(resolve(f), "utf8")) as { agent?: { id?: unknown }; certificate?: { agent?: { id?: unknown } } };
+        id = (d.certificate ?? d).agent?.id;
+      } catch (e) {
+        throw new Error(`--peer-certs: cannot read ${f}: ${(e as Error).message}`);
+      }
+      if (typeof id !== "string" || !AGENT_ID_RE.test(id)) throw new Error(`--peer-certs: ${f} names no agent id`);
+      if (this.peerCerts.has(id)) throw new Error(`--peer-certs: two certificates for ${id}`);
+      this.peerCerts.set(id, resolve(f));
+    }
   }
 
   /** Load the mandate and check the certificate once. A bad status at start only logs: every call then denies. */
@@ -304,6 +323,11 @@ export class Gateway {
     return certStatus(this.root, this.o.cert, { ...this.o.status, ...(this.gatewayPub ? { gatewayKey: this.gatewayPub } : {}) });
   }
 
+  /** The key that signs this gateway's receipts: a signed request must name it (review F-4). */
+  executorKey(): string {
+    return keyFingerprint(this.gatewayPub ?? readFileSync(join(stetDir(this.root), "keys", "public.pem"), "utf8"));
+  }
+
   /** Does tools/list show this tool (--hide-unmapped)? Only tools whose action is in the mandate. */
   listed(tool: string): boolean {
     const m = mapTool(this.toolMap, tool, {});
@@ -316,7 +340,7 @@ export class Gateway {
    * the client: the upstream one, or a tool error that says why the call was blocked.
    */
   async call(id: string | number, params: unknown, forward: () => Promise<Response>): Promise<Response> {
-    const p = (params && typeof params === "object" && !Array.isArray(params) ? params : {}) as { name?: unknown; arguments?: unknown };
+    const p = (params && typeof params === "object" && !Array.isArray(params) ? params : {}) as { name?: unknown; arguments?: unknown; _meta?: unknown };
     if (typeof p.name !== "string" || !p.name) return { jsonrpc: "2.0", id, error: { code: -32602, message: "tools/call needs params.name" } };
     const tool = p.name;
     const rawArgs = p.arguments === undefined ? {} : p.arguments;
@@ -324,11 +348,17 @@ export class Gateway {
     const args = (argsOk ? rawArgs : {}) as Record<string, unknown>;
     const args_sha256 = sha(canonical(rawArgs ?? null));
     const mapped = argsOk ? mapTool(this.toolMap, tool, args) : ({ ok: false, reason: "bad_arguments", action: this.toolMap?.get(tool)?.action ?? tool, why: "params.arguments must be an object" } as Mapped);
+    // On behalf of another agent (since 0.16): the client names the requester in params._meta. A claim unless signed.
+    const meta = p._meta && typeof p._meta === "object" && !Array.isArray(p._meta) ? (p._meta as Record<string, unknown>) : {};
+    const forRaw = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_OF) ? meta[META_ON_BEHALF_OF] : undefined;
+    const forReq = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_REQUEST) ? meta[META_ON_BEHALF_REQUEST] : undefined;
+    const forAgent = typeof forRaw === "string" && AGENT_ID_RE.test(forRaw) && forRaw !== this.agent ? forRaw : undefined;
+    const metaBad = (forRaw !== undefined && forAgent === undefined) || (forReq !== undefined && forRaw === undefined) ? `params._meta["${META_ON_BEHALF_OF}"] must be another agent's id agent:<domain>/<name>${forReq !== undefined && forRaw === undefined ? `, and is needed with "${META_ON_BEHALF_REQUEST}"` : ""}` : undefined;
     // Calls with an amount run one at a time: the daily sum and the approval order need it (GATEWAY.md, Limits).
     const alone = mapped.ok && mapped.amount !== undefined;
     return this.lock.run(alone, async () => {
       const started_at = new Date().toISOString();
-      const base = { tool, action: mapped.action, args_sha256, started_at };
+      const base = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
       const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
         this.receipt({ ...base, ...money, outcome: "blocked", decision });
@@ -350,6 +380,7 @@ export class Gateway {
       }
       if (now !== this.mandateSha) return block("deny", "mandate_changed", "the mandate file changed since the gateway started: restart the gateway");
       // 2. Mapping and arguments. In observe mode a deny is recorded, not enforced.
+      if (metaBad) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "on_behalf_denied", metaBad);
       if (!mapped.ok) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", mapped.reason, mapped.why);
       // Money-name rule (a safety net; strict_args is the real control): a tool that is NOT in tool_map, under a
       // mandate with approval or limits, whose arguments carry a money-like name at any depth: the amount would
@@ -372,24 +403,49 @@ export class Gateway {
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
-      const d = decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent);
+      const d = decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent, forAgent !== undefined);
       const full = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       if (d.decision === "deny") {
         const why = /has a limit: pass --amount/.test(d.why) ? `${input.action} has a limit: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
         return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", why);
       }
-      if (d.decision === "allow") return this.run(id, full, "allow", forward);
+      // 3b. On behalf of another agent: only stricter than the own decision (RECEIPTS.md, On behalf of another agent).
+      let obo: OnBehalfResult | undefined;
+      if (forAgent) {
+        // The requester's arg_rules (mode both) need the arguments too: the same mapping as for this mandate.
+        const peerArgs: { args?: Record<string, unknown>; allowed?: string[] } = callArgs ? { args: callArgs, allowed: allowedArgs } : (() => {
+          const ra = ruleArgs(this.toolMap?.get(tool), args);
+          return "why" in ra ? {} : { args: ra.args, allowed: [...ra.allowed] };
+        })();
+        obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, at: started_at }, this.o.status ?? {});
+        if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
+      }
+      // A signed request is good for one call: reserve its nonce only when the call runs.
+      const reserve = (): string | undefined => (obo?.nonce && !reserveRequest(this.root, obo.nonce, { agent: this.agent, requester: forAgent, action: input.action, by: "gateway" }) ? "the requester's signed request is reserved by another call already (same nonce): ask the requester again" : undefined);
+      if (d.decision === "allow") {
+        const used = reserve();
+        if (used && !this.o.observe) return block("deny", "requester_unsigned", used);
+        return this.run(id, full, "allow", forward);
+      }
       // 4. ask: a signed approval in the approvals folder, reserved for this call.
-      const found = this.findApproval({ agent: this.agent, ...input, args_sha256, at: started_at });
+      // The request's nonce is reserved just before the approval's (review F-7): a request that cannot run never uses
+      // up a person's approval.
+      let requestUsedWhy: string | undefined;
+      const found = this.findApproval({ agent: this.agent, ...input, args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()), () => obo?.nonce && releaseRequest(this.root, obo.nonce));
+      if (requestUsedWhy && !this.o.observe) return block("deny", "requester_unsigned", requestUsedWhy);
       if (found.approval) return this.run(id, full, "ask", forward, found.approval);
-      if (this.o.observe) return this.run(id, full, "ask", forward);
-      const request = { agent: this.agent, action: input.action, amount: input.amount, currency: input.currency, args_sha256, tool, args_preview: preview(rawArgs), approvals_dir: this.approvalsDir };
+      if (this.o.observe) {
+        reserve();
+        return this.run(id, full, "ask", forward);
+      }
+      const request = { agent: this.agent, action: input.action, amount: input.amount, currency: input.currency, args_sha256, tool, args_preview: preview(rawArgs), approvals_dir: this.approvalsDir, ...(forAgent ? { on_behalf_of: forAgent } : {}) };
       const cmd = [
         "stet act approve",
         `--agent ${this.agent}`,
         `--action ${shellQuote(input.action)}`,
         ...(input.amount !== undefined ? [`--amount ${input.amount} --currency ${input.currency}`] : []),
         `--args-sha256 ${args_sha256}`,
+        ...(forAgent ? [`--for ${forAgent}`] : []),
         "--by person:<you> --key <your person.pem>",
         `--mandate ${shellQuote(resolve(this.o.mandateFile))}`,
         `--out ${shellQuote(join(this.approvalsDir, `${args_sha256.slice(0, 16)}.json`))}`,
@@ -400,7 +456,8 @@ export class Gateway {
   }
 
   /** The first approval in the folder that approves this call and could be reserved. Problems of near misses. */
-  private findApproval(exp: Parameters<typeof checkApproval>[2]): { approval?: unknown; problems: string[] } {
+  private findApproval(exp: Parameters<typeof checkApproval>[2], beforeReserve: () => string | undefined = () => undefined, release: () => void = () => {}): { approval?: unknown; problems: string[] } {
+    let gate: string | undefined | null = null; // null: not asked yet
     const problems: string[] = [];
     let files: string[] = [];
     try {
@@ -437,12 +494,15 @@ export class Gateway {
         problems.push(`${f}: ${p.join("; ")}`);
         continue;
       }
+      if (gate === null) gate = beforeReserve();
+      if (gate) return { problems };
       if (!reserveNonce(this.root, (doc as { nonce: string }).nonce, { agent: exp.agent, action: exp.action, args_sha256: exp.args_sha256, by: "gateway" })) {
         problems.push(`${f}: this approval was reserved by another call already (same nonce)`);
         continue;
       }
       return { approval: doc, problems };
     }
+    if (gate === undefined) release(); // the request was reserved, but no approval: give it back (review N-4)
     return { problems };
   }
 
@@ -482,10 +542,12 @@ export class Gateway {
         signer: this.o.key,
         checkedBy: "gateway",
         mandate: { ref: this.o.mandateFile, sha256: this.mandateSha },
+        onBehalfOf: r.on_behalf_of,
+        onBehalfRequest: r.on_behalf_request,
       });
     } catch (e) {
       // The call happened (or was blocked): never hide a receipt problem.
-      this.log(e instanceof ApprovalNotCounted ? `receipt ${e.receipt.id} written, the approval does not count: ${e.problems.join("; ")}` : `ERROR: could not write the receipt for ${r.tool}: ${(e as Error).message}`);
+      this.log(e instanceof ApprovalNotCounted ? `receipt ${e.receipt.id} written, the approval does not count: ${e.problems.join("; ")}` : e instanceof RequestNotKept ? `receipt ${e.receipt.id} written without the requester's signed request: ${e.problems.join("; ")}` : `ERROR: could not write the receipt for ${r.tool}: ${(e as Error).message}`);
     }
   }
 }
@@ -493,6 +555,8 @@ export class Gateway {
 interface ReceiptBase {
   tool: string;
   action: string;
+  on_behalf_of?: string;
+  on_behalf_request?: unknown;
   amount?: string;
   currency?: string;
   args_sha256: string;

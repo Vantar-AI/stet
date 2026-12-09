@@ -284,6 +284,19 @@
                 }
               }
             },
+            "on_behalf": {
+              "enum": ["deny", "own_mandate", "both"],
+              "description": "Since 0.16: copied from the mandate. May this agent act for another agent (RECEIPTS.md, On behalf of another agent)."
+            },
+            "on_behalf_actions": {
+              "type": "object",
+              "description": "Since 0.16: copied from the mandate. The on_behalf mode per action. signed_only needs approvers.",
+              "additionalProperties": { "enum": ["deny", "own_mandate", "both", "signed_only"] }
+            },
+            "on_behalf_requires_signature": {
+              "const": true,
+              "description": "Since 0.16: copied from the mandate. A call for another agent needs the requester's signed request."
+            },
             "arg_rules": {
               "type": "object",
               "description": "Since 0.16: copied from the mandate as written (RECEIPTS.md, Argument rules). Receipts carry its per-action sha256. Verifiers before 0.16 ignore it.",
@@ -291,7 +304,8 @@
                 "type": "object"
               }
             }
-          }
+          },
+          "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"] }
         },
         "uri": {
           "type": "string"

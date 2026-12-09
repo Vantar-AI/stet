@@ -5,6 +5,7 @@
   "description": "A minimal written permission for one agent: what it may do, up to which amount, for whom. The certificate stores its sha256 and a summary. See AGENT-CERT.md. Stet Standard, (c) Vantar Group LLC.",
   "type": "object",
   "required": ["v", "type", "agent", "actions", "signed_by"],
+  "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"] },
   "additionalProperties": false,
   "properties": {
     "v": { "const": 1 },
@@ -57,6 +58,19 @@
         },
         "dependentRequired": { "amount_arg": ["currency_arg"], "currency_arg": ["amount_arg"], "strict_args": ["allowed_args"], "allowed_args": ["strict_args"] }
       }
+    },
+    "on_behalf": {
+      "enum": ["deny", "own_mandate", "both"],
+      "description": "Since 0.16 (RECEIPTS.md, On behalf of another agent): may this agent run a call for another agent. deny: never. own_mandate: when this mandate allows it; the requester is recorded. both: this mandate and the requester's certificate mandate must both allow it. Left out: no requester concept, and a call claimed for another agent is denied."
+    },
+    "on_behalf_actions": {
+      "type": "object",
+      "description": "Since 0.16: the on_behalf mode for single actions; other actions use on_behalf. signed_only: the action runs only for a request signed by a certified requester whose mandate allows it, or with a person's approval; a plain call becomes ask Needs approvers.",
+      "additionalProperties": { "enum": ["deny", "own_mandate", "both", "signed_only"] }
+    },
+    "on_behalf_requires_signature": {
+      "const": true,
+      "description": "Since 0.16: a call for another agent needs the requester's signed request (stet act request). Without one, the requester is only the caller's claim."
     },
     "arg_rules": {
       "type": "object",
