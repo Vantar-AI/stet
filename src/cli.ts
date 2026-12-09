@@ -232,7 +232,8 @@ function parseArgs(argv: string[]): { cmd?: string; pos: string[]; flags: Flags;
       if (inline !== undefined) flags[k] = inline;
       else if (argv[i + 1] !== undefined && !argv[i + 1]!.startsWith("--")) flags[k] = argv[++i]!;
       else flags[k] = true;
-      if (REPEATABLE.has(k) && typeof flags[k] === "string") (multi[k] ??= []).push(flags[k] as string);
+      // A repeatable flag without a value keeps an empty entry, so the command refuses it instead of dropping it.
+      if (REPEATABLE.has(k)) (multi[k] ??= []).push(typeof flags[k] === "string" ? (flags[k] as string) : "");
     } else pos.push(a);
   }
   return { cmd: pos.shift(), pos, flags, repeated, multi };

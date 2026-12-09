@@ -301,6 +301,9 @@ test("synthetic: models come only from 64-hex arguments of digest-pinned contain
   expect(() => policyModels(Buffer.from(`version = '0.2.0'\nalgorithm = 'sha256'\n\n[data]\n'policy.rego' = "${ok}"\n`))).toThrow(/not the expected policy text/);
   expect(() => policyModels(Buffer.from(`version = '0.1.0'\nalgorithm = 'sha256'\n\n[data]\n'policy.rego' = "${ok}"\n'settings.json' = "{}"\n`))).toThrow(/not the expected policy text/);
   expect(() => policyModels(Buffer.from(`version = '0.1.0'\nalgorithm = 'sha256'\n\n[data]\n'policy.rego' = "a\tb"\n`))).toThrow(/not the expected policy text/);
+  expect(() => policyModels(wrap(`${ok}"x`))).toThrow(/not the expected policy text/); // a raw quote ends the string early
+  expect(() => policyModels(wrap(`${ok}\\`))).toThrow(/escape this adapter does not read/);
+  expect(() => policyModels(wrap("a".repeat(1024 * 1024)))).toThrow(/larger than 1048576 bytes/);
 });
 
 test("synthetic: only VCEK reports; the signature tail and reserved signer bits must be zero; cpuid must be canonical", () => {
@@ -408,6 +411,7 @@ test("CLI: attest-inference --fetch checks its arguments before any network; --h
   expect(local.out).toContain("not a public domain name");
   expect(local.out).not.toContain("tok-secret-cli");
   expect(run(["--provider", PROVIDER, "--adapter", "contrast/1", "--fetch", "https://localhost/a", "--header", "Authorization: Bearer x"]).out).toContain("STET_INFERENCE_TOKEN");
+  expect(run(["--provider", PROVIDER, "--adapter", "contrast/1", "--fetch", "https://localhost/a", "--header"]).out).toContain("Name: value");
   // Other flags still may not be given twice.
   expect(run(["--provider", PROVIDER, "--provider", PROVIDER, "--adapter", "contrast/1"]).out).toContain("flag given twice");
 });

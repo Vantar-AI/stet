@@ -218,19 +218,32 @@ export function readSnpAttestation(raw: Buffer): { report: Buffer; certs: string
 
 // ---------- policies -> models ----------
 
-// The policy text of a Contrast workload (a Kata agent policy): a fixed TOML wrapper around one Rego file.
-const POLICY_WRAPPER = /^version = '0\.1\.0'\nalgorithm = 'sha256'\n\n\[data\]\n'policy\.rego' = "((?:[^"\\\u0000-\u001f\u007f]|\\[^])*)"\n$/;
-// TOML basic-string escapes that mean the same in JSON: \" \\ \b \f \n \r \t and \uXXXX outside the surrogates.
-// Others (\U, \e, \/, a surrogate \u) are refused.
-const tomlEscapesOk = (body: string): boolean => !body.replace(/\\(?:["\\bfnrt]|u([0-9a-fA-F]{4}))/g, (_all, hex?: string) => (hex && /^[dD][89a-fA-F]/.test(hex) ? "\\" : "")).includes("\\");
+// The policy text of a Contrast workload (a Kata agent policy): a fixed TOML wrapper around one Rego file, read by
+// hand (no regular expression over the body: a regex engine can give up on a multi-MB string).
+const POLICY_HEAD = "version = '0.1.0'\nalgorithm = 'sha256'\n\n[data]\n'policy.rego' = \"";
+const POLICY_TAIL = '"\n';
+const MAX_POLICY_BYTES = 1024 * 1024; // the largest real policy seen is about 360 KB
 const IMAGE_PINNED = /@sha256:[0-9a-f]{64}$/;
 
-/** The Rego text of one policy, from the TOML wrapper. */
+/**
+ * The Rego text of one policy, from the TOML wrapper. The body is a TOML basic string; only the escapes that mean the
+ * same in JSON are read: \" \\ \b \f \n \r \t and \uXXXX outside the surrogates (not \U, \e, \/ or a surrogate).
+ */
 function policyRego(policy: Buffer, at: string): string {
-  const m = POLICY_WRAPPER.exec(utf8(policy, at));
-  if (!m) throw new Error(`${at} is not the expected policy text (version 0.1.0, sha256, one policy.rego)`);
-  const body = m[1]!;
-  if (!tomlEscapesOk(body)) throw new Error(`${at}: policy.rego has an escape this adapter does not read`);
+  if (policy.length > MAX_POLICY_BYTES) throw new Error(`${at} is larger than ${MAX_POLICY_BYTES} bytes`);
+  const text = utf8(policy, at);
+  const wrong = `${at} is not the expected policy text (version 0.1.0, sha256, one policy.rego)`;
+  if (!text.startsWith(POLICY_HEAD) || !text.endsWith(POLICY_TAIL) || text.length < POLICY_HEAD.length + POLICY_TAIL.length) throw new Error(wrong);
+  const body = text.slice(POLICY_HEAD.length, text.length - POLICY_TAIL.length);
+  for (let i = 0; i < body.length; i++) {
+    const c = body.charCodeAt(i);
+    if (c === 0x22 || c < 0x20 || c === 0x7f) throw new Error(wrong); // a raw quote ends the string early; raw control characters are not allowed
+    if (c !== 0x5c) continue;
+    const n = body[i + 1];
+    if (n !== undefined && '"\\bfnrt'.includes(n)) i += 1;
+    else if (n === "u" && /^[0-9a-fA-F]{4}$/.test(body.slice(i + 2, i + 6)) && !/^[dD][89a-fA-F]/.test(body.slice(i + 2, i + 6))) i += 5;
+    else throw new Error(`${at}: policy.rego has an escape this adapter does not read`);
+  }
   return JSON.parse(`"${body}"`) as string;
 }
 
