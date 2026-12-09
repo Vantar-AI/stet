@@ -181,6 +181,13 @@ The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a fa
 
 Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
 
+In a swarm, an agent may run a tool for a peer that has no right to it. Set `on_behalf` in the mandate: `deny` (never), `own_mandate` (the receipt names the peer) or `both` (the peer's own mandate must allow it too). Pass the peer with `--for`. Without a request the peer signed (`stet act request`, `--for-request`), the peer's name is only the caller's claim. `on_behalf_requires_signature: true` makes the signature required. This narrows the help-peer gap but does not close it: a helper that hides the peer is limited only by its own mandate. For an action that must never run that way, mark it `signed_only` in `on_behalf_actions`: it then runs only for a signed request or with a person's approval. See [RECEIPTS.md](RECEIPTS.md#on-behalf-of-another-agent-since-016).
+
+```bash
+stet act check --action delete_customer --agent agent:acme.com/helper --args-file args.json \
+  --for agent:peer.com/asker --for-request request.json    # exit 3 unless both mandates allow it
+```
+
 - PraisonAI hooks: [examples/praisonai](examples/praisonai/)
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
 - OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
@@ -293,6 +300,7 @@ That folder still runs on Stet every day: a session-start hook runs `stet brief`
 - **Hardware keys on a Mac are not provable.** Apple gives no attestation for Secure Enclave keys of a command-line tool, so such a key never gives `attested`.
 - **A behaviour report is a sample on one day.** It does not prove the agent always answers that way.
 - **One company runs the root.** Vantar Group LLC holds the Stet root key and signs the revocation list. Anyone can verify a certificate with the open code, but trust in the root is trust in one issuer.
+- **"On behalf of" is a claim unless the requester signs.** Without a signed request, `on_behalf_of` is what the calling agent says. Nothing can prove that a call without it was not made for a peer. The help-peer gap is narrowed, not closed: only actions marked `signed_only` stop a helper that hides the peer.
 - **Attested inference (next release) does not prove who runs the hardware.** It proves a deployment the issuer lists for a provider, not that this provider's company operates it.
 
 Details: [SECURITY.md](SECURITY.md) and [What a certificate does not prove](AGENT-CERT.md#what-a-certificate-does-not-prove).

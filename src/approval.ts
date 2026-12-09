@@ -17,6 +17,7 @@ export interface Approval {
   amount?: string;
   currency?: string;
   args_sha256?: string;
+  on_behalf_of?: string; // since 0.16: the requester the call runs for; absent = only a call with no requester
   approver: string;
   approved_at: string;
   expires_at: string;
@@ -31,6 +32,7 @@ export interface ApprovalInput {
   amount?: string;
   currency?: string;
   argsSha256?: string;
+  onBehalfOf?: string; // since 0.16: the call runs for this agent (stet act approve --for)
   by: string;
   ttl?: string; // 30s, 15m, 2h; default 15m, at most 24h
 }
@@ -42,6 +44,7 @@ export interface ApprovalExpect {
   amount?: string;
   currency?: string;
   args_sha256?: string;
+  on_behalf_of?: string; // since 0.16: the requester the call runs for, if any
   at: string; // ISO time of the action (the receipt ts)
   require_args?: boolean; // since 0.16: the action has argument rules, so the approval must name args_sha256
 }
@@ -54,7 +57,8 @@ const CURRENCY_RE = /^[A-Z]{3}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const NONCE_RE = /^[0-9a-f]{32}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
+const AGENT_RE = /^agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "on_behalf_of", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
 
 /** "15m" → milliseconds. Throws outside 1 s to 24 h. */
 export function parseTtl(ttl: string): number {
@@ -109,6 +113,7 @@ export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()
   if (i.currency !== undefined && !CURRENCY_RE.test(i.currency)) throw new Error("--currency must be an ISO 4217 code like USD");
   if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
   if (i.argsSha256 !== undefined && !HEX64.test(i.argsSha256)) throw new Error("--args-sha256 must be a sha256 hex digest");
+  if (i.onBehalfOf !== undefined && (!AGENT_RE.test(i.onBehalfOf) || i.onBehalfOf === i.agent)) throw new Error("--for must be another agent's id agent:<domain>/<name>");
   const ttl = parseTtl(i.ttl ?? DEFAULT_TTL);
   const body: Omit<Approval, "sig"> = {
     type: "stet-approval",
@@ -118,6 +123,7 @@ export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()
     amount: i.amount,
     currency: i.currency,
     args_sha256: i.argsSha256,
+    on_behalf_of: i.onBehalfOf,
     approver: i.by,
     approved_at: now.toISOString(),
     expires_at: new Date(now.getTime() + ttl).toISOString(),
@@ -143,6 +149,7 @@ export function approvalShapeProblems(a: unknown): string[] {
   if (x.currency !== undefined && (typeof x.currency !== "string" || !CURRENCY_RE.test(x.currency))) p.push("currency must be an ISO 4217 code");
   if ((x.amount === undefined) !== (x.currency === undefined)) p.push("amount and currency go together");
   if (x.args_sha256 !== undefined && (typeof x.args_sha256 !== "string" || !HEX64.test(x.args_sha256))) p.push("args_sha256 must be a sha256 hex digest");
+  if (x.on_behalf_of !== undefined && (typeof x.on_behalf_of !== "string" || !AGENT_RE.test(x.on_behalf_of))) p.push("on_behalf_of must be agent:<domain>/<name>");
   for (const k of ["approved_at", "expires_at"]) if (typeof x[k] === "string" && (!ISO_RE.test(x[k] as string) || Number.isNaN(Date.parse(x[k] as string)))) p.push(`${k} must be an ISO time in UTC`);
   if (!p.length) {
     const life = Date.parse(x.expires_at as string) - Date.parse(x.approved_at as string);
@@ -168,6 +175,8 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
   if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push("args_sha256: the approval is for other arguments");
   // Argument rules (0.16): a person approves values, so the approval must name exactly these arguments.
   if (exp.require_args && x.args_sha256 === undefined) p.push("args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)");
+  // Since 0.16: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
+  if (x.on_behalf_of !== exp.on_behalf_of) p.push(`on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}`);
   const at = Date.parse(exp.at);
   if (Number.isNaN(at)) p.push("the call has no valid time");
   else {

@@ -100,6 +100,9 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe] [--args-file f|-]
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]]
+             [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>]]
+                               (0.16) the call is made for another agent: the mandate's on_behalf decides (deny,
+                               own_mandate, both). Without a signed --for-request, the requester is only a claim.
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
                                --args-file: the call's arguments (JSON object), checked against the mandate's
                                arg_rules (recipient domains, URL hosts, allowed values). Rules but no arguments: deny.
@@ -110,13 +113,18 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
+             [--for agent:<id> [--for-request <request.json>]]   (0.16) the call was made for another agent
                                Signed receipt for one tool call (hashes of arguments and result only).
                                --approval: a signed approval; it must match the call (at --started-at) and a key in the
                                mandate's approvers (no mandate: .stet/people.yml). If not, the receipt is still written
                                without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- | --args-sha256 h]
-             --by person:<email> --key <person.pem>|- [--ttl 15m] [--mandate f] [--out f]
+             --by person:<email> --key <person.pem>|- [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
+  act request --requester agent:<id> --agent agent:<id> --action <name> (--args-file f|- [--canonical] | --args-sha256 h)
+             --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
+                               (0.16) The requester signs one call that another agent makes for it, with this folder's
+                               receipt key. Valid 5 minutes, for one call
   act stop [--reason ".."]     Kill switch: every stet act check denies until stet act resume. STET_STOP=1 does the same
   act resume                   Remove the stop
 
@@ -125,6 +133,8 @@ Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy i
           [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
           [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30]
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
+          [--peer-certs a.json,b.json]   (0.16) requesters' certificates for calls made on behalf of another agent
+                                         (params._meta "stet/on_behalf_of"); others are looked up in the registry
                                Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
                                and gets an act receipt signed with the gateway key (checked_by: gateway)
   gateway keygen --out <dir> [--alg ed25519|p256]   The gateway key (gateway.pem, gateway.pub.pem); name it with stet agent init --gateway-key
@@ -161,6 +171,7 @@ Certified agents (see AGENT-CERT.md):
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
   agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
+             [--for-cert a.json,b.json]   (0.16) certificates of requesters named in on_behalf_of (RECEIPTS.md)
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
   agent show <target>          Same check, longer human summary
 
@@ -1074,6 +1085,7 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
       agent: str(flags, "agent"),
       status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) },
       cancelGraceMs: grace === undefined ? undefined : grace * 1000,
+      peerCerts: list(flags, "peer-certs"),
     });
     if ((str(flags, "upstream-cmd") === undefined) === (str(flags, "upstream-url") === undefined)) die("pass exactly one of --upstream-cmd or --upstream-url");
     await G.serveGateway(g, { upstreamCmd: str(flags, "upstream-cmd"), upstreamUrl: str(flags, "upstream-url"), listen, maxSessions, sessionIdleMs: idle === undefined ? undefined : idle * 1000 });
@@ -1088,7 +1100,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
   // A value flag without a value (--amount --observe) is an error, never a boolean (review G-001).
-  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at"]) {
+  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at", "for", "for-cert", "for-request", "requester", "executor-key"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   // Kill switch: stop and resume need no action.
@@ -1142,9 +1154,37 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           parsedArgs = undefined; // not JSON, or a duplicate key: an action with argument rules then denies (fail closed)
         }
       }
-      const r = A.checkAction(root, { ...input, args: parsedArgs }, str(flags, "mandate"));
+      // --for (since 0.16): the call is made for another agent. Checked after the own decision; it only makes it stricter.
+      const forAgent = str(flags, "for");
+      const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs }, str(flags, "mandate"), forAgent !== undefined);
+      let obo: Awaited<ReturnType<typeof import("./onbehalfcheck").checkOnBehalf>> | undefined;
+      if (forAgent === undefined && (str(flags, "for-cert") !== undefined || str(flags, "for-request") !== undefined)) fail("BAD_ARGS", "--for-cert and --for-request need --for agent:<domain>/<name>", flags);
+      if (forAgent !== undefined) {
+        const OB = await import("./onbehalfcheck");
+        const { keyFingerprint, sha } = await import("./keys");
+        const { publicKeyPem } = await import("./receipts");
+        const agent = str(flags, "agent") ?? fail("BAD_ARGS", "--for needs --agent agent:<id> (the agent that makes the call)", flags);
+        const reqFile = str(flags, "for-request");
+        let request: unknown;
+        if (reqFile !== undefined) {
+          try {
+            request = JSON.parse(readFileSync(resolve(reqFile), "utf8"));
+          } catch {
+            request = null; // unreadable: the check denies it as not valid
+          }
+        }
+        const args = callArgs;
+        const forCert = str(flags, "for-cert");
+        const maxAge = str(flags, "status-max-age");
+        // The executor: this folder's key signs the receipt (stet act record), so a request names it.
+        const executor = request !== undefined ? keyFingerprint(publicKeyPem(root)) : undefined;
+        obo = await OB.checkOnBehalf(root, A.loadMandate(str(flags, "mandate")).doc, { agent: agent!, requester: forAgent, request, forCert: forCert && existsSync(forCert) ? resolve(forCert) : forCert, ...input, args: parsedArgs, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), executor_key_sha256: executor }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) });
+        r.on_behalf = { for: forAgent, ...obo };
+        if (!obo.ok && r.decision !== "deny") Object.assign(r, { decision: "deny", why: obo.why });
+      }
       // --approval: a signed approval for an ask. Valid: exit 0, the decision stays ask (record it with --approval).
       let approval: { approved_by?: string; reserved?: boolean; problems?: string[] } | undefined;
+      let approvalDoc: import("./approval").Approval | undefined;
       const approvalFile = str(flags, "approval");
       if (approvalFile && r.decision === "ask") {
         const agent = str(flags, "agent") ?? fail("BAD_ARGS", "--approval needs --agent agent:<id>", flags);
@@ -1156,9 +1196,28 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           fail("BAD_ARGS", `--approval: cannot read ${approvalFile}: ${(e as Error).message}`, flags);
         }
         const { sha } = await import("./keys");
-        // Valid: the nonce is reserved for this call (.stet/approvals/<nonce>), so a parallel call cannot use it too.
-        const p = A.checkAndReserve(root, doc, { agent: agent!, ...input, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), at: new Date().toISOString() }, str(flags, "mandate"));
-        approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver, reserved: true };
+        // Check only here; the nonce is reserved below, after the requester's request (review F-7).
+        const p = A.checkApproval(root, doc, { agent: agent!, ...input, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), on_behalf_of: forAgent, at: new Date().toISOString() }, str(flags, "mandate"));
+        approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver };
+        if (!p.length) approvalDoc = doc as import("./approval").Approval;
+      }
+      // A signed request is good for one call: reserve its nonce when the call will run (.stet/on-behalf/<nonce>).
+      // First the request, then the approval: a request that cannot be reserved never uses up a person's approval.
+      const runs = observe || r.decision === "allow" || (r.decision === "ask" && !!approval?.approved_by);
+      if (obo?.ok && obo.nonce && runs) {
+        const OB = await import("./onbehalfcheck");
+        if (!OB.reserveRequest(root, obo.nonce, { agent: str(flags, "agent"), requester: forAgent, action })) {
+          const why = "the requester's signed request is reserved by another call already (same nonce): ask the requester again";
+          obo.ok = false;
+          r.on_behalf = { for: forAgent, ...obo, why };
+          Object.assign(r, { decision: "deny", why });
+          approvalDoc = undefined;
+        }
+      }
+      // Valid: the approval's nonce is reserved for this call (.stet/approvals/<nonce>), so a parallel call cannot use it too.
+      if (approvalDoc && r.decision === "ask") {
+        if (A.reserveNonce(root, approvalDoc.nonce, { agent: approvalDoc.agent, action, args_sha256: approvalDoc.args_sha256 })) approval = { approved_by: approvalDoc.approver, reserved: true };
+        else approval = { problems: ["this approval is reserved by another call already (same nonce): ask the person again"] };
       }
       // --observe: report the decision but never block (shadow mode before you enforce).
       if (!observe) process.exitCode = r.decision === "allow" || (r.decision === "ask" && approval?.approved_by) ? 0 : r.decision === "ask" ? 4 : 3;
@@ -1186,6 +1245,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         amount: input.amount,
         currency: input.currency,
         argsSha256: args !== undefined ? sha(args) : str(flags, "args-sha256"),
+        onBehalfOf: str(flags, "for"),
         by: by!,
         ttl: str(flags, "ttl"),
       });
@@ -1193,6 +1253,52 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (!file) return process.stdout.write(JSON.stringify(a, null, 2) + "\n");
       writeFileSync(resolve(file), JSON.stringify(a, null, 2) + "\n");
       return out({ ok: true, file: resolve(file), approver: a.approver, nonce: a.nonce, expires_at: a.expires_at }, () => `Wrote ${file}: ${a.approver} approves ${action} for ${a.agent} until ${a.expires_at}`, flags);
+    }
+    if (pos[0] === "request") {
+      // The requester (since 0.16) signs one call that another agent makes for it, with its own receipt key.
+      const { makeOnBehalfRequest } = await import("./onbehalf");
+      const { folderPrivateKey } = await import("./receipts");
+      const { canonical, keyFingerprint, sha } = await import("./keys");
+      const args = readArg("args");
+      // --canonical: hash the canonical JSON of the arguments, as stet gateway does (default: the bytes, as stet act check).
+      let argsSha: string | undefined = str(flags, "args-sha256");
+      if (args !== undefined) {
+        if (flags.canonical === true) {
+          try {
+            argsSha = sha(canonical(JSON.parse(args.toString())));
+          } catch {
+            fail("BAD_ARGS", "--canonical: the arguments are not JSON", flags);
+          }
+        } else argsSha = sha(args);
+      }
+      // --executor-key: the public key (PEM) of the agent folder or gateway that runs the call, or its certificate
+      // (then agent.gateway_key when set, else agent.receipt_key). The request runs only there.
+      const exFile = str(flags, "executor-key") ?? fail("BAD_ARGS", "--executor-key <public.pem | certificate.json> is required (who runs the call)", flags);
+      let exPem = "";
+      try {
+        const text = readFileSync(resolve(exFile!), "utf8");
+        if (text.trimStart().startsWith("{")) {
+          const d = JSON.parse(text) as { certificate?: { agent?: Record<string, unknown> }; agent?: Record<string, unknown> };
+          const ag = (d.certificate ?? d).agent ?? {};
+          exPem = String(ag.gateway_key ?? ag.receipt_key ?? "");
+        } else exPem = text;
+        exPem = keyFingerprint(exPem);
+      } catch (e) {
+        fail("BAD_ARGS", `--executor-key: cannot read a public key from ${exFile}: ${(e as Error).message}`, flags);
+      }
+      const q = makeOnBehalfRequest(folderPrivateKey(root), {
+        executorKeySha256: exPem,
+        amount: input.amount,
+        currency: input.currency,
+        requester: str(flags, "requester") ?? fail("BAD_ARGS", "--requester agent:<id> is required (this folder's agent, the one that asks)", flags),
+        agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required (the agent that makes the call)", flags),
+        action: action!,
+        argsSha256: argsSha ?? "",
+      });
+      const file = str(flags, "out");
+      if (!file) return process.stdout.write(JSON.stringify(q, null, 2) + "\n");
+      writeFileSync(resolve(file), JSON.stringify(q, null, 2) + "\n");
+      return out({ ok: true, file: resolve(file), requester: q.requester, agent: q.agent, nonce: q.nonce, issued_at: q.issued_at }, () => `Wrote ${file}: ${q.requester} asks ${q.agent} to run ${action} (valid 5 minutes, for one call)`, flags);
     }
     if (pos[0] === "record") {
       const approvalFile = str(flags, "approval");
@@ -1202,6 +1308,15 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           approval = JSON.parse(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
         } catch {
           approval = null; // the call ran: still write its receipt; the approval does not count (exit 1)
+        }
+      }
+      const forRequestFile = str(flags, "for-request");
+      let forRequest: unknown;
+      if (forRequestFile !== undefined) {
+        try {
+          forRequest = JSON.parse(readFileSync(forRequestFile === "-" ? 0 : resolve(forRequestFile), "utf8"));
+        } catch {
+          forRequest = null; // the call ran: still write its receipt; the request is not kept (exit 1)
         }
       }
       let r: import("./receipts").Receipt;
@@ -1220,8 +1335,14 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           approval,
           mandateFile: str(flags, "mandate"),
           startedAt: str(flags, "started-at"),
+          onBehalfOf: str(flags, "for"),
+          onBehalfRequest: forRequest,
         });
       } catch (e) {
+        if (e instanceof A.RequestNotKept) {
+          process.exitCode = 1;
+          return out({ ok: false, written: true, id: e.receipt.id, ts: e.receipt.ts, on_behalf_request_problems: e.problems }, () => `Receipt ${e.receipt.id} written for ${action}, but the signed request is not in it: ${e.problems.join("; ")}`, flags);
+        }
         // The receipt is written, but the approval did not count: exit 1 so the caller sees it.
         if (!(e instanceof A.ApprovalNotCounted)) throw e;
         process.exitCode = 1;
@@ -1232,7 +1353,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   } catch (e) {
     fail("BAD_ARGS", (e as Error).message, flags);
   }
-  fail("BAD_ARGS", "usage: stet act check|record|approve|stop|resume …", flags);
+  fail("BAD_ARGS", "usage: stet act check|record|approve|request|stop|resume …", flags);
 }
 
 async function dealCommand(root: string, pos: string[], flags: Flags) {
@@ -1584,6 +1705,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         receiptsFile: str(flags, "receipts"),
         evidenceDir: str(flags, "evidence") ? resolve(str(flags, "evidence")!) : undefined,
         evidenceKeysFiles: list(flags, "evidence-keys"),
+        forCerts: list(flags, "for-cert"),
       });
       out(report, () => report.results.map((r) => verifyText(r, sub === "show")).join("\n\n"), flags);
       process.exitCode = report.valid ? 0 : 1;

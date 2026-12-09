@@ -188,6 +188,33 @@
       "enum": ["gateway"],
       "description": "Since 0.13, kind act: the mandate check ran in stet gateway, outside the agent (GATEWAY.md). Signed with the certificate's agent.gateway_key."
     },
+    "on_behalf_of": {
+      "type": "string",
+      "pattern": "^agent:[a-z0-9-]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$",
+      "description": "Since 0.16, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent). Without on_behalf_request it is the caller's claim."
+    },
+    "on_behalf_request": {
+      "type": "object",
+      "description": "Since 0.16, kind act: the requester's signed request (stet-on-behalf-request v1), signed with the receipt key of the requester's certificate.",
+      "required": ["type", "v", "requester", "agent", "action", "args_sha256", "executor_key_sha256", "issued_at", "nonce", "key_sha256", "sig"],
+      "dependentRequired": { "amount": ["currency"], "currency": ["amount"] },
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "stet-on-behalf-request" },
+        "v": { "const": 1 },
+        "requester": { "type": "string" },
+        "agent": { "type": "string" },
+        "action": { "type": "string" },
+        "args_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "amount": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "executor_key_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "sha256 of the key that signs the call's receipt (the caller's receipt key or its gateway key)" },
+        "issued_at": { "type": "string", "format": "date-time" },
+        "nonce": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+        "key_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "sig": { "type": "string" }
+      }
+    },
     "approval": {
       "type": "object",
       "description": "Since 0.13, kind act with decision ask: the signed stet-approval (RECEIPTS.md, Signed approvals).",
@@ -224,6 +251,10 @@
         "currency": {
           "type": "string",
           "pattern": "^[A-Z]{3}$"
+        },
+        "on_behalf_of": {
+          "type": "string",
+          "description": "Since 0.16: the approval covers only a call made for this agent. Absent: only a call with no requester."
         },
         "args_sha256": {
           "type": "string",

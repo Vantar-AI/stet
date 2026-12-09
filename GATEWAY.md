@@ -37,6 +37,7 @@ stet gateway --root /srv/stet-gateway \
 | `--cancel-grace <s>` | After the client cancels a call, wait this long for the upstream's answer (default 30). The call keeps its lock meanwhile |
 | `--max-sessions <n>`, `--session-idle <s>` | HTTP: at most this many sessions (default 8), each with its own upstream; a session without messages for this long ends with its upstream (default 1800) |
 | `--root <dir>` | The gateway's folder: receipts, approval reservations, the STOP file, the status cache |
+| `--peer-certs <a.json,b.json>` | (0.16) Certificates of agents that the gateway's agent may act for ([On behalf of another agent](#on-behalf-of-another-agent-since-016)). Other requesters are looked up in the registry by agent id |
 
 Run the gateway in its own folder, as a user the agent cannot act as. Then the agent cannot remove the STOP file, edit the receipts or read the gateway key.
 
@@ -55,6 +56,7 @@ For each `tools/call`:
 1. Kill switch: `.stet/agent/STOP` in the gateway's folder (`stet act stop --root <dir>`), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
 2. Tool name -> action (below).
 3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 7), including the mandate's `arg_rules` (since 0.16) on the call's `arguments`. The daily sum counts the `ok` and `unknown` receipts in the gateway's folder. Then the money-name rule (see [Mapping](#mapping)): under a mandate with `human_approval_over` or limits, a call to a tool that is not in `tool_map` with a money-looking argument name, at any depth, is `bad_arguments`.
+3b. On behalf of another agent (0.16): when the call names a requester in `params._meta`, the on-behalf check of `stet act check --for` runs ([below](#on-behalf-of-another-agent-since-016)). It can only turn the decision into `deny`.
 4. `ask`: the gateway looks in the approvals folder for a `stet-approval` (any `*.json` of at most 64 KiB, newest first, at most 10000 files; more are logged and ignored, so remove used ones) for this agent, action, amount, currency and argument hash, checks it as `stet act check --approval` does, and reserves its nonce (`.stet/approvals/<nonce>`, exclusive create). Without one, the client gets a tool error with the exact approval request and the `stet act approve` command for a person.
 5. `deny`: a tool error. Nothing is sent upstream.
 6. `allow`, or `ask` with an approval: forward. The upstream answer goes to the client unchanged.
@@ -72,6 +74,27 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 | `mapped_action` | deny | A tool that is not in `tool_map` has the name of an action that `tool_map` maps to |
 | `mandate_deny` | deny | The mandate check said deny, also for a failed argument rule (`why` names the argument and the reason, since 0.16) |
 | `approval_required` | ask | No valid approval (also for a failed argument rule with `on_fail: "ask"`, since 0.16). `approval_request` and `command` say what a person must sign; `approvals_rejected` lists the files that did not count and why |
+| `on_behalf_denied` | deny | (0.16) The call names a requester, but the mandate has no `on_behalf`, its mode for the action is `deny`, or the requester id is not valid or is the gateway's own agent |
+| `requester_cert_invalid` | deny | (0.16) The requester's certificate is not good (revoked, expired, unknown, self-declared, hides fields, status unknown) |
+| `requester_unsigned` | deny | (0.16) A signed request is needed and missing, does not verify, or was used before |
+| `requester_not_allowed` | deny | (0.16) Mode `both`: the requester's mandate does not allow the call |
+
+## On behalf of another agent (since 0.16)
+
+In a swarm, the client may run a call for another agent. It names that agent in the `tools/call` params:
+
+```json
+{ "method": "tools/call", "params": { "name": "delete_customer", "arguments": { "id": "c-1" },
+  "_meta": { "stet/on_behalf_of": "agent:peer.com/asker", "stet/on_behalf_request": { "type": "stet-on-behalf-request", "...": "..." } } } }
+```
+
+- `stet/on_behalf_of` is the requester's agent id. `stet/on_behalf_request` is optional: the requester's signed request (`stet act request`), with the action after `tool_map` and `args_sha256` of `arguments`.
+- The gateway runs the check of `stet act check --for` against the mandate's `on_behalf` fields ([RECEIPTS.md](RECEIPTS.md#on-behalf-of-another-agent-since-016)). The requester's certificate comes from `--peer-certs`, else from the registry by agent id, with the gateway's `--registry`, `--offline` and `--status-max-age`. A signed request's nonce is reserved (`.stet/on-behalf/<nonce>`) only when the call is forwarded.
+- A malformed `stet/on_behalf_of`, the gateway's own agent id, or a request without `stet/on_behalf_of` is `on_behalf_denied`. A mandate without `on_behalf` denies every call that names a requester.
+- The receipt gets `on_behalf_of` and, when given, `on_behalf_request`, also for a blocked call. An `approval_required` error names `on_behalf_of` in its `approval_request`, and its `stet act approve` command has `--for`: the approval is valid only for a call made for that agent. `_meta` goes upstream unchanged.
+- A signed request must name the gateway key as `executor_key_sha256` (`stet act request --executor-key <gateway.pub.pem or the certificate>`), and its `args_sha256` is the canonical JSON hash (`stet act request --canonical`). With an amount, it must name the mapped amount and currency.
+- A plain call (no `_meta`) to an action marked `signed_only` in `on_behalf_actions` is `approval_required`: it runs only with a person's approval.
+- Without `stet/on_behalf_request`, the requester is the client's claim. A client that leaves `_meta` out makes a normal call, checked only against the gateway agent's mandate, unless the action is `signed_only`. Set `on_behalf_requires_signature` so that a named requester must have signed the call.
 
 ## Mapping
 

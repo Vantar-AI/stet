@@ -6,9 +6,10 @@ import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
+import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, parseOnBehalf, requestProblems, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
 import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval, type ApprovalExpect, type Approver } from "./approval";
 import { compareDecimal } from "./deal";
-import { sha } from "./keys";
+import { keyFingerprint, sha } from "./keys";
 import { loadPeople } from "./people";
 import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
@@ -38,6 +39,15 @@ export interface MandateDoc extends Omit<MandateSummary, "arg_rules"> {
   arg_rules_raw?: Record<string, unknown>; // the same, as written in the mandate (hashed into receipts)
 }
 
+/**
+ * Since 0.16: a certificate's mandate summary as a mandate for decide (the requester's mandate in mode both).
+ * Its arg_rules are parsed here; a malformed rule throws (the caller denies).
+ */
+export function summaryAsMandate(sum: MandateSummary): MandateDoc {
+  const { arg_rules, ...rest } = sum;
+  return { ...rest, arg_rules: parseArgRules(arg_rules, "the requester's mandate summary"), arg_rules_raw: arg_rules };
+}
+
 /** What the argument rules decided for one call: the rules that passed and the hash of the rule set used. */
 export interface ArgsResult {
   args_checked?: string[];
@@ -60,8 +70,18 @@ export function parseApproval(v: string): { amount: string; currency: string } |
   return m ? { amount: m[1]!, currency: m[2]! } : undefined;
 }
 
-/** The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions. */
-export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0"): { decision: Decision; why: string } & ArgsResult {
+/**
+ * The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions.
+ * Since 0.16: an action marked signed_only in on_behalf_actions becomes ask for a plain call (`withRequester` false):
+ * it runs only with a person's approval, or for a signed request through the on-behalf check.
+ */
+export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0", withRequester = false): { decision: Decision; why: string } & ArgsResult {
+  const d = decideInner(m, a, on, spentToday);
+  if (!withRequester && d.decision !== "deny" && isSignedOnly(m, a.action)) return { ...d, decision: "ask", why: `${a.action} runs only for a request signed by a certified agent whose mandate allows it, or with a person's approval (on_behalf_actions signed_only)` };
+  return d;
+}
+
+function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string): { decision: Decision; why: string } & ArgsResult {
   if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
   if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
   if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
@@ -124,6 +144,7 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
       // Since 0.16: a malformed or unknown rule makes the whole mandate invalid (fail closed).
       arg_rules: parseArgRules(d.arg_rules, path),
       arg_rules_raw: d.arg_rules as Record<string, unknown> | undefined,
+      ...parseOnBehalf(d, path), // since 0.16; throws when malformed
     },
   };
 }
@@ -155,10 +176,21 @@ export function spentToday(root: string, action: string, currency: string | unde
   return total;
 }
 
-export function checkAction(root: string, a: ActInput, mandateFile?: string): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
+export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
   const { doc, path } = loadMandate(mandateFile);
   const spent = a.amount !== undefined ? spentToday(root, a.action, a.currency) : "0";
-  return { ...decide(doc, a, today(), spent), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
+  return { ...decide(doc, a, today(), spent, withRequester), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
+}
+
+/** Since 0.16: today's ok and unknown amounts in this folder for calls made on behalf of `requester` (mode both). */
+export function spentTodayFor(root: string, requester: string, action: string, currency: string | undefined, on = today()): string {
+  let total = "0";
+  for (const { receipt: r } of readReceipts(root)) {
+    if (r.kind !== "act" || r.on_behalf_of !== requester || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
+    if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
+    total = addDecimal(total, r.amount);
+  }
+  return total;
 }
 
 export interface RecordInput extends Omit<ActInput, "args"> {
@@ -182,6 +214,9 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   // `args` and a mandate that has rules for the action, recordAction checks the rules on `args` itself.
   argsChecked?: string[];
   argsRulesSha256?: string;
+  // since 0.16 (RECEIPTS.md, On behalf of another agent): the agent the call was made for, and its signed request.
+  onBehalfOf?: string;
+  onBehalfRequest?: unknown;
 }
 
 /** The argument rules result for a recorded call: from the caller, else from the mandate's rules on the raw args. */
@@ -282,6 +317,13 @@ export function checkAndReserve(root: string, approval: unknown, exp: ApprovalEx
   return [];
 }
 
+/** Thrown after the receipt was written when the requester's signed request could not be kept (verify reports it). */
+export class RequestNotKept extends Error {
+  constructor(public receipt: Receipt, public problems: string[]) {
+    super(`receipt ${receipt.id} written, but the requester's signed request is not in it: ${problems.join("; ")}`);
+  }
+}
+
 /** Thrown after the receipt was written when the approval did not count (verify will report it). */
 export class ApprovalNotCounted extends Error {
   constructor(public receipt: Receipt, public problems: string[]) {
@@ -298,6 +340,9 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
   for (const [k, v] of [["--args-sha256", i.argsSha256], ["--result-sha256", i.resultSha256]] as const) if (v !== undefined && !/^[0-9a-f]{64}$/.test(v)) throw new Error(`${k} must be a sha256 hex digest`);
   if (i.approvedBy !== undefined && !/^person:.+/.test(i.approvedBy)) throw new Error("--approved-by must be person:<email>");
+  if (i.onBehalfOf !== undefined && !AGENT_ID_RE.test(i.onBehalfOf)) throw new Error("--for must be agent:<domain>/<name>");
+  if (i.onBehalfOf !== undefined && i.onBehalfOf === i.agent) throw new Error("--for is the agent itself: leave it out");
+  if (i.onBehalfRequest !== undefined && i.onBehalfOf === undefined) throw new Error("--for-request needs --for agent:<domain>/<name>");
   const now = Date.now();
   if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)) || Date.parse(i.startedAt) > now + SKEW_MS)) throw new Error("--started-at must be an ISO time in UTC, not in the future");
   // A call may run at most 24 h: an older started_at would move an approval check far back in time.
@@ -318,7 +363,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   let approval: Approval | undefined;
   let problems: string[] = [];
   if (i.approval !== undefined) {
-    problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, amount: i.amount, currency: i.currency, args_sha256, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
+    problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, amount: i.amount, currency: i.currency, args_sha256, on_behalf_of: i.onBehalfOf, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
     if (i.decision !== "ask") problems.push("--approval goes with --decision ask");
     if (prevTs && Date.parse(i.startedAt!) < Date.parse(prevTs)) problems.push(`approved call started before the previous receipt (${prevTs}): record approved calls in start order, or run them one at a time`);
     const shapeOk = !approvalShapeProblems(i.approval).length;
@@ -329,6 +374,15 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     }
   }
   const counted = approval !== undefined && !problems.length;
+  // The requester's signed request: kept when its form is valid and it names this requester. Verify checks the rest
+  // (signature, binding, time, nonce) with the requester's certificate.
+  let request: OnBehalfRequest | undefined;
+  let requestIssues: string[] = [];
+  if (i.onBehalfRequest !== undefined) {
+    requestIssues = requestShapeProblems(i.onBehalfRequest);
+    if (!requestIssues.length && (i.onBehalfRequest as OnBehalfRequest).requester !== i.onBehalfOf) requestIssues.push(`the request is from ${(i.onBehalfRequest as OnBehalfRequest).requester}, not ${i.onBehalfOf}`);
+    if (!requestIssues.length) request = i.onBehalfRequest as OnBehalfRequest;
+  }
   // ask + ok without an approver is written as it happened (observe mode); verify reports it as unapproved.
   const receipt = writeReceipt(root, {
     kind: "act",
@@ -347,10 +401,89 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     approval,
     checked_by: i.checkedBy,
     ...argsRes,
+    ...(i.onBehalfOf !== undefined ? { on_behalf_of: i.onBehalfOf } : {}),
+    ...(request ? { on_behalf_request: request } : {}),
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
   }, i.signer);
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
+  if (requestIssues.length) throw new RequestNotKept(receipt, requestIssues);
   return receipt;
+}
+
+/**
+ * The on-behalf rules for one receipt that ran (RECEIPTS.md, On behalf of another agent). Returns 1 when the requester
+ * is only claimed (no signed request), for the warning.
+ */
+interface OnBehalfCtx {
+  requesters?: Map<string, RequesterView>;
+  nonces: Set<string>;
+  day: Map<string, string>; // requester|action|currency|YYYY-MM-DD -> sum of ok and unknown amounts so far
+  executorKey?: (r: Receipt) => string | undefined; // the public key that signed this receipt
+  warn?: (w: string) => void;
+}
+
+function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: string, ctx: OnBehalfCtx, add: (problem: string, detail?: string) => void): number {
+  const action = r.action!;
+  if (!m || m.on_behalf === undefined) {
+    add("on_behalf_denied", `ran for ${requester}, but the mandate does not set on_behalf`);
+    return 0;
+  }
+  const mode = modeFor({ on_behalf: m.on_behalf, on_behalf_actions: m.on_behalf_actions }, action);
+  if (mode === "deny") add("on_behalf_denied", `ran ${action} for ${requester}; the mandate says on_behalf deny`);
+  const both = mode === "both" || mode === "signed_only";
+  const view = ctx.requesters?.get(requester);
+  const req = r.on_behalf_request;
+  const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) ? r.started_at : r.ts;
+  if (req === undefined) {
+    if (m.on_behalf_requires_signature || mode === "signed_only") add("requester_unsigned", `the mandate needs a signed request (${mode === "signed_only" ? "signed_only" : "on_behalf_requires_signature"}); the receipt has none`);
+  } else {
+    let execFp: string | undefined;
+    try {
+      const k = ctx.executorKey?.(r);
+      execFp = k ? keyFingerprint(k) : undefined;
+    } catch {}
+    // Without the requester's certificate the signature cannot be checked: fail closed.
+    const p = view ? requestProblems(req, { requester, agent: r.agent, action, args_sha256: r.args_sha256, amount: r.amount, currency: r.currency, executor_key_sha256: execFp, at }, view.receipt_key) : [...requestShapeProblems(req), `the requester's certificate was not given (stet agent verify --for-cert): the signature of ${requester} cannot be checked`];
+    // A request signed after the requester's key was reported compromised, or after its certificate expired, proves nothing.
+    if (view?.revoked && (view.revoked.at === undefined || Date.parse(at) >= Date.parse(view.revoked.at))) p.push(`the certificate of ${requester} was revoked (key_compromise${view.revoked.at ? ` at ${view.revoked.at}` : ""}): its signature does not count`);
+    if (view?.expires && at.slice(0, 10) > view.expires) p.push(`the certificate of ${requester} expired on ${view.expires}, before this call`);
+    if (p.length) add("requester_unsigned", p.join("; "));
+    const nonce = typeof (req as { nonce?: unknown })?.nonce === "string" ? (req as OnBehalfRequest).nonce : undefined;
+    if (nonce !== undefined && ctx.nonces.has(nonce)) add("requester_unsigned", `the signed request (nonce ${nonce}) was used by an earlier receipt`);
+    if (nonce !== undefined) ctx.nonces.add(nonce);
+  }
+  if (both) {
+    const sum = view?.summary;
+    if (!sum || !Array.isArray(sum.actions)) add("requester_not_allowed", view ? `the certificate of ${requester} has no stet-mandate summary` : `the certificate of ${requester} was not given (stet agent verify --for-cert): its mandate cannot be checked`);
+    else {
+      // The requester's daily sum over the calls made for it in this log (other logs are not seen).
+      const on = typeof r.ts === "string" ? r.ts.slice(0, 10) : today();
+      const k = `${requester}|${action}|${r.currency}|${on}`;
+      const spent = ctx.day.get(k) ?? "0";
+      let doc: MandateDoc | undefined;
+      try {
+        doc = summaryAsMandate(sum);
+      } catch (e) {
+        add("requester_not_allowed", `the mandate of ${requester}: ${(e as Error).message}`);
+      }
+      if (doc) {
+        // Receipts keep argument hashes only: the requester's argument rules were checked at call time (stet act check
+        // --for, stet gateway) and cannot be checked again here.
+        const hasRules = !!doc.arg_rules?.has(action);
+        if (hasRules) {
+          doc.arg_rules!.delete(action);
+          ctx.warn?.(`requester_args_unchecked: receipt ${r.id}: the argument rules of ${requester} for ${action} were checked at call time only`);
+        }
+        const d = decide(doc, { action, amount: r.amount, currency: r.currency }, on, spent, true);
+        if (d.decision !== "allow") add("requester_not_allowed", `the mandate of ${requester}: ${d.why}`);
+      }
+    }
+  }
+  if (r.amount !== undefined && AMOUNT_RE.test(r.amount) && countsToday(r.outcome) && typeof r.ts === "string") {
+    const k = `${requester}|${action}|${r.currency}|${r.ts.slice(0, 10)}`;
+    ctx.day.set(k, addDecimal(ctx.day.get(k) ?? "0", r.amount));
+  }
+  return req === undefined ? 1 : 0;
 }
 
 /**
@@ -360,8 +493,18 @@ export function recordAction(root: string, i: RecordInput): Receipt {
 /** A call (started_at to ts) may run at most 24 h (since 0.13). */
 export const MAX_CALL_MS = 24 * 3600 * 1000;
 
-export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = []): { id: string; problem: string; detail?: string }[] {
+/** A requester's certificate as verify sees it (since 0.16): its mandate summary and receipt key. */
+export interface RequesterView {
+  summary?: MandateSummary;
+  receipt_key: string;
+  revoked?: { at?: string }; // revoked for key_compromise (at unknown: every request is suspect)
+  expires?: string; // YYYY-MM-DD
+}
+
+export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = [], requesters?: Map<string, RequesterView>, executorKey?: (r: Receipt) => string | undefined): { id: string; problem: string; detail?: string }[] {
   const out: { id: string; problem: string; detail?: string }[] = [];
+  const obCtx: OnBehalfCtx = { requesters, nonces: new Set<string>(), day: new Map(), executorKey, warn: (w) => warnings.push(w) };
+  let claimedOnly = 0;
   const day = new Map<string, string>(); // action|currency|YYYY-MM-DD -> sum of ok amounts
   const hao = m?.human_approval_over !== undefined ? parseApproval(m.human_approval_over) : undefined;
   // Since 0.13: with approvers in the mandate, only a signed approval counts; a typed name does not.
@@ -401,7 +544,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     if (r.approval !== undefined) {
       const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) && Date.parse(r.started_at) <= t ? r.started_at : r.ts;
       const require_args = !!m?.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action);
-      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, at, require_args }, approvers);
+      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, on_behalf_of: typeof r.on_behalf_of === "string" ? r.on_behalf_of : undefined, at, require_args }, approvers);
       const a = r.approval as Partial<Approval>;
       if (r.decision !== "ask") p.push(`an approval on a receipt with decision ${r.decision}`);
       if (!approvalShapeProblems(a).length && (typeof r.approved_by !== "string" || r.approved_by.toLowerCase() !== a.approver!.toLowerCase())) p.push(`approved_by (${r.approved_by ?? "none"}) is not the approver ${a.approver}`);
@@ -413,7 +556,12 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       approved = !p.length && !reused && !!approvers;
       if (!p.length && !reused && !approvers) unchecked++;
     }
+    // On behalf of another agent (since 0.16): the fields' form, for every receipt.
+    const obo = r.on_behalf_of;
+    if (obo !== undefined && (typeof obo !== "string" || !AGENT_ID_RE.test(obo) || obo === r.agent)) add("bad_act", "on_behalf_of must be agent:<domain>/<name>, not the agent itself");
+    if (r.on_behalf_request !== undefined && obo === undefined) add("bad_act", "on_behalf_request without on_behalf_of");
     if (r.outcome === "blocked") continue; // the call did not run: evidence that the guard worked
+    if (typeof obo === "string") claimedOnly += onBehalfProblems(m, r, obo, obCtx, add);
     if (m && !m.actions.includes(r.action)) add("action_outside_mandate");
     // Argument rules (since 0.16): receipts keep hashes only, so verify checks what the signer recorded.
     if (m && argsShapeOk) {
@@ -440,6 +588,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     }
     const okAmount = r.amount !== undefined && AMOUNT_RE.test(r.amount);
     if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
+    // signed_only (0.16): a plain call (no requester) needs a person's approval, so its decision must be ask.
+    if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision !== "ask") add("unapproved", `${r.action} is signed_only: a call with no signed request needs a person's approval`);
     const lim = m?.limits?.find((l) => l.action === r.action);
     if (!lim) continue;
     if (!okAmount || r.currency !== lim.currency) {
@@ -454,6 +604,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       if (compareDecimal(sum, lim.max_per_day) > 0) add("over_limit");
     }
   }
+  if (claimedOnly) warnings.push(`on_behalf_claimed: ${claimedOnly} receipt${claimedOnly === 1 ? "" : "s"} name${claimedOnly === 1 ? "s" : ""} a requester without a signed request: on_behalf_of is only the caller's claim`);
   if (nameOnly) warnings.push(`approval_unsigned: ${nameOnly} receipt${nameOnly === 1 ? "" : "s"} with decision ask name${nameOnly === 1 ? "s" : ""} an approver without a signed approval (the mandate lists no approvers, so a typed name counts)`);
   if (unchecked) warnings.push(`approval_unsigned: ${unchecked} signed approval${unchecked === 1 ? " was" : "s were"} not checked against a key (the mandate lists no approvers)`);
   return out;

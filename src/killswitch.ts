@@ -6,7 +6,7 @@ import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcer
 import { stetDir } from "./config";
 import { isPresentation } from "./disclose";
 import { SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
-import { samePublicKey } from "./keys";
+import { samePublicKey, sha } from "./keys";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
@@ -15,6 +15,11 @@ export const DEFAULT_STATUS_MAX_AGE = 300; // seconds
 
 export const stopPath = (root: string) => join(stetDir(root), "agent", "STOP");
 export const statusCachePath = (root: string) => join(stetDir(root), "cache", "status.json");
+/**
+ * Since 0.16: requesters' certificates have their own cache, one file per registry, so a requester from another
+ * registry never replaces the agent's own status cache (or another registry's peer cache).
+ */
+export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
 
 /** Stop every action of this agent until `stet act resume`. */
 export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): { file: string; stopped_at: string } {
@@ -62,17 +67,16 @@ interface StatusCache {
   certs?: Record<string, AgentCert>; // certificates found by serial or agent id
 }
 
-function readCache(root: string): StatusCache | undefined {
+function readCache(path: string): StatusCache | undefined {
   try {
-    const c = JSON.parse(readFileSync(statusCachePath(root), "utf8")) as StatusCache;
+    const c = JSON.parse(readFileSync(path, "utf8")) as StatusCache;
     return c && c.type === "stet-status-cache" && c.v === 1 && typeof c.registry === "string" && typeof c.fetched_at === "string" ? c : undefined;
   } catch {
     return undefined;
   }
 }
 
-function writeCache(root: string, c: StatusCache) {
-  const p = statusCachePath(root);
+function writeCache(root: string, p: string, c: StatusCache) {
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, JSON.stringify(c) + "\n");
   const gi = join(stetDir(root), ".gitignore");
@@ -140,6 +144,9 @@ export interface CertStatusOptions {
   now?: Date;
   on?: string;
   gatewayKey?: string; // stet gateway (GATEWAY.md): the certificate must name this key as agent.gateway_key
+  // Since 0.16 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
+  // agent id, Stet issued (never self-declared) and hide no fields; the receipt key is not compared with this folder's.
+  peer?: string;
 }
 
 export interface CertStatus {
@@ -153,6 +160,7 @@ export interface CertStatus {
   source: "self_declared" | "cache" | "registry" | "none";
   age_s?: number;
   warnings: string[];
+  cert?: AgentCert; // only with `peer`: the requester's certificate (its mandate summary and receipt key)
 }
 
 function unwrap(v: unknown): AgentCert {
@@ -190,7 +198,6 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     return deny((e as Error).message);
   }
   const receipts = o.receiptsFile ? readFileSync(resolve(o.receiptsFile), "utf8").split("\n").filter(Boolean) : undefined;
-  const cached = readCache(root);
   const byRef = !existsSync(ref) && (SERIAL_RE.test(ref) || AGENT_ID_RE.test(ref));
   if (!existsSync(ref) && !byRef) return deny(`--cert: no such file, and not a serial or agent id: ${ref}`);
 
@@ -206,9 +213,19 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   let registry = o.registry ?? process.env.STET_REGISTRY;
   if (!registry && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) registry = cert.status_uri.split("/v1/agents/")[0];
   registry ??= DEFAULT_REGISTRY;
+  const cachePath = o.peer !== undefined ? peerCachePath(root, registry) : statusCachePath(root);
+  const cached = readCache(cachePath);
 
   // The folder writes the receipts: the certificate must name its key, else it is someone else's certificate.
   const ownKey = () => {
+    if (o.peer !== undefined) {
+      if (!cert || cert.agent?.id !== o.peer) return `the requester's certificate is for ${String(cert?.agent?.id)}, not ${o.peer}`;
+      if (cert.level === "self_declared") return "the requester's certificate is self-declared: anyone can make one, so it proves no mandate";
+      const sd = (cert as unknown as { _sd?: unknown })._sd;
+      if (Array.isArray(sd) && sd.length) return "the requester's certificate hides fields: its mandate cannot be checked";
+      if (typeof cert.agent?.receipt_key !== "string") return "the requester's certificate has no receipt key";
+      return undefined;
+    }
     if (o.gatewayKey !== undefined) {
       if (!cert || typeof cert.agent?.gateway_key !== "string") return "the certificate names no gateway key (agent.gateway_key): stet agent init --gateway-key, then get it issued again";
       return samePublicKey(cert.agent.gateway_key, o.gatewayKey) ? undefined : "the certificate names another gateway key than this gateway's key";
@@ -235,10 +252,10 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
       if (stale) details.push(`status_stale: ${stale}`);
       return deny(`certificate ${cert!.serial ?? "?"}: ${stop.join(", ")}${details.length ? ` (${details.join("; ")})` : ""}`, { ...base(), reasons: stop, source, age_s });
     }
-    return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, warnings };
+    return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, warnings, ...(o.peer !== undefined ? { cert } : {}) };
   };
 
-  if (cert?.level === "self_declared") return decide({}, "self_declared");
+  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", base()) : decide({}, "self_declared");
 
   // A certificate looked up by serial or agent id must be that certificate, and Stet issued (never self-declared).
   const bound = (c: AgentCert | undefined): string | undefined => {
@@ -260,7 +277,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     if (cert) return decide(cached!, "cache", Math.round(fresh));
     if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`);
   } else if (o.offline) {
-    return deny(cached && cached.registry === registry ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${statusCachePath(root)}`);
+    return deny(cached && cached.registry === registry ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${cachePath}`);
   }
   if (o.offline) return deny("offline: no status");
 
@@ -300,6 +317,6 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   }
   const merged = mergeWithCache(docs as Required<StatusDocs>, cached?.registry === registry ? cached : undefined, roots.roots);
   if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}`, { ...base(), reasons: ["status_rollback"] });
-  writeCache(root, { v: 1, type: "stet-status-cache", registry, fetched_at: now.toISOString(), ...merged.docs, certs });
+  writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: now.toISOString(), ...merged.docs, certs });
   return decide(merged.docs, "registry", 0);
 }

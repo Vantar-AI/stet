@@ -1,0 +1,13 @@
+{
+  "type": "stet-on-behalf-request",
+  "v": 1,
+  "requester": "agent:peer.example/asker",
+  "agent": "agent:acme.example/helper",
+  "action": "answer",
+  "args_sha256": "32e470b9ff92af20beeba27670a1e67de39322a614c188d6cc1c9b208c44b42d",
+  "executor_key_sha256": "bb2e9e19f474fd7cd9ea6a51c9727ae2524c560263c37c7e34f34c618b4a74ae",
+  "issued_at": "2026-12-09T01:54:24.868Z",
+  "nonce": "ae5c5a091cce892254362499a5119a06",
+  "key_sha256": "27150e865cb16544e447539257317e91f560b1f6a26e16ecf4e227d9bf8e9ef0",
+  "sig": "1GASHm9sXL4XKbp4rA0lBUNZoMz3Uco5d19j7klUHFO3IPP+y+IONbtRXpuPXE3wC3uROmmvrtbqrWctDpP+Ag=="
+}

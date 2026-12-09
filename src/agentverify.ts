@@ -1,6 +1,7 @@
 // `stet agent verify <target>`: find a certificate (file, URL, serial, agent id or domain), then check it.
 import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
+import type { RequesterView } from "./act";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
 import { SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
@@ -36,6 +37,49 @@ export interface AgentVerifyOptions {
   evidenceUrl?: (operatorDomain: string, sha256: string) => string; // tests: where a statement is published
   evidenceKeysUrl?: (domain: string) => string; // tests: where a tester's keys are published
   evidenceDeadlineMs?: number; // all evidence fetches together; default 20 s
+  forCerts?: string[]; // since 0.16: certificate files of requesters (on_behalf_of in the receipts)
+}
+
+/**
+ * The requesters' certificates for the on-behalf receipt rules (since 0.16). Only a Stet certificate whose signature
+ * and issuer are trusted counts; a self-declared one or one that hides fields is left out with a warning, so the
+ * receipts that need it get requester_not_allowed or requester_unsigned (fail closed). Revocation: a certificate
+ * revoked for key_compromise (or for an unknown reason) makes every request signed at or after revoked_at not count;
+ * other reasons give a warning. Expiry: a request after `expires` does not count (act.ts).
+ */
+function requesterViews(files: string[] | undefined, roots: TrustRoots, docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] }, warnings: string[]): Map<string, RequesterView> | undefined {
+  if (!files?.length) return undefined;
+  const out = new Map<string, RequesterView>();
+  if (!docs.revoked && !docs.log) warnings.push("--for-cert: no revocation list or log, so the requesters' revocations are not checked");
+  const logEntries = docs.log ? verifyLog(docs.log, docs.issuer, roots.roots) : undefined;
+  for (const f of files) {
+    let c: AgentCert;
+    try {
+      c = unwrap(JSON.parse(readFile(f)));
+    } catch (e) {
+      warnings.push(`--for-cert ${f}: ${(e as Error).message}`);
+      continue;
+    }
+    const v = verifyCert(c, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log });
+    const bad = v.reasons.filter((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
+    const sd = (c as unknown as { _sd?: unknown })._sd;
+    if (bad.length) warnings.push(`--for-cert ${f}: not used (${bad.join(", ")})`);
+    else if (c.level === "self_declared") warnings.push(`--for-cert ${f}: not used (self-declared: anyone can make one)`);
+    else if (Array.isArray(sd) && sd.length) warnings.push(`--for-cert ${f}: not used (it hides fields, so its mandate cannot be checked)`);
+    else {
+      const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires };
+      if (v.reasons.includes("revoked")) {
+        const hit = docs.revoked?.entries?.find((e) => e.serial === c.serial);
+        const inLog = logEntries?.ok ? logEntries.entries.find((e) => e.event === "revoke" && e.serial === c.serial) : undefined;
+        const reason = hit?.reason ?? inLog?.reason;
+        const at = hit?.revoked_at ?? inLog?.ts;
+        if (reason === undefined || reason === "key_compromise") view.revoked = { at };
+        else warnings.push(`--for-cert ${f}: revoked (${reason}${at ? ` at ${at}` : ""}); its signatures still count, the key was not reported compromised`);
+      }
+      out.set(c.agent.id, view);
+    }
+  }
+  return out;
 }
 
 export interface AgentVerifyReport {
@@ -179,7 +223,27 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   const warnings: string[] = [];
   const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
   const mandate = receipts ? mandateView(cert, known.disclosures) : undefined;
-  if (cert?.level === "self_declared") return verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate });
+  if (cert?.level === "self_declared") {
+    // The requesters' certificates need the issuer document (a file, or the registry when one is named).
+    let requesters: Map<string, RequesterView> | undefined;
+    if (receipts && o.forCerts?.length) {
+      const docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] } = {};
+      try {
+        const reg0 = o.registry ?? process.env.STET_REGISTRY;
+        const reg = reg0 && !(o.offline && /^https?:\/\//.test(reg0)) ? reg0 : undefined;
+        docs.issuer = o.issuerFile ? JSON.parse(readFile(o.issuerFile)) : reg ? await registryJson<IssuerDoc>(reg, PATHS.issuer) : undefined;
+        docs.revoked = o.revokedFile ? JSON.parse(readFile(o.revokedFile)) : reg ? await registryJson<RevocationList>(reg, PATHS.revoked) : undefined;
+        const logText = o.logFile ? readFile(o.logFile) : reg ? await readRegistryFile(reg, PATHS.log) : undefined;
+        docs.log = logText === undefined ? undefined : logText.split("\n").filter(Boolean);
+      } catch (e) {
+        warnings.push(`registry not fully read for --for-cert: ${(e as Error).message}`);
+      }
+      requesters = requesterViews(o.forCerts, roots, docs, warnings);
+    }
+    const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate, requesters });
+    r.warnings.push(...warnings);
+    return r;
+  }
 
   // Where the issuer document, revocation list and log come from. Trust comes from the pinned roots, not from the location.
   let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
@@ -199,7 +263,8 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   }
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
   const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
-  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on, mandate });
+  const requesters = receipts ? requesterViews(o.forCerts, roots, { issuer, revoked, log }, warnings) : undefined;
+  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on, mandate, requesters });
   ctx.issuer = issuer;
   if (log) {
     const l = verifyLog(log, issuer, roots.roots);
