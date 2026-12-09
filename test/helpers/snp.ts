@@ -107,6 +107,7 @@ export interface ReportInput {
   version?: number;
   vmpl?: number;
   tail?: Buffer; // bytes after the signature (0x330..), not signed
+  hostData?: Buffer; // HOST_DATA (32 bytes at 0xC0), default zero
 }
 
 export const MEASUREMENT = Buffer.alloc(48, 0x5a);
@@ -121,6 +122,7 @@ export function makeReport(r: ReportInput, vcek: KeyObject): Buffer {
   b.writeUInt32LE((r.signingKey ?? 0) << 2, 0x48);
   r.reportData.copy(b, 0x50);
   (r.measurement ?? MEASUREMENT).copy(b, 0x90);
+  r.hostData?.copy(b, 0xc0);
   b[0x180] = r.tcb.bl;
   b[0x181] = r.tcb.tee;
   b[0x186] = r.tcb.snp;

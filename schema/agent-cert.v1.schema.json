@@ -490,6 +490,11 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
             "description": "sha256 of the 32 bytes of the issuer nonce in the binding, when there was one."
+          },
+          "host_data": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The report's HOST_DATA the issuer checked: the deployment's host_data (for contrast/1 the coordinator policy hash), when the issuer's deployment entry has one."
           }
         }
       }

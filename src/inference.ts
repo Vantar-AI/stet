@@ -9,7 +9,12 @@
 import { manifestProblems, type BuildManifest } from "./build";
 import { canonical, keyFingerprint, sha } from "./keys";
 import { isPinnedArk } from "./tee-roots";
+import { parseStrictJson } from "./strict-json";
+import { CONTRAST_ADAPTER_ID, contrastAdapter } from "./inference-contrast";
 import { attestPolicyProblems, evidenceDigest, nonceShapeProblems, TEE_PLATFORMS, VERIFIED_PLATFORMS, verifySevSnpReportData, type AttestNonce, type AttestProblem, type SnpPolicy, type TeePlatform } from "./tee";
+
+// parseStrictJson lives in strict-json.ts (adapters use it without importing this file); re-exported here.
+export { parseStrictJson };
 
 /** At most this many `inference` entries in a request and in a certificate. */
 export const MAX_INFERENCE = 4;
@@ -26,37 +31,6 @@ export const MAX_CERTS = 8;
 /** The whole request at the issuer, when it carries inference attestations (all documents together, base64). */
 export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 
-/**
- * JSON.parse that refuses a key twice in one object, at any depth (JSON.parse keeps the last one silently).
- * Used for the inference policy file and the generic/1 document.
- */
-export function parseStrictJson(text: string): unknown {
-  const value = JSON.parse(text) as unknown; // throws on invalid JSON, so the scan below sees valid JSON only
-  const stack: { obj: boolean; keys: Set<string>; expectKey: boolean }[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (c === "{") stack.push({ obj: true, keys: new Set(), expectKey: true });
-    else if (c === "[") stack.push({ obj: false, keys: new Set(), expectKey: false });
-    else if (c === "}" || c === "]") stack.pop();
-    else if (c === ",") {
-      const top = stack[stack.length - 1];
-      if (top?.obj) top.expectKey = true;
-    } else if (c === '"') {
-      let j = i + 1;
-      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
-      const top = stack[stack.length - 1];
-      if (top?.obj && top.expectKey) {
-        const key = JSON.parse(text.slice(i, j + 1)) as string; // decode escapes: "\u0061" and "a" are one key
-        if (top.keys.has(key)) throw new Error(`duplicate key ${JSON.stringify(key)}`);
-        top.keys.add(key);
-        top.expectKey = false;
-      }
-      i = j;
-    }
-  }
-  return value;
-}
-
 /** The provider's domain ("org:x.example" -> "x.example"). */
 export const providerDomain = (provider: string): string => PROVIDER_RE.exec(provider)?.[1] ?? provider;
 
@@ -71,6 +45,7 @@ export interface InferencePart {
   evidence_sha256: string; // normal form of the hardware report (tee.ts evidenceDigest)
   root_sha256: string; // the vendor root key (SPKI DER sha256) the chain ends in
   nonce_sha256?: string; // sha256 of the 32 bytes of the issuer nonce in the binding, when there was one
+  host_data?: string; // the report's HOST_DATA the issuer checked (the deployment's host_data), when the deployment has one
 }
 
 /** In the request (signed by the receipt key with the rest of it). */
@@ -108,6 +83,12 @@ export interface InferenceAdapter {
 export interface InferenceDeployment {
   deployment_sha256: string;
   measurements: string[]; // 96 hex (sev-snp launch measurements)
+  /**
+   * 64 hex: the report's HOST_DATA (sev-snp bytes 0xC0..0xDF) must be exactly this. On confidential-container stacks
+   * (Kata/CoCo, Contrast) the launch measurement covers only the pod VM image, the same for every pod; HOST_DATA (the
+   * hash of the pod's policy) identifies the workload. Required for contrast/1, optional otherwise (INFERENCE.md).
+   */
+  host_data?: string;
   models?: string[]; // 64 hex
   report_data_from_measured_code: true;
 }
@@ -132,6 +113,7 @@ export type InferenceProblem =
   | AttestProblem
   | "inference_binding_mismatch" // the report data does not carry the inference binding of this agent and provider
   | "deployment_not_allowed" // the deployment is not on the issuer's allowlist for this provider
+  | "host_data_mismatch" // the report's HOST_DATA is not the deployment's host_data (another workload on the same VM image)
   | "model_not_in_deployment" // the build's model is not one the attested deployment proves
   | "model_not_in_build" // the build manifest is missing, not the request's build, or its model.revision is no sha256
   | "unknown_adapter" // no adapter with this id, or not the adapter the policy names for the provider
@@ -146,6 +128,7 @@ export interface InferenceResult {
   model_sha256?: string;
   measurement?: string;
   root_sha256?: string;
+  host_data?: string; // the deployment's host_data, checked against the report's HOST_DATA (only when it passed)
   problems: { problem: InferenceProblem; detail: string }[];
 }
 
@@ -239,7 +222,7 @@ const genericAdapter: InferenceAdapter = Object.freeze({
 });
 
 /** The adapters this Stet version knows. Frozen: an adapter is code, added by a release, never at run time. */
-export const INFERENCE_ADAPTERS: Readonly<Record<string, InferenceAdapter>> = Object.freeze(Object.assign(Object.create(null) as Record<string, InferenceAdapter>, { [GENERIC_ADAPTER_ID]: genericAdapter }));
+export const INFERENCE_ADAPTERS: Readonly<Record<string, InferenceAdapter>> = Object.freeze(Object.assign(Object.create(null) as Record<string, InferenceAdapter>, { [GENERIC_ADAPTER_ID]: genericAdapter, [CONTRAST_ADAPTER_ID]: contrastAdapter }));
 
 /** The adapter for an id, or undefined. Own keys only. */
 export function inferenceAdapter(id: string, adapters: Readonly<Record<string, InferenceAdapter>> = INFERENCE_ADAPTERS): InferenceAdapter | undefined {
@@ -263,7 +246,9 @@ function parsedProblems(p: ParsedInference): string[] {
 // ---------- policy ----------
 
 const PROVIDER_KEYS = ["adapter", "deployments", "platforms"];
-const DEPLOYMENT_KEYS = ["deployment_sha256", "measurements", "models", "report_data_from_measured_code"];
+const DEPLOYMENT_KEYS = ["deployment_sha256", "measurements", "models", "host_data", "report_data_from_measured_code"];
+/** Adapters whose deployments must name host_data: their launch measurement does not identify the workload. */
+const HOST_DATA_REQUIRED = ["contrast/1"];
 const DUMMY_MEASUREMENT = "0".repeat(96);
 
 /** The sev-snp policy for one deployment: the provider's platform settings, the deployment's measurements, requires_nonce default true. */
@@ -310,6 +295,11 @@ export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[
         else seen.add(de.deployment_sha256);
         if (!Array.isArray(de.measurements) || de.measurements.length === 0 || !de.measurements.every((m) => typeof m === "string" && HEX96.test(m))) out.push(`${at}.measurements must be a non-empty list of 96 lowercase hex characters`);
         if (de.models !== undefined) out.push(...modelListProblems(de.models, `${at}.models`));
+        // contrast/1 takes its models from container arguments in the policies (INFERENCE.md, Adapter contrast/1): the
+        // issuer must name the models it checked for the deployment.
+        else if (e.adapter === "contrast/1") out.push(`${at}.models is required for adapter contrast/1: list the model hashes you checked in the deployment's policies`);
+        if (de.host_data !== undefined && (typeof de.host_data !== "string" || !HEX64.test(de.host_data))) out.push(`${at}.host_data must be 64 lowercase hex characters`);
+        else if (de.host_data === undefined && typeof e.adapter === "string" && HOST_DATA_REQUIRED.includes(e.adapter)) out.push(`${at}.host_data is required for adapter ${e.adapter}: the launch measurement only proves the pod VM image; host_data (the coordinator's policy hash) proves which workload made the report`);
         // The issuer's finding that the measured code fills REPORT_DATA itself (INFERENCE.md, Report data rule).
         if (de.report_data_from_measured_code !== true) out.push(`${at}.report_data_from_measured_code must be true: list a deployment only after checking that its measured code computes REPORT_DATA itself and takes only the 32-byte binding from the caller`);
       }
@@ -353,6 +343,17 @@ export function inferenceMinTcbWarnings(policy: InferencePolicy, file: string): 
 }
 
 /**
+ * Warnings for deployments without host_data (issue and renew print them). contrast/1 requires it; for other adapters
+ * it is optional, but on a confidential-container stack (Kata/CoCo) the launch measurement does not identify the
+ * workload, so a deployment there without host_data accepts any pod on the same VM image (INFERENCE.md).
+ */
+export function inferenceHostDataWarnings(policy: InferencePolicy, file: string): string[] {
+  const out: string[] = [];
+  for (const [name, e] of Object.entries(policy.providers)) for (const d of e.deployments) if (d.host_data === undefined) out.push(`warning: ${file} has no host_data for ${name} deployment ${d.deployment_sha256}: the launch measurement alone is checked. On a confidential-container stack (Kata, CoCo) it covers only the pod VM image, so any pod on that image passes. Set host_data (the workload's policy hash) unless the measurement covers the whole workload.`);
+  return out;
+}
+
+/**
  * The `stet issuer issue|renew` text for `inference`: the verifier label only for entries whose chain ends in a pinned
  * root; an entry on the --trust-extra-root key is named as such (verifiers do not label it).
  */
@@ -373,9 +374,11 @@ export function inferenceAttestationShapeProblems(a: unknown): string[] {
   for (const k of Object.keys(x)) if (!["provider", "adapter", "evidence", "nonce", "evidence_sha256"].includes(k)) p.push(`unknown field inference_attestations.${k}`);
   if (typeof x.provider !== "string" || !PROVIDER_RE.test(x.provider)) p.push("provider must be org:<domain>, lowercase");
   if (typeof x.adapter !== "string" || !ADAPTER_RE.test(x.adapter)) p.push("adapter must be an adapter id like generic/1");
-  // Size first, before any base64 decoding (review #42 round 2, R2-3): the adapter's limit, or the largest one.
-  const limit = typeof x.adapter === "string" && Object.hasOwn(INFERENCE_ADAPTERS, x.adapter) ? INFERENCE_ADAPTERS[x.adapter]!.maxDocumentBytes : Math.max(...Object.values(INFERENCE_ADAPTERS).map((d) => d.maxDocumentBytes));
-  if (typeof x.evidence === "string" && x.evidence.length > Math.ceil(limit / 3) * 4) p.push(`evidence is larger than ${limit} bytes, the limit of ${typeof x.adapter === "string" ? x.adapter : "any adapter"}`);
+  // Size first, before any base64 decoding (review #42 round 2, R2-3): the adapter's limit. An adapter this version
+  // does not know gets the smallest limit (since contrast/1, 4 MiB, it is no longer the largest): it is refused anyway.
+  const known = typeof x.adapter === "string" && Object.hasOwn(INFERENCE_ADAPTERS, x.adapter);
+  const limit = known ? INFERENCE_ADAPTERS[x.adapter as string]!.maxDocumentBytes : Math.min(...Object.values(INFERENCE_ADAPTERS).map((d) => d.maxDocumentBytes));
+  if (typeof x.evidence === "string" && x.evidence.length > Math.ceil(limit / 3) * 4) p.push(`evidence is larger than ${limit} bytes, the limit of ${known ? x.adapter : "an adapter this version does not know (the smallest limit)"}`);
   else if (!isCanonicalBase64(x.evidence)) p.push("evidence must be canonical base64");
   if (x.nonce !== undefined) p.push(...nonceShapeProblems(x.nonce));
   if (typeof x.evidence_sha256 !== "string" || !HEX64.test(x.evidence_sha256)) p.push("evidence_sha256 must be 64 hex characters");
@@ -394,7 +397,7 @@ export function inferenceListProblems(list: unknown): { problem: "bad_evidence" 
   return [];
 }
 
-const PART_KEYS = ["provider", "adapter", "platform", "deployment_sha256", "model_sha256", "verified_on", "evidence_sha256", "root_sha256", "nonce_sha256"];
+const PART_KEYS = ["provider", "adapter", "platform", "deployment_sha256", "model_sha256", "verified_on", "evidence_sha256", "root_sha256", "nonce_sha256", "host_data"];
 
 /** Shape problems of `inference` in a certificate. */
 export function inferenceShapeProblems(v: unknown): string[] {
@@ -414,6 +417,7 @@ export function inferenceShapeProblems(v: unknown): string[] {
     if (!VERIFIED_PLATFORMS.includes(x.platform as TeePlatform)) p.push(`${at}.platform must be one Stet verifies: ${VERIFIED_PLATFORMS.join(", ")}`);
     for (const k of ["deployment_sha256", "model_sha256", "evidence_sha256", "root_sha256"] as const) if (typeof x[k] !== "string" || !HEX64.test(x[k] as string)) p.push(`${at}.${k} must be 64 hex characters`);
     if (x.nonce_sha256 !== undefined && (typeof x.nonce_sha256 !== "string" || !HEX64.test(x.nonce_sha256))) p.push(`${at}.nonce_sha256 must be 64 hex characters`);
+    if (x.host_data !== undefined && (typeof x.host_data !== "string" || !HEX64.test(x.host_data))) p.push(`${at}.host_data must be 64 hex characters`);
     if (typeof x.verified_on !== "string" || !DATE.test(x.verified_on)) p.push(`${at}.verified_on must be YYYY-MM-DD`);
   }
   const providers = v.map((e) => (e as { provider?: unknown })?.provider);
@@ -524,6 +528,11 @@ function verifyInferenceInner(a: InferenceAttestation, ctx: InferenceContext, pr
   const hw = verifySevSnpReportData(parsed.report, parsed.certs, expected, snp, ctx.at, ctx.extraRoots ?? [], `REPORT_DATA is not the inference binding of this receipt key, build and provider (adapter ${a.adapter})`);
   const problems: InferenceResult["problems"] = hw.problems.map((x) => (x.problem === "report_data_mismatch" ? { problem: "inference_binding_mismatch" as const, detail: x.detail } : x.problem === "measurement_not_allowed" && deployment ? { problem: x.problem, detail: `${x.detail.replace(/ in the issuer's allowed list.*$/, "")} for deployment ${deployment.deployment_sha256}` } : x));
   if (!deployment) problems.push({ problem: "deployment_not_allowed", detail: `deployment ${parsed.deployment_sha256} is not in the issuer's allowlist for ${a.provider}` });
+  // HOST_DATA (0xC0..0xDF): the workload inside the measured VM image. Checked whenever the deployment names it.
+  else if (deployment.host_data !== undefined) {
+    const hostData = parsed.report.length === 0x4a0 ? parsed.report.subarray(0xc0, 0xe0).toString("hex") : "";
+    if (hostData !== deployment.host_data) problems.push({ problem: "host_data_mismatch", detail: `the report's HOST_DATA ${hostData || "(none)"} is not ${deployment.host_data}, the host_data of deployment ${deployment.deployment_sha256}: another workload made this report` });
+  }
   let model: string | undefined;
   const b = ctx.build;
   if (!b) problems.push({ problem: "model_not_in_build", detail: "the request has no build manifest (build_manifest): run stet agent attest-inference again" });
@@ -531,5 +540,5 @@ function verifyInferenceInner(a: InferenceAttestation, ctx: InferenceContext, pr
   else if (!(model = buildModelSha256(b))) problems.push({ problem: "model_not_in_build", detail: modelNotBoundWhy(b) });
   else if (!parsed.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `the attested deployment does not prove model ${model}` });
   else if (deployment?.models && !deployment.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `model ${model} is not in the issuer's models for deployment ${deployment.deployment_sha256}` });
-  return { ok: problems.length === 0, provider, platform: parsed.platform, deployment_sha256: parsed.deployment_sha256, ...(model ? { model_sha256: model } : {}), ...(hw.measurement ? { measurement: hw.measurement } : {}), ...(hw.root_sha256 ? { root_sha256: hw.root_sha256 } : {}), problems };
+  return { ok: problems.length === 0, provider, platform: parsed.platform, deployment_sha256: parsed.deployment_sha256, ...(model ? { model_sha256: model } : {}), ...(hw.measurement ? { measurement: hw.measurement } : {}), ...(hw.root_sha256 ? { root_sha256: hw.root_sha256 } : {}), ...(deployment?.host_data !== undefined && !problems.some((x) => x.problem === "host_data_mismatch") ? { host_data: deployment.host_data } : {}), problems };
 }
