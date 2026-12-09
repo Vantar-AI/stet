@@ -36,6 +36,12 @@ Stet never calls an LLM. It is a deterministic gate; your agent does the judgmen
 - **`stet renew`** hands the agent a work queue: what to re-check, where the source is, and the command to record the result.
 - **`stet mcp`** is an MCP server. Agents search and read *through* the certificate gate. Expired facts are withheld with a reason instead of served as truth.
 
+## Terminal state (Rex, OSC 7501)
+
+`stet check` and `stet renew` can report their state to the terminal tab with OSC 7501, the status sequence of the [Rex](https://www.superlogical.com/rex/) terminal. It is opt-in: `--term-state` or `STET_TERM_STATE=1`, and on by default only inside Rex (`TERM=xterm-rex` or `REX_SERVER` set). `STET_TERM_STATE=0` turns it off.
+States: `working` while it runs, `done` with no errors, `blocked` (kind `auth`) when the only errors are facts that wait for `stet sign`, `error` for anything else. `stet check --watch` keeps the state live and exits 0 once every fact is valid. Demo: [examples/rex-demo](examples/rex-demo/).
+The sequence goes to stderr and only when stdout and stderr are both a terminal, so JSON output, pipes and CI never see it. The OSC 7501 details come from public write-ups, not an official spec.
+
 ## The loop
 
 ```bash
