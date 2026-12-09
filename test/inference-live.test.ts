@@ -40,11 +40,12 @@ test.skipIf(!LIVE)(
       const doc = await fetchInferenceDocument({ url: URL_, binding, maxDocumentBytes: CONTRAST_MAX_DOCUMENT_BYTES, token: process.env.STET_INFERENCE_TOKEN || undefined, headers: HEADERS });
       const parsed = parseContrast(doc);
       const measurement = parsed.report.subarray(0x90, 0xc0).toString("hex");
-      console.log(`live: ${doc.length} bytes, deployment ${parsed.deployment_sha256}, measurement ${measurement}, ${parsed.models.length} models`);
+      const hostData = parsed.report.subarray(0xc0, 0xe0).toString("hex"); // the coordinator policy hash
+      console.log(`live: ${doc.length} bytes, deployment ${parsed.deployment_sha256}, measurement ${measurement}, host_data ${hostData}, ${parsed.models.length} models`);
       expect(parsed.expectedReportData(binding).equals(parsed.report.subarray(0x50, 0x90))).toBe(true);
 
       const entry = makeInferenceAttestation(PROVIDER, "contrast/1", doc, req.agent.receipt_key, build);
-      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], models: [GPT_OSS], report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
+      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], models: [GPT_OSS], host_data: hostData, report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
       const r = verifyInference(entry, { receiptKeyPem: req.agent.receipt_key, buildSha256: build.sha256, build, policy, at: new Date() });
       console.log(`live: verifyInference ok=${r.ok} root ${r.root_sha256} problems ${JSON.stringify(r.problems)}`);
       expect(r.problems).toEqual([]);

@@ -82,6 +82,12 @@ export interface InferenceAdapter {
 export interface InferenceDeployment {
   deployment_sha256: string;
   measurements: string[]; // 96 hex (sev-snp launch measurements)
+  /**
+   * 64 hex: the report's HOST_DATA (sev-snp bytes 0xC0..0xDF) must be exactly this. On confidential-container stacks
+   * (Kata/CoCo, Contrast) the launch measurement covers only the pod VM image, the same for every pod; HOST_DATA (the
+   * hash of the pod's policy) identifies the workload. Required for contrast/1, optional otherwise (INFERENCE.md).
+   */
+  host_data?: string;
   models?: string[]; // 64 hex
   report_data_from_measured_code: true;
 }
@@ -106,6 +112,7 @@ export type InferenceProblem =
   | AttestProblem
   | "inference_binding_mismatch" // the report data does not carry the inference binding of this agent and provider
   | "deployment_not_allowed" // the deployment is not on the issuer's allowlist for this provider
+  | "host_data_mismatch" // the report's HOST_DATA is not the deployment's host_data (another workload on the same VM image)
   | "model_not_in_deployment" // the build's model is not one the attested deployment proves
   | "model_not_in_build" // the build manifest is missing, not the request's build, or its model.revision is no sha256
   | "unknown_adapter" // no adapter with this id, or not the adapter the policy names for the provider
@@ -237,7 +244,9 @@ function parsedProblems(p: ParsedInference): string[] {
 // ---------- policy ----------
 
 const PROVIDER_KEYS = ["adapter", "deployments", "platforms"];
-const DEPLOYMENT_KEYS = ["deployment_sha256", "measurements", "models", "report_data_from_measured_code"];
+const DEPLOYMENT_KEYS = ["deployment_sha256", "measurements", "models", "host_data", "report_data_from_measured_code"];
+/** Adapters whose deployments must name host_data: their launch measurement does not identify the workload. */
+const HOST_DATA_REQUIRED = ["contrast/1"];
 const DUMMY_MEASUREMENT = "0".repeat(96);
 
 /** The sev-snp policy for one deployment: the provider's platform settings, the deployment's measurements, requires_nonce default true. */
@@ -287,6 +296,8 @@ export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[
         // contrast/1 takes its models from container arguments in the policies (INFERENCE.md, Adapter contrast/1): the
         // issuer must name the models it checked for the deployment.
         else if (e.adapter === "contrast/1") out.push(`${at}.models is required for adapter contrast/1: list the model hashes you checked in the deployment's policies`);
+        if (de.host_data !== undefined && (typeof de.host_data !== "string" || !HEX64.test(de.host_data))) out.push(`${at}.host_data must be 64 lowercase hex characters`);
+        else if (de.host_data === undefined && typeof e.adapter === "string" && HOST_DATA_REQUIRED.includes(e.adapter)) out.push(`${at}.host_data is required for adapter ${e.adapter}: the launch measurement only proves the pod VM image; host_data (the coordinator's policy hash) proves which workload made the report`);
         // The issuer's finding that the measured code fills REPORT_DATA itself (INFERENCE.md, Report data rule).
         if (de.report_data_from_measured_code !== true) out.push(`${at}.report_data_from_measured_code must be true: list a deployment only after checking that its measured code computes REPORT_DATA itself and takes only the 32-byte binding from the caller`);
       }
@@ -503,6 +514,11 @@ function verifyInferenceInner(a: InferenceAttestation, ctx: InferenceContext, pr
   const hw = verifySevSnpReportData(parsed.report, parsed.certs, expected, snp, ctx.at, ctx.extraRoots ?? [], `REPORT_DATA is not the inference binding of this receipt key, build and provider (adapter ${a.adapter})`);
   const problems: InferenceResult["problems"] = hw.problems.map((x) => (x.problem === "report_data_mismatch" ? { problem: "inference_binding_mismatch" as const, detail: x.detail } : x.problem === "measurement_not_allowed" && deployment ? { problem: x.problem, detail: `${x.detail.replace(/ in the issuer's allowed list.*$/, "")} for deployment ${deployment.deployment_sha256}` } : x));
   if (!deployment) problems.push({ problem: "deployment_not_allowed", detail: `deployment ${parsed.deployment_sha256} is not in the issuer's allowlist for ${a.provider}` });
+  // HOST_DATA (0xC0..0xDF): the workload inside the measured VM image. Checked whenever the deployment names it.
+  else if (deployment.host_data !== undefined) {
+    const hostData = parsed.report.length === 0x4a0 ? parsed.report.subarray(0xc0, 0xe0).toString("hex") : "";
+    if (hostData !== deployment.host_data) problems.push({ problem: "host_data_mismatch", detail: `the report's HOST_DATA ${hostData || "(none)"} is not ${deployment.host_data}, the host_data of deployment ${deployment.deployment_sha256}: another workload made this report` });
+  }
   let model: string | undefined;
   const b = ctx.build;
   if (!b) problems.push({ problem: "model_not_in_build", detail: "the request has no build manifest (build_manifest): run stet agent attest-inference again" });

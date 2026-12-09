@@ -244,7 +244,11 @@ function policyRego(policy: Buffer, at: string): string {
     else if (n === "u" && /^[0-9a-fA-F]{4}$/.test(body.slice(i + 2, i + 6)) && !/^[dD][89a-fA-F]/.test(body.slice(i + 2, i + 6))) i += 5;
     else throw new Error(`${at}: policy.rego has an escape this adapter does not read`);
   }
-  return JSON.parse(`"${body}"`) as string;
+  const rego = JSON.parse(`"${body}"`) as string;
+  // Rego ends a line (and a comment) only at \n; JavaScript's multiline ^ also starts a line after \r, U+2028 and
+  // U+2029. Allow only printable ASCII, \n and \t, so both read the same lines (the real policies use only these).
+  if (!/^[\x20-\x7e\n\t]*$/.test(rego)) throw new Error(`${at}: policy.rego has a character other than printable ASCII, newline or tab`);
+  return rego;
 }
 
 /**
@@ -255,7 +259,10 @@ function policyRego(policy: Buffer, at: string): string {
  */
 export function policyModels(policy: Buffer, at = "policy"): string[] {
   const rego = policyRego(policy, at);
-  const defs = rego.match(/^[ \t]*(?:default[ \t]+)?policy_data\b(?![.[])/gm) ?? [];
+  // Every rule head that starts a line at column 0 counts, also a ref head (policy_data.containers := …,
+  // policy_data[…]); an indented policy_data is a definition only without a . or [ after it (in a rule body it is a
+  // reference).
+  const defs = rego.match(/^(?:default[ \t]+)?policy_data\b|^[ \t]+(?:default[ \t]+)?policy_data\b(?![.[])/gm) ?? [];
   if (defs.length !== 1) throw new Error(`${at}: policy_data must be defined exactly once (found ${defs.length})`);
   const m = /^policy_data := \{/m.exec(rego);
   if (!m) throw new Error(`${at}: policy_data must be defined as "policy_data := {" at the start of a line`);

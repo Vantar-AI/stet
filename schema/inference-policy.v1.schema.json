@@ -31,6 +31,25 @@
           "platforms"
         ],
         "additionalProperties": false,
+        "if": {
+          "properties": {
+            "adapter": {
+              "const": "contrast/1"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "deployments": {
+              "items": {
+                "required": [
+                  "models",
+                  "host_data"
+                ]
+              }
+            }
+          }
+        },
         "properties": {
           "adapter": {
             "type": "string",
@@ -73,6 +92,11 @@
                     "pattern": "^[0-9a-f]{64}$"
                   },
                   "description": "Optional (required with adapter contrast/1): the build's model must be one of these, besides being in the provider's attested model list."
+                },
+                "host_data": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$",
+                  "description": "The report's HOST_DATA (sev-snp bytes 0xC0..0xDF) must be exactly this. Required with adapter contrast/1 (the coordinator policy hash of the Contrast release). On confidential-container stacks (Kata/CoCo) the launch measurement covers only the pod VM image and does not identify the workload: set host_data there for any adapter."
                 },
                 "report_data_from_measured_code": {
                   "const": true,

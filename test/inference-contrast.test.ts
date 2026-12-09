@@ -17,7 +17,7 @@ import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, sha } fro
 import { folderPrivateKey } from "../src/receipts";
 import { evidenceDigest, verifySevSnpReportData } from "../src/tee";
 import { isPinnedArk } from "../src/tee-roots";
-import { assemble, attestationProto, makeContrastDoc, makeContrastParts, pbBytes, pbKey, pbVarint, policyText, reportToProto } from "./helpers/contrast";
+import { assemble, attestationProto, COORDINATOR_HOST_DATA, makeContrastDoc, makeContrastParts, pbBytes, pbKey, pbVarint, policyText, reportToProto } from "./helpers/contrast";
 import { makeChain, makeReport, MEASUREMENT } from "./helpers/snp";
 
 const VEC = join(import.meta.dir, "vectors", "inference", "contrast-privatemode-2026-12-09");
@@ -25,6 +25,9 @@ const REAL = readFileSync(join(VEC, "doc.json"));
 const REAL_NONCE = Buffer.from(readFileSync(join(VEC, "nonce.hex"), "utf8").trim(), "hex");
 const REAL_DEPLOYMENT = "28bf838e62995e6296828ef78ae82c4f7aa25a189d177ded1c362d943a815c6c";
 const REAL_MEASUREMENT = "2659c09dff68c5d4bf5dc69eeec8b9c4877ef10871b4624a98b21bb936b89cbf34d73a6584fbb4b20beb2b634ce75e4e";
+// HOST_DATA of the real report: sha256 of the coordinator's Kata policy (the policy whose image is
+// ghcr.io/edgelesssys/contrast/coordinator:v1.27.0@sha256:790c4f…), listed in the manifest with Role "coordinator".
+const REAL_HOST_DATA = "ba3025e15306f546c9e159e78c977e085e1ac110d25d3c89d925355067b30fd6";
 const GENOA_ARK = "429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831";
 // dm-verity root hashes of the model disks the 8 policies pin (cross-checked with the provider's public models.yaml
 // on 2026-12-09: 7 of its 10 models are served by this deployment).
@@ -86,8 +89,8 @@ function operator(dir: string, revision = `sha256:${MODEL}`): { req: AgentReques
 }
 
 const arkOf = (chain: ReturnType<typeof makeChain>) => keyFingerprint(new X509Certificate(chain.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
-const policyFor = (deployment: string, measurement: string, extra: Record<string, unknown> = {}, ark?: string[], models = [MODEL, GPT_OSS]): InferencePolicy =>
-  ({ v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: deployment, measurements: [measurement], models, report_data_from_measured_code: true }], platforms: { "sev-snp": { ...(ark ? { ark_sha256: ark } : {}), requires_nonce: false, ...extra } } } } }) as InferencePolicy;
+const policyFor = (deployment: string, measurement: string, extra: Record<string, unknown> = {}, ark?: string[], models = [MODEL, GPT_OSS], host_data = COORDINATOR_HOST_DATA.toString("hex")): InferencePolicy =>
+  ({ v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: deployment, measurements: [measurement], models, host_data, report_data_from_measured_code: true }], platforms: { "sev-snp": { ...(ark ? { ark_sha256: ark } : {}), requires_nonce: false, ...extra } } } } }) as InferencePolicy;
 const problemsOf = (r: { problems: { problem: string }[] }) => r.problems.map((p) => p.problem);
 
 // ---------- the real document ----------
@@ -100,6 +103,16 @@ test("real: parse gives the deployment (manifest sha256), the coordinator measur
   expect(p.report.subarray(0x90, 0xc0).toString("hex")).toBe(REAL_MEASUREMENT);
   expect(p.report.readUInt32LE(0)).toBe(5); // report version 5 (Genoa)
   expect(p.models).toEqual(Object.keys(REAL_MODELS).sort());
+  // HOST_DATA is the coordinator's policy hash: a policy the manifest lists with Role "coordinator", whose container
+  // image is the Contrast coordinator. The launch measurement is the pod VM image, the manifest's reference value for
+  // the workers too, so it alone does not identify the coordinator.
+  expect(p.report.subarray(0xc0, 0xe0).toString("hex")).toBe(REAL_HOST_DATA);
+  const x = realJson();
+  const manifest = JSON.parse(Buffer.from((x.manifests as string[])[0]!, "base64").toString("utf8")) as { Policies: Record<string, { Role?: string }>; ReferenceValues: { snp: { TrustedMeasurement: string }[] } };
+  expect(manifest.Policies[REAL_HOST_DATA]!.Role).toBe("coordinator");
+  expect(manifest.ReferenceValues.snp.map((r) => r.TrustedMeasurement)).toContain(REAL_MEASUREMENT);
+  const coord = (x.policies as string[]).map((b) => Buffer.from(b, "base64")).find((b) => sha(b) === REAL_HOST_DATA)!;
+  expect(coord.toString("utf8")).toContain("ghcr.io/edgelesssys/contrast/coordinator:v1.27.0@sha256:790c4f");
   expect(p.certs.length).toBe(3);
   expect(new X509Certificate(p.certs[2]!).subject).toContain("ARK-Genoa");
 });
@@ -135,7 +148,7 @@ test("real: through verifyInference a Stet binding (not the capture's nonce) is 
   const p = parseContrast(REAL);
   const entry: InferenceAttestation = { provider: PROVIDER, adapter: "contrast/1", evidence: REAL.toString("base64"), evidence_sha256: evidenceDigest("sev-snp", p.report) };
   expect(inferenceAttestationShapeProblems(entry)).toEqual([]);
-  const r = verifyInference(entry, { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy: policyFor(REAL_DEPLOYMENT, REAL_MEASUREMENT, { min_tcb: { bl: 12, tee: 0, snp: 30, ucode: 88 } }, [GENOA_ARK]), at: CAPTURED });
+  const r = verifyInference(entry, { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy: policyFor(REAL_DEPLOYMENT, REAL_MEASUREMENT, { min_tcb: { bl: 12, tee: 0, snp: 30, ucode: 88 } }, [GENOA_ARK], undefined, REAL_HOST_DATA), at: CAPTURED });
   expect(problemsOf(r)).toEqual(["inference_binding_mismatch"]);
   expect(r).toMatchObject({ deployment_sha256: REAL_DEPLOYMENT, measurement: REAL_MEASUREMENT, root_sha256: GENOA_ARK, model_sha256: GPT_OSS });
   // The operator side refuses it too, with the nonce to give the provider.

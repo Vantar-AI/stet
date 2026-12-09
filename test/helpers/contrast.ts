@@ -85,7 +85,11 @@ export function assemble(p: ContrastParts): Buffer {
   return Buffer.from(JSON.stringify({ version: p.version, raw_attestation_doc: p.raw.toString("base64"), attestation_type: p.attestation_type, manifests: p.manifests.map((m) => m.toString("base64")), policies: p.policies.map((x) => x.toString("base64")), root_ca: p.root_ca.toString("base64"), mesh_ca: p.mesh_ca.toString("base64"), ...(p.extra ?? {}) }));
 }
 
+/** HOST_DATA of the synthetic coordinator: the hash of its (here stand-in) Kata policy. */
+export const COORDINATOR_HOST_DATA = sha256(Buffer.from("synthetic coordinator policy"));
+
 export interface ContrastDocOpts {
+  hostData?: Buffer; // default COORDINATOR_HOST_DATA
   models?: string[];
   measurement?: Buffer;
   policies?: Buffer[]; // default: one policy with the models
@@ -99,7 +103,7 @@ export function makeContrastParts(nonce32: Buffer, chain: ReturnType<typeof make
   const manifest = o.manifest ? o.manifest(hashes) : Buffer.from(JSON.stringify({ Policies: Object.fromEntries(hashes.map((h, i) => [h, { SANs: [`w${i}`], WorkloadSecretID: `w${i}` }])), ReferenceValues: { snp: [] } }));
   const root_ca = caPem("root");
   const mesh_ca = caPem("mesh");
-  const report = makeReport({ reportData: contrastReportData(nonce32, manifest, root_ca, mesh_ca), chipId: chain.chipId, tcb: chain.tcb, measurement: o.measurement }, chain.vcek.privateKey);
+  const report = makeReport({ reportData: contrastReportData(nonce32, manifest, root_ca, mesh_ca), chipId: chain.chipId, tcb: chain.tcb, measurement: o.measurement, hostData: o.hostData ?? COORDINATOR_HOST_DATA }, chain.vcek.privateKey);
   return { version: "v1.27.0", raw: attestationProto(report, chain.pems), attestation_type: [1, 3, 9901, 2, 1], manifests: [manifest], policies, root_ca, mesh_ca };
 }
 
