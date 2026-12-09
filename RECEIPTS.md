@@ -87,7 +87,7 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; `stet act record` refuses such a `--started-at`). For a receipt with an `approval`: `started_at` is before the `ts` of the previous receipt in the chain ("approved call started before the previous receipt"), so an approval cannot be used after its expiry by back-dating the start. `stet act record` still writes that receipt, does not count the approval, and exits 1 (`written: true`). Record approved calls in start order, or run approved calls one at a time. Receipts without an approval have no order rule: parallel calls may overlap. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` and `unknown` amounts over `max_per_day` (`error` does not count) |
-| `args_unchecked` | (0.16) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or the decision is `allow` and a rule name is missing from `args_checked` |
+| `args_unchecked` | (0.16) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or a rule name is missing from `args_checked` and the decision is `allow` or the rule is `on_fail: "deny"` |
 | `args_rules_mismatch` | (0.16) `args_rules_sha256` is not the hash of the certificate's `arg_rules` for the action, or the receipt names rules for an action that has none |
 
 Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
@@ -118,25 +118,29 @@ A rule is an object with one or more of these (all must pass), plus options:
 | `email_domain: [..]` | It is one plain address `local@domain`, and the domain equals an entry after lowercase, one trailing dot removed and IDNA (UTS 46) to punycode. `*.acme.com` allows the subdomains of acme.com, not acme.com itself. |
 | `url_host: [..]` | It is an `https://` URL without user info, its host is written plainly (as the URL parser reads it: no percent escapes, no `0x7f.1`, no default port spelled out, no backslash, ASCII only), and `host[:port]` equals an entry. A port must be listed (`api.acme.com:8443`). IP addresses pass only when listed. |
 | `one_of: [..]` | It equals an entry exactly. |
-| `max_length: n` | It has at most `n` Unicode code points. |
+| `max_length: n` | It has at most `n` Unicode code points (not bytes, not UTF-16 units: an emoji counts 1). |
+| `any: true` | Always (the argument is allowed, its value is free). Cannot be combined with other rules. |
 
 | Option | Meaning |
 |---|---|
 | `on_fail` | `deny` (default) or `ask`: a person signs an approval for the exact arguments (`args_sha256`), as in [Signed approvals](#signed-approvals-since-013). |
 | `optional` | `true`: a missing argument passes. Without it, a missing argument fails. |
 
-- A value is a string, or an array of strings where every element must pass. Anything else fails. An empty array passes.
+- A value is a string, or an array of strings where every element must pass. Anything else fails. An empty array counts as missing: it fails, unless the rule is `optional`.
+- Every argument of the call needs a rule. An argument without one (a `bcc`, a nested `options` object) gives `deny`, and the call is never recorded as checked (`args_checked: []`). List free arguments with `{ "any": true }`. In `stet gateway`, `tool_map` `allowed_args` and the amount and currency arguments also pass without a rule.
+- An approval for an action with `arg_rules` must name the arguments (`args_sha256`): an approval without it does not count (`stet act check --approval`, the gateway, `stet act record`), and verify reports it as `approval_bad`.
+- `--args-file` with a duplicate key (`{"to":"a@acme.com","to":"x@evil.example"}`) is refused: the check and the tool could read different values.
 - Only own properties of the argument object count. With `stet gateway`, `tool_map.<tool>.arg_names` maps a rule name to the tool's argument name ([GATEWAY.md](GATEWAY.md#mapping)).
 - An unknown rule or option, an empty list, or an entry that is not a valid domain or host makes the mandate invalid: `stet act check`, `stet gateway` and `stet agent init` refuse it. There is no `pattern` rule: JavaScript regular expressions cannot be bounded in time.
-- What `email_domain` refuses (so a mail system cannot read a different recipient than the check): display names (`"Jane" <x@evil.example>`), quoted local parts (`"x@evil.example"@acme.com`), comments, spaces and line breaks, `%` and `!` (old relay forms), IP literals, and lists in one string. `a@acme.com, b@acme.com` is denied, never split: pass several addresses as a JSON array. A lookalike domain (`аcme.com` with a Cyrillic а) becomes another punycode name and fails.
+- What `email_domain` refuses (so a mail system cannot read a different recipient than the check): display names (`"Jane" <x@evil.example>`), quoted local parts (`"x@evil.example"@acme.com`), comments, spaces and line breaks, `%` and `!` (old relay forms), IP literals, and lists in one string. `a@acme.com, b@acme.com` is denied, never split: pass several addresses as a JSON array. A lookalike domain (`аcme.com` with a Cyrillic а) becomes another punycode name and fails. A non-ASCII domain counts only when its punycode form decodes back to the same text (NFC): `münchen.de` passes, fullwidth letters (`ａｃｍｅ.com`), ideographic dots (`acme。com`) and ignored or joiner characters are refused, not mapped. A mandate entry with an IDNA deviation character (ß, ς, ZWJ, ZWNJ) is refused: write it in punycode (`xn--fa-hia.de`) or name the target domain.
 
 `stet act check --args-file <file|->` passes the call's arguments (a JSON object). An action with rules and no arguments, or arguments that are not a JSON object, gives `deny`. `stet act record --args-file` checks the rules again on the recorded arguments (with `--mandate` or `STET_MANDATE`) and writes `args_checked` and `args_rules_sha256`. With only `--args-sha256` nothing can be checked, and the receipt has no `args_checked`.
 
-The receipt still stores no argument values. So `stet agent verify --receipts` cannot check the values again: it checks what the signer recorded. The certificate's mandate summary carries `arg_rules` as written, so verify knows the rules and their hash: `args_unchecked` and `args_rules_mismatch` above. An `ask` may have a failed `on_fail: "ask"` rule: the person approved those values.
+The receipt still stores no argument values. So `stet agent verify --receipts` cannot check the values again: it checks what the signer recorded. The certificate's mandate summary carries `arg_rules` as written, so verify knows the rules and their hash: `args_unchecked` and `args_rules_mismatch` above. An `ask` may have a failed `on_fail: "ask"` rule: the person approved those values. A failed `on_fail: "deny"` rule is `args_unchecked` for any decision.
 
 Limits:
 - The rules check the argument values that the hook or the gateway sees. They do not check what the tool does with them: a tool that reads the recipient from somewhere else, or sends to more people than its arguments name, is not covered.
-- Arguments without a rule pass unchecked (`bcc`, a second URL field). Use `strict_args` in `tool_map` so the tool gets only the arguments you listed. `stet gateway` warns at start for an action with rules but without `strict_args`.
+- Arguments are checked at the top level of the argument object. A tool that reads nested values is covered only because an unruled top-level argument (such as `options`) is denied; with `{ "any": true }` on it, its content is free.
 - Minimum verifier: 0.16. Verifiers before 0.16 ignore `arg_rules` in the summary and the two receipt fields, so they do not report `args_unchecked`. A 0.16 verifier refuses a certificate whose summary has a rule it does not know (`bad_format`).
 
 ## Signed approvals (since 0.13)

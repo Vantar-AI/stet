@@ -1135,10 +1135,11 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       let parsedArgs: Record<string, unknown> | undefined;
       if (callArgs !== undefined) {
         try {
-          const v = JSON.parse(Buffer.isBuffer(callArgs) ? callArgs.toString("utf8") : callArgs) as unknown;
+          const { parseStrictJson } = await import("./strict-json");
+          const v = parseStrictJson(Buffer.isBuffer(callArgs) ? callArgs.toString("utf8") : callArgs); // duplicate keys: refused
           if (v && typeof v === "object" && !Array.isArray(v)) parsedArgs = v as Record<string, unknown>;
         } catch {
-          parsedArgs = undefined; // not JSON: an action with argument rules then denies (fail closed)
+          parsedArgs = undefined; // not JSON, or a duplicate key: an action with argument rules then denies (fail closed)
         }
       }
       const r = A.checkAction(root, { ...input, args: parsedArgs }, str(flags, "mandate"));

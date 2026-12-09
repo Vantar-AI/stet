@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
+import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
 import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval, type ApprovalExpect, type Approver } from "./approval";
 import { compareDecimal } from "./deal";
@@ -27,6 +28,7 @@ export interface ActInput {
   currency?: string;
   // The call's arguments (an object), for the mandate's arg_rules (since 0.16). Leave out when the caller has none.
   args?: Record<string, unknown>;
+  allowedArgs?: string[]; // stet gateway: tool_map allowed_args and amount arguments, allowed without a rule
 }
 
 export interface MandateDoc extends Omit<MandateSummary, "arg_rules"> {
@@ -82,7 +84,7 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
   const rules = m.arg_rules?.get(a.action);
   if (rules) {
     if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)` };
-    const c = checkArgs(rules, a.args);
+    const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []));
     if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})` };
     res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]) };
     if (c.ask.length) argAsk = `${c.ask.join("; ")}: a person must approve`;
@@ -199,7 +201,7 @@ function recordArgsResult(i: RecordInput): ArgsResult {
   if (!rules) return {};
   let args: unknown;
   try {
-    args = JSON.parse(Buffer.isBuffer(i.args) ? i.args.toString("utf8") : i.args);
+    args = parseStrictJson(Buffer.isBuffer(i.args) ? i.args.toString("utf8") : i.args); // duplicate keys: nothing checked
   } catch {
     args = undefined;
   }
@@ -255,7 +257,17 @@ export function checkApproval(root: string, approval: unknown, exp: ApprovalExpe
   } catch (e) {
     return [(e as Error).message];
   }
-  const p = approvalProblems(approval, exp, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
+  // Since 0.16: with argument rules for the action, an approval must bind the arguments (review F-1).
+  let require_args = exp.require_args;
+  if (require_args === undefined) {
+    const path = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
+    try {
+      require_args = path ? !!loadMandate(path).doc.arg_rules?.has(exp.action) : false;
+    } catch (e) {
+      return [(e as Error).message];
+    }
+  }
+  const p = approvalProblems(approval, { ...exp, require_args }, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
   const nonce = (approval as { nonce?: unknown } | null)?.nonce;
   if (typeof nonce === "string" && readReceipts(root).some(({ receipt: r }) => r.approval?.nonce === nonce)) p.push("this approval was used already (same nonce): ask the person again");
   return p;
@@ -388,7 +400,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     let approved = false;
     if (r.approval !== undefined) {
       const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) && Date.parse(r.started_at) <= t ? r.started_at : r.ts;
-      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, at }, approvers);
+      const require_args = !!m?.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action);
+      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, at, require_args }, approvers);
       const a = r.approval as Partial<Approval>;
       if (r.decision !== "ask") p.push(`an approval on a receipt with decision ${r.decision}`);
       if (!approvalShapeProblems(a).length && (typeof r.approved_by !== "string" || r.approved_by.toLowerCase() !== a.approver!.toLowerCase())) p.push(`approved_by (${r.approved_by ?? "none"}) is not the approver ${a.approver}`);
@@ -409,10 +422,12 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
         const names = raw && typeof raw === "object" && !Array.isArray(raw) ? Object.keys(raw) : [];
         if (!hasArgs) add("args_unchecked", `the mandate has argument rules for ${r.action}, the receipt does not say they were checked`);
         else if (r.args_rules_sha256 !== argRulesHash(raw)) add("args_rules_mismatch", "args_rules_sha256 is not the hash of the certificate's arg_rules for this action");
-        else if (r.decision === "allow") {
-          // An ask may carry a failed rule (on_fail ask): the person approved those values. An allow may not.
-          const missing = names.filter((n) => !r.args_checked!.includes(n));
-          if (missing.length) add("args_unchecked", `rule${missing.length === 1 ? "" : "s"} for ${missing.map((n) => JSON.stringify(n)).join(", ")} did not pass, the decision was allow`);
+        else {
+          // An ask may carry a failed on_fail ask rule: the person approved those values. An allow may not carry a
+          // failed rule, and no decision may carry a failed on_fail deny rule (review F-3).
+          const onFail = (n: string) => ((raw as Record<string, { on_fail?: unknown } | undefined>)[n]?.on_fail === "ask" ? "ask" : "deny");
+          const missing = names.filter((n) => !r.args_checked!.includes(n) && (r.decision === "allow" || onFail(n) === "deny"));
+          if (missing.length) add("args_unchecked", `rule${missing.length === 1 ? "" : "s"} for ${missing.map((n) => JSON.stringify(n)).join(", ")} did not pass (decision ${r.decision})`);
         }
       } else if (hasArgs) add("args_rules_mismatch", `the receipt names argument rules, the certificate's mandate has none for ${r.action}`);
     }

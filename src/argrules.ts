@@ -13,6 +13,7 @@ export interface ArgRule {
   one_of?: string[];
   url_host?: string[]; // normalized like email_domain, optional ":port"; IP literals only when listed
   max_length?: number;
+  any?: true; // the argument is allowed, its value is not checked (still: present unless optional)
   on_fail: OnFail;
   optional: boolean;
 }
@@ -20,7 +21,7 @@ export interface ArgRule {
 /** action -> argument name -> rule. */
 export type ArgRules = Map<string, Map<string, ArgRule>>;
 
-const KINDS = ["email_domain", "one_of", "url_host", "max_length"] as const;
+const KINDS = ["email_domain", "one_of", "url_host", "max_length", "any"] as const;
 const RULE_KEYS = [...KINDS, "on_fail", "optional"];
 const MAX_LIST = 1000;
 const MAX_VALUES = 1000; // values in one array argument
@@ -28,9 +29,59 @@ const MAX_VALUE_CHARS = 64 * 1024;
 const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
+/** RFC 3492 punycode decode of one label body (without "xn--"). undefined when it is not valid punycode. */
+function punyDecode(input: string): string | undefined {
+  const base = 36, tmin = 1, tmax = 26, skew = 38, damp = 700;
+  const out: number[] = [];
+  const dash = input.lastIndexOf("-");
+  for (let j = 0; j < Math.max(dash, 0); j++) {
+    const c = input.charCodeAt(j);
+    if (c >= 0x80) return undefined;
+    out.push(c);
+  }
+  const digit = (c: number) => (c >= 48 && c <= 57 ? c - 22 : c >= 97 && c <= 122 ? c - 97 : c >= 65 && c <= 90 ? c - 65 : base);
+  const adapt = (delta: number, num: number, first: boolean) => {
+    delta = first ? Math.floor(delta / damp) : delta >> 1;
+    delta += Math.floor(delta / num);
+    let k = 0;
+    for (; delta > ((base - tmin) * tmax) >> 1; k += base) delta = Math.floor(delta / (base - tmin));
+    return k + Math.floor(((base - tmin + 1) * delta) / (delta + skew));
+  };
+  let n = 128, i = 0, bias = 72;
+  for (let idx = dash > 0 ? dash + 1 : 0; idx < input.length; ) {
+    const oldi = i;
+    for (let w = 1, k = base; ; k += base) {
+      if (idx >= input.length) return undefined;
+      const d = digit(input.charCodeAt(idx++));
+      if (d >= base) return undefined;
+      i += d * w;
+      const t = k <= bias ? tmin : k >= bias + tmax ? tmax : k - bias;
+      if (d < t) break;
+      w *= base - t;
+      if (w > 0x7fffffff || i > 0x7fffffff) return undefined;
+    }
+    bias = adapt(i - oldi, out.length + 1, oldi === 0);
+    n += Math.floor(i / (out.length + 1));
+    i %= out.length + 1;
+    if (n > 0x10ffff) return undefined;
+    out.splice(i++, 0, n);
+  }
+  return String.fromCodePoint(...out);
+}
+
+/** A lowercase ASCII domain back to Unicode (xn-- labels decoded). undefined on bad punycode. */
+function toUnicodeDomain(a: string): string | undefined {
+  const labels = a.split(".").map((l) => (l.startsWith("xn--") ? punyDecode(l.slice(4)) : l));
+  return labels.some((l) => l === undefined) ? undefined : labels.join(".");
+}
+
+// IDNA deviation characters: UTS 46 maps them differently in transitional and nontransitional processing.
+const DEVIATION = /[\u00df\u03c2\u200c\u200d]/;
+
 /**
  * A domain as lowercase ASCII: lowercase, one trailing dot removed, IDNA (UTS 46) to punycode, then each label checked.
- * undefined when it is not a plain DNS name (IP literal, empty label, bad characters).
+ * A non-ASCII domain counts only when it decodes back to itself (NFC): fullwidth letters, ideographic dots and
+ * ignored or joiner characters are refused, not mapped. undefined when it is not a plain DNS name.
  */
 export function normDomain(d: string): string | undefined {
   if (typeof d !== "string" || !d || d.length > 253 + 1) return undefined;
@@ -38,6 +89,7 @@ export function normDomain(d: string): string | undefined {
   if (x.endsWith(".")) x = x.slice(0, -1);
   if (!x || x.startsWith("[")) return undefined;
   const a = domainToASCII(x).toLowerCase();
+  if (/[^\x00-\x7f]/.test(x) && (!a || toUnicodeDomain(a) !== x.normalize("NFC"))) return undefined;
   if (!a || a.length > 253) return undefined;
   const labels = a.split(".");
   if (labels.length < 2 || !labels.every((l) => LABEL.test(l))) return undefined;
@@ -48,6 +100,7 @@ export function normDomain(d: string): string | undefined {
 /** A domain allow-list entry: "acme.com" or "*.acme.com" (subdomains only). */
 function normDomainEntry(e: unknown): string | undefined {
   if (typeof e !== "string") return undefined;
+  if (DEVIATION.test(e.toLowerCase())) throw new Error(`${JSON.stringify(e)} has an IDNA deviation character (ß, ς, ZWJ, ZWNJ): write the domain in punycode (xn--…) or the target domain explicitly`);
   const wild = e.startsWith("*.");
   const d = normDomain(wild ? e.slice(2) : e);
   return d ? (wild ? `*.${d}` : d) : undefined;
@@ -96,7 +149,12 @@ export function parseArgRules(v: unknown, where = "mandate"): ArgRules | undefin
         const a = x[k];
         if (!Array.isArray(a) || !a.length || a.length > MAX_LIST) throw new Error(`${at}.${k} must be a list of 1 to ${MAX_LIST} values`);
         return a.map((e) => {
-          const n = norm(e);
+          let n: string | undefined;
+          try {
+            n = norm(e);
+          } catch (err) {
+            throw new Error(`${at}.${k}: ${(err as Error).message}`);
+          }
           if (n === undefined) throw new Error(`${at}.${k}: ${JSON.stringify(e)} is not valid`);
           return n;
         });
@@ -105,6 +163,11 @@ export function parseArgRules(v: unknown, where = "mandate"): ArgRules | undefin
       rule.email_domain = list("email_domain", normDomainEntry);
       rule.url_host = list("url_host", normHostEntry);
       rule.one_of = list("one_of", (e) => (typeof e === "string" ? e : undefined));
+      if (x.any !== undefined) {
+        if (x.any !== true) throw new Error(`${at}.any must be true or left out`);
+        if (KINDS.some((k) => k !== "any" && x[k] !== undefined)) throw new Error(`${at}: any cannot be combined with other rules`);
+        rule.any = true;
+      }
       if (x.max_length !== undefined) {
         if (typeof x.max_length !== "number" || !Number.isSafeInteger(x.max_length) || x.max_length < 1) throw new Error(`${at}.max_length must be a whole number of at least 1`);
         rule.max_length = x.max_length;
@@ -182,25 +245,35 @@ function valueProblem(v: string, r: ArgRule): string | undefined {
 }
 
 export interface ArgCheck {
-  checked: string[]; // argument names whose rule passed (sorted)
-  deny: string[]; // why, for failed rules with on_fail deny
+  checked: string[]; // argument names whose rule passed (sorted); empty when an argument without a rule was passed
+  deny: string[]; // why, for failed rules with on_fail deny, and for arguments without a rule
   ask: string[]; // why, for failed rules with on_fail ask
 }
 
 /**
  * Check the arguments of one call against one action's rules. `args` is the argument object as the tool gets it
- * (only own properties count). A value is a string, or an array of strings where every element must pass.
+ * (only own properties count). A value is a string, or an array of strings where every element must pass; an empty
+ * array counts as missing. Every argument needs a rule (use { "any": true } for one whose value is free): an
+ * argument without a rule (a bcc, a nested options object) denies. `allowed`: more argument names that may pass
+ * without a rule (the gateway's tool_map allowed_args and amount arguments).
  */
-export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>): ArgCheck {
+export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>, allowed: ReadonlySet<string> = new Set()): ArgCheck {
   const out: ArgCheck = { checked: [], deny: [], ask: [] };
+  const unknown = Object.keys(args).filter((k) => !rules.has(k) && !allowed.has(k));
+  for (const k of unknown) out.deny.push(`argument ${JSON.stringify(k)} has no rule in the mandate's arg_rules (add one, or { "any": true })`);
   for (const [name, r] of rules) {
     const fail = (why: string) => (r.on_fail === "ask" ? out.ask : out.deny).push(`argument ${JSON.stringify(name)}: ${why}`);
-    if (!Object.prototype.hasOwnProperty.call(args, name)) {
+    const v = Object.prototype.hasOwnProperty.call(args, name) ? args[name] : undefined;
+    const missing = v === undefined || (Array.isArray(v) && v.length === 0);
+    if (missing) {
       if (r.optional) out.checked.push(name);
-      else fail("missing (the mandate has a rule for it)");
+      else fail(Array.isArray(v) ? "an empty list counts as missing (the mandate has a rule for it)" : "missing (the mandate has a rule for it)");
       continue;
     }
-    const v = args[name];
+    if (r.any) {
+      out.checked.push(name);
+      continue;
+    }
     const values = Array.isArray(v) ? v : [v];
     if (values.length > MAX_VALUES) {
       fail(`more than ${MAX_VALUES} values`);
@@ -219,6 +292,7 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
     if (bad) fail(bad);
     else out.checked.push(name);
   }
-  out.checked.sort();
+  // A call with an argument outside the rules never counts as checked (verify then reports args_unchecked).
+  out.checked = unknown.length ? [] : out.checked.sort();
   return out;
 }

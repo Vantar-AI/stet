@@ -17,6 +17,10 @@
           "acme.example"
         ],
         "optional": true
+      },
+      "report": {
+        "any": true,
+        "optional": true
       }
     }
   },

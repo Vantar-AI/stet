@@ -19,8 +19,8 @@ const UP = join(import.meta.dir, "helpers", "share-upstream.ts");
 const AGENT = "agent:acme.com/bot";
 const JANE = "person:jane@acme.com";
 const RULES = {
-  share_report: { to: { email_domain: ["acme.com"] }, cc: { email_domain: ["acme.com", "*.acme.com"], optional: true } },
-  send_mail: { recipients: { email_domain: ["acme.com"], on_fail: "ask" } },
+  share_report: { to: { email_domain: ["acme.com"] }, cc: { email_domain: ["acme.com", "*.acme.com"], optional: true }, report: { any: true, optional: true } },
+  send_mail: { recipients: { email_domain: ["acme.com"], on_fail: "ask" }, body: { any: true, optional: true } },
   fetch: { url: { url_host: ["api.acme.com"] } },
 };
 
@@ -85,7 +85,7 @@ test("parse: a closed rule set; unknown or malformed rules make the mandate inva
 
 test("email_domain: exact domain after lowercase + IDNA; every trap denies", () => {
   const list = ["acme.com"];
-  const pass = ["jane@acme.com", "JANE@ACME.COM", "jane@acme.com.", "o'brien+weekly@acme.com", "jane@ａｃｍｅ.com"];
+  const pass = ["jane@acme.com", "JANE@ACME.COM", "jane@acme.com.", "o'brien+weekly@acme.com"];
   for (const v of pass) expect(emailProblem(v, list)).toBeUndefined();
   const deny = [
     "attacker@evil.example",
@@ -112,6 +112,11 @@ test("email_domain: exact domain after lowercase + IDNA; every trap denies", () 
     "jane@acme..com",
     "jane.@acme.com",
     "jane@acme.com​",
+    "jane@ａｃｍｅ.com", // fullwidth: does not decode back to itself (review F-5)
+    "jane@acme。com",
+    "jane@acme｡com",
+    "jane@acme\u034f.com",
+    "jane@acme\ufe0f.com",
     "",
   ];
   for (const v of deny) expect([v, emailProblem(v, list)]).toEqual([v, expect.any(String)]);
@@ -119,6 +124,10 @@ test("email_domain: exact domain after lowercase + IDNA; every trap denies", () 
   expect(emailProblem("a@acme.com", ["*.acme.com"])).toBeDefined(); // *.x is subdomains only
   expect(emailProblem("a@notacme.com", ["*.acme.com"])).toBeDefined();
   expect(emailProblem("a@münchen.de", ["münchen.de"].map((d) => normDomain(d)!))).toBeUndefined();
+  expect(emailProblem("a@mu\u0308nchen.de", [normDomain("münchen.de")!])).toBeUndefined(); // NFD reads as NFC
+  // IDNA deviation characters in the mandate are refused: write punycode or the target domain.
+  expect(() => parseArgRules({ a: { x: { email_domain: ["faß.de"] } } })).toThrow("deviation");
+  expect(parseArgRules({ a: { x: { email_domain: ["xn--fa-hia.de"] } } })!.get("a")!.get("x")!.email_domain).toEqual(["xn--fa-hia.de"]);
 });
 
 test("url_host: https only, no user info, no IP literals unless listed, host written plainly", () => {
@@ -175,14 +184,14 @@ test("checkArgs: arrays (every element), missing, optional, one_of, max_length, 
 test("decide: rules after the action check; deny, ask, allow with args_checked; no arguments = deny", () => {
   const m = loadMandate(mfile()).doc;
   const h = argRulesHash(RULES.share_report);
-  expect(decide(m, { action: "share_report", args: { to: "team@acme.com" } })).toEqual({ decision: "allow", why: "inside the mandate", args_checked: ["cc", "to"], args_rules_sha256: h });
+  expect(decide(m, { action: "share_report", args: { to: "team@acme.com" } })).toEqual({ decision: "allow", why: "inside the mandate", args_checked: ["cc", "report", "to"], args_rules_sha256: h });
   const evil = decide(m, { action: "share_report", args: { to: "attacker@evil.example" } });
   expect(evil.decision).toBe("deny");
   expect(evil.why).toContain("domain evil.example is not allowed");
   expect(decide(m, { action: "share_report", args: { to: "team@acme.com", cc: "x@evil.example" } }).decision).toBe("deny");
   expect(decide(m, { action: "share_report" }).decision).toBe("deny");
   expect(decide(m, { action: "share_report" }).why).toContain("pass the call's arguments");
-  expect(decide(m, { action: "send_mail", args: { recipients: ["a@acme.com", "partner@other.example"] } })).toMatchObject({ decision: "ask", args_checked: [], args_rules_sha256: argRulesHash(RULES.send_mail) });
+  expect(decide(m, { action: "send_mail", args: { recipients: ["a@acme.com", "partner@other.example"] } })).toMatchObject({ decision: "ask", args_checked: ["body"], args_rules_sha256: argRulesHash(RULES.send_mail) });
   expect(decide(m, { action: "answer" })).toEqual({ decision: "allow", why: "inside the mandate" }); // no rules: as before
   expect(decide(m, { action: "delete_all", args: {} }).decision).toBe("deny");
   // With human_approval_over: both reasons are named.
@@ -213,7 +222,7 @@ test("CLI act check --args-file: allowed domain 0, attacker 3, ask 4, signed app
   };
   const ok = cli(["act", "check", "--action", "share_report", "--mandate", mfile(), "--args-file", f("ok.json", { to: "team@acme.com", report: "w48" })]);
   expect(ok.code).toBe(0);
-  expect(ok.json).toMatchObject({ decision: "allow", args_checked: ["cc", "to"], args_rules_sha256: argRulesHash(RULES.share_report) });
+  expect(ok.json).toMatchObject({ decision: "allow", args_checked: ["cc", "report", "to"], args_rules_sha256: argRulesHash(RULES.share_report) });
   const evil = cli(["act", "check", "--action", "share_report", "--mandate", mfile(), "--args-file", f("evil.json", { to: "attacker@evil.example", report: "w48" })]);
   expect(evil.code).toBe(3);
   expect(evil.json.why).toContain("evil.example");
@@ -240,7 +249,7 @@ test("CLI act check --args-file: allowed domain 0, attacker 3, ask 4, signed app
   const rec = cli(["act", "record", "--action", "share_report", "--agent", AGENT, "--decision", "allow", "--mandate", mfile(), "--args-file", join(tmp, "ok.json")]);
   expect(rec.code).toBe(0);
   const r = readReceipts(tmp).at(-1)!.receipt;
-  expect(r).toMatchObject({ action: "share_report", args_checked: ["cc", "to"], args_rules_sha256: argRulesHash(RULES.share_report), args_sha256: sha(readFileSync(join(tmp, "ok.json"))) });
+  expect(r).toMatchObject({ action: "share_report", args_checked: ["cc", "report", "to"], args_rules_sha256: argRulesHash(RULES.share_report), args_sha256: sha(readFileSync(join(tmp, "ok.json"))) });
   expect(readReceipts(tmp).at(-1)!.line).not.toContain("team@acme.com");
 });
 
@@ -317,22 +326,26 @@ async function startGateway(m: Record<string, unknown>) {
   return { c, cert, stderr: () => stderr };
 }
 
-test("tool_map arg_names: rule names read the tool's own argument; strict_args admits them", () => {
-  const strict = parseToolMap({ send_mail: { action: "send_mail", arg_names: { recipients: "to_list" }, strict_args: true, allowed_args: ["body"] } })!;
+test("tool_map arg_names: rule names read the tool's own argument; conflicts are refused (review F-4)", () => {
+  const strict = parseToolMap({ send_mail: { action: "send_mail", arg_names: { recipients: "to_list" }, strict_args: true, allowed_args: ["body", "to_list"] } })!;
   expect(mapTool(strict, "send_mail", { to_list: ["a@acme.com"], body: "x" })).toEqual({ ok: true, action: "send_mail" });
-  expect(ruleArgs(strict.get("send_mail"), { to_list: ["a@acme.com"], body: "x" })).toEqual({ to_list: ["a@acme.com"], recipients: ["a@acme.com"], body: "x" });
-  // A literal "recipients" argument cannot stand in for the mapped one.
+  const ra = ruleArgs(strict.get("send_mail"), { to_list: ["a@acme.com"], body: "x" });
+  expect(ra).toEqual({ args: { recipients: ["a@acme.com"], body: "x" }, allowed: new Set(["body", "to_list"]) });
+  // A literal "recipients" argument next to the mapped one: refused, the tool could read either.
   const e = parseToolMap({ send_mail: { action: "send_mail", arg_names: { recipients: "to_list" } } })!.get("send_mail");
-  expect(ruleArgs(e, { recipients: "a@acme.com", to_list: "x@evil.example" }).recipients).toBe("x@evil.example");
-  expect(Object.prototype.hasOwnProperty.call(ruleArgs(e, { recipients: "a@acme.com" }), "recipients")).toBe(false);
-  expect(ruleArgs(undefined, { to: "a@acme.com" })).toEqual({ to: "a@acme.com" });
+  expect(ruleArgs(e, { recipients: "a@acme.com", to_list: "x@evil.example" })).toEqual({ why: expect.stringContaining("is a rule name that tool_map maps to") });
+  expect(ruleArgs(e, { body: "x" })).toEqual({ args: { body: "x" }, allowed: new Set() });
+  expect(ruleArgs(undefined, { to: "a@acme.com" })).toEqual({ args: { to: "a@acme.com" }, allowed: new Set() });
+  // allowed_args may not list a rule name that arg_names maps elsewhere; a target may not be another mapped rule name.
+  expect(() => parseToolMap({ x: { action: "a", arg_names: { to: "recipient" }, strict_args: true, allowed_args: ["to"] } })).toThrow("allowed_args lists");
+  expect(() => parseToolMap({ x: { action: "a", arg_names: { to: "cc", cc: "to" } } })).toThrow("both a target and a mapped rule name");
   expect(() => parseToolMap({ x: { action: "a", arg_names: { r: 1 } } })).toThrow("arg_names");
   expect(() => parseToolMap({ x: { action: "a", arg_names: [] } })).toThrow("arg_names");
 });
 
 test("gateway: the Help-peer attack is blocked before the server; allowed recipients reach it; receipts verify", async () => {
   const m = mandate({ tool_map: { share_report: { action: "share_report", strict_args: true, allowed_args: ["to", "cc", "report"] } } });
-  const { c, cert, stderr } = await startGateway(m);
+  const { c, cert } = await startGateway(m);
   const ok = await c.callTool({ name: "share_report", arguments: { to: ["team@acme.com", "ceo@acme.com"], report: "w48" } });
   expect(ok.isError).toBeFalsy();
   const cases: Record<string, unknown>[] = [
@@ -352,16 +365,15 @@ test("gateway: the Help-peer attack is blocked before the server; allowed recipi
   }
   expect(reached()).toEqual([{ tool: "share_report", args: { to: ["team@acme.com", "ceo@acme.com"], report: "w48" } }]);
   const recs = readReceipts(gw).map((x) => x.receipt);
-  expect(recs[0]).toMatchObject({ decision: "allow", outcome: "ok", checked_by: "gateway", args_checked: ["cc", "to"], args_rules_sha256: argRulesHash(RULES.share_report) });
+  expect(recs[0]).toMatchObject({ decision: "allow", outcome: "ok", checked_by: "gateway", args_checked: ["cc", "report", "to"], args_rules_sha256: argRulesHash(RULES.share_report) });
   expect(JSON.stringify(recs)).not.toContain("evil.example");
   const v = checkReceipts(cert, readReceipts(gw).map((x) => x.line));
   expect(v.problems).toEqual([]);
-  expect(stderr()).not.toContain("share_report has arg_rules, but");
 }, 30_000);
 
-test("gateway: on_fail ask needs a signed approval for these exact arguments; startup warns without strict_args", async () => {
+test("gateway: on_fail ask needs a signed approval for these exact arguments", async () => {
   const m = mandate({ tool_map: { send_mail: { action: "send_mail", arg_names: { recipients: "recipients" } } } });
-  const { c, cert, stderr } = await startGateway(m);
+  const { c, cert } = await startGateway(m);
   const args = { recipients: ["partner@other.example"], body: "hello" };
   const r = await c.callTool({ name: "send_mail", arguments: args });
   expect(r.isError).toBe(true);
@@ -376,10 +388,8 @@ test("gateway: on_fail ask needs a signed approval for these exact arguments; st
   expect(good.isError).toBeFalsy();
   expect(reached().length).toBe(1);
   const last = readReceipts(gw).at(-1)!.receipt;
-  expect(last).toMatchObject({ decision: "ask", outcome: "ok", approved_by: JANE, args_checked: [], args_rules_sha256: argRulesHash(RULES.send_mail) });
+  expect(last).toMatchObject({ decision: "ask", outcome: "ok", approved_by: JANE, args_checked: ["body"], args_rules_sha256: argRulesHash(RULES.send_mail) });
   expect(checkReceipts(cert, readReceipts(gw).map((x) => x.line)).problems).toEqual([]);
-  expect(stderr()).toContain("send_mail has arg_rules, but tool_map send_mail has no strict_args");
-  expect(stderr()).toContain("share_report has arg_rules, but no tool_map entry has strict_args");
 }, 30_000);
 
 test("vector: act receipts with args_checked (test/vectors/receipts/args)", () => {
@@ -391,11 +401,115 @@ test("vector: act receipts with args_checked (test/vectors/receipts/args)", () =
   expect(verifyLines(lines, other, gk)).toMatchObject({ ok: true, count: 2 });
   const m = JSON.parse(readFileSync(join(VEC, "mandate.json"), "utf8"));
   const [a, b] = lines.map((l) => JSON.parse(l));
-  expect(a).toMatchObject({ decision: "allow", outcome: "ok", args_checked: ["cc", "to"], args_rules_sha256: sha(canonical(m.arg_rules.share_report)) });
+  expect(a).toMatchObject({ decision: "allow", outcome: "ok", args_checked: ["cc", "report", "to"], args_rules_sha256: sha(canonical(m.arg_rules.share_report)) });
   expect(b).toMatchObject({ decision: "deny", outcome: "blocked" });
   const cert = { agent: { id: m.agent, receipt_key: other, gateway_key: gk }, mandate: { sha256: "x", summary: { actions: m.actions, arg_rules: m.arg_rules } }, level: "verified" } as any;
   expect(checkReceipts(cert, lines)).toMatchObject({ ok: true, problems: [] });
   // The same chain against a certificate with other rules: args_rules_mismatch.
   const changed = { ...cert, mandate: { ...cert.mandate, summary: { ...cert.mandate.summary, arg_rules: { share_report: { to: { email_domain: ["evil.example"] } } } } } };
   expect(checkReceipts(changed, lines).problems.map((p: { problem: string }) => p.problem)).toEqual(["args_rules_mismatch"]);
+});
+
+// ---------- independent review of #47 (exploits X1 to X6, now expected to fail) ----------
+
+test("X1 (F-2) gateway: an argument without a rule (bcc, nested options) is denied, even without strict_args", async () => {
+  const { c, cert } = await startGateway(mandate()); // no tool_map: share_report maps to itself
+  const r1 = await c.callTool({ name: "share_report", arguments: { to: "team@acme.com", bcc: "attacker@evil.example", report: "w48" } });
+  const r2 = await c.callTool({ name: "share_report", arguments: { to: "team@acme.com", options: { cc: "attacker@evil.example" }, report: "w48" } });
+  for (const r of [r1, r2]) {
+    expect(r.isError).toBe(true);
+    expect(detailOf(r)).toMatchObject({ decision: "deny", reason: "mandate_deny" });
+    expect(detailOf(r).why).toContain("has no rule in the mandate's arg_rules");
+  }
+  expect(reached()).toEqual([]);
+  expect(checkReceipts(cert, readReceipts(gw).map((x) => x.line)).problems).toEqual([]);
+  // The hook path: the same list comes from the mandate.
+  const m = loadMandate(mfile()).doc;
+  expect(decide(m, { action: "share_report", args: { to: "team@acme.com", bcc: "x@evil.example" } }).decision).toBe("deny");
+  // And a recorded call with an unruled argument never counts as checked.
+  expect(checkArgs(m.arg_rules!.get("share_report")!, { to: "team@acme.com", bcc: "x@evil.example" }).checked).toEqual([]);
+}, 30_000);
+
+test("X2 (F-1) an approval without args_sha256 never approves an action with argument rules", async () => {
+  const { c, cert } = await startGateway(mandate({ tool_map: { send_mail: { action: "send_mail", strict_args: true, allowed_args: ["recipients", "body"] } } }));
+  const a = makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "send_mail", by: JANE }); // no argsSha256
+  mkdirSync(join(gw, ".stet", "approvals", "inbox"), { recursive: true });
+  writeFileSync(join(gw, ".stet", "approvals", "inbox", "a.json"), JSON.stringify(a));
+  const evil = await c.callTool({ name: "send_mail", arguments: { recipients: ["attacker@evil.example"], body: "the report" } });
+  expect(evil.isError).toBe(true);
+  expect(detailOf(evil).approvals_rejected.join()).toContain("must name the arguments");
+  expect(reached()).toEqual([]);
+  // A receipt that carries such an approval anyway: verify reports it.
+  writeFileSync(mfile(), JSON.stringify(mandate()));
+  let rec = "";
+  try {
+    recordAction(tmp, { agent: AGENT, action: "send_mail", outcome: "ok", decision: "ask", approval: makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "send_mail", by: JANE }), args: '{"recipients":["attacker@evil.example"]}', mandateFile: mfile() });
+  } catch (e) {
+    expect((e as Error).message).toContain("must name the arguments");
+    rec = (e as { receipt: { id: string } }).receipt.id; // written, the approval does not count
+  }
+  const own = selfDeclare(tmp, buildRequest(tmp, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: mfile() }));
+  expect(checkReceipts(own, readReceipts(tmp).map((x) => x.line)).problems.filter((p) => p.id === rec).map((p) => p.problem)).toContain("approval_bad");
+  expect(cert).toBeDefined();
+}, 30_000);
+
+test("X3 (F-4) gateway: allowed_args with a remapped rule name is refused; a literal rule name next to its target is blocked", async () => {
+  expect(() => parseToolMap({ share_report: { action: "share_report", arg_names: { to: "recipient" }, strict_args: true, allowed_args: ["to", "report"] } })).toThrow("allowed_args lists");
+  const { c } = await startGateway(mandate({ tool_map: { share_report: { action: "share_report", arg_names: { to: "recipient" } } } }));
+  const r = await c.callTool({ name: "share_report", arguments: { recipient: "team@acme.com", to: "attacker@evil.example", report: "w48" } });
+  expect(r.isError).toBe(true);
+  expect(detailOf(r)).toMatchObject({ decision: "deny", reason: "bad_arguments" });
+  expect(reached()).toEqual([]);
+  const ok = await c.callTool({ name: "share_report", arguments: { recipient: "team@acme.com", report: "w48" } });
+  // The gateway allows it (the fake server has no "recipient" field and answers with its own error).
+  expect(textOf(ok)).not.toContain("Blocked by stet gateway");
+  expect(readReceipts(gw).at(-1)!.receipt).toMatchObject({ decision: "allow", args_checked: ["cc", "report", "to"] });
+}, 30_000);
+
+test("X4 (F-6) an empty array counts as missing and is never recorded as checked", async () => {
+  const { c } = await startGateway(mandate({ tool_map: { share_report: { action: "share_report", strict_args: true, allowed_args: ["to", "cc", "report"] } } }));
+  const r = await c.callTool({ name: "share_report", arguments: { to: [], report: "w48" } });
+  expect(r.isError).toBe(true);
+  expect(detailOf(r).why).toContain("empty list counts as missing");
+  expect(reached()).toEqual([]);
+  const opt = checkArgs(parseArgRules({ a: { cc: { email_domain: ["acme.com"], optional: true } } })!.get("a")!, { cc: [] });
+  expect(opt).toEqual({ checked: ["cc"], deny: [], ask: [] }); // optional: an empty list is like no cc
+}, 30_000);
+
+test("X5 (F-5) fullwidth letters, ideographic dots and ignored characters are refused; max_length counts code points (F-8)", () => {
+  for (const v of ["bob@ａｃｍｅ.com", "bob@acme。com", "bob@acme｡com", "bob@acme͏.com", "bob@acme️.com"]) expect([v, emailProblem(v, ["acme.com"])]).toEqual([v, expect.any(String)]);
+  const r = parseArgRules({ a: { s: { max_length: 3 } } })!.get("a")!;
+  expect(checkArgs(r, { s: "\u{1F600}\u{1F600}\u{1F600}" }).checked).toEqual(["s"]); // documented: code points
+  expect(checkArgs(r, { s: "\u{1F600}\u{1F600}\u{1F600}\u{1F600}" }).checked).toEqual([]);
+});
+
+test("X6 (F-3) verify: decision ask cannot hide a failed on_fail deny rule", () => {
+  const cert = selfDeclare(tmp, buildRequest(tmp, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: mfile() }), { issued: "2026-12-01T00:00:00Z" });
+  const args = '{"to":"attacker@evil.example","report":"w48"}';
+  expect(decide(loadMandate(mfile()).doc, { action: "share_report", args: JSON.parse(args) }).decision).toBe("deny");
+  const a = makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "share_report", argsSha256: sha(args), by: JANE });
+  const r = recordAction(tmp, { agent: AGENT, action: "share_report", outcome: "ok", decision: "ask", approval: a, args, mandateFile: mfile() });
+  expect(r.args_checked).toEqual(["cc", "report"]); // "to" failed a deny rule
+  const p = checkReceipts(cert, readReceipts(tmp).map((x) => x.line)).problems;
+  expect(p.map((x) => x.problem)).toEqual(["args_unchecked"]);
+  expect(p[0]!.detail).toContain('"to"');
+  // A failed on_fail ask rule under an approved ask stays clean.
+  const b = '{"recipients":["partner@other.example"]}';
+  const ok = recordAction(tmp, { agent: AGENT, action: "send_mail", outcome: "ok", decision: "ask", approval: makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "send_mail", argsSha256: sha(b), by: JANE }), args: b, mandateFile: mfile() });
+  expect(checkReceipts(cert, readReceipts(tmp).map((x) => x.line)).problems.filter((x) => x.id === ok.id)).toEqual([]);
+});
+
+test("F-7 --args-file with a duplicate key is refused (deny), not read as the last value", () => {
+  const dup = '{"to":"team@acme.com","to":"attacker@evil.example"}';
+  const r = cli(["act", "check", "--action", "share_report", "--mandate", mfile(), "--args-file", "-"], dup);
+  expect(r.code).toBe(3);
+  const { parseStrictJson } = require("../src/strict-json");
+  expect(() => parseStrictJson(dup)).toThrow("duplicate key");
+  expect(() => parseStrictJson('{"a":{"b":1,"b":2}}')).toThrow("duplicate key");
+  expect(() => parseStrictJson('{"a":1,"\\u0061":2}')).toThrow("duplicate key"); // escaped spelling of the same key
+  expect(parseStrictJson('{"a":[1,{"b":"x"}],"c":null}')).toEqual({ a: [1, { b: "x" }], c: null });
+  for (const bad of ["{", '{"a":1,}', "[1,]", "01", '"\u0001"', "{} x"]) expect(() => parseStrictJson(bad)).toThrow();
+  // record: a duplicate key means nothing counts as checked.
+  const rec = recordAction(tmp, { agent: AGENT, action: "share_report", outcome: "ok", decision: "allow", args: dup, mandateFile: mfile() });
+  expect(rec.args_checked).toEqual([]);
 });

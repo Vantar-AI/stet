@@ -43,6 +43,7 @@ export interface ApprovalExpect {
   currency?: string;
   args_sha256?: string;
   at: string; // ISO time of the action (the receipt ts)
+  require_args?: boolean; // since 0.16: the action has argument rules, so the approval must name args_sha256
 }
 
 export const DEFAULT_TTL = "15m";
@@ -165,6 +166,8 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
   const money = (amount?: string, currency?: string) => (amount === undefined && currency === undefined ? "no amount" : `${amount ?? "?"} ${currency ?? "?"}`);
   if (x.amount !== exp.amount || x.currency !== exp.currency) p.push(`amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}`);
   if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push("args_sha256: the approval is for other arguments");
+  // Argument rules (0.16): a person approves values, so the approval must name exactly these arguments.
+  if (exp.require_args && x.args_sha256 === undefined) p.push("args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)");
   const at = Date.parse(exp.at);
   if (Number.isNaN(at)) p.push("the call has no valid time");
   else {

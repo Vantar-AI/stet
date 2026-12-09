@@ -18,7 +18,7 @@ const mandate = {
   type: "stet-mandate",
   agent,
   actions: ["share_report"],
-  arg_rules: { share_report: { to: { email_domain: ["acme.example"] }, cc: { email_domain: ["acme.example"], optional: true } } },
+  arg_rules: { share_report: { to: { email_domain: ["acme.example"] }, cc: { email_domain: ["acme.example"], optional: true }, report: { any: true, optional: true } } },
   tool_map: { share_report: { action: "share_report", strict_args: true, allowed_args: ["to", "cc", "report"] } },
   signed_by: "person:jane@acme.example",
 };
