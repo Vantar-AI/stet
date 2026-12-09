@@ -40,6 +40,8 @@ Stet never calls an LLM. It is a deterministic gate; your agent does the judgmen
 
 `stet check` and `stet renew` can report their state to the terminal tab with OSC 7501, the status sequence of the [Rex](https://www.superlogical.com/rex/) terminal. It is opt-in: `--term-state` or `STET_TERM_STATE=1`, and on by default only inside Rex (`TERM=xterm-rex` or `REX_SERVER` set). `STET_TERM_STATE=0` turns it off.
 States: `working` while it runs, `done` with no errors, `blocked` (kind `auth`) when the only errors are facts that wait for `stet sign`, `error` for anything else. `stet check --watch` keeps the state live and exits 0 once every fact is valid. Demo: [examples/rex-demo](examples/rex-demo/).
+
+![stet check --watch: a high-risk fact waits for a person's signature, then every fact is valid](docs/media/check-watch.gif)
 The sequence goes to stderr and only when stdout and stderr are both a terminal, so JSON output, pipes and CI never see it. The OSC 7501 details come from public write-ups, not an official spec.
 
 ## The loop
@@ -178,6 +180,10 @@ stet act check --action share_report --mandate mandate.json --args-file args.jso
 ```
 
 The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a failed rule denies, or asks a person with `"on_fail": "ask"`. An argument without a rule (a `bcc`) denies; a free argument needs `{ "any": true }`. Display names, quoted addresses, lookalike domains and comma lists are denied, not parsed. The rules check the argument values the hook or the gateway sees, not what the tool does with them. See [RECEIPTS.md](RECEIPTS.md#argument-rules-since-015).
+
+![stet act check: share_report to team@acme.com is allowed, to attacker@evil.example and with a hidden bcc it is denied](docs/media/recipient-limits.gif)
+
+Demo: [examples/recipient-demo](examples/recipient-demo/).
 
 Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
 
