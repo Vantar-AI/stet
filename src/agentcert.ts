@@ -497,7 +497,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     for (const ia of list) {
       const r = verifyInference(ia, { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build?.sha256, build: req.build_manifest, policy: o.inferencePolicy, at: new Date(issued), extraRoots: o.extraRoot ? [o.extraRoot] : [] });
       if (!r.ok) throw new Error(`the inference attestation for ${r.provider} does not verify: ${r.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
-      inference.push({ provider: ia.provider, adapter: ia.adapter, platform: r.platform as InferencePart["platform"], deployment_sha256: r.deployment_sha256!, model_sha256: r.model_sha256!, verified_on: day, evidence_sha256: ia.evidence_sha256, root_sha256: r.root_sha256!, ...(ia.nonce ? { nonce_sha256: nonceSha256(ia.nonce.nonce) } : {}) });
+      inference.push({ provider: ia.provider, adapter: ia.adapter, platform: r.platform as InferencePart["platform"], deployment_sha256: r.deployment_sha256!, model_sha256: r.model_sha256!, verified_on: day, evidence_sha256: ia.evidence_sha256, root_sha256: r.root_sha256!, ...(ia.nonce ? { nonce_sha256: nonceSha256(ia.nonce.nonce) } : {}), ...(r.host_data ? { host_data: r.host_data } : {}) });
       checks.push({ id: "inference", result: "pass", on: day, method: `${ia.provider} (${ia.adapter}): ${r.platform} report, chain to vendor root ${r.root_sha256!.slice(0, 16)}…, deployment ${r.deployment_sha256!.slice(0, 16)}…, model ${r.model_sha256!.slice(0, 16)}… = build model`, evidence_sha256: ia.evidence_sha256 });
     }
   }
@@ -707,7 +707,7 @@ function inferenceLogField(cert: AgentCert, items: InferenceLogItem[], extraRoot
   return {
     inference: cert.inference.map((e) => {
       const item = items.find((i) => i.provider === e.provider) ?? { provider: e.provider, evidence_sha256: e.evidence_sha256 };
-      return { ...item, ...(extraRoot && e.root_sha256 === extraRoot && !isPinnedArk(e.root_sha256) ? { extra_root_sha256: e.root_sha256 } : {}) };
+      return { ...item, ...(e.host_data ? { host_data: e.host_data } : {}), ...(extraRoot && e.root_sha256 === extraRoot && !isPinnedArk(e.root_sha256) ? { extra_root_sha256: e.root_sha256 } : {}) };
     }),
   };
 }

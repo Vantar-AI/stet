@@ -19,6 +19,9 @@ const LIVE = process.env.STET_LIVE_INFERENCE === "1";
 const URL_ = process.env.STET_LIVE_INFERENCE_URL ?? "https://api.privatemode.ai/privatemode/v1/attest";
 const HEADERS = (process.env.STET_LIVE_INFERENCE_HEADERS ?? "Privatemode-Version: v1.66.0").split("\n").filter(Boolean);
 const PROVIDER = "org:privatemode.ai";
+// The coordinator policy hash (HOST_DATA) of the deployment captured on 2026-12-09 (Contrast v1.27.0). Pinned here,
+// not taken from the report under test: a new value means the provider rotated its coordinator policy.
+const COORDINATOR_HOST_DATA = process.env.STET_LIVE_INFERENCE_HOST_DATA ?? "ba3025e15306f546c9e159e78c977e085e1ac110d25d3c89d925355067b30fd6";
 const GPT_OSS = "a19e31d4c7da198b4905539ac00e55b93f377ecc4048e287810b2cf3a197cb29"; // the model disk of gpt-oss-120b
 
 test.skipIf(!LIVE)(
@@ -40,17 +43,19 @@ test.skipIf(!LIVE)(
       const doc = await fetchInferenceDocument({ url: URL_, binding, maxDocumentBytes: CONTRAST_MAX_DOCUMENT_BYTES, token: process.env.STET_INFERENCE_TOKEN || undefined, headers: HEADERS });
       const parsed = parseContrast(doc);
       const measurement = parsed.report.subarray(0x90, 0xc0).toString("hex");
-      const hostData = parsed.report.subarray(0xc0, 0xe0).toString("hex"); // the coordinator policy hash
+      const hostData = parsed.report.subarray(0xc0, 0xe0).toString("hex"); // shown only; the policy below uses the pinned value
       console.log(`live: ${doc.length} bytes, deployment ${parsed.deployment_sha256}, measurement ${measurement}, host_data ${hostData}, ${parsed.models.length} models`);
       expect(parsed.expectedReportData(binding).equals(parsed.report.subarray(0x50, 0x90))).toBe(true);
+      if (hostData !== COORDINATOR_HOST_DATA) throw new Error(`the provider rotated its coordinator policy: HOST_DATA is ${hostData}, pinned ${COORDINATOR_HOST_DATA}. Check the new coordinator policy (INFERENCE.md, Adapter contrast/1), then set STET_LIVE_INFERENCE_HOST_DATA or update the pin.`);
 
       const entry = makeInferenceAttestation(PROVIDER, "contrast/1", doc, req.agent.receipt_key, build);
-      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], models: [GPT_OSS], host_data: hostData, report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
+      const policy = { v: 1, type: "stet-inference-policy", providers: { [PROVIDER]: { adapter: "contrast/1", deployments: [{ deployment_sha256: parsed.deployment_sha256, measurements: [measurement], models: [GPT_OSS], host_data: COORDINATOR_HOST_DATA, report_data_from_measured_code: true }], platforms: { "sev-snp": { requires_nonce: false } } } } } as InferencePolicy;
       const r = verifyInference(entry, { receiptKeyPem: req.agent.receipt_key, buildSha256: build.sha256, build, policy, at: new Date() });
       console.log(`live: verifyInference ok=${r.ok} root ${r.root_sha256} problems ${JSON.stringify(r.problems)}`);
       expect(r.problems).toEqual([]);
       expect(r).toMatchObject({ ok: true, model_sha256: GPT_OSS, deployment_sha256: parsed.deployment_sha256, measurement });
       expect(isPinnedArk(r.root_sha256!)).toBe(true);
+      expect(r.host_data).toBe(COORDINATOR_HOST_DATA);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

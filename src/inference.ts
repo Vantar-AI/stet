@@ -45,6 +45,7 @@ export interface InferencePart {
   evidence_sha256: string; // normal form of the hardware report (tee.ts evidenceDigest)
   root_sha256: string; // the vendor root key (SPKI DER sha256) the chain ends in
   nonce_sha256?: string; // sha256 of the 32 bytes of the issuer nonce in the binding, when there was one
+  host_data?: string; // the report's HOST_DATA the issuer checked (the deployment's host_data), when the deployment has one
 }
 
 /** In the request (signed by the receipt key with the rest of it). */
@@ -127,6 +128,7 @@ export interface InferenceResult {
   model_sha256?: string;
   measurement?: string;
   root_sha256?: string;
+  host_data?: string; // the deployment's host_data, checked against the report's HOST_DATA (only when it passed)
   problems: { problem: InferenceProblem; detail: string }[];
 }
 
@@ -341,6 +343,17 @@ export function inferenceMinTcbWarnings(policy: InferencePolicy, file: string): 
 }
 
 /**
+ * Warnings for deployments without host_data (issue and renew print them). contrast/1 requires it; for other adapters
+ * it is optional, but on a confidential-container stack (Kata/CoCo) the launch measurement does not identify the
+ * workload, so a deployment there without host_data accepts any pod on the same VM image (INFERENCE.md).
+ */
+export function inferenceHostDataWarnings(policy: InferencePolicy, file: string): string[] {
+  const out: string[] = [];
+  for (const [name, e] of Object.entries(policy.providers)) for (const d of e.deployments) if (d.host_data === undefined) out.push(`warning: ${file} has no host_data for ${name} deployment ${d.deployment_sha256}: the launch measurement alone is checked. On a confidential-container stack (Kata, CoCo) it covers only the pod VM image, so any pod on that image passes. Set host_data (the workload's policy hash) unless the measurement covers the whole workload.`);
+  return out;
+}
+
+/**
  * The `stet issuer issue|renew` text for `inference`: the verifier label only for entries whose chain ends in a pinned
  * root; an entry on the --trust-extra-root key is named as such (verifiers do not label it).
  */
@@ -384,7 +397,7 @@ export function inferenceListProblems(list: unknown): { problem: "bad_evidence" 
   return [];
 }
 
-const PART_KEYS = ["provider", "adapter", "platform", "deployment_sha256", "model_sha256", "verified_on", "evidence_sha256", "root_sha256", "nonce_sha256"];
+const PART_KEYS = ["provider", "adapter", "platform", "deployment_sha256", "model_sha256", "verified_on", "evidence_sha256", "root_sha256", "nonce_sha256", "host_data"];
 
 /** Shape problems of `inference` in a certificate. */
 export function inferenceShapeProblems(v: unknown): string[] {
@@ -404,6 +417,7 @@ export function inferenceShapeProblems(v: unknown): string[] {
     if (!VERIFIED_PLATFORMS.includes(x.platform as TeePlatform)) p.push(`${at}.platform must be one Stet verifies: ${VERIFIED_PLATFORMS.join(", ")}`);
     for (const k of ["deployment_sha256", "model_sha256", "evidence_sha256", "root_sha256"] as const) if (typeof x[k] !== "string" || !HEX64.test(x[k] as string)) p.push(`${at}.${k} must be 64 hex characters`);
     if (x.nonce_sha256 !== undefined && (typeof x.nonce_sha256 !== "string" || !HEX64.test(x.nonce_sha256))) p.push(`${at}.nonce_sha256 must be 64 hex characters`);
+    if (x.host_data !== undefined && (typeof x.host_data !== "string" || !HEX64.test(x.host_data))) p.push(`${at}.host_data must be 64 hex characters`);
     if (typeof x.verified_on !== "string" || !DATE.test(x.verified_on)) p.push(`${at}.verified_on must be YYYY-MM-DD`);
   }
   const providers = v.map((e) => (e as { provider?: unknown })?.provider);
@@ -526,5 +540,5 @@ function verifyInferenceInner(a: InferenceAttestation, ctx: InferenceContext, pr
   else if (!(model = buildModelSha256(b))) problems.push({ problem: "model_not_in_build", detail: modelNotBoundWhy(b) });
   else if (!parsed.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `the attested deployment does not prove model ${model}` });
   else if (deployment?.models && !deployment.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `model ${model} is not in the issuer's models for deployment ${deployment.deployment_sha256}` });
-  return { ok: problems.length === 0, provider, platform: parsed.platform, deployment_sha256: parsed.deployment_sha256, ...(model ? { model_sha256: model } : {}), ...(hw.measurement ? { measurement: hw.measurement } : {}), ...(hw.root_sha256 ? { root_sha256: hw.root_sha256 } : {}), problems };
+  return { ok: problems.length === 0, provider, platform: parsed.platform, deployment_sha256: parsed.deployment_sha256, ...(model ? { model_sha256: model } : {}), ...(hw.measurement ? { measurement: hw.measurement } : {}), ...(hw.root_sha256 ? { root_sha256: hw.root_sha256 } : {}), ...(deployment?.host_data !== undefined && !problems.some((x) => x.problem === "host_data_mismatch") ? { host_data: deployment.host_data } : {}), problems };
 }

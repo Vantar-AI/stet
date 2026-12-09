@@ -7,9 +7,9 @@ import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, issueIntoState, makeAttestNonce, verifyCert, writeRequest, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, verifyCert, writeRequest, type AgentRequest } from "../src/agentcert";
 import { buildManifest, writeManifest, type BuildManifest } from "../src/build";
-import { delegate, loadIssuer, loadRevocations, readLogLines } from "../src/issuer";
+import { delegate, loadIssuer, loadRevocations, readLogLines, type LogEntry } from "../src/issuer";
 import { contrastReportData, parseContrast, policyModels, readSnpAttestation, snpReportFromProto, CONTRAST_MAX_DOCUMENT_BYTES } from "../src/inference-contrast";
 import { fetchInferenceDocument, parseHeader } from "../src/inference-fetch";
 import { inferenceAttestationShapeProblems, inferenceBinding, makeInferenceAttestation, verifyInference, INFERENCE_ADAPTERS, type InferenceAttestation, type InferencePolicy } from "../src/inference";
@@ -260,9 +260,15 @@ test("issue: a contrast/1 document bound to the Stet binding verifies end to end
   const { sig: _s, ...body } = req;
   const signed = sealWith(folderPrivateKey(op), { ...body, inference_attestations: [entry], build_manifest: build }) as AgentRequest;
   const cert = issueIntoState(is.state, signed, { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policy, extraRoot: arkOf(chain), issued: "2026-12-10T00:00:00.000Z" });
-  expect(cert.inference).toEqual([{ provider: PROVIDER, adapter: "contrast/1", platform: "sev-snp", deployment_sha256: parsed.deployment_sha256, model_sha256: MODEL, verified_on: "2026-12-10", evidence_sha256: entry.evidence_sha256, root_sha256: arkOf(chain), nonce_sha256: sha(Buffer.from(nonce.nonce, "hex")) }]);
+  expect(cert.inference).toEqual([{ provider: PROVIDER, adapter: "contrast/1", platform: "sev-snp", deployment_sha256: parsed.deployment_sha256, model_sha256: MODEL, verified_on: "2026-12-10", evidence_sha256: entry.evidence_sha256, root_sha256: arkOf(chain), nonce_sha256: sha(Buffer.from(nonce.nonce, "hex")), host_data: COORDINATOR_HOST_DATA.toString("hex") }]);
+  expect(certShapeProblems(cert)).toEqual([]);
+  // The audit trail names the workload that was accepted: host_data in the certificate and in the log line.
+  const line = JSON.parse(readLogLines(is.state).at(-1)!) as LogEntry;
+  expect(line.inference).toEqual([{ provider: PROVIDER, evidence_sha256: entry.evidence_sha256, nonce: nonce.nonce, host_data: COORDINATOR_HOST_DATA.toString("hex"), extra_root_sha256: arkOf(chain) }]);
+  expect(certShapeProblems({ ...cert, inference: [{ ...cert.inference![0]!, host_data: "AB".repeat(32) }] }).join()).toContain("host_data must be 64 hex");
   const v = verifyCert(cert, { roots: [is.root.publicPem], issuer: loadIssuer(is.state), revoked: loadRevocations(is.state), log: readLogLines(is.state), domainSerials: [cert.serial], on: "2026-12-10", extraTeeRoots: [arkOf(chain)] });
   expect(v).toMatchObject({ valid: true, inference_attested: [PROVIDER] });
+  expect(v.inference![0]!.host_data).toBe(COORDINATOR_HOST_DATA.toString("hex"));
 
   // The same document for another provider name, another model, another deployment: refused.
   expect(problemsOf(verifyInference({ ...entry, provider: "org:other.example" }, { ...ctx, policy: { ...policy, providers: { "org:other.example": policy.providers[PROVIDER]! } } }))).toContain("inference_binding_mismatch");

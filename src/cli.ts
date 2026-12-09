@@ -24,7 +24,7 @@ import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffM
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
-import { inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
+import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -853,7 +853,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
   if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
-  for (const e of r.inference ?? []) lines.push(`  inference: ${r.inference_attested?.includes(e.provider) ? `attested inference (deployment listed for ${e.provider.replace(/^org:/, "")})` : `${e.provider} (not counted: ${r.valid ? "root not pinned" : "the certificate is not valid"})`}, ${e.platform}, deployment ${e.deployment_sha256.slice(0, 16)}…, model ${e.model_sha256.slice(0, 16)}…, checked by the issuer on ${e.verified_on} (${e.adapter})`);
+  for (const e of r.inference ?? []) lines.push(`  inference: ${r.inference_attested?.includes(e.provider) ? `attested inference (deployment listed for ${e.provider.replace(/^org:/, "")})` : `${e.provider} (not counted: ${r.valid ? "root not pinned" : "the certificate is not valid"})`}, ${e.platform}, deployment ${e.deployment_sha256.slice(0, 16)}…, model ${e.model_sha256.slice(0, 16)}…${e.host_data ? `, host_data ${e.host_data.slice(0, 16)}…` : ""}, checked by the issuer on ${e.verified_on} (${e.adapter})`);
   if (r.key_storage) lines.push(`  key storage: ${r.key_storage.kind} (declared by the operator, not checked: a claim, not proof)`);
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
@@ -1856,7 +1856,7 @@ function inferencePolicyFlag(flags: Flags, extraRoot?: string): import("./infere
   const problems = inferencePolicyProblems(p, extraRoot ? [extraRoot] : []);
   if (problems.length) fail("BAD_ARGS", `${f} is not a valid stet-inference-policy: ${problems.join("; ")}`, flags);
   const policy = p as import("./inference").InferencePolicy;
-  for (const w of inferenceMinTcbWarnings(policy, f!)) process.stderr.write(`${w}\n`);
+  for (const w of [...inferenceMinTcbWarnings(policy, f!), ...inferenceHostDataWarnings(policy, f!)]) process.stderr.write(`${w}\n`);
   return policy;
 }
 

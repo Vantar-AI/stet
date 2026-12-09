@@ -259,10 +259,10 @@ function policyRego(policy: Buffer, at: string): string {
  */
 export function policyModels(policy: Buffer, at = "policy"): string[] {
   const rego = policyRego(policy, at);
-  // Every rule head that starts a line at column 0 counts, also a ref head (policy_data.containers := …,
-  // policy_data[…]); an indented policy_data is a definition only without a . or [ after it (in a rule body it is a
-  // reference).
-  const defs = rego.match(/^(?:default[ \t]+)?policy_data\b|^[ \t]+(?:default[ \t]+)?policy_data\b(?![.[])/gm) ?? [];
+  // Every line that assigns to policy_data or a ref of it counts, at any indent (Rego ignores indentation): also
+  // policy_data.containers := …, policy_data[…] = …, policy_data.x if / contains / {. A rule body only reads it
+  // (policy_data.x == y), which does not match.
+  const defs = rego.match(/^[ \t]*(?:default[ \t]+)?policy_data(?:\.[A-Za-z_]\w*|\[[^\]\n]*\])*[ \t]*(?::=|=(?!=)|if\b|contains\b|\{)/gm) ?? [];
   if (defs.length !== 1) throw new Error(`${at}: policy_data must be defined exactly once (found ${defs.length})`);
   const m = /^policy_data := \{/m.exec(rego);
   if (!m) throw new Error(`${at}: policy_data must be defined as "policy_data := {" at the start of a line`);
