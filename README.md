@@ -323,11 +323,11 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 Next, in this order:
 
-- **Evidence for auditors, next steps.** `stet report --audit` and [AUDITORS.md](AUDITORS.md) come in the next release. Then: reconcile a period with ERP or bank exports (each payment has a receipt, each receipt has a payment); stop and resume as receipts, so a stop shows in the period; a CI-signed build as a proof level between declared and attested; a view for auditors who do not use a terminal; an independent ISAE 3000 or SOC 2 report on the Stet issuer. First with one company and one audit firm in a pilot. Stet gives evidence; it does not make anyone compliant.
+- **Evidence for auditors, next steps.** `stet report --audit` and [AUDITORS.md](AUDITORS.md) are in 0.16. Then: reconcile a period with ERP or bank exports (each payment has a receipt, each receipt has a payment); stop and resume as receipts, so a stop shows in the period; a CI-signed build as a proof level between declared and attested; a view for auditors who do not use a terminal; an independent ISAE 3000 or SOC 2 report on the Stet issuer. First with one company and one audit firm in a pilot. Stet gives evidence; it does not make anyone compliant.
 - **Your own issuer.** A company runs the issuer with its own root for agents inside its network. Its certificates say who issued them and never show the Stet mark.
 - **Audit firms as accredited auditors** for the Audited level.
 - **More hardware for attested inference:** Intel TDX and NVIDIA confidential computing, then a provider-neutral spec.
 
 ## Status
 
-v0.15 (npm `@stetdev/stet` 0.15.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.16 (npm `@stetdev/stet` 0.16.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
