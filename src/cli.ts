@@ -1112,7 +1112,7 @@ async function auditReportCommand(root: string, flags: Flags) {
   const { readReceiptLines } = await import("./receipts");
   // A flag given without a value would be silently ignored: refuse it.
   for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert"]) {
-    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+    if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   if (str(flags, "seed") !== undefined && str(flags, "sample") === undefined) fail("BAD_ARGS", "--seed works only with --sample N", flags);
   if (str(flags, "format") !== undefined && str(flags, "format") !== "markdown") fail("BAD_ARGS", "--format markdown is the only format (JSON: --json)", flags);
@@ -1170,8 +1170,11 @@ async function auditReportCommand(root: string, flags: Flags) {
     const tmpFile = join(dir, "receipts.jsonl");
     try {
       writeFileSync(tmpFile, lines.map((l) => l + "\n").join(""));
+      // Never let the certificate file pick where to fetch from (status_uri) before it is verified: the auditor's
+      // --registry, STET_REGISTRY, or the Stet registry.
+      const { DEFAULT_REGISTRY } = await import("./trust");
       const rep = await verifyTarget(certRef, {
-        registry: str(flags, "registry"),
+        registry: str(flags, "registry") ?? process.env.STET_REGISTRY ?? (flags.offline === true ? undefined : DEFAULT_REGISTRY),
         offline: flags.offline === true,
         issuerFile: str(flags, "issuer"),
         revokedFile: str(flags, "revoked"),
@@ -1200,7 +1203,12 @@ async function auditReportCommand(root: string, flags: Flags) {
   }
   const csv = str(flags, "csv");
   if (csv) {
-    writeFileSync(resolve(csv), A.renderCsv(r.acts));
+    // Create a new file only: never follow a symlink or overwrite a file someone put in the folder (O_EXCL).
+    try {
+      writeFileSync(resolve(csv), A.renderCsv(r.acts), { flag: "wx" });
+    } catch (e) {
+      return fail("BAD_ARGS", `cannot write --csv ${csv}: ${(e as NodeJS.ErrnoException).code === "EEXIST" ? "the file already exists (pick a new name)" : (e as Error).message}`, flags);
+    }
   }
   if (str(flags, "format") === "markdown") process.stdout.write(A.renderAuditMarkdown(r));
   else out(r, () => A.renderAuditText(r) + (csv ? `\n\nWrote ${resolve(csv)}` : ""), flags);
