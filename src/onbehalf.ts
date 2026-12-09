@@ -1,4 +1,4 @@
-// On behalf of another agent (RECEIPTS.md, "On behalf of another agent", since 0.16): in a swarm, an authorised agent
+// On behalf of another agent (RECEIPTS.md, "On behalf of another agent", since 0.15): in a swarm, an authorised agent
 // may run a tool for a peer that is not authorised ("help peer"). The mandate says if this agent may act for another
 // agent (on_behalf), the receipt names the requester, and a requester may sign its request with its receipt key.
 // SECURITY CODE: the checks here decide whether a call made for another agent may run. Fail closed.
@@ -15,7 +15,7 @@ export const ON_BEHALF_MODES: OnBehalfMode[] = ["deny", "own_mandate", "both"];
 export type ActionMode = OnBehalfMode | "signed_only";
 export const ACTION_MODES: ActionMode[] = [...ON_BEHALF_MODES, "signed_only"];
 
-/** The mandate's on_behalf fields. Absent from a mandate: no requester concept (as before 0.16). */
+/** The mandate's on_behalf fields. Absent from a mandate: no requester concept (as before 0.15). */
 export interface OnBehalfPolicy {
   on_behalf: OnBehalfMode;
   on_behalf_actions?: Record<string, ActionMode>;

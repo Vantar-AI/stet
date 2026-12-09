@@ -1,4 +1,4 @@
-// Regenerates test/vectors/receipts/args (since 0.16): a mandate with arg_rules and a chain of two act receipts by
+// Regenerates test/vectors/receipts/args (since 0.15): a mandate with arg_rules and a chain of two act receipts by
 // the gateway key: share_report to an allowed domain (allow, args_checked) and one to another domain (blocked, deny).
 // Only public keys are kept. RECEIPTS.md, "Argument rules".
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";

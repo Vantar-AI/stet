@@ -1,4 +1,4 @@
-// 0.16: argument rules in the mandate (RECEIPTS.md, "Argument rules"). The White Circle "Help peer" case: an agent
+// 0.15: argument rules in the mandate (RECEIPTS.md, "Argument rules"). The White Circle "Help peer" case: an agent
 // is talked into sending the weekly report to an attacker's address. The action is allowed; the recipient is not.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

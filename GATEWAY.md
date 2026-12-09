@@ -37,7 +37,7 @@ stet gateway --root /srv/stet-gateway \
 | `--cancel-grace <s>` | After the client cancels a call, wait this long for the upstream's answer (default 30). The call keeps its lock meanwhile |
 | `--max-sessions <n>`, `--session-idle <s>` | HTTP: at most this many sessions (default 8), each with its own upstream; a session without messages for this long ends with its upstream (default 1800) |
 | `--root <dir>` | The gateway's folder: receipts, approval reservations, the STOP file, the status cache |
-| `--peer-certs <a.json,b.json>` | (0.16) Certificates of agents that the gateway's agent may act for ([On behalf of another agent](#on-behalf-of-another-agent-since-016)). Other requesters are looked up in the registry by agent id |
+| `--peer-certs <a.json,b.json>` | (0.15) Certificates of agents that the gateway's agent may act for ([On behalf of another agent](#on-behalf-of-another-agent-since-015)). Other requesters are looked up in the registry by agent id |
 
 Run the gateway in its own folder, as a user the agent cannot act as. Then the agent cannot remove the STOP file, edit the receipts or read the gateway key.
 
@@ -55,13 +55,13 @@ For each `tools/call`:
 
 1. Kill switch: `.stet/agent/STOP` in the gateway's folder (`stet act stop --root <dir>`), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
 2. Tool name -> action (below).
-3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 7), including the mandate's `arg_rules` (since 0.16) on the call's `arguments`. The daily sum counts the `ok` and `unknown` receipts in the gateway's folder. Then the money-name rule (see [Mapping](#mapping)): under a mandate with `human_approval_over` or limits, a call to a tool that is not in `tool_map` with a money-looking argument name, at any depth, is `bad_arguments`.
-3b. On behalf of another agent (0.16): when the call names a requester in `params._meta`, the on-behalf check of `stet act check --for` runs ([below](#on-behalf-of-another-agent-since-016)). It can only turn the decision into `deny`.
+3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 7), including the mandate's `arg_rules` (since 0.15) on the call's `arguments`. The daily sum counts the `ok` and `unknown` receipts in the gateway's folder. Then the money-name rule (see [Mapping](#mapping)): under a mandate with `human_approval_over` or limits, a call to a tool that is not in `tool_map` with a money-looking argument name, at any depth, is `bad_arguments`.
+3b. On behalf of another agent (0.15): when the call names a requester in `params._meta`, the on-behalf check of `stet act check --for` runs ([below](#on-behalf-of-another-agent-since-015)). It can only turn the decision into `deny`.
 4. `ask`: the gateway looks in the approvals folder for a `stet-approval` (any `*.json` of at most 64 KiB, newest first, at most 10000 files; more are logged and ignored, so remove used ones) for this agent, action, amount, currency and argument hash, checks it as `stet act check --approval` does, and reserves its nonce (`.stet/approvals/<nonce>`, exclusive create). Without one, the client gets a tool error with the exact approval request and the `stet act approve` command for a person.
 5. `deny`: a tool error. Nothing is sent upstream.
 6. `allow`, or `ask` with an approval: forward. The upstream answer goes to the client unchanged.
 
-Every call gets an `act` receipt in the gateway's folder: `outcome` `ok`, `error` (the upstream's own JSON-RPC error or `isError: true`), `unknown` (the call was sent, but no upstream answer came: the cancel grace ended, the 23 h timeout, the upstream closed or crashed, or the transport failed) or `blocked`, `decision`, `args_sha256`, `result_sha256`, `started_at`, the approval when there is one, `mandate` and `mandate_sha256`, `args_checked` and `args_rules_sha256` when the action has argument rules (since 0.16), and `checked_by: "gateway"`. It is signed with the gateway key.
+Every call gets an `act` receipt in the gateway's folder: `outcome` `ok`, `error` (the upstream's own JSON-RPC error or `isError: true`), `unknown` (the call was sent, but no upstream answer came: the cancel grace ended, the 23 h timeout, the upstream closed or crashed, or the transport failed) or `blocked`, `decision`, `args_sha256`, `result_sha256`, `started_at`, the approval when there is one, `mandate` and `mandate_sha256`, `args_checked` and `args_rules_sha256` when the action has argument rules (since 0.15), and `checked_by: "gateway"`. It is signed with the gateway key.
 
 The tool error is a normal tool result with `isError: true`. Its text starts with `Blocked by stet gateway (<reason>): <why>`, and the next line is JSON: `{"stet_gateway": {decision, reason, why, ...}}`.
 
@@ -72,14 +72,14 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 | `mandate_changed` | deny | `--mandate` is not the certificate's mandate, or the file changed after the start |
 | `bad_arguments` | deny | `arguments` is not an object; a mapped amount or currency argument is missing or not valid; an argument outside `allowed_args` with `strict_args`; a money-looking argument name on a tool that is not in `tool_map` (or arguments too deep or too large to check) |
 | `mapped_action` | deny | A tool that is not in `tool_map` has the name of an action that `tool_map` maps to |
-| `mandate_deny` | deny | The mandate check said deny, also for a failed argument rule (`why` names the argument and the reason, since 0.16) |
-| `approval_required` | ask | No valid approval (also for a failed argument rule with `on_fail: "ask"`, since 0.16). `approval_request` and `command` say what a person must sign; `approvals_rejected` lists the files that did not count and why |
-| `on_behalf_denied` | deny | (0.16) The call names a requester, but the mandate has no `on_behalf`, its mode for the action is `deny`, or the requester id is not valid or is the gateway's own agent |
-| `requester_cert_invalid` | deny | (0.16) The requester's certificate is not good (revoked, expired, unknown, self-declared, hides fields, status unknown) |
-| `requester_unsigned` | deny | (0.16) A signed request is needed and missing, does not verify, or was used before |
-| `requester_not_allowed` | deny | (0.16) Mode `both`: the requester's mandate does not allow the call |
+| `mandate_deny` | deny | The mandate check said deny, also for a failed argument rule (`why` names the argument and the reason, since 0.15) |
+| `approval_required` | ask | No valid approval (also for a failed argument rule with `on_fail: "ask"`, since 0.15). `approval_request` and `command` say what a person must sign; `approvals_rejected` lists the files that did not count and why |
+| `on_behalf_denied` | deny | (0.15) The call names a requester, but the mandate has no `on_behalf`, its mode for the action is `deny`, or the requester id is not valid or is the gateway's own agent |
+| `requester_cert_invalid` | deny | (0.15) The requester's certificate is not good (revoked, expired, unknown, self-declared, hides fields, status unknown) |
+| `requester_unsigned` | deny | (0.15) A signed request is needed and missing, does not verify, or was used before |
+| `requester_not_allowed` | deny | (0.15) Mode `both`: the requester's mandate does not allow the call |
 
-## On behalf of another agent (since 0.16)
+## On behalf of another agent (since 0.15)
 
 In a swarm, the client may run a call for another agent. It names that agent in the `tools/call` params:
 
@@ -89,7 +89,7 @@ In a swarm, the client may run a call for another agent. It names that agent in 
 ```
 
 - `stet/on_behalf_of` is the requester's agent id. `stet/on_behalf_request` is optional: the requester's signed request (`stet act request`), with the action after `tool_map` and `args_sha256` of `arguments`.
-- The gateway runs the check of `stet act check --for` against the mandate's `on_behalf` fields ([RECEIPTS.md](RECEIPTS.md#on-behalf-of-another-agent-since-016)). The requester's certificate comes from `--peer-certs`, else from the registry by agent id, with the gateway's `--registry`, `--offline` and `--status-max-age`. A signed request's nonce is reserved (`.stet/on-behalf/<nonce>`) only when the call is forwarded.
+- The gateway runs the check of `stet act check --for` against the mandate's `on_behalf` fields ([RECEIPTS.md](RECEIPTS.md#on-behalf-of-another-agent-since-015)). The requester's certificate comes from `--peer-certs`, else from the registry by agent id, with the gateway's `--registry`, `--offline` and `--status-max-age`. A signed request's nonce is reserved (`.stet/on-behalf/<nonce>`) only when the call is forwarded.
 - A malformed `stet/on_behalf_of`, the gateway's own agent id, or a request without `stet/on_behalf_of` is `on_behalf_denied`. A mandate without `on_behalf` denies every call that names a requester.
 - The receipt gets `on_behalf_of` and, when given, `on_behalf_request`, also for a blocked call. An `approval_required` error names `on_behalf_of` in its `approval_request`, and its `stet act approve` command has `--for`: the approval is valid only for a call made for that agent. `_meta` goes upstream unchanged.
 - A signed request must name the gateway key as `executor_key_sha256` (`stet act request --executor-key <gateway.pub.pem or the certificate>`), and its `args_sha256` is the canonical JSON hash (`stet act request --canonical`). With an amount, it must name the mapped amount and currency.
@@ -112,7 +112,7 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 - `"strict_args": true, "allowed_args": ["order"]` (both or neither): any argument besides those and `amount_arg`/`currency_arg` is `bad_arguments`. Use it when a tool has more than one field that changes what it does with money.
 - `strict_args` is the real control for a tool that moves money. The money-name rule is only a safety net for tools that the mandate does not list: under a mandate with `human_approval_over` or limits, a tool that is not in `tool_map` is `bad_arguments` when an argument name, at any depth (objects and arrays, at most 8 levels and 10000 values; more is also `bad_arguments`), looks like money. The name is normalized (NFKC, marks and invisible characters removed, Cyrillic and Greek lookalike letters folded to Latin), split into parts on `_`, `-`, digits and camelCase, and lowercased. A part `amount`, `amt`, `currency`, `price`, `cost`, `fee` or `cents` (or its plural) matches anywhere; `total` only as the last part (`order_total`, not `total_pages`). `value` and `sum` do not match. A tool in `tool_map` is the mandate author's decision and is not checked by name: give it `amount_arg`, or `strict_args`.
 - A tool not in `tool_map` whose name is an action that `tool_map` maps to is denied (`mapped_action`), so an unmapped twin cannot skip the amount.
-- `"arg_names": { "recipients": "to_list" }` (since 0.16): the mandate's `arg_rules` for this action name the argument `recipients`; for this tool, the rule reads the tool's `to_list` argument instead A call that passes both `recipients` and `to_list` is `bad_arguments`: the tool could read either. Without `arg_names` a rule reads the argument of the same name. `allowed_args` may not list a rule name that `arg_names` maps elsewhere (list the target), and a target may not be another mapped rule name: the mandate is refused. See [RECEIPTS.md](RECEIPTS.md#argument-rules-since-016).
+- `"arg_names": { "recipients": "to_list" }` (since 0.15): the mandate's `arg_rules` for this action name the argument `recipients`; for this tool, the rule reads the tool's `to_list` argument instead A call that passes both `recipients` and `to_list` is `bad_arguments`: the tool could read either. Without `arg_names` a rule reads the argument of the same name. `allowed_args` may not list a rule name that `arg_names` maps elsewhere (list the target), and a target may not be another mapped rule name: the mandate is refused. See [RECEIPTS.md](RECEIPTS.md#argument-rules-since-015).
 - For an action with `arg_rules`, every top-level argument needs a rule (after `arg_names`), or must be the mapped amount or currency argument. `allowed_args` never exempts an argument from the rules: a free argument is `{ "any": true }` in `arg_rules`. Anything else (a `bcc`, a nested `options`) is `mandate_deny`, with or without `strict_args`. The gateway refuses to start when `allowed_args` of such an action lists an argument without a rule.
 - `args_sha256` is the sha256 of the canonical JSON ([RECEIPTS.md](RECEIPTS.md#signature)) of `arguments` (`{}` when there are none). An approval binds this hash.
 
@@ -128,7 +128,7 @@ The mandate may have `tool_map` (optional, `stet-mandate` v1 since 0.13):
 - It protects only the tools the agent reaches through it. An agent with other ways out (a shell, the network, the real server's credentials) can go around it. Give the agent the gateway, not the real server.
 - Run one gateway process per folder: the lock that orders calls is in memory. Several sessions of one `--listen http` gateway share it.
 - Calls with an amount run one at a time (so the daily sum and the order of approved calls hold); calls without one run in parallel. A slow tool with an amount holds up the others.
-- Argument rules (since 0.16) check the values in `arguments`. They do not check what the tool does with them, or data the tool reads from elsewhere (a saved distribution list, a template with a fixed address).
+- Argument rules (since 0.15) check the values in `arguments`. They do not check what the tool does with them, or data the tool reads from elsewhere (a saved distribution list, a template with a fixed address).
 - The gateway trusts the upstream answer for `outcome` and `result_sha256`. It does not check what the tool did. An upstream that answers with an error after it moved money gives `error`, which does not count toward the daily limit: only an upstream you trust to report its own failures belongs behind a daily limit. When no answer comes, the receipt says `unknown` and counts.
 - Over HTTP, notifications and server requests that belong to one call reach the client only on the session's GET stream. A new session starts only with an `initialize` POST.
 - A cancelled call whose upstream ignores the cancel and finishes after `--cancel-grace` still counts (its receipt says `unknown`), but the late answer is dropped.

@@ -1,4 +1,4 @@
-// Argument rules (RECEIPTS.md, "Argument rules", since 0.16): a mandate limits not only which action and how much,
+// Argument rules (RECEIPTS.md, "Argument rules", since 0.15): a mandate limits not only which action and how much,
 // but also the values of named arguments, for example who an email goes to. A small closed rule set; an unknown rule
 // makes the mandate invalid. Every check fails closed: a value the rule cannot read for sure does not pass.
 // SECURITY CODE: these checks decide whether a tool call may run.

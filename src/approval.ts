@@ -17,7 +17,7 @@ export interface Approval {
   amount?: string;
   currency?: string;
   args_sha256?: string;
-  on_behalf_of?: string; // since 0.16: the requester the call runs for; absent = only a call with no requester
+  on_behalf_of?: string; // since 0.15: the requester the call runs for; absent = only a call with no requester
   approver: string;
   approved_at: string;
   expires_at: string;
@@ -32,7 +32,7 @@ export interface ApprovalInput {
   amount?: string;
   currency?: string;
   argsSha256?: string;
-  onBehalfOf?: string; // since 0.16: the call runs for this agent (stet act approve --for)
+  onBehalfOf?: string; // since 0.15: the call runs for this agent (stet act approve --for)
   by: string;
   ttl?: string; // 30s, 15m, 2h; default 15m, at most 24h
 }
@@ -44,9 +44,9 @@ export interface ApprovalExpect {
   amount?: string;
   currency?: string;
   args_sha256?: string;
-  on_behalf_of?: string; // since 0.16: the requester the call runs for, if any
+  on_behalf_of?: string; // since 0.15: the requester the call runs for, if any
   at: string; // ISO time of the action (the receipt ts)
-  require_args?: boolean; // since 0.16: the action has argument rules, so the approval must name args_sha256
+  require_args?: boolean; // since 0.15: the action has argument rules, so the approval must name args_sha256
 }
 
 export const DEFAULT_TTL = "15m";
@@ -173,9 +173,9 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
   const money = (amount?: string, currency?: string) => (amount === undefined && currency === undefined ? "no amount" : `${amount ?? "?"} ${currency ?? "?"}`);
   if (x.amount !== exp.amount || x.currency !== exp.currency) p.push(`amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}`);
   if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push("args_sha256: the approval is for other arguments");
-  // Argument rules (0.16): a person approves values, so the approval must name exactly these arguments.
+  // Argument rules (0.15): a person approves values, so the approval must name exactly these arguments.
   if (exp.require_args && x.args_sha256 === undefined) p.push("args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)");
-  // Since 0.16: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
+  // Since 0.15: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
   if (x.on_behalf_of !== exp.on_behalf_of) p.push(`on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}`);
   const at = Date.parse(exp.at);
   if (Number.isNaN(at)) p.push("the call has no valid time");

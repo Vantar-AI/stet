@@ -176,12 +176,12 @@
       "items": {
         "type": "string"
       },
-      "description": "Since 0.16, kind act: the names of the mandate's argument rules that passed for this call. With args_rules_sha256."
+      "description": "Since 0.15, kind act: the names of the mandate's argument rules that passed for this call. With args_rules_sha256."
     },
     "args_rules_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "description": "Since 0.16, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
+      "description": "Since 0.15, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
     },
     "checked_by": {
       "type": "string",
@@ -191,11 +191,11 @@
     "on_behalf_of": {
       "type": "string",
       "pattern": "^agent:[a-z0-9-]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$",
-      "description": "Since 0.16, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent). Without on_behalf_request it is the caller's claim."
+      "description": "Since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent). Without on_behalf_request it is the caller's claim."
     },
     "on_behalf_request": {
       "type": "object",
-      "description": "Since 0.16, kind act: the requester's signed request (stet-on-behalf-request v1), signed with the receipt key of the requester's certificate.",
+      "description": "Since 0.15, kind act: the requester's signed request (stet-on-behalf-request v1), signed with the receipt key of the requester's certificate.",
       "required": ["type", "v", "requester", "agent", "action", "args_sha256", "executor_key_sha256", "issued_at", "nonce", "key_sha256", "sig"],
       "dependentRequired": { "amount": ["currency"], "currency": ["amount"] },
       "additionalProperties": false,
@@ -255,7 +255,7 @@
         "on_behalf_of": {
           "type": "string",
           "pattern": "^agent:[a-z0-9-]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$",
-          "description": "Since 0.16: the approval covers only a call made for this agent. Absent: only a call with no requester."
+          "description": "Since 0.15: the approval covers only a call made for this agent. Absent: only a call with no requester."
         },
         "args_sha256": {
           "type": "string",

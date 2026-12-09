@@ -27,7 +27,7 @@ export interface ActInput {
   action: string;
   amount?: string;
   currency?: string;
-  // The call's arguments (an object), for the mandate's arg_rules (since 0.16). Leave out when the caller has none.
+  // The call's arguments (an object), for the mandate's arg_rules (since 0.15). Leave out when the caller has none.
   args?: Record<string, unknown>;
   allowedArgs?: string[]; // stet gateway: tool_map allowed_args and amount arguments, allowed without a rule
 }
@@ -35,12 +35,12 @@ export interface ActInput {
 export interface MandateDoc extends Omit<MandateSummary, "arg_rules"> {
   expires?: string;
   amount_actions?: string[]; // actions that tool_map maps with amount_arg (GATEWAY.md): they need an amount
-  arg_rules?: ArgRules; // since 0.16: parsed argument rules per action (RECEIPTS.md, Argument rules)
+  arg_rules?: ArgRules; // since 0.15: parsed argument rules per action (RECEIPTS.md, Argument rules)
   arg_rules_raw?: Record<string, unknown>; // the same, as written in the mandate (hashed into receipts)
 }
 
 /**
- * Since 0.16: a certificate's mandate summary as a mandate for decide (the requester's mandate in mode both).
+ * Since 0.15: a certificate's mandate summary as a mandate for decide (the requester's mandate in mode both).
  * Its arg_rules are parsed here; a malformed rule throws (the caller denies).
  */
 export function summaryAsMandate(sum: MandateSummary): MandateDoc {
@@ -72,7 +72,7 @@ export function parseApproval(v: string): { amount: string; currency: string } |
 
 /**
  * The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions.
- * Since 0.16: an action marked signed_only in on_behalf_actions becomes ask for a plain call (`withRequester` false):
+ * Since 0.15: an action marked signed_only in on_behalf_actions becomes ask for a plain call (`withRequester` false):
  * it runs only with a person's approval, or for a signed request through the on-behalf check.
  */
 export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0", withRequester = false): { decision: Decision; why: string } & ArgsResult {
@@ -98,7 +98,7 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
       if (compareDecimal(total, lim.max_per_day) > 0) return { decision: "deny", why: `${total} ${a.currency} today would be over the daily limit of ${lim.max_per_day}` };
     }
   }
-  // Argument rules (since 0.16): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
+  // Argument rules (since 0.15): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
   let res: ArgsResult = {};
   let argAsk: string | undefined;
   const rules = m.arg_rules?.get(a.action);
@@ -141,10 +141,10 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
       approvers: parseApprovers(d.approvers, path),
       expires: typeof d.expires === "string" ? d.expires : undefined,
       amount_actions: amountActions(d.tool_map),
-      // Since 0.16: a malformed or unknown rule makes the whole mandate invalid (fail closed).
+      // Since 0.15: a malformed or unknown rule makes the whole mandate invalid (fail closed).
       arg_rules: parseArgRules(d.arg_rules, path),
       arg_rules_raw: d.arg_rules as Record<string, unknown> | undefined,
-      ...parseOnBehalf(d, path), // since 0.16; throws when malformed
+      ...parseOnBehalf(d, path), // since 0.15; throws when malformed
     },
   };
 }
@@ -182,7 +182,7 @@ export function checkAction(root: string, a: ActInput, mandateFile?: string, wit
   return { ...decide(doc, a, today(), spent, withRequester), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
 }
 
-/** Since 0.16: today's ok and unknown amounts in this folder for calls made on behalf of `requester` (mode both). */
+/** Since 0.15: today's ok and unknown amounts in this folder for calls made on behalf of `requester` (mode both). */
 export function spentTodayFor(root: string, requester: string, action: string, currency: string | undefined, on = today()): string {
   let total = "0";
   for (const { receipt: r } of readReceipts(root)) {
@@ -210,11 +210,11 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   signer?: import("node:crypto").KeyObject;
   checkedBy?: "gateway";
   mandate?: { ref: string; sha256: string };
-  // Since 0.16: the argument rules that passed and the hash of the rule set (from decide). Without them, and with
+  // Since 0.15: the argument rules that passed and the hash of the rule set (from decide). Without them, and with
   // `args` and a mandate that has rules for the action, recordAction checks the rules on `args` itself.
   argsChecked?: string[];
   argsRulesSha256?: string;
-  // since 0.16 (RECEIPTS.md, On behalf of another agent): the agent the call was made for, and its signed request.
+  // since 0.15 (RECEIPTS.md, On behalf of another agent): the agent the call was made for, and its signed request.
   onBehalfOf?: string;
   onBehalfRequest?: unknown;
 }
@@ -292,7 +292,7 @@ export function checkApproval(root: string, approval: unknown, exp: ApprovalExpe
   } catch (e) {
     return [(e as Error).message];
   }
-  // Since 0.16: with argument rules for the action, an approval must bind the arguments (review F-1).
+  // Since 0.15: with argument rules for the action, an approval must bind the arguments (review F-1).
   let require_args = exp.require_args;
   if (require_args === undefined) {
     const path = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
@@ -494,7 +494,7 @@ function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: 
 /** A call (started_at to ts) may run at most 24 h (since 0.13). */
 export const MAX_CALL_MS = 24 * 3600 * 1000;
 
-/** A requester's certificate as verify sees it (since 0.16): its mandate summary and receipt key. */
+/** A requester's certificate as verify sees it (since 0.15): its mandate summary and receipt key. */
 export interface RequesterView {
   summary?: MandateSummary;
   receipt_key: string;
@@ -537,7 +537,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     }
     if (r.amount !== undefined && (!AMOUNT_RE.test(r.amount) || !r.currency || !CURRENCY_RE.test(r.currency))) add("bad_act");
     if (r.checked_by !== undefined && r.checked_by !== "gateway") add("bad_act", "checked_by must be gateway or left out");
-    // Since 0.16: args_checked (names) and args_rules_sha256 go together.
+    // Since 0.15: args_checked (names) and args_rules_sha256 go together.
     const hasArgs = r.args_checked !== undefined || r.args_rules_sha256 !== undefined;
     const argsShapeOk = !hasArgs || (Array.isArray(r.args_checked) && r.args_checked.every((x) => typeof x === "string") && typeof r.args_rules_sha256 === "string" && /^[0-9a-f]{64}$/.test(r.args_rules_sha256));
     if (!argsShapeOk) add("bad_act", "args_checked (a list of argument names) and args_rules_sha256 (sha256 hex) go together");
@@ -558,14 +558,14 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       approved = !p.length && !reused && !!approvers;
       if (!p.length && !reused && !approvers) unchecked++;
     }
-    // On behalf of another agent (since 0.16): the fields' form, for every receipt.
+    // On behalf of another agent (since 0.15): the fields' form, for every receipt.
     const obo = r.on_behalf_of;
     if (obo !== undefined && (typeof obo !== "string" || !AGENT_ID_RE.test(obo) || obo === r.agent)) add("bad_act", "on_behalf_of must be agent:<domain>/<name>, not the agent itself");
     if (r.on_behalf_request !== undefined && obo === undefined) add("bad_act", "on_behalf_request without on_behalf_of");
     if (r.outcome === "blocked") continue; // the call did not run: evidence that the guard worked
     if (typeof obo === "string") claimedOnly += onBehalfProblems(m, r, obo, obCtx, add);
     if (m && !m.actions.includes(r.action)) add("action_outside_mandate");
-    // Argument rules (since 0.16): receipts keep hashes only, so verify checks what the signer recorded.
+    // Argument rules (since 0.15): receipts keep hashes only, so verify checks what the signer recorded.
     if (m && argsShapeOk) {
       const raw = m.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action) ? m.arg_rules[r.action] : undefined;
       if (raw !== undefined) {
@@ -590,7 +590,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     }
     const okAmount = r.amount !== undefined && AMOUNT_RE.test(r.amount);
     if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
-    // signed_only (0.16): a plain call (no requester) needs a person's approval, so its decision must be ask.
+    // signed_only (0.15): a plain call (no requester) needs a person's approval, so its decision must be ask.
     if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision !== "ask") add("unapproved", `${r.action} is signed_only: a call with no signed request needs a person's approval`);
     // ... and that approval must be signed by a listed approver: a typed approved_by does not count (review N-2).
     else if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision === "ask" && !approvers && !approved) add("unapproved", `${r.action} is signed_only: a plain call needs a signed approval by an approver the mandate lists`);

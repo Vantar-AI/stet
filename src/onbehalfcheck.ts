@@ -1,4 +1,4 @@
-// The on-behalf check (RECEIPTS.md, "On behalf of another agent", since 0.16), shared by stet act check and
+// The on-behalf check (RECEIPTS.md, "On behalf of another agent", since 0.15), shared by stet act check and
 // stet gateway. Runs after the caller's own mandate decision and can only make it stricter.
 // SECURITY CODE: fail closed. Every unknown state (no policy, no certificate, bad signature, used nonce) denies.
 import { mkdirSync, writeFileSync, unlinkSync } from "node:fs";
@@ -20,7 +20,7 @@ export interface OnBehalfInput {
   amount?: string;
   currency?: string;
   args_sha256?: string;
-  args?: Record<string, unknown>; // the call's arguments, for the requester's arg_rules in mode both (since 0.16)
+  args?: Record<string, unknown>; // the call's arguments, for the requester's arg_rules in mode both (since 0.15)
   allowedArgs?: string[]; // stet gateway: tool_map allowed_args, allowed without a rule
   executor_key_sha256?: string; // the key that signs this call's receipt (folder key, or the gateway key)
   at?: string; // ISO time of the check; default now
@@ -45,7 +45,7 @@ export function policyOf(m: MandateDoc): OnBehalfPolicy | undefined {
 }
 
 /**
- * Where a request's nonce is reserved: .stet/on-behalf/ in the folder, or <STET_NONCE_DIR>/on-behalf/ (since 0.16,
+ * Where a request's nonce is reserved: .stet/on-behalf/ in the folder, or <STET_NONCE_DIR>/on-behalf/ (since 0.15,
  * --nonce-dir) when replicas or gateways of one agent share one store (O_EXCL files work on a shared filesystem).
  */
 export const onBehalfDir = (root: string) => {
