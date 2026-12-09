@@ -72,7 +72,7 @@ Rules:
 
 Proof level `attested` (since 0.13): a Verified or Audited certificate with a `hardware` part. It is not a fourth `level` value. It adds to the level: the label is "Stet Certified Agent: Verified, attested (sev-snp)". `stet agent verify` reports `attested: true` only when the certificate is valid after every other check. A self-declared certificate can never carry `hardware`.
 
-Attested inference (since 0.15) is not a level and not `attested` either: it adds ", attested inference (<provider domain>, …)" to the label of a valid Verified or Audited certificate. It never changes `level`.
+Attested inference (since 0.15) is not a level and not `attested` either: it adds ", attested inference (deployment listed for <provider domain>, …)" to the label of a valid Verified or Audited certificate. It never changes `level`.
 
 Optional check at any level: `behavior_redteam` (results of open-source attack and task tests, see [Behaviour report](#behaviour-report)).
 
@@ -537,12 +537,18 @@ stet issuer issue request.json … --inference-policy inference-policy.json [--t
 - The request carries `inference_attestations: [{provider, adapter, evidence (base64), nonce?, evidence_sha256}]` and `build_manifest` (the full manifest of `agent.build`, for its `model.revision`), signed with the rest by the receipt key. Neither goes into the certificate. `stet agent attest-inference` adds an entry (one per provider, a new one replaces the old one) and signs the request again. Run it after `stet agent init`.
 - The certificate gets `inference: [{provider, adapter, platform, deployment_sha256, model_sha256, verified_on, evidence_sha256, root_sha256, nonce_sha256?}]` and one check `inference` per entry. `nonce_sha256` is there whenever the binding had a nonce (the field is new in 0.15, so there is no opt-in flag as for `hardware`).
 - Opt-in: a certificate has `inference` only when the operator added inference attestations and the issuer passed `--inference-policy`. Every entry must verify, else no certificate is issued.
-- `model_sha256` equals `agent.build.model.revision` (a sha256 digest, prefix `sha256:` removed) and is in the attested deployment's model list. So the model pin of the build fingerprint is no longer only declared for this provider.
+- `model_sha256` equals `agent.build.model.revision` (it must be `sha256:<64 hex>`; the prefix is removed; plain hex does not bind) and is in the attested deployment's model list. So the model pin of the build fingerprint is no longer only declared for this provider.
 - The issuer log line records per entry `{provider, evidence_sha256, nonce, min_tcb: "none" (no min_tcb in the policy), extra_root_sha256 (chain ends in the --trust-extra-root key)}`. A report or a nonce is used once in the issuer state, also across `hardware` and `inference`. Renew needs a fresh report.
-- `stet agent verify` shows each entry. For a valid certificate whose entry ends in a pinned root (or a root the verifier names), it reports `inference_attested: [providers]` and the label "Stet Certified Agent: Verified, attested inference (inference.example)". It never changes `level` or `attested`.
+- `stet agent verify` shows each entry. For a valid certificate whose entry ends in a pinned root (or a root the verifier names), it reports `inference_attested: [providers]` and the label "Stet Certified Agent: Verified, attested inference (deployment listed for inference.example)". It never changes `level` or `attested`. `stet issuer issue|renew` prints the same label for entries on a pinned root, and names entries on the `--trust-extra-root` key as "extra root, not labelled by verifiers".
+- The policy lists each deployment as a tuple (deployment, launch measurements, optional models) with `report_data_from_measured_code: true`, the issuer's finding that the measured code computes the report data itself and takes only the 32-byte binding from the caller ([INFERENCE.md, Report data rule](INFERENCE.md#report-data-rule-normative)). `requires_nonce` is true unless the policy says `false` (then a warning). With `--trust-extra-root`, every provider entry must name `ark_sha256`.
+
+### Provider identity
+
+The provider is not proven. A report from any SEV-SNP host that runs a listed measurement verifies for every provider whose entry lists that deployment. So `inference[].provider` means "a deployment the issuer lists for this provider", not "proven to run at this provider", and the label says "deployment listed for". Later options, not in 0.15: VLEK-signed reports, a provider-signed statement over the report, or the provider's TLS key bound into the report data. Details: [INFERENCE.md, Provider identity](INFERENCE.md#provider-identity).
 
 ### Limits
 
+- `deployment_sha256` and `model_sha256` are only as true as the measured code that computes the report data ([report data rule](INFERENCE.md#report-data-rule-normative)). The issuer's `report_data_from_measured_code: true` is its own finding, not something Stet checks in the report.
 - True on `verified_on`. A provider ships new deployments; a new deployment needs a new attestation at renew. Renew without `--inference-policy` gives a certificate without `inference`.
 - It proves the provider's deployment at issue time, not that every later request went there.
 - Stet trusts the provider's own worker and GPU attestation through the attested deployment. It does not see GPU evidence itself.

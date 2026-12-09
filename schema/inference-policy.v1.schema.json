@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Vantar-AI/stet/schema/inference-policy.v1.schema.json",
   "title": "stet-inference-policy v1",
-  "description": "Since 0.15: the issuer's policy for attested inference, stet issuer issue|renew --inference-policy (INFERENCE.md, AGENT-CERT.md Attested inference). Fail closed: unknown fields are refused. Each platform entry is a stet-attest-policy sev-snp entry and can only narrow the pinned AMD roots.",
+  "description": "Since 0.15: the issuer's policy for attested inference, stet issuer issue|renew --inference-policy (INFERENCE.md, AGENT-CERT.md Attested inference). Fail closed: unknown fields are refused. Each platform entry is a stet-attest-policy sev-snp entry and can only narrow the pinned AMD roots. Duplicate JSON keys are refused.",
   "type": "object",
   "required": [
     "v",
@@ -40,11 +40,46 @@
           "deployments": {
             "type": "array",
             "minItems": 1,
+            "description": "The deployments the issuer accepts. (launch measurement, deployment, model) is checked as one tuple.",
             "items": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
-            },
-            "description": "The provider deployments (deployment_sha256) the issuer accepts."
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "deployment_sha256",
+                "measurements",
+                "report_data_from_measured_code"
+              ],
+              "properties": {
+                "deployment_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "measurements": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{96}$"
+                  },
+                  "description": "The launch measurements that serve this deployment. The report's measurement must be one of them."
+                },
+                "models": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "description": "Optional: the build's model must be one of these, besides being in the provider's attested model list."
+                },
+                "report_data_from_measured_code": {
+                  "const": true,
+                  "description": "The issuer checked (reproducible build or published source of the attesting component) that the measured code computes REPORT_DATA itself from its own deployment and model state and takes only the 32-byte binding from the caller (INFERENCE.md, Report data rule)."
+                }
+              }
+            }
           },
           "platforms": {
             "type": "object",
@@ -53,9 +88,6 @@
             "properties": {
               "sev-snp": {
                 "type": "object",
-                "required": [
-                  "measurements"
-                ],
                 "additionalProperties": false,
                 "properties": {
                   "ark_sha256": {
@@ -65,16 +97,7 @@
                       "type": "string",
                       "pattern": "^[0-9a-f]{64}$"
                     },
-                    "description": "Since 0.14 optional. sha256 of AMD ARK keys (SPKI DER) to accept: a subset of the roots pinned in Stet (src/tee-roots.ts), or a root named with --trust-extra-root. It can only narrow trust. Default: all pinned roots."
-                  },
-                  "measurements": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                      "type": "string",
-                      "pattern": "^[0-9a-f]{96}$"
-                    },
-                    "description": "Allowed launch measurements."
+                    "description": "Since 0.14 optional. sha256 of AMD ARK keys (SPKI DER) to accept: a subset of the roots pinned in Stet (src/tee-roots.ts), or a root named with --trust-extra-root. It can only narrow trust. Default: all pinned roots. Required for every provider when the issuer passes --trust-extra-root."
                   },
                   "vmpl": {
                     "type": "integer",
@@ -129,7 +152,7 @@
                   },
                   "requires_nonce": {
                     "type": "boolean",
-                    "description": "The binding must carry a nonce from stet issuer attest-nonce, signed by this issuer and used once. Default false."
+                    "description": "For inference the default is true: the binding must carry a nonce from stet issuer attest-nonce, signed by this issuer and used once. false only explicitly (issue and renew print a warning)."
                   },
                   "max_age_days": {
                     "type": "integer",
@@ -137,11 +160,6 @@
                     "maximum": 366,
                     "description": "Only with requires_nonce: the nonce may be at most this many days old at issue time. The report itself has no time."
                   }
-                },
-                "dependentRequired": {
-                  "max_age_days": [
-                    "requires_nonce"
-                  ]
                 },
                 "if": {
                   "required": [
@@ -151,10 +169,13 @@
                 "then": {
                   "properties": {
                     "requires_nonce": {
-                      "const": true
+                      "not": {
+                        "const": false
+                      }
                     }
                   }
-                }
+                },
+                "description": "The stet-attest-policy sev-snp settings for this provider's reports, without measurements (they belong to each deployment)."
               }
             },
             "description": "Per platform: the platform policy for the provider's report. Only sev-snp is verified in 0.15."

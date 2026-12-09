@@ -8,6 +8,7 @@
 // document. Hardware verification stays in tee.ts against the pinned vendor roots. No network in this file.
 import { manifestProblems, type BuildManifest } from "./build";
 import { canonical, keyFingerprint, sha } from "./keys";
+import { isPinnedArk } from "./tee-roots";
 import { attestPolicyProblems, evidenceDigest, nonceShapeProblems, TEE_PLATFORMS, VERIFIED_PLATFORMS, verifySevSnpReportData, type AttestNonce, type AttestProblem, type SnpPolicy, type TeePlatform } from "./tee";
 
 /** At most this many `inference` entries in a request and in a certificate. */
@@ -17,7 +18,44 @@ export const PROVIDER_RE = /^org:([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/;
 /** <name>/<major>, for example generic/1. */
 export const ADAPTER_RE = /^[a-z0-9][a-z0-9-]{0,31}\/[1-9][0-9]{0,3}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX96 = /^[0-9a-f]{96}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+/** A certificate PEM in a provider document: at most this many characters, at most this many certificates. */
+export const MAX_CERT_PEM_CHARS = 16_384;
+export const MAX_CERTS = 8;
+/** The whole request at the issuer, when it carries inference attestations (all documents together, base64). */
+export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+
+/**
+ * JSON.parse that refuses a key twice in one object, at any depth (JSON.parse keeps the last one silently).
+ * Used for the inference policy file and the generic/1 document.
+ */
+export function parseStrictJson(text: string): unknown {
+  const value = JSON.parse(text) as unknown; // throws on invalid JSON, so the scan below sees valid JSON only
+  const stack: { obj: boolean; keys: Set<string>; expectKey: boolean }[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === "{") stack.push({ obj: true, keys: new Set(), expectKey: true });
+    else if (c === "[") stack.push({ obj: false, keys: new Set(), expectKey: false });
+    else if (c === "}" || c === "]") stack.pop();
+    else if (c === ",") {
+      const top = stack[stack.length - 1];
+      if (top?.obj) top.expectKey = true;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const top = stack[stack.length - 1];
+      if (top?.obj && top.expectKey) {
+        const key = JSON.parse(text.slice(i, j + 1)) as string; // decode escapes: "\u0061" and "a" are one key
+        if (top.keys.has(key)) throw new Error(`duplicate key ${JSON.stringify(key)}`);
+        top.keys.add(key);
+        top.expectKey = false;
+      }
+      i = j;
+    }
+  }
+  return value;
+}
 
 /** The provider's domain ("org:x.example" -> "x.example"). */
 export const providerDomain = (provider: string): string => PROVIDER_RE.exec(provider)?.[1] ?? provider;
@@ -57,13 +95,30 @@ export interface ParsedInference {
 
 export interface InferenceAdapter {
   readonly id: string;
+  /** The largest document (decoded bytes) this adapter takes. Per adapter: formats differ a lot in size. */
+  readonly maxDocumentBytes: number;
   parse(doc: Buffer): ParsedInference;
 }
 
+/**
+ * One deployment the issuer accepts, as a tuple: the report's launch measurement must be one of `measurements`, and
+ * (when set) the build's model one of `models`. `report_data_from_measured_code: true` records the issuer's finding
+ * that the measured code computes REPORT_DATA itself and takes only the 32-byte binding from the caller (INFERENCE.md).
+ */
+export interface InferenceDeployment {
+  deployment_sha256: string;
+  measurements: string[]; // 96 hex (sev-snp launch measurements)
+  models?: string[]; // 64 hex
+  report_data_from_measured_code: true;
+}
+
+/** A sev-snp platform policy without measurements (they belong to each deployment). requires_nonce defaults to true. */
+export type InferenceSnpPolicy = Omit<SnpPolicy, "measurements">;
+
 export interface InferenceProviderPolicy {
   adapter: string;
-  deployments: string[]; // 64 hex: the deployments the issuer accepts for this provider
-  platforms: { "sev-snp"?: SnpPolicy };
+  deployments: InferenceDeployment[];
+  platforms: { "sev-snp"?: InferenceSnpPolicy };
 }
 
 /** The issuer's inference policy (stet issuer issue|renew --inference-policy). Fail closed. */
@@ -106,13 +161,20 @@ export function inferenceBinding(receiptKeyPem: string, buildSha256: string, pro
 }
 
 /**
- * The model hash a build binds: model.revision when it is a sha256 digest, as 64 lowercase hex.
- * "sha256:<64 hex>" and "<64 hex>" are the same digest; any other revision (short commit, date) binds nothing.
+ * The model hash a build binds: model.revision "sha256:<64 hex>", as 64 lowercase hex. Only with the prefix: a plain
+ * 64-hex revision can be a SHA-256 git commit, not a model digest. Any other revision binds nothing.
  */
 export function buildModelSha256(build: BuildManifest | undefined): string | undefined {
   const r = build?.model?.revision;
   if (typeof r !== "string") return undefined;
-  return /^(?:sha256:)?([0-9a-f]{64})$/.exec(r)?.[1];
+  return /^sha256:([0-9a-f]{64})$/.exec(r)?.[1];
+}
+
+/** Why a build binds no model, for model_not_in_build. */
+function modelNotBoundWhy(build: BuildManifest): string {
+  const r = build.model?.revision;
+  if (typeof r === "string" && /^[0-9a-f]{64}$/.test(r)) return `agent.build model.revision is plain hex: it could be a git commit. Write it as sha256:${r} if it is the model digest`;
+  return "agent.build model.revision must be a model digest sha256:<64 hex> to bind attested inference";
 }
 
 // ---------- generic/1: the provider-neutral document ----------
@@ -144,10 +206,12 @@ function modelListProblems(models: unknown, where: string): string[] {
 
 const genericAdapter: InferenceAdapter = Object.freeze({
   id: GENERIC_ADAPTER_ID,
+  maxDocumentBytes: 64 * 1024,
   parse(doc: Buffer): ParsedInference {
+    if (doc.length > 64 * 1024) throw new Error(`the document is ${doc.length} bytes: generic/1 takes at most 65536`);
     let x: Record<string, unknown>;
     try {
-      x = JSON.parse(doc.toString("utf8")) as Record<string, unknown>;
+      x = parseStrictJson(doc.toString("utf8")) as Record<string, unknown>;
     } catch (e) {
       throw new Error(`not a JSON document: ${(e as Error).message}`);
     }
@@ -189,6 +253,7 @@ function parsedProblems(p: ParsedInference): string[] {
   if (!TEE_PLATFORMS.includes(p.platform)) out.push(`platform must be one of ${TEE_PLATFORMS.join(", ")}`);
   if (!Buffer.isBuffer(p.report) || p.report.length === 0) out.push("report must be bytes");
   if (!Array.isArray(p.certs) || !p.certs.every((c) => typeof c === "string")) out.push("certs must be a list of PEM strings");
+  else if (p.certs.length > MAX_CERTS || p.certs.some((c) => c.length > MAX_CERT_PEM_CHARS)) out.push(`certs: at most ${MAX_CERTS} certificates of at most ${MAX_CERT_PEM_CHARS} characters each`);
   if (typeof p.expectedReportData !== "function") out.push("expectedReportData must be a function");
   if (typeof p.deployment_sha256 !== "string" || !HEX64.test(p.deployment_sha256)) out.push("deployment_sha256 must be 64 lowercase hex");
   out.push(...modelListProblems(p.models, "models"));
@@ -198,10 +263,18 @@ function parsedProblems(p: ParsedInference): string[] {
 // ---------- policy ----------
 
 const PROVIDER_KEYS = ["adapter", "deployments", "platforms"];
+const DEPLOYMENT_KEYS = ["deployment_sha256", "measurements", "models", "report_data_from_measured_code"];
+const DUMMY_MEASUREMENT = "0".repeat(96);
+
+/** The sev-snp policy for one deployment: the provider's platform settings, the deployment's measurements, requires_nonce default true. */
+export function effectiveSnpPolicy(platform: InferenceSnpPolicy, d: Pick<InferenceDeployment, "measurements">): SnpPolicy {
+  return { ...platform, requires_nonce: platform.requires_nonce !== false, measurements: d.measurements };
+}
 
 /**
  * Strict check of a stet-inference-policy (schema/inference-policy.v1.schema.json). Empty list = valid. Each platform
- * entry is a stet-attest-policy sev-snp entry, checked the same way: it can only narrow the pinned roots.
+ * entry is checked as a stet-attest-policy sev-snp entry (without measurements, which belong to each deployment): it
+ * can only narrow the pinned roots. With an extra root (--trust-extra-root), every provider must name ark_sha256.
  */
 export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[] = []): string[] {
   const x = p as Record<string, unknown> | null;
@@ -221,7 +294,26 @@ export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[
     for (const k of Object.keys(e)) if (!PROVIDER_KEYS.includes(k)) out.push(`unknown field providers.${name}.${k}`);
     if (typeof e.adapter !== "string" || !ADAPTER_RE.test(e.adapter)) out.push(`providers.${name}.adapter must be an adapter id like generic/1`);
     const d = e.deployments;
-    if (!Array.isArray(d) || d.length === 0 || !d.every((h) => typeof h === "string" && HEX64.test(h))) out.push(`providers.${name}.deployments must be a non-empty list of 64 lowercase hex characters`);
+    if (!Array.isArray(d) || d.length === 0) out.push(`providers.${name}.deployments must be a non-empty list of {deployment_sha256, measurements, models?, report_data_from_measured_code: true}`);
+    else {
+      const seen = new Set<string>();
+      for (const [i, raw2] of d.entries()) {
+        const at = `providers.${name}.deployments[${i}]`;
+        const de = raw2 as Record<string, unknown> | null;
+        if (!de || typeof de !== "object" || Array.isArray(de)) {
+          out.push(`${at} must be an object`);
+          continue;
+        }
+        for (const k of Object.keys(de)) if (!DEPLOYMENT_KEYS.includes(k)) out.push(`unknown field ${at}.${k}`);
+        if (typeof de.deployment_sha256 !== "string" || !HEX64.test(de.deployment_sha256)) out.push(`${at}.deployment_sha256 must be 64 lowercase hex characters`);
+        else if (seen.has(de.deployment_sha256)) out.push(`${at}: deployment ${de.deployment_sha256} is listed twice`);
+        else seen.add(de.deployment_sha256);
+        if (!Array.isArray(de.measurements) || de.measurements.length === 0 || !de.measurements.every((m) => typeof m === "string" && HEX96.test(m))) out.push(`${at}.measurements must be a non-empty list of 96 lowercase hex characters`);
+        if (de.models !== undefined) out.push(...modelListProblems(de.models, `${at}.models`));
+        // The issuer's finding that the measured code fills REPORT_DATA itself (INFERENCE.md, Report data rule).
+        if (de.report_data_from_measured_code !== true) out.push(`${at}.report_data_from_measured_code must be true: list a deployment only after checking that its measured code computes REPORT_DATA itself and takes only the 32-byte binding from the caller`);
+      }
+    }
     const pl = e.platforms as Record<string, unknown> | null;
     if (!pl || typeof pl !== "object" || Array.isArray(pl) || Object.keys(pl).length === 0) {
       out.push(`providers.${name}.platforms must be a non-empty object`);
@@ -232,17 +324,43 @@ export function inferencePolicyProblems(p: unknown, extraRoots: readonly string[
         out.push(TEE_PLATFORMS.includes(plat as TeePlatform) ? `providers.${name}.platforms.${plat}: this Stet version does not verify ${plat}` : `unknown field providers.${name}.platforms.${plat}`);
         continue;
       }
-      out.push(...attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": sp }, extraRoots).map((m) => `providers.${name}.platforms.${m}`));
+      const spo = sp as Record<string, unknown> | null;
+      if (!spo || typeof spo !== "object" || Array.isArray(spo)) {
+        out.push(`providers.${name}.platforms.sev-snp must be an object`);
+        continue;
+      }
+      if (spo.measurements !== undefined) out.push(`providers.${name}.platforms.sev-snp.measurements: measurements belong to each deployment (deployments[].measurements)`);
+      if (extraRoots.length && spo.ark_sha256 === undefined) out.push(`providers.${name}.platforms.sev-snp.ark_sha256 is required with --trust-extra-root: without it the extra root would count for this provider too`);
+      // Shape check of the platform settings with a stand-in measurement and the inference default requires_nonce: true.
+      const { measurements: _m, ...rest } = spo;
+      const eff = effectiveSnpPolicy(rest as InferenceSnpPolicy, { measurements: [DUMMY_MEASUREMENT] });
+      out.push(...attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": eff }, extraRoots).map((m) => `providers.${name}.platforms.${m}`));
     }
   }
   return out;
 }
 
-/** The warnings for platform entries without min_tcb (issue and renew print them; the log line records min_tcb none). */
+/** Warnings for weak platform entries: no min_tcb, or requires_nonce: false (issue and renew print them). */
 export function inferenceMinTcbWarnings(policy: InferencePolicy, file: string): string[] {
-  return Object.entries(policy.providers)
-    .filter(([, e]) => e.platforms["sev-snp"] && !e.platforms["sev-snp"].min_tcb)
-    .map(([name]) => `warning: ${file} has no min_tcb for ${name} sev-snp: any SEV-SNP firmware version passes, also one with known flaws. The log line records min_tcb: none.`);
+  const out: string[] = [];
+  for (const [name, e] of Object.entries(policy.providers)) {
+    const sp = e.platforms["sev-snp"];
+    if (!sp) continue;
+    if (!sp.min_tcb) out.push(`warning: ${file} has no min_tcb for ${name} sev-snp: any SEV-SNP firmware version passes, also one with known flaws. The log line records min_tcb: none.`);
+    if (sp.requires_nonce === false) out.push(`warning: ${file} sets requires_nonce: false for ${name}: a provider report can be old (its age is not known). Leave it out (default true) unless you accept that.`);
+  }
+  return out;
+}
+
+/**
+ * The `stet issuer issue|renew` text for `inference`: the verifier label only for entries whose chain ends in a pinned
+ * root; an entry on the --trust-extra-root key is named as such (verifiers do not label it).
+ */
+export function inferenceIssueText(parts: readonly InferencePart[]): string {
+  const name = (e: InferencePart) => providerDomain(e.provider);
+  const pinned = parts.filter((e) => isPinnedArk(e.root_sha256)).map(name);
+  const extra = parts.filter((e) => !isPinnedArk(e.root_sha256)).map(name);
+  return `${pinned.length ? `, attested inference (deployment listed for ${pinned.join(", ")})` : ""}${extra.length ? `, inference ${extra.join(", ")}: extra root, not labelled by verifiers` : ""}`;
 }
 
 // ---------- shapes ----------
@@ -316,6 +434,7 @@ export function makeInferenceAttestation(provider: string, adapterId: string, do
   }
   const mp = manifestProblems(build);
   if (mp.length) throw new Error(`the build manifest does not match its hashes: ${mp.join("; ")}`);
+  if (doc.length > adapter.maxDocumentBytes) throw new Error(`the document is ${doc.length} bytes: ${adapterId} takes at most ${adapter.maxDocumentBytes}`);
   const parsed = adapter.parse(doc);
   const pp = parsedProblems(parsed);
   if (pp.length) throw new Error(`${adapterId}: ${pp.join("; ")}`);
@@ -323,7 +442,7 @@ export function makeInferenceAttestation(provider: string, adapterId: string, do
   const want = parsed.expectedReportData(binding);
   if (parsed.platform === "sev-snp" && (parsed.report.length !== 0x4a0 || !parsed.report.subarray(0x50, 0x90).equals(want))) throw new Error(`inference_binding_mismatch: the report does not carry the inference binding of this agent and provider: give the provider the nonce ${binding.toString("hex")} (stet agent attest-inference --binding --provider ${provider})`);
   const model = buildModelSha256(build);
-  if (!model) throw new Error("model_not_in_build: agent.build model.revision must be a sha256 digest (sha256:<64 hex> or 64 hex) to bind attested inference");
+  if (!model) throw new Error(`model_not_in_build: ${modelNotBoundWhy(build)}`);
   if (!parsed.models.includes(model)) throw new Error(`model_not_in_deployment: the attested deployment does not prove model ${model} (it proves ${parsed.models.join(", ")})`);
   return { provider, adapter: adapterId, evidence: doc.toString("base64"), ...(nonce ? { nonce } : {}), evidence_sha256: evidenceDigest(parsed.platform, parsed.report) };
 }
@@ -374,30 +493,40 @@ function verifyInferenceInner(a: InferenceAttestation, ctx: InferenceContext, pr
   } catch (e) {
     return fail("inference_binding_mismatch", (e as Error).message);
   }
+  // Size before decoding: base64 is 4 characters per 3 bytes.
+  if (Math.floor((a.evidence.length * 3) / 4) > adapter.maxDocumentBytes + 2) return fail("bad_evidence", `the document is larger than ${adapter.maxDocumentBytes} bytes, the limit of ${a.adapter}`);
   let parsed: ParsedInference;
   try {
-    parsed = adapter.parse(Buffer.from(a.evidence, "base64"));
+    const doc = Buffer.from(a.evidence, "base64");
+    if (doc.length > adapter.maxDocumentBytes) return fail("bad_evidence", `the document is ${doc.length} bytes, the limit of ${a.adapter} is ${adapter.maxDocumentBytes}`);
+    parsed = adapter.parse(doc);
   } catch (e) {
     return fail("bad_evidence", `${a.adapter}: ${(e as Error).message}`);
   }
   const shapeP = parsedProblems(parsed);
   if (shapeP.length) return fail("bad_evidence", `${a.adapter}: ${shapeP.join("; ")}`);
   if (!VERIFIED_PLATFORMS.includes(parsed.platform)) return fail("unsupported_platform", `${parsed.platform} evidence is not verified by this Stet version`);
-  const snp = entry.platforms["sev-snp"];
-  if (parsed.platform !== "sev-snp" || !snp) return fail("no_policy", `no ${parsed.platform} entry for ${a.provider} in the inference policy`);
+  const platform = entry.platforms["sev-snp"];
+  if (parsed.platform !== "sev-snp" || !platform) return fail("no_policy", `no ${parsed.platform} entry for ${a.provider} in the inference policy`);
   if (evidenceDigest(parsed.platform, parsed.report) !== a.evidence_sha256) return fail("bad_evidence", "evidence_sha256 is not the normal-form hash of the report in the document");
-  if (snp.requires_nonce && !a.nonce) return fail("nonce_missing", "the policy requires an issuer nonce: get one with stet issuer attest-nonce, then stet agent attest-inference --nonce");
+  if (platform.requires_nonce !== false && !a.nonce) return fail("nonce_missing", "the policy requires an issuer nonce (the default for inference): get one with stet issuer attest-nonce, then stet agent attest-inference --nonce");
   const expected = parsed.expectedReportData(binding);
   if (!Buffer.isBuffer(expected) || expected.length !== 64) return fail("bad_evidence", `${a.adapter}: the expected report data must be 64 bytes`);
 
+  // (measurement, deployment, model) is checked as one tuple: the report's measurement must be one this deployment
+  // lists. An unknown deployment is still checked against all the provider's measurements, to report chain problems too.
+  const deployment = entry.deployments.find((d) => d.deployment_sha256 === parsed.deployment_sha256);
+  const measurements = deployment ? deployment.measurements : [...new Set(entry.deployments.flatMap((d) => d.measurements))];
+  const snp = effectiveSnpPolicy(platform, { measurements });
   const hw = verifySevSnpReportData(parsed.report, parsed.certs, expected, snp, ctx.at, ctx.extraRoots ?? [], `REPORT_DATA is not the inference binding of this receipt key, build and provider (adapter ${a.adapter})`);
-  const problems: InferenceResult["problems"] = hw.problems.map((x) => (x.problem === "report_data_mismatch" ? { problem: "inference_binding_mismatch" as const, detail: x.detail } : x));
-  if (!entry.deployments.includes(parsed.deployment_sha256)) problems.push({ problem: "deployment_not_allowed", detail: `deployment ${parsed.deployment_sha256} is not in the issuer's allowlist for ${a.provider}` });
+  const problems: InferenceResult["problems"] = hw.problems.map((x) => (x.problem === "report_data_mismatch" ? { problem: "inference_binding_mismatch" as const, detail: x.detail } : x.problem === "measurement_not_allowed" && deployment ? { problem: x.problem, detail: `${x.detail.replace(/ in the issuer's allowed list.*$/, "")} for deployment ${deployment.deployment_sha256}` } : x));
+  if (!deployment) problems.push({ problem: "deployment_not_allowed", detail: `deployment ${parsed.deployment_sha256} is not in the issuer's allowlist for ${a.provider}` });
   let model: string | undefined;
   const b = ctx.build;
   if (!b) problems.push({ problem: "model_not_in_build", detail: "the request has no build manifest (build_manifest): run stet agent attest-inference again" });
   else if (manifestProblems(b).length || b.sha256 !== ctx.buildSha256) problems.push({ problem: "model_not_in_build", detail: "the request's build manifest is not agent.build (its hashes do not match)" });
-  else if (!(model = buildModelSha256(b))) problems.push({ problem: "model_not_in_build", detail: "agent.build model.revision is not a sha256 digest (sha256:<64 hex> or 64 hex)" });
+  else if (!(model = buildModelSha256(b))) problems.push({ problem: "model_not_in_build", detail: modelNotBoundWhy(b) });
   else if (!parsed.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `the attested deployment does not prove model ${model}` });
+  else if (deployment?.models && !deployment.models.includes(model)) problems.push({ problem: "model_not_in_deployment", detail: `model ${model} is not in the issuer's models for deployment ${deployment.deployment_sha256}` });
   return { ok: problems.length === 0, provider, platform: parsed.platform, deployment_sha256: parsed.deployment_sha256, ...(model ? { model_sha256: model } : {}), ...(hw.measurement ? { measurement: hw.measurement } : {}), ...(hw.root_sha256 ? { root_sha256: hw.root_sha256 } : {}), problems };
 }

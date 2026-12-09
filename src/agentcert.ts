@@ -16,7 +16,7 @@ import { approversShapeProblems, parseApprovers, type Approver } from "./approva
 import { isPinnedArk } from "./tee-roots";
 import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
 import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart, type SnpPolicy } from "./tee";
-import { inferenceListProblems, inferenceShapeProblems, providerDomain, verifyInference, type InferenceAttestation, type InferencePart, type InferencePolicy } from "./inference";
+import { inferenceListProblems, inferenceShapeProblems, MAX_REQUEST_BYTES, providerDomain, verifyInference, type InferenceAttestation, type InferencePart, type InferencePolicy } from "./inference";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
@@ -487,6 +487,8 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   // Attested inference (since 0.15): only with the issuer's inference policy; every entry must verify, else no certificate.
   let inference: InferencePart[] | undefined;
   if (o.inferencePolicy) {
+    // Size cap (all provider documents together): the request is read whole before any check.
+    if (Buffer.byteLength(JSON.stringify(req)) > MAX_REQUEST_BYTES) throw new Error(`the request is larger than ${MAX_REQUEST_BYTES} bytes`);
     const list = req.inference_attestations;
     if (list === undefined) throw new Error("--inference-policy was given, but the request has no inference attestations (stet agent attest-inference)");
     const lp = inferenceListProblems(list);
@@ -628,7 +630,7 @@ function evidenceUse(state: string, entries: LogEntry[], ev: string): { cert?: s
  * issuer valid on its day, not newer than the issue time, at most max_age_days old, for this agent and receipt key,
  * and (unless `reuse`) used once in the log and the certificates.
  */
-function checkStateNonce(state: string, req: AgentRequest, n: AttestNonce, snp: SnpPolicy | undefined, reuse: boolean, issuer: IssuerDoc, entries: LogEntry[], issued: string, prefix: string, again: string): void {
+function checkStateNonce(state: string, req: AgentRequest, n: AttestNonce, snp: Pick<SnpPolicy, "max_age_days"> | undefined, reuse: boolean, issuer: IssuerDoc, entries: LogEntry[], issued: string, prefix: string, again: string): void {
   const shape = nonceShapeProblems(n);
   if (shape.length) throw new Error(`${prefix}: nonce_invalid (${shape.join("; ")})`);
   const why = signedByTrusted(n, n.key_id, issuer, [issuer.root], { on: n.issued.slice(0, 10), roles: ["issuing", "auditor"] });
@@ -1207,7 +1209,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const infRootOk = (r: string) => isPinnedArk(r) || (o.extraTeeRoots ?? []).includes(r);
   if (valid) for (const e of cert.inference ?? []) if (!infRootOk(e.root_sha256)) warnings.push(`inference ${e.provider}: root_sha256 ${e.root_sha256} is not a pinned AMD root (the issuer used --trust-extra-root): not shown as attested inference`);
   const inference_attested = valid ? (cert.inference ?? []).filter((e) => infRootOk(e.root_sha256)).map((e) => e.provider) : [];
-  const infLabel = inference_attested.length ? `, attested inference (${inference_attested.map(providerDomain).join(", ")})` : "";
+  // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
+  const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
   return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
 }

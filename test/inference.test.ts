@@ -22,6 +22,10 @@ import {
   makeInferenceAttestation,
   verifyInference,
   INFERENCE_ADAPTERS,
+  inferenceIssueText,
+  inferenceMinTcbWarnings,
+  parseStrictJson,
+  MAX_REQUEST_BYTES,
   type InferenceAttestation,
   type InferencePolicy,
 } from "../src/inference";
@@ -99,8 +103,12 @@ function withInference(dir: string, req: AgentRequest, build: BuildManifest | un
   return sealWith(folderPrivateKey(dir), { ...body, inference_attestations: entries, ...(build ? { build_manifest: build } : {}) }) as AgentRequest;
 }
 
-function providerPolicy(chain: ReturnType<typeof makeChain>, deployments = [DEPLOY_A], extra: Record<string, unknown> = {}) {
-  return { adapter: "generic/1", deployments, platforms: { "sev-snp": { ark_sha256: [arkOf(chain)], measurements: [MEASUREMENT.toString("hex")], min_tcb: chain.tcb, ...extra } } };
+/** One deployment tuple: (measurement, deployment, models?) with the issuer's report-data finding. */
+const dep = (deployment_sha256: string, measurements = [MEASUREMENT.toString("hex")], models?: string[]) => ({ deployment_sha256, measurements, ...(models ? { models } : {}), report_data_from_measured_code: true as const });
+
+/** A provider entry. requires_nonce is false here unless a test sets it (the policy default is true, tested below). */
+function providerPolicy(chain: ReturnType<typeof makeChain>, deployments: (string | ReturnType<typeof dep>)[] = [DEPLOY_A], extra: Record<string, unknown> = {}) {
+  return { adapter: "generic/1", deployments: deployments.map((d) => (typeof d === "string" ? dep(d) : d)), platforms: { "sev-snp": { ark_sha256: [arkOf(chain)], min_tcb: chain.tcb, requires_nonce: false, ...extra } as Record<string, unknown> } };
 }
 
 function policyOf(providers: Record<string, ReturnType<typeof providerPolicy>>): InferencePolicy {
@@ -139,7 +147,8 @@ test("binding: sha256 of canonical {type, v, build_sha256, receipt_key_sha256, p
   expect(rd.subarray(0, 32).toString("hex")).toBe(sha(canonical({ type: "stet-inference-report-data", v: 1, nonce: b.toString("hex"), deployment_sha256: DEPLOY_A, models: [MODEL, OTHER_MODEL] })));
   // The model a build binds: sha256:<hex> or 64 hex; a short commit or a date binds nothing.
   expect(buildModelSha256({ model: { revision: `sha256:${MODEL}` } } as BuildManifest)).toBe(MODEL);
-  expect(buildModelSha256({ model: { revision: MODEL } } as BuildManifest)).toBe(MODEL);
+  // Plain 64 hex may be a SHA-256 git commit (review 8): only the sha256: prefix binds.
+  expect(buildModelSha256({ model: { revision: MODEL } } as BuildManifest)).toBeUndefined();
   expect(buildModelSha256({ model: { revision: "abc1234" } } as BuildManifest)).toBeUndefined();
   expect(buildModelSha256({ model: { revision: "2026-10-01" } } as BuildManifest)).toBeUndefined();
 });
@@ -197,7 +206,7 @@ test("issue: generic/1 evidence verifies, the certificate carries inference, the
   expect(v.inference).toEqual(cert.inference);
   expect(v.warnings.join()).toContain(`inference ${A}: root_sha256`);
   const vx = verifyCert(cert, verifyOpts(is, cert, { extraTeeRoots: [arkOf(chain)] }));
-  expect(vx).toMatchObject({ valid: true, level: "verified", label: "Stet Certified Agent: Verified, attested inference (prov-a.example)", inference_attested: [A] });
+  expect(vx).toMatchObject({ valid: true, level: "verified", label: "Stet Certified Agent: Verified, attested inference (deployment listed for prov-a.example)", inference_attested: [A] });
   expect(vx.attested).toBeUndefined(); // attested inference never sets `attested` (the agent's own VM)
   // An invalid certificate shows no attested inference.
   const late = verifyCert(cert, verifyOpts(is, cert, { extraTeeRoots: [arkOf(chain)], on: "2027-12-01" }));
@@ -227,7 +236,7 @@ test("neutral: a second provider (other domain, other chain, generic/1) passes t
   const cert = issueIntoState(is.state, withInference(op, req, build, [eB]), { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policyOf({ [B]: providerPolicy(chainB, [DEPLOY_B]) }), extraRoot: arkOf(chainB), issued: ISSUED });
   expect(cert.inference?.map((e) => [e.provider, e.deployment_sha256])).toEqual([[B, DEPLOY_B]]);
   const v = verifyCert(cert, verifyOpts(is, cert, { extraTeeRoots: [arkOf(chainB)] }));
-  expect(v.label).toBe("Stet Certified Agent: Verified, attested inference (prov-b.example)");
+  expect(v.label).toBe("Stet Certified Agent: Verified, attested inference (deployment listed for prov-b.example)");
 });
 
 test("verify: two providers in one certificate give one label with both domains", () => {
@@ -243,7 +252,7 @@ test("verify: two providers in one certificate give one label with both domains"
   expect(cert.inference?.map((e) => e.provider)).toEqual([A, B]);
   expect(cert.checks.filter((c) => c.id === "inference").length).toBe(2);
   const v = verifyCert(cert, verifyOpts(is, cert, { extraTeeRoots: [arkOf(chain)] }));
-  expect(v.label).toBe("Stet Certified Agent: Verified, attested inference (prov-a.example, prov-b.example)");
+  expect(v.label).toBe("Stet Certified Agent: Verified, attested inference (deployment listed for prov-a.example, prov-b.example)");
   const line = JSON.parse(readLogLines(is.state).at(-1)!) as LogEntry;
   expect(line.inference?.map((i) => i.provider)).toEqual([A, B]);
 });
@@ -291,7 +300,7 @@ test("reason codes: each new code and the reused chain/TCB/nonce codes", () => {
   expect(v({ ...good, extra: 1 } as unknown as InferenceAttestation)).toEqual(["bad_evidence"]);
   // The reused SEV-SNP checks: root, chain, TCB, measurement.
   expect(v(good, { extraRoots: [] })).toEqual(["no_policy"]); // the policy names a root that is not pinned or extra
-  const open = policyOf({ [A]: { ...providerPolicy(chain), platforms: { "sev-snp": { measurements: [MEASUREMENT.toString("hex")] } } } } as never);
+  const open = policyOf({ [A]: { ...providerPolicy(chain), platforms: { "sev-snp": { requires_nonce: false } } } } as never);
   expect(v(good, { policy: open, extraRoots: [] })).toEqual(["untrusted_root"]);
   expect(v(rawEntry(providerDoc(req, chain, { measurement: Buffer.alloc(48, 1) })))).toEqual(["measurement_not_allowed"]);
   const newer = policyOf({ [A]: providerPolicy(chain, [DEPLOY_A], { min_tcb: { ...chain.tcb, snp: chain.tcb.snp + 1 } }) });
@@ -427,6 +436,14 @@ test("policy: strict, narrows trust only, sev-snp only", () => {
   expect(bad({ ...ok, providers: { [A]: { ...providerPolicy(chain), platforms: {} } } })).toContain("platforms must be a non-empty object");
   expect(bad({ ...ok, providers: { [A]: providerPolicy(chain, [DEPLOY_A], { bogus: true }) } })).toContain("unknown field sev-snp.bogus");
   expect(bad({ ...ok, providers: { [A]: providerPolicy(chain, [DEPLOY_A], { max_age_days: 2 }) } })).toContain("requires_nonce");
+  // Default requires_nonce (left out) is true, so max_age_days alone is valid.
+  const { requires_nonce: _r, ...noFlag } = providerPolicy(chain).platforms["sev-snp"];
+  expect(bad({ ...ok, providers: { [A]: { ...providerPolicy(chain), platforms: { "sev-snp": { ...noFlag, max_age_days: 2 } } } } })).toBe("");
+  // Measurements live in each deployment, not in the platform entry.
+  expect(bad({ ...ok, providers: { [A]: providerPolicy(chain, [DEPLOY_A], { measurements: [MEASUREMENT.toString("hex")] }) } })).toContain("measurements belong to each deployment");
+  expect(bad({ ...ok, providers: { [A]: { ...providerPolicy(chain), deployments: [DEPLOY_A] } } })).toContain("deployments[0] must be an object");
+  expect(bad({ ...ok, providers: { [A]: { ...providerPolicy(chain), deployments: [dep(DEPLOY_A, ["x"])] } } })).toContain("measurements must be a non-empty list of 96");
+  expect(bad({ ...ok, providers: { [A]: { ...providerPolicy(chain), deployments: [dep(DEPLOY_A), dep(DEPLOY_A)] } } })).toContain("listed twice");
   expect(bad({ ...ok, v: 2 })).toContain("stet-inference-policy v1");
 });
 
@@ -524,4 +541,171 @@ test("CLI: agent attest-inference --binding, add the document, issuer issue --in
   const badPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "bad.json"), "--json"], tmp, is.keyPem);
   expect(badPol.code).not.toBe(0);
   expect(badPol.out + badPol.err).toContain("not a valid stet-inference-policy");
+  // A key twice in the policy file (review 5) is refused, never "last one wins".
+  const pol = JSON.stringify(providerPolicy(chain, [DEPLOY_A], { requires_nonce: true }));
+  writeFileSync(join(tmp, "dup.json"), `{"v":1,"type":"stet-inference-policy","providers":{"${A}":${pol},"${A}":${pol}}}`);
+  const dupPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "dup.json"), "--json"], tmp, is.keyPem);
+  expect(dupPol.code).not.toBe(0);
+  expect(dupPol.out + dupPol.err).toContain("duplicate key");
+});
+
+// ---------- review of PR #42 ----------
+
+test("review 1: a deployment is accepted only with report_data_from_measured_code: true", () => {
+  const chain = makeChain();
+  const ok = policyOf({ [A]: providerPolicy(chain) });
+  expect(inferencePolicyProblems(ok, [arkOf(chain)])).toEqual([]);
+  const { report_data_from_measured_code: _x, ...noFinding } = dep(DEPLOY_A);
+  for (const d of [noFinding, { ...noFinding, report_data_from_measured_code: false }, { ...noFinding, report_data_from_measured_code: "true" }]) {
+    const p = policyOf({ [A]: { ...providerPolicy(chain), deployments: [d] } } as never);
+    expect(inferencePolicyProblems(p, [arkOf(chain)]).join()).toContain("report_data_from_measured_code must be true");
+  }
+});
+
+test("review 2: provider identity is not proven; the label names a deployment the issuer lists, not the provider", () => {
+  // The reviewer's probe: a report from A's deployment (same measurement, same deployment hash) with B's binding
+  // passes for B when the issuer lists that deployment for B. This is a documented limit (INFERENCE.md, Provider
+  // identity); the label says exactly that.
+  const is = issuerState();
+  const op = join(tmp, "op");
+  const { req, build } = operator(op);
+  const chain = makeChain();
+  const e = makeInferenceAttestation(B, "generic/1", providerDoc(req, chain, { provider: B, deployment: DEPLOY_A }), req.agent.receipt_key, build);
+  const cert = issueIntoState(is.state, withInference(op, req, build, [e]), { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policyOf({ [B]: providerPolicy(chain, [DEPLOY_A]) }), extraRoot: arkOf(chain), issued: ISSUED });
+  expect(cert.inference?.[0]?.provider).toBe(B);
+  const v = verifyCert(cert, verifyOpts(is, cert, { extraTeeRoots: [arkOf(chain)] }));
+  expect(v.label).toBe("Stet Certified Agent: Verified, attested inference (deployment listed for prov-b.example)");
+  expect(v.label).not.toContain("attested inference (prov-b");
+});
+
+test("review 3: (measurement, deployment, model) is one tuple: M1 with D2 fails, M2 with D2 passes, models narrow per deployment", () => {
+  const op = join(tmp, "op");
+  const { req, build } = operator(op);
+  const chain = makeChain();
+  const M1 = MEASUREMENT.toString("hex");
+  const M2 = "5b".repeat(48);
+  const policy = policyOf({ [A]: providerPolicy(chain, [dep(DEPLOY_A, [M1]), dep(DEPLOY_B, [M2])]) });
+  const ctx = (o: Record<string, unknown> = {}) => ({ receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy, at: AT, extraRoots: [arkOf(chain)], ...o });
+  const v = (e: InferenceAttestation, o: Record<string, unknown> = {}) => problemsOf(verifyInference(e, ctx(o)));
+  expect(v(rawEntry(providerDoc(req, chain, { deployment: DEPLOY_A })))).toEqual([]); // M1 + D1
+  expect(v(rawEntry(providerDoc(req, chain, { deployment: DEPLOY_B })))).toEqual(["measurement_not_allowed"]); // M1 + D2
+  expect(v(rawEntry(providerDoc(req, chain, { deployment: DEPLOY_B, measurement: Buffer.from(M2, "hex") })))).toEqual([]); // M2 + D2
+  expect(v(rawEntry(providerDoc(req, chain, { deployment: DEPLOY_A, measurement: Buffer.from(M2, "hex") })))).toEqual(["measurement_not_allowed"]); // M2 + D1
+  const detail = verifyInference(rawEntry(providerDoc(req, chain, { deployment: DEPLOY_B })), ctx()).problems[0]!.detail;
+  expect(detail).toContain(`for deployment ${DEPLOY_B}`);
+  // An unknown deployment: deployment_not_allowed (the chain is still checked against all the provider's measurements).
+  expect(v(rawEntry(providerDoc(req, chain, { deployment: "c".repeat(64) })))).toEqual(["deployment_not_allowed"]);
+  // models on a deployment narrow what the issuer accepts there.
+  const narrow = policyOf({ [A]: providerPolicy(chain, [dep(DEPLOY_A, [M1], [OTHER_MODEL])]) });
+  expect(v(rawEntry(providerDoc(req, chain)), { policy: narrow })).toEqual(["model_not_in_deployment"]);
+  const wide = policyOf({ [A]: providerPolicy(chain, [dep(DEPLOY_A, [M1], [MODEL])]) });
+  expect(v(rawEntry(providerDoc(req, chain)), { policy: wide })).toEqual([]);
+});
+
+test("review 5: a key twice in the policy file or the generic/1 document is refused (any depth, escaped keys too)", () => {
+  const chain = makeChain();
+  const pA = JSON.stringify(providerPolicy(chain, [DEPLOY_A]));
+  const pB = JSON.stringify(providerPolicy(chain, [DEPLOY_B]));
+  expect(() => parseStrictJson(`{"v":1,"type":"stet-inference-policy","providers":{"${A}":${pA},"${A}":${pB}}}`)).toThrow(/duplicate key/);
+  expect(() => parseStrictJson(`{"a":{"b":[{"c":1,"c":2}]}}`)).toThrow(/duplicate key "c"/);
+  expect(() => parseStrictJson(`{"a":1,"\\u0061":2}`)).toThrow(/duplicate key "a"/);
+  expect(parseStrictJson(`{"a":{"x":1},"b":{"x":1},"s":"{\\"a\\":1,\\"a\\":2}","l":[{"x":1},{"x":1}]}`)).toBeDefined();
+  expect(() => parseStrictJson("{bad")).toThrow();
+  // __proto__ as a provider or a platform name is a plain unknown name, never a prototype.
+  const proto = JSON.parse(`{"v":1,"type":"stet-inference-policy","providers":{"__proto__":{"adapter":"generic/1"},"${A}":${pA}}}`);
+  expect(inferencePolicyProblems(proto, [arkOf(chain)]).join()).toContain('provider "__proto__" must be org:<domain>');
+  // The generic/1 document.
+  const op = join(tmp, "op");
+  const { req } = operator(op);
+  const text = providerDoc(req, chain).toString();
+  const dup = Buffer.from(text.replace(/^\{/, `{"deployment_sha256":"${DEPLOY_B}",`));
+  expect(() => INFERENCE_ADAPTERS["generic/1"]!.parse(dup)).toThrow(/duplicate key "deployment_sha256"/);
+  const evil = Buffer.from(text.replace(/^\{/, '{"__proto__":{"x":1},'));
+  expect(() => INFERENCE_ADAPTERS["generic/1"]!.parse(evil)).toThrow(/unknown field __proto__/);
+});
+
+test("review 6: with --trust-extra-root every provider entry must name ark_sha256", () => {
+  const chain = makeChain();
+  const { ark_sha256: _a, ...noArk } = providerPolicy(chain).platforms["sev-snp"];
+  const p = policyOf({ [A]: { ...providerPolicy(chain), platforms: { "sev-snp": noArk } } });
+  expect(inferencePolicyProblems(p, [arkOf(chain)]).join()).toContain("ark_sha256 is required with --trust-extra-root");
+  // Without an extra root the pinned roots are the default, as for the attest policy.
+  expect(inferencePolicyProblems(p)).toEqual([]);
+});
+
+test("review 7: requires_nonce defaults to true for inference; false only explicitly, with a warning", () => {
+  const op = join(tmp, "op");
+  const { req, build } = operator(op);
+  const chain = makeChain();
+  const { requires_nonce: _r, ...dflt } = providerPolicy(chain).platforms["sev-snp"];
+  const policy = policyOf({ [A]: { ...providerPolicy(chain), platforms: { "sev-snp": dflt } } });
+  expect(inferencePolicyProblems(policy, [arkOf(chain)])).toEqual([]);
+  const r = verifyInference(rawEntry(providerDoc(req, chain)), { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy, at: AT, extraRoots: [arkOf(chain)] });
+  expect(problemsOf(r)).toEqual(["nonce_missing"]);
+  expect(inferenceMinTcbWarnings(policy, "p.json")).toEqual([]);
+  const off = policyOf({ [A]: providerPolicy(chain) }); // requires_nonce: false
+  expect(inferenceMinTcbWarnings(off, "p.json").join()).toContain(`sets requires_nonce: false for ${A}`);
+});
+
+test("review 8: a plain 64-hex model.revision does not bind (could be a git commit); sha256:<hex> does", () => {
+  const op = join(tmp, "op");
+  const { req, build } = operator(op, MODEL);
+  const chain = makeChain();
+  expect(() => makeInferenceAttestation(A, "generic/1", providerDoc(req, chain), req.agent.receipt_key, build)).toThrow(/model_not_in_build: .*plain hex: it could be a git commit/);
+  const r = verifyInference(rawEntry(providerDoc(req, chain)), { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy: policyOf({ [A]: providerPolicy(chain) }), at: AT, extraRoots: [arkOf(chain)] });
+  expect(problemsOf(r)).toEqual(["model_not_in_build"]);
+  expect(r.problems[0]!.detail).toContain(`sha256:${MODEL}`);
+});
+
+test("review 9: size caps per adapter (generic/1 64 KiB), on certificate PEMs and on the whole request", () => {
+  const is = issuerState();
+  const op = join(tmp, "op");
+  const { req, build } = operator(op);
+  const chain = makeChain();
+  expect(INFERENCE_ADAPTERS["generic/1"]!.maxDocumentBytes).toBe(64 * 1024);
+  const policy = policyOf({ [A]: providerPolicy(chain) });
+  const ctx = { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build!.sha256, build, policy, at: AT, extraRoots: [arkOf(chain)] };
+  const good = rawEntry(providerDoc(req, chain));
+  // A document over 64 KiB (valid JSON with whitespace padding) is refused before it is parsed.
+  const big = Buffer.concat([providerDoc(req, chain), Buffer.alloc(64 * 1024, 0x20)]);
+  expect(problemsOf(verifyInference({ ...good, evidence: big.toString("base64") }, ctx))).toEqual(["bad_evidence"]);
+  expect(verifyInference({ ...good, evidence: big.toString("base64") }, ctx).problems[0]!.detail).toContain("65536");
+  expect(() => makeInferenceAttestation(A, "generic/1", big, req.agent.receipt_key, build)).toThrow(/at most 65536/);
+  // A certificate PEM over the cap.
+  const d = JSON.parse(providerDoc(req, chain).toString());
+  const longPem = Buffer.from(JSON.stringify({ ...d, certs: [d.certs[0], d.certs[1], d.certs[2] + " ".repeat(20_000)] }));
+  expect(verifyInference(rawEntry(longPem), ctx).problems[0]!.detail).toContain("characters each");
+  // The whole request (issuer side).
+  const { sig: _s, ...body } = req;
+  const huge = sealWith(folderPrivateKey(op), { ...body, links: [{ kind: "pad", ref: "x".repeat(MAX_REQUEST_BYTES) }], inference_attestations: [makeInferenceAttestation(A, "generic/1", providerDoc(req, chain), req.agent.receipt_key, build)], build_manifest: build }) as AgentRequest;
+  expect(() => issueIntoState(is.state, huge, { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policy, extraRoot: arkOf(chain), issued: ISSUED })).toThrow(/larger than/);
+});
+
+test("review 10: INFERENCE.md ships in the package; the issue text never labels an extra-root entry", () => {
+  const pkg = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { files: string[] };
+  expect(pkg.files).toContain("INFERENCE.md");
+  const e = { provider: A, adapter: "generic/1", platform: "sev-snp" as const, deployment_sha256: DEPLOY_A, model_sha256: MODEL, verified_on: "2026-12-10", evidence_sha256: "c".repeat(64), root_sha256: "d".repeat(64) };
+  expect(inferenceIssueText([e])).toBe(", inference prov-a.example: extra root, not labelled by verifiers");
+  const genoa = "429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831";
+  expect(inferenceIssueText([{ ...e, provider: B, root_sha256: genoa }, e])).toBe(", attested inference (deployment listed for prov-b.example), inference prov-a.example: extra root, not labelled by verifiers");
+});
+
+test("review probe: another byte form of a used report (high s, unsigned tail) is the same evidence and refused", () => {
+  const is = issuerState();
+  const op = join(tmp, "op");
+  const { req, build } = operator(op);
+  const chain = makeChain();
+  const policy = policyOf({ [A]: providerPolicy(chain) });
+  const doc = providerDoc(req, chain);
+  const e = makeInferenceAttestation(A, "generic/1", doc, req.agent.receipt_key, build);
+  issueIntoState(is.state, withInference(op, req, build, [e]), { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policy, extraRoot: arkOf(chain), issued: ISSUED });
+  const d = JSON.parse(doc.toString());
+  const rep = Buffer.from(d.report, "base64");
+  const N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+  const s = BigInt("0x" + Buffer.from(rep.subarray(0x2a0 + 72, 0x2a0 + 144)).reverse().toString("hex"));
+  Buffer.from(Buffer.from((N - s).toString(16).padStart(144, "0"), "hex")).reverse().copy(rep, 0x2a0 + 72);
+  rep[0x400] = 0x77;
+  const e2 = rawEntry(Buffer.from(JSON.stringify({ ...d, report: rep.toString("base64") }, null, 2)));
+  expect(e2.evidence_sha256).toBe(e.evidence_sha256);
+  expect(() => issueIntoState(is.state, withInference(op, req, build, [e2]), { level: "verified", checks: CHECKS, priv: is.key, inferencePolicy: policy, extraRoot: arkOf(chain), issued: ISSUED })).toThrow(/evidence_reused/);
 });

@@ -24,7 +24,7 @@ import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffM
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
-import { inferenceMinTcbWarnings, inferencePolicyProblems } from "./inference";
+import { inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
@@ -842,7 +842,7 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
   if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
-  for (const e of r.inference ?? []) lines.push(`  inference: ${r.inference_attested?.includes(e.provider) ? `attested inference (${e.provider.replace(/^org:/, "")})` : `${e.provider} (not counted: ${r.valid ? "root not pinned" : "the certificate is not valid"})`}, ${e.platform}, deployment ${e.deployment_sha256.slice(0, 16)}…, model ${e.model_sha256.slice(0, 16)}…, checked by the issuer on ${e.verified_on} (${e.adapter})`);
+  for (const e of r.inference ?? []) lines.push(`  inference: ${r.inference_attested?.includes(e.provider) ? `attested inference (deployment listed for ${e.provider.replace(/^org:/, "")})` : `${e.provider} (not counted: ${r.valid ? "root not pinned" : "the certificate is not valid"})`}, ${e.platform}, deployment ${e.deployment_sha256.slice(0, 16)}…, model ${e.model_sha256.slice(0, 16)}…, checked by the issuer on ${e.verified_on} (${e.adapter})`);
   if (r.key_storage) lines.push(`  key storage: ${r.key_storage.kind} (declared by the operator, not checked: a claim, not proof)`);
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
@@ -1565,6 +1565,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
     case "issue": {
       const reqFile = pos[1];
       if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
+      if (statSync(reqFile!).size > MAX_REQUEST_BYTES) fail("BAD_ARGS", `${reqFile} is larger than ${MAX_REQUEST_BYTES} bytes`, flags);
       const checksFile = need("checks");
       if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
       const issueReq = JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest;
@@ -1584,12 +1585,13 @@ async function issuerCommand(pos: string[], flags: Flags) {
           writeFileSync(f, JSON.stringify(d, null, 2) + "\n", { mode: 0o600 });
         },
       });
-      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}), ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}${cert.inference ? `, attested inference (${cert.inference.map((e) => e.provider.replace(/^org:/, "")).join(", ")})` : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+      return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}), ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}${cert.inference ? inferenceIssueText(cert.inference) : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "renew": {
       const oldSerial = pos[1] ?? fail("BAD_ARGS", "missing <old-serial>", flags);
       const reqFile = pos[2];
       if (!reqFile || !existsSync(reqFile)) fail("NOT_FOUND", "missing or unknown <request.json>", flags);
+      if (statSync(reqFile!).size > MAX_REQUEST_BYTES) fail("BAD_ARGS", `${reqFile} is larger than ${MAX_REQUEST_BYTES} bytes`, flags);
       const checksFile = need("checks");
       if (!existsSync(checksFile)) fail("NOT_FOUND", `no such file: ${checksFile}`, flags);
       const renewReq = JSON.parse(readFileSync(reqFile!, "utf8")) as AgentRequest;
@@ -1820,7 +1822,7 @@ function inferencePolicyFlag(flags: Flags, extraRoot?: string): import("./infere
   if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
   let p: unknown;
   try {
-    p = JSON.parse(readFileSync(f!, "utf8"));
+    p = parseStrictJson(readFileSync(f!, "utf8")); // a key twice is refused, never "last one wins"
   } catch (e) {
     return fail("BAD_ARGS", `${f}: ${(e as Error).message}`, flags);
   }
