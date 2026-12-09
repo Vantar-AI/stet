@@ -1,0 +1,26 @@
+NVIDIA Hopper (GH100) GPU attestation sample, fetched 2026-12-09 from NVIDIA nvtrust, commit
+78e7aa5fd4a3c7453ef09f2e7c1a24f3be7fc40d, guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/samples/:
+
+hopperAttestationReport.txt  file sha256 e84e0073010b540efa21e1ac3ce052746df57d8bb1d375be7c14f5db43807fcd
+                             (hex text of the 4117-byte SPDM 1.1 GET_MEASUREMENTS request || MEASUREMENTS response)
+hopperCertChain.txt          file sha256 6a374ded27aaf208e76a211b539c4611f2d9a5774057703f21576c06d8bdf042
+                             (GH100 A01 GSP FMC LF, GH100 A01 GSP BROM, NVIDIA GH100 Provisioner ICA 1,
+                             NVIDIA GH100 Identity, NVIDIA Device Identity CA)
+
+Both files are unchanged. They are part of the nvtrust local GPU verifier, published by NVIDIA under the BSD-3-Clause
+licence (pyproject.toml: license = "BSD-3-Clause"; SPDX headers in the package). Licence text: see
+../nvidia-roots/NOTICE (same copyright holder, same terms).
+
+Copyright (c) 2021-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+OCSP answers, fetched 2026-12-09 from http://ocsp.ndis.nvidia.com (the AIA of the chain) with
+scripts/nvidia-ocsp-request.ts: CertID SHA-384, nonce = the report's requester nonce
+931d8dd0add203ac3d8b4fbde75e115278eefcdceac5b87671a748f32364dfcb. Each says "good", thisUpdate 2026-12-09T08:15:39Z
+or 08:15:40Z, nextUpdate 24 hours later, nonce echoed. NVIDIA's responses; unchanged.
+
+ocsp-gsp-brom.der         for GH100 A01 GSP BROM,             responder "NVIDIA OCSP Responder L3 GH100 ICA1 Identity"
+                          file sha256 9c36d312b84e20c8bf7646c8c1495196c3bd517e05b475eb89ca1a091dab7ff9
+ocsp-provisioner-ica.der  for NVIDIA GH100 Provisioner ICA 1, responder "NVIDIA OCSP Responder L2 GH100 Identity"
+                          file sha256 a5d3b77ab9b20a7a28313970eb3cdf6dc581a787777a6e3a3a8948a1575b7e66
+ocsp-gh100-identity.der   for NVIDIA GH100 Identity,          responder "NVIDIA OCSP Responder L1-A 02"
+                          file sha256 a66966593847230433ec40c1547939f33ff2767a698967133f8f9edb96578581

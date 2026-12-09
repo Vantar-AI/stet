@@ -16,3 +16,4 @@ dist/
 !test/vectors/receipts/approval/approver.pub.pem
 !test/vectors/receipts/gateway/*.pub.pem
 !test/vectors/attestation/nvidia-roots/*.pem
+!test/vectors/attestation/nvidia-test-root/*.pem
