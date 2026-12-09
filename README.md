@@ -319,6 +319,13 @@ See [SPEC.md](SPEC.md). Certificates, validity rules, receipts and check codes a
 
 Stet starts with facts in one folder. The goal is the trust layer for AI agents: checked facts, signed receipts, mandates, and Stet Certified agents that anyone can verify with one command. Stet is built by Vantar Group LLC. The code is MIT; 'Stet' and 'Stet Certified' are trademarks of Vantar Group LLC. See [VISION.md](VISION.md).
 
+Next, in this order:
+
+- **Evidence for auditors.** A mapping from the questions a financial statement auditor asks about payment controls (who authorized the agent, did a second person approve, is the log complete) to the Stet evidence for each, and `stet report --audit` for one period: approvals by person, denied calls, stops, chain status. Stet gives evidence; it does not make anyone compliant.
+- **Your own issuer.** A company runs the issuer with its own root for agents inside its network. Its certificates say who issued them and never show the Stet mark.
+- **Audit firms as accredited auditors** for the Audited level.
+- **More hardware for attested inference:** Intel TDX and NVIDIA confidential computing, then a provider-neutral spec.
+
 ## Status
 
 v0.15 (npm `@stetdev/stet` 0.15.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

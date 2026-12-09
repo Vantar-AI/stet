@@ -1,6 +1,6 @@
 # Plan: build fingerprint, so a certificate notices when the agent changes
 
-Status (07.12.2026): Tasks 1-7 DONE on branch `build-fingerprint`, plus renew (`stet issuer renew`, reason build_change|scheduled, `superseded`) and `stet act check|record` with PraisonAI hooks (Malte 07.12.: build everything, nothing left out). Review 1 (F-001..F-011) fixed. Review 2 on renew + act running. Then: Malte reviews `src/issuer.ts` and `src/agentcert.ts` renew code, tags 0.12.0.
+Status (07.12.2026): DONE. Merged as PR #29 (4311ebb), tag v0.12.0, npm 0.12.0 staged (stage id d5a4665d-a317-4f3e-aaf4-430e4ae9f885), waiting for Malte's 2FA approval on npmjs.com. Two independent reviews (F-001..F-011, G-001..G-010) fixed. Open: Part E (facts over time), separate PR.
 Rope-length: 1 for Parts A to C (certificate and receipt signing code, independent review before the release tag). Rope 2 for Part E.
 
 ## Why
