@@ -55,7 +55,7 @@ export interface ArgsResult {
 }
 
 /** Add two decimal strings exactly (no floats). */
-function addDecimal(a: string, b: string): string {
+export function addDecimal(a: string, b: string): string {
   const [ai, af = ""] = a.split(".");
   const [bi, bf = ""] = b.split(".");
   const n = Math.max(af.length, bf.length);

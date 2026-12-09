@@ -136,6 +136,8 @@ Format and the mapping to the IETF agent-evidence draft: [RECEIPTS.md](RECEIPTS.
 
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
 
+For one period, `stet report --audit --from 2026-01-01 --to 2026-12-31 --cert <agent>` gives auditors the log integrity, the actions, the approvals by person, the denied and blocked calls, the builds and a repeatable sample (`--sample N --seed <text>`), as text, markdown, JSON or CSV. The questions auditors ask and the evidence for each: [AUDITORS.md](AUDITORS.md).
+
 ## Verify an agent
 
 Before your agent acts on another agent's offer, check who owns it and what it may do:
@@ -321,7 +323,7 @@ Stet starts with facts in one folder. The goal is the trust layer for AI agents:
 
 Next, in this order:
 
-- **Evidence for auditors.** A mapping from the questions a financial statement auditor asks about payment controls (who authorized the agent, did a second person approve, is the log complete) to the Stet evidence for each, and `stet report --audit` for one period: approvals by person, denied calls, stops, chain status. Stet gives evidence; it does not make anyone compliant.
+- **Evidence for auditors, next steps.** `stet report --audit` and [AUDITORS.md](AUDITORS.md) are in main (next release). Then: reconcile a period with ERP or bank exports (each payment has a receipt, each receipt has a payment); stop and resume as receipts, so a stop shows in the period; a CI-signed build as a proof level between declared and attested; a view for auditors who do not use a terminal; an independent ISAE 3000 or SOC 2 report on the Stet issuer. First with one company and one audit firm in a pilot. Stet gives evidence; it does not make anyone compliant.
 - **Your own issuer.** A company runs the issuer with its own root for agents inside its network. Its certificates say who issued them and never show the Stet mark.
 - **Audit firms as accredited auditors** for the Audited level.
 - **More hardware for attested inference:** Intel TDX and NVIDIA confidential computing, then a provider-neutral spec.

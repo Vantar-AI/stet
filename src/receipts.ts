@@ -203,6 +203,15 @@ export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | 
   return body;
 }
 
+/** The raw lines of the folder's receipt log, in order, without parsing (a line that is not JSON stays in). */
+export function readReceiptLines(root: string): string[] {
+  const dir = receiptDir(root);
+  if (!existsSync(dir)) return [];
+  const out: string[] = [];
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort()) out.push(...readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean));
+  return out;
+}
+
 export function readReceipts(root: string): { line: string; receipt: Receipt }[] {
   const dir = receiptDir(root);
   if (!existsSync(dir)) return [];
