@@ -177,7 +177,7 @@ Limits on amounts are not enough: an agent that is talked into sending the weekl
 stet act check --action share_report --mandate mandate.json --args-file args.json   # {"to":"attacker@evil.example"} exits 3
 ```
 
-The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a failed rule denies, or asks a person with `"on_fail": "ask"`. An argument without a rule (a `bcc`) denies. Display names, quoted addresses, lookalike domains and comma lists are denied, not parsed. The rules check the argument values the hook or the gateway sees, not what the tool does with them. See [RECEIPTS.md](RECEIPTS.md#argument-rules-since-016).
+The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a failed rule denies, or asks a person with `"on_fail": "ask"`. An argument without a rule (a `bcc`) denies; a free argument needs `{ "any": true }`. Display names, quoted addresses, lookalike domains and comma lists are denied, not parsed. The rules check the argument values the hook or the gateway sees, not what the tool does with them. See [RECEIPTS.md](RECEIPTS.md#argument-rules-since-016).
 
 Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
 

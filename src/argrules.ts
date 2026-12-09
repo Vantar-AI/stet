@@ -88,6 +88,8 @@ export function normDomain(d: string): string | undefined {
   let x = d.toLowerCase();
   if (x.endsWith(".")) x = x.slice(0, -1);
   if (!x || x.startsWith("[")) return undefined;
+  // ß, ς, ZWJ, ZWNJ: transitional IDNA tools map them to other domains (straße.de -> strasse.de). Refused (review N-2).
+  if (DEVIATION.test(x)) return undefined;
   const a = domainToASCII(x).toLowerCase();
   if (/[^\x00-\x7f]/.test(x) && (!a || toUnicodeDomain(a) !== x.normalize("NFC"))) return undefined;
   if (!a || a.length > 253) return undefined;

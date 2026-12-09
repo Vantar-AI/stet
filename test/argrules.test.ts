@@ -330,7 +330,7 @@ test("tool_map arg_names: rule names read the tool's own argument; conflicts are
   const strict = parseToolMap({ send_mail: { action: "send_mail", arg_names: { recipients: "to_list" }, strict_args: true, allowed_args: ["body", "to_list"] } })!;
   expect(mapTool(strict, "send_mail", { to_list: ["a@acme.com"], body: "x" })).toEqual({ ok: true, action: "send_mail" });
   const ra = ruleArgs(strict.get("send_mail"), { to_list: ["a@acme.com"], body: "x" });
-  expect(ra).toEqual({ args: { recipients: ["a@acme.com"], body: "x" }, allowed: new Set(["body", "to_list"]) });
+  expect(ra).toEqual({ args: { recipients: ["a@acme.com"], body: "x" }, allowed: new Set() }); // allowed_args exempts nothing (N-1)
   // A literal "recipients" argument next to the mapped one: refused, the tool could read either.
   const e = parseToolMap({ send_mail: { action: "send_mail", arg_names: { recipients: "to_list" } } })!.get("send_mail");
   expect(ruleArgs(e, { recipients: "a@acme.com", to_list: "x@evil.example" })).toEqual({ why: expect.stringContaining("is a rule name that tool_map maps to") });
@@ -512,4 +512,31 @@ test("F-7 --args-file with a duplicate key is refused (deny), not read as the la
   // record: a duplicate key means nothing counts as checked.
   const rec = recordAction(tmp, { agent: AGENT, action: "share_report", outcome: "ok", decision: "allow", args: dup, mandateFile: mfile() });
   expect(rec.args_checked).toEqual([]);
+});
+
+// ---------- round 2 review (X1b, X5b, now expected to fail) ----------
+
+test("X1b (N-1) tool_map allowed_args never exempts an argument from the rules", async () => {
+  // The gateway refuses to start with an allowed_args entry that has no rule.
+  writeFileSync(mfile(), JSON.stringify(mandate({ tool_map: { share_report: { action: "share_report", strict_args: true, allowed_args: ["to", "cc", "bcc", "report"] } } })));
+  const { Gateway } = await import("../src/gateway");
+  await expect(Gateway.open({ root: join(tmp, "gw0"), mandateFile: mfile(), cert: AGENT })).rejects.toThrow('allowed_args lists "bcc", but arg_rules.share_report has no rule for it');
+  // And ruleArgs never puts allowed_args into the exempt set: decide denies bcc.
+  const e = parseToolMap({ share_report: { action: "share_report", strict_args: true, allowed_args: ["to", "cc", "bcc", "report"] } })!.get("share_report");
+  const ra = ruleArgs(e, { to: "team@acme.com", bcc: "attacker@evil.example", report: "w48" });
+  expect("args" in ra && [...ra.allowed]).toEqual([]);
+  const m = loadMandate(mfile()).doc;
+  const d = decide(m, { action: "share_report", args: (ra as { args: Record<string, unknown> }).args, allowedArgs: [...(ra as { allowed: Set<string> }).allowed] });
+  expect(d.decision).toBe("deny");
+  expect(d.why).toContain('"bcc" has no rule');
+  // Amount and currency arguments stay exempt (validated by the mapping).
+  const money = parseToolMap({ pay: { action: "pay", amount_arg: "amount", currency_arg: "currency" } })!.get("pay");
+  expect(ruleArgs(money, { amount: "1.00", currency: "USD", to: "a@acme.com" })).toMatchObject({ allowed: new Set(["amount", "currency"]) });
+});
+
+test("X5b (N-2) a deviation character in the value is refused, also against a punycode entry", () => {
+  const r = parseArgRules({ a: { to: { email_domain: ["xn--strae-oqa.de"] } } })!.get("a")!;
+  expect(checkArgs(r, { to: "bob@straße.de" }).deny.length).toBe(1);
+  for (const v of ["bob@straße.de", "bob@ςx.gr", "bob@a‍b.com", "bob@a‌b.com", "bob@STRAẞE.de"]) expect([v, emailProblem(v, ["xn--strae-oqa.de", "strasse.de"])]).toEqual([v, expect.any(String)]);
+  expect(emailProblem("bob@xn--strae-oqa.de", ["xn--strae-oqa.de"])).toBeUndefined();
 });

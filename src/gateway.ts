@@ -141,7 +141,8 @@ export type Mapped = { ok: true; action: string; amount?: string; currency?: str
  * The arguments as the mandate's arg_rules name them (since 0.16), and the names that may pass without a rule.
  * Own properties only. With arg_names, the rule name reads the named tool argument (that tool argument is consumed),
  * and a call that also passes the rule name itself is refused: the tool could read either one (review F-4).
- * allowed: tool_map allowed_args and the amount and currency arguments.
+ * allowed: only the amount and currency arguments (validated as a decimal and an ISO 4217 code). tool_map allowed_args
+ * never exempts an argument from the rules: free arguments are { "any": true } in the mandate (review N-1).
  */
 export function ruleArgs(e: ToolMapEntry | undefined, args: Record<string, unknown>): { args: Record<string, unknown>; allowed: Set<string> } | { why: string } {
   const names = e?.arg_names ?? {};
@@ -151,7 +152,7 @@ export function ruleArgs(e: ToolMapEntry | undefined, args: Record<string, unkno
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(args)) if (!targets.has(k) || own(names, k)) out[k] = v;
   for (const [rule, toolArg] of Object.entries(names)) if (own(args, toolArg)) out[rule] = args[toolArg];
-  return { args: out, allowed: new Set([...(e?.allowed_args ?? []), ...(e?.amount_arg ? [e.amount_arg, e.currency_arg!] : [])]) };
+  return { args: out, allowed: new Set(e?.amount_arg ? [e.amount_arg, e.currency_arg!] : []) };
 }
 
 /**
@@ -265,6 +266,17 @@ export class Gateway {
     this.mandate = loadMandate(o.mandateFile).doc;
     this.mandateSha = sha(bytes);
     this.toolMap = parseToolMap((JSON.parse(bytes.toString("utf8")) as Record<string, unknown>).tool_map, o.mandateFile);
+    // An allowed_args entry without a rule, for an action with arg_rules, would be denied on every call: say so at
+    // start instead (review N-1). Free arguments are { "any": true } in arg_rules.
+    for (const [tool, e] of this.toolMap ?? []) {
+      const rules = this.mandate.arg_rules?.get(e.action);
+      if (!rules) continue;
+      const names = e.arg_names ?? {};
+      for (const a of e.allowed_args ?? []) {
+        const viaTarget = Object.entries(names).some(([rule, target]) => target === a && rules.has(rule));
+        if (!rules.has(a) && !viaTarget && a !== e.amount_arg && a !== e.currency_arg) throw new Error(`${o.mandateFile}: tool_map.${tool}.allowed_args lists ${JSON.stringify(a)}, but arg_rules.${e.action} has no rule for it: add { "any": true } for a free argument`);
+      }
+    }
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
     this.log = o.log ?? ((l) => process.stderr.write(`stet gateway: ${l}\n`));
     if (o.key) this.gatewayPub = publicPemOf(o.key);
