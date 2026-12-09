@@ -88,3 +88,46 @@ export const PINNED_ARK_SHA256: readonly string[] = Object.freeze(AMD_ARKS.map((
 
 /** True when `sha256` is a pinned AMD ARK. */
 export const isPinnedArk = (sha256: string): boolean => PINNED_ARK_SHA256.includes(sha256);
+
+// ---------- NVIDIA GPU confidential computing (since 0.17) ----------
+// Pinned NVIDIA Device Identity CA. SECURITY CODE (rope 1), a root change in its own PR (AGENTS.md). Not used by any
+// check yet: the GPU verifier (src/tee-nvidia.ts) comes in the next change, and `nvidia-cc` stays refused until then.
+//
+// Source: NVIDIA nvtrust, local GPU verifier, certs/verifier_device_root.pem at commit 78e7aa5 (2026-11-16), fetched
+// 2026-12-09. Checked on that day with openssl: self-signed, ECDSA P-384 with SHA-384, CA:TRUE, key usage keyCertSign
+// and cRLSign, valid 2021-11-05 to 9999-12-31, and the end of the nvtrust sample Hopper chain
+// (samples/hopperCertChain.txt: GH100 A01 GSP FMC LF, GH100 A01 GSP BROM, NVIDIA GH100 Provisioner ICA 1,
+// NVIDIA GH100 Identity, this root). `sha256` is the sha256 of the root public key, SPKI DER (keyFingerprint), as for
+// the AMD ARKs; `cert_sha256` is the sha256 of the certificate DER. A test (test/tee-roots.test.ts) checks both against
+// the vendored file in test/vectors/attestation/nvidia-roots/. Check them yourself before you rely on them.
+
+export interface PinnedNvidiaRoot {
+  name: "NVIDIA Device Identity CA";
+  sha256: string; // sha256 hex of the root key, SPKI DER
+  cert_sha256: string; // sha256 hex of the root certificate, DER
+  spki_pem: string; // the root public key (ECDSA P-384)
+  source: string; // where it was fetched
+  fetched: string; // YYYY-MM-DD
+}
+
+export const NVIDIA_DEVICE_ROOTS: readonly PinnedNvidiaRoot[] = Object.freeze([
+  Object.freeze({
+    name: "NVIDIA Device Identity CA",
+    sha256: "a90c4eb5acfd3e3d03a25db6a26b84f720ad0503196c627c21ddd48dd85b06a4",
+    cert_sha256: "102bf659d5419614c9d8e6aecebc80454eb26b1df6a769ac720b9a690b167b48",
+    spki_pem: `-----BEGIN PUBLIC KEY-----
+MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEDkwUozv4pWJmWNtBKWB+TL9FGcRBJxb0
+0NkXxJeABb3qvq79V7xmCC1xik+LYFLhUW7op8QiuE3oVwcbtY/Tlb6gz6HGPufI
+DWvWOQHZHLvRh9OFfcFrXM6vI4/4wn29
+-----END PUBLIC KEY-----
+`,
+    source: "https://github.com/NVIDIA/nvtrust/blob/78e7aa5fd4a3c7453ef09f2e7c1a24f3be7fc40d/guest_tools/gpu_verifiers/local_gpu_verifier/src/verifier/certs/verifier_device_root.pem",
+    fetched: "2026-12-09",
+  }),
+]);
+
+/** sha256 of the pinned NVIDIA device roots (SPKI DER). */
+export const PINNED_NVIDIA_ROOT_SHA256: readonly string[] = Object.freeze(NVIDIA_DEVICE_ROOTS.map((r) => r.sha256));
+
+/** True when `sha256` is a pinned NVIDIA device root. */
+export const isPinnedNvidiaRoot = (sha256: string): boolean => PINNED_NVIDIA_ROOT_SHA256.includes(sha256);
