@@ -104,6 +104,7 @@ test("integrity: a changed line, a deleted tail against a kept head, and the fol
   expect(e.integrity.problems.map((p) => p.problem)).toEqual(["bad_signature", "broken_chain"]);
   expect(e.problems.map((p) => p.problem)).toEqual(["broken_chain"]);
   expect(e.problems_outside_period).toBe(1);
+  expect(e.integrity.problems.find((p) => p.problem === "bad_signature")!.in_period).toBe(false); // R2-005
   expect(e.ok).toBe(false);
   expect(() => parseHead("12:abc")).toThrow("--head");
   expect(() => parseHead("0:" + "a".repeat(64))).toThrow("--head");
@@ -112,7 +113,7 @@ test("integrity: a changed line, a deleted tail against a kept head, and the fol
 test("R-003: a back-dated receipt written after the kept head, and a future ts, are problems", () => {
   act("2026-10-31T10:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
   const lines0 = readReceiptLines(tmp);
-  const kept = { count: lines0.length, last_sha256: sha(lines0.at(-1)!) };
+  const kept = { count: lines0.length, last_sha256: sha(lines0.at(-1)!), to: "2026-10-31" };
   // later, the agent writes a payment dated in the closed period (same day file, so the chain still verifies)
   act("2026-10-31T11:00:00Z", { action: "issue_refund", amount: "99999.00", currency: "USD", outcome: "ok", decision: "deny" });
   act("2026-11-02T00:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
@@ -121,6 +122,17 @@ test("R-003: a back-dated receipt written after the kept head, and a future ts, 
   expect(r.problems.map((p) => p.problem)).toContain("late_receipt");
   expect(r.log.after_kept_head).toBe(2);
   expect(r.ok).toBe(false);
+  expect(r.integrity.problems.find((p) => p.problem === "late_receipt")!.in_period).toBe(true);
+  // R2-002: the earlier report closed 10-30 only: a receipt dated 10-31 is in a gap, not late
+  const gap = base({ keptHead: { ...kept, to: "2026-10-30" } });
+  expect(gap.problems.map((p) => p.problem)).not.toContain("late_receipt");
+  expect(gap.notes.join(" ")).toContain("2 receipts are dated between");
+  // a head without its period end: no late check, and a note says so
+  const bare = base({ keptHead: { count: kept.count, last_sha256: kept.last_sha256 } });
+  expect(bare.problems.map((p) => p.problem)).not.toContain("late_receipt");
+  expect(bare.notes.join(" ")).toContain("names no period end");
+  expect(parseHead(`${kept.count}:${kept.last_sha256}:2026-10-31`)).toEqual(kept);
+  expect(() => parseHead(`${kept.count}:${kept.last_sha256}:2026-10-32`)).toThrow("--head");
   // a receipt dated after the report time
   act("2099-01-01T00:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
   const f = base();
@@ -167,7 +179,7 @@ test("R-007: act receipts of a bad form are problems without a certificate, and 
   const pay = r.actions[0]!;
   expect(pay.amounts_ran).toEqual({ USD: "10.00" });
   expect(pay.not_summed).toBe(3);
-  expect(r.problems.filter((p) => p.problem === "bad_act")).toHaveLength(3);
+  expect(new Set(r.problems.filter((p) => p.problem === "bad_act").map((p) => p.id)).size).toBe(3);
   expect(r.ok).toBe(false);
   // an unknown outcome may have run: it is in the sample population
   expect(r.sample!.population).toBe(4);
@@ -261,8 +273,8 @@ test("the sample is repeatable, drawn from calls that ran, and names its populat
   expect(big).toMatchObject({ n: 5, requested: 50 });
   expect(sampleOrder("x", ["a", "b", "c"])).toEqual(sampleOrder("x", ["c", "b", "a"]));
   // a seed that is not random is named in the notes
-  expect(base({ sample: { n: 1, seed: "FY2026" } }).notes.join(" ")).toContain("seed is not random");
-  expect(a.notes.join(" ")).not.toContain("seed is not random");
+  expect(base({ sample: { n: 1, seed: "FY2026" } }).notes.join(" ")).toContain("seed does not look random");
+  expect(a.notes.join(" ")).not.toContain("seed does not look random");
 });
 
 test("CSV: quoting for comma and semicolon locales, no spreadsheet formulas from agent text", () => {
@@ -272,7 +284,9 @@ test("CSV: quoting for comma and semicolon locales, no spreadsheet formulas from
   expect(csvCell("@x")).toBe("'@x");
   expect(csvCell(" =1")).toBe("' =1");
   expect(csvCell("＝1")).toBe("'＝1");
-  expect(csvCell("x;=HYPERLINK(A1);")).toBe('"x;=HYPERLINK(A1);"');
+  // R2-001: semicolon Excel splits inside quotes; every piece that would start a formula is guarded
+  expect(csvCell("x;=HYPERLINK(A1);")).toBe(`"x;'=HYPERLINK(A1);"`);
+  expect(csvCell("x; +1\t@y")).toBe(`"x; '+1\t'@y"`);
   expect(csvCell("a,b")).toBe('"a,b"');
   expect(csvCell("a\tb")).toBe('"a\tb"');
   expect(csvCell(["x", "y"])).toBe("x y");
@@ -327,4 +341,32 @@ test("CLI: report --audit in a folder, from a file, with csv and markdown; bad i
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--receipts", file, "--json"]).exitCode).toBe(2);
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--head", "x", "--json"]).exitCode).toBe(2);
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--sample", "--json"]).exitCode).toBe(2);
+});
+
+test("R2-003: a receipt without a usable id is bad_id, and its approval is never valid", () => {
+  const ap = makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "issue_refund", amount: "500.00", currency: "USD", by: JANE }, new Date("2026-11-03T10:00:00Z"));
+  act("2026-11-03T10:01:00Z", { id: 12345, action: "issue_refund", amount: "500.00", currency: "USD", outcome: "ok", decision: "ask", approved_by: JANE, approval: ap } as unknown as Partial<Receipt>);
+  const cert = { valid: true, status: "certified", label: "x", level: "verified", reasons: [], details: [], warnings: [], mandate: { actions: ["issue_refund"], approvers: [{ id: JANE, key: jane.publicPem }] }, receipts: { ok: false, count: 1, problems: [{ id: 12345 as unknown as string, problem: "approval_bad" }] } } as unknown as CertCheck;
+  const r = base({ cert });
+  expect(r.problems.map((p) => p.problem)).toContain("bad_id");
+  expect(r.acts[0]!.approval).toBe("unchecked");
+  expect(r.approvals[0]).toMatchObject({ valid: 0, unchecked: 1 });
+  expect(r.ok).toBe(false);
+});
+
+test("R2-004: a renewed (superseded) certificate is a note, not a problem", () => {
+  seed();
+  const cert = { valid: false, status: "invalid", label: null, level: "verified", reasons: ["superseded"], details: ["superseded: renewed as serial 2"], warnings: [], receipts: { ok: true, count: 9, problems: [] } } as unknown as CertCheck;
+  const r = base({ cert });
+  expect(r.problems).toEqual([]);
+  expect(r.notes.join(" ")).toContain("renewed (superseded)");
+  expect(r.log.head!.to).toBe("2026-11-30");
+});
+
+test("R2-006: CLI refuses --format without markdown and --seed without --sample", () => {
+  seed();
+  const run = (args: string[]) => Bun.spawnSync(["bun", CLI, "report", "--audit", "--from", "2026-11-01", "--to", "2026-11-30", ...args, "--json", "--root", tmp], { cwd: tmp, env: { ...process.env } });
+  expect(run(["--format", "html"]).exitCode).toBe(2);
+  expect(run(["--format"]).exitCode).toBe(2);
+  expect(run(["--seed", "random"]).exitCode).toBe(2);
 });

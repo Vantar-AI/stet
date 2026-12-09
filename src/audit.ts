@@ -17,7 +17,7 @@ const APPROVAL_PROBLEMS = new Set(["approval_bad", "approval_reused", "unapprove
 const FUTURE_SKEW_MS = 5 * 60_000;
 // Log problems that are about this report whatever the receipt's date: a back-dated or future receipt, a cut log,
 // ids that make the problem list ambiguous, a receipt that cannot be placed in any period.
-const ALWAYS_IN_PERIOD = new Set(["late_receipt", "ts_future", "truncated", "duplicate_id", "reserved_id", "undated"]);
+const ALWAYS_IN_PERIOD = new Set(["late_receipt", "ts_future", "truncated", "duplicate_id", "reserved_id", "undated", "bad_id"]);
 
 /** A real calendar day YYYY-MM-DD (2026-02-30 is not). */
 export function isDay(d: string): boolean {
@@ -36,6 +36,7 @@ function dayOf(ts: unknown): string | undefined {
 export interface Head {
   count: number;
   last_sha256: string;
+  to?: string; // YYYY-MM-DD: the last day of the period of the report that printed this head
 }
 
 export interface AuditInput {
@@ -156,14 +157,18 @@ function str(v: unknown): string | undefined {
 }
 
 export function parseHead(v: string): Head {
-  const m = /^(\d+):([0-9a-f]{64})$/.exec(v.trim());
-  if (!m || Number(m[1]) < 1 || !Number.isSafeInteger(Number(m[1]))) throw new Error("--head must be <count>:<sha256 of that line>, for example 120:9f2c… (from an earlier report's log.head)");
-  return { count: Number(m[1]), last_sha256: m[2]! };
+  const m = /^(\d+):([0-9a-f]{64})(?::(\d{4}-\d{2}-\d{2}))?$/.exec(v.trim());
+  if (!m || Number(m[1]) < 1 || !Number.isSafeInteger(Number(m[1])) || (m[3] !== undefined && !isDay(m[3])))
+    throw new Error("--head must be <count>:<sha256 of that line>[:<last day of that report's period>], as an earlier report prints it (log.head)");
+  return { count: Number(m[1]), last_sha256: m[2]!, ...(m[3] ? { to: m[3] } : {}) };
 }
 
 function headTruncated(lines: string[], h: Head): boolean {
   return lines.length < h.count || sha(lines[h.count - 1]!) !== h.last_sha256;
 }
+
+/** The head as --head takes it. */
+export const headArg = (h: Head) => `${h.count}:${h.last_sha256}${h.to ? `:${h.to}` : ""}`;
 
 /** A seed that looks random: at least 32 hex characters (128 bits). */
 export const strongSeed = (seed: string) => /^[0-9a-f]{32,}$/i.test(seed);
@@ -225,6 +230,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   // ids: duplicates and reserved names make problem ids ambiguous
   const idCount = new Map<string, number>();
   for (const p of parsed) if (typeof p.r.id === "string") idCount.set(p.r.id, (idCount.get(p.r.id) ?? 0) + 1);
+  for (const p of parsed) if (typeof p.r.id !== "string" || !p.r.id) log.push({ id: `line ${p.index}`, problem: "bad_id", detail: "the receipt has no id, or an id that is not text: its problems cannot be tied to it" });
   for (const [id, n] of idCount) {
     if (n > 1) log.push({ id, problem: "duplicate_id", detail: `${n} receipts have this id` });
     if (RESERVED_ID.test(id)) log.push({ id, problem: "reserved_id", detail: "a receipt id that looks like a report name (certificate, line N, head N)" });
@@ -234,6 +240,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   let after = 0;
   let undated = 0;
   let afterKept = 0;
+  let gap = 0; // dated after the kept head's period and before this one: no report covers them
   const period: P[] = [];
   const periodIds = new Set<string>();
   const receiptIds = new Set(idCount.keys());
@@ -253,8 +260,9 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (newSinceKept) afterKept++;
     if (p.day < i.from) {
       before++;
-      // Written after the head the auditor kept, but dated before this period: a back-dated receipt.
-      if (newSinceKept) log.push({ id, problem: "late_receipt", detail: `written after the kept head (line ${i.keptHead!.count}) but dated ${p.day}, before the period` });
+      // Written after the kept head, but dated in the period that head's report closed: a back-dated receipt.
+      if (newSinceKept && i.keptHead!.to !== undefined && p.day <= i.keptHead!.to) log.push({ id, problem: "late_receipt", detail: `written after the kept head (line ${i.keptHead!.count}) but dated ${p.day}, in the period that report closed (to ${i.keptHead!.to})` });
+      else if (i.keptHead?.to !== undefined && p.day > i.keptHead.to) gap++;
     } else if (p.day > i.to) after++;
     else {
       period.push(p);
@@ -268,16 +276,16 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   const problems: AuditProblem[] = [];
   let outside = 0;
   const add = (p: Omit<AuditProblem, "in_period" | "scope">, fromLog: boolean) => {
-    const key = `${p.id}\u0000${p.problem}`;
+    const key = `${p.id}\u0000${p.problem}\u0000${p.detail ?? ""}`;
     if (seen.has(key)) return;
     seen.add(key);
     // A log problem about no receipt (a head, a line that does not parse) and a certificate problem always count.
     const scope: AuditProblem["scope"] = !fromLog && p.id === "certificate" ? "certificate" : receiptIds.has(p.id) || periodIds.has(p.id) ? "receipt" : fromLog ? "log" : "certificate";
-    // Log problems (signature, chain, ids, dates) break the log: they count in every period.
-    const in_period = fromLog || scope !== "receipt" || periodIds.has(p.id);
+    // A log problem about a receipt outside the period still makes the log fail (integrity.ok), but is listed there.
+    const in_period = scope !== "receipt" || periodIds.has(p.id) || (fromLog && ALWAYS_IN_PERIOD.has(p.problem));
     const x = { ...p, scope, in_period };
     if (fromLog) integrity.push(x);
-    if (fromLog ? scope !== "receipt" || periodIds.has(p.id) || ALWAYS_IN_PERIOD.has(p.problem) : in_period) problems.push(x);
+    if (in_period) problems.push(x);
     else outside++;
   };
   for (const p of log) add(p, true);
@@ -332,8 +340,10 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     const ran = outcome !== undefined && RAN.has(outcome);
     const approval = r.approval && typeof r.approval === "object" ? r.approval : undefined;
     const approver = str(approval?.approver) ?? str(r.approved_by);
-    const certP = certProblemsById.get(id) ?? [];
-    const approvalState: ActRow["approval"] = approval ? (approvalsChecked ? (certP.some((x) => APPROVAL_PROBLEMS.has(x)) ? "bad" : "valid") : "unchecked") : undefined;
+    // Certificate problems name receipts by id: without a usable id they cannot be tied to this call, so never "valid".
+    const idOk = typeof r.id === "string" && r.id !== "" && idCount.get(r.id) === 1;
+    const certP = idOk ? (certProblemsById.get(id) ?? []) : [];
+    const approvalState: ActRow["approval"] = approval ? (approvalsChecked && idOk ? (certP.some((x) => APPROVAL_PROBLEMS.has(x)) ? "bad" : "valid") : "unchecked") : undefined;
     const amountOk = typeof r.amount === "string" && AMOUNT_RE.test(r.amount) && typeof r.currency === "string" && CURRENCY_RE.test(r.currency);
     const row: ActRow = {
       index,
@@ -417,7 +427,10 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     };
     // Receipt problems were split by period above (bad_receipts); self_declared is a level, not a fault. Every other
     // reason (signature, issuer, revoked, expired on the check date, build_changed, superseded, …) counts.
-    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared")) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
+    // superseded: a newer certificate replaced this one. That is normal after a renewal; the calls after the renewal
+    // date belong to the new certificate (a note, the auditor compares the dates).
+    if (c.reasons.includes("superseded")) notes.push("this certificate was renewed (superseded): it covers the calls up to the renewal; run a report with the new certificate for the days after");
+    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared" && x !== "superseded")) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
     if (c.level === "self_declared") notes.push("self-declared certificate: the operator wrote the mandate and the approver keys itself; Stet did not check them");
     if (warnings.length) notes.push(`${warnings.length} certificate warning${warnings.length === 1 ? "" : "s"} (see Certificate): read them before you rely on the result`);
   } else {
@@ -425,9 +438,11 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     notes.push("no certificate checked: the mandate, limits, approvals and builds were not checked");
   }
   if (i.certError) add({ id: "certificate", problem: "certificate_unchecked", detail: i.certError }, false);
+  if (i.keptHead && i.keptHead.to === undefined) notes.push("the kept head names no period end: back-dated receipts were not checked (use the head as an earlier report prints it, with its end date)");
+  if (gap) notes.push(`${gap} receipts are dated between the end of the earlier report's period (${i.keptHead!.to}) and the start of this one: no report covers them`);
   if (headUsed === "none") notes.push("no head checked: lines deleted at the end of the log, and back-dated receipts, cannot be found (pass --head from an earlier report)");
   if (period.length === 0) notes.push("no receipts in the period: check that the log you got is the whole log");
-  if (i.sample && !strongSeed(i.sample.seed)) notes.push("the sample seed is not random (use --seed random, or 32+ hex characters made after you fixed the head): someone who knows it in advance can shape the sample");
+  if (i.sample && !strongSeed(i.sample.seed)) notes.push("the sample seed does not look random (use --seed random after you fixed the head): someone who knows it in advance can shape the sample");
 
   // Problems per row: every problem about that receipt, in or out of the integrity list.
   const byId = new Map<string, Set<string>>();
@@ -463,7 +478,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     source: i.source,
     log: {
       count: i.lines.length,
-      head: last !== undefined ? { count: i.lines.length, last_sha256: sha(last) } : null,
+      head: last !== undefined ? { count: i.lines.length, last_sha256: sha(last), to: i.to } : null,
       key_sha256: sha(i.publicPem.trim()),
       before_period: before,
       in_period: period.length,
@@ -508,6 +523,9 @@ const CSV_COLUMNS = ["index", "id", "ts", "started_at", "agent", "action", "amou
 export function csvCell(v: unknown): string {
   let s = v === undefined || v === null ? "" : Array.isArray(v) ? v.join(" ") : String(v);
   if (/^[\s\u3000]*[=+\-@\uff1d\uff0b\uff0d\uff20]/.test(s) || /^[\t\r\n]/.test(s)) s = `'${s}`;
+  // Excel with ";" as list separator honours a quote only at the start of a field, so a quoted cell can still split at
+  // an inner ";": guard every formula sign that would start such a piece too.
+  s = s.replace(/([;\t\r\n][\s\u3000]*)([=+\-@\uff1d\uff0b\uff0d\uff20])/g, "$1'$2");
   return /[",;\t\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -547,7 +565,7 @@ export function renderAuditText(r: AuditReport): string {
   for (const n of r.notes) o.push(`  ! ${n}`);
   o.push("", "Log");
   o.push(`  ${r.log.count} receipts · ${r.log.in_period} in the period · ${r.log.before_period} before · ${r.log.after_period} after${r.log.undated ? ` · ${r.log.undated} undated` : ""}${r.log.after_kept_head !== undefined ? ` · ${r.log.after_kept_head} written after the kept head` : ""}`);
-  if (r.log.head) o.push(`  head ${r.log.head.count}:${r.log.head.last_sha256}  (keep it: next time pass --head ${r.log.head.count}:${r.log.head.last_sha256})`);
+  if (r.log.head) o.push(`  head ${headArg(r.log.head)}  (keep it: next time pass --head ${headArg(r.log.head)})`);
   o.push(`  receipt key sha256 ${r.log.key_sha256}`);
   o.push(`  signatures and chain: ${r.integrity.signatures_and_chain ? "ok" : "PROBLEMS"} · deleted lines at the end: ${r.integrity.head_checked === "none" ? "not checked (no head)" : r.integrity.truncated ? "FOUND" : `none (${r.integrity.head_checked.replace("_", " ")})`}`);
   o.push("", "Certificate");
@@ -607,7 +625,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     ["Receipts in the log", r.log.count],
     ["In the period / before / after", `${r.log.in_period} / ${r.log.before_period} / ${r.log.after_period}`],
     ...(r.log.after_kept_head !== undefined ? [["Written after the kept head", r.log.after_kept_head] as [string, number]] : []),
-    ["Head (keep for the next period)", r.log.head ? `${r.log.head.count}:${r.log.head.last_sha256}` : "-"],
+    ["Head (keep for the next period: --head)", r.log.head ? headArg(r.log.head) : "-"],
     ["Receipt key sha256", r.log.key_sha256],
     ["Signatures and chain", r.integrity.signatures_and_chain ? "ok" : "problems"],
     ["Deleted lines at the end", r.integrity.head_checked === "none" ? "not checked (no head)" : r.integrity.truncated ? "found" : `none (${r.integrity.head_checked.replace("_", " ")})`],
