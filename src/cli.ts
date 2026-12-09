@@ -1607,7 +1607,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         ...attestTrust(flags),
         recordNonce: flags["record-nonce"] === true,
       });
-      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires, ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
+      return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires, ...(cert.inference ? { inference: cert.inference } : {}) }, () => `Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}${cert.hardware ? `, attested ${cert.hardware.platform}` : ""}${cert.inference ? inferenceIssueText(cert.inference) : ""}), expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);

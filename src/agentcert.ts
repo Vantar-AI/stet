@@ -783,7 +783,9 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
       if (day > old.expires) throw new Error(`${oldSerial} expired on ${old.expires}: use --reason scheduled`);
       // The old checks stay true for a minor change; the retest replaces an older one.
       // An old "inference" check never carries over (since 0.15): only a fresh verification adds it again.
-      checks = [...old.checks.filter((c) => c.id !== "inference" && !o.checks.some((n) => n.id === c.id)), ...o.checks];
+      // An attestation or inference check is never carried: it was true for the old build only. A fresh report adds a
+      // new one (review #42 F-4, also PR #43).
+      checks = [...old.checks.filter((c) => !NEVER_CARRIED.has(c.id) && !o.checks.some((n) => n.id === c.id)), ...o.checks];
       days = Math.round((Date.parse(`${old.expires}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000);
     } else if (level === "audited" && !pass("build_review")) {
       throw new Error("a material build change at audited needs a passing build_review check (the auditor reviewed the diff and the new behaviour report)");
@@ -878,6 +880,9 @@ export interface VerifyOptions {
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
 }
+
+/** Checks a minor renewal never carries forward: each was true for the old build only. */
+const NEVER_CARRIED: ReadonlySet<string> = new Set(["attestation", "inference"]);
 
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build", "key_storage"];
 

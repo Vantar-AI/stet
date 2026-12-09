@@ -373,7 +373,10 @@ export function inferenceAttestationShapeProblems(a: unknown): string[] {
   for (const k of Object.keys(x)) if (!["provider", "adapter", "evidence", "nonce", "evidence_sha256"].includes(k)) p.push(`unknown field inference_attestations.${k}`);
   if (typeof x.provider !== "string" || !PROVIDER_RE.test(x.provider)) p.push("provider must be org:<domain>, lowercase");
   if (typeof x.adapter !== "string" || !ADAPTER_RE.test(x.adapter)) p.push("adapter must be an adapter id like generic/1");
-  if (!isCanonicalBase64(x.evidence)) p.push("evidence must be canonical base64");
+  // Size first, before any base64 decoding (review #42 round 2, R2-3): the adapter's limit, or the largest one.
+  const limit = typeof x.adapter === "string" && Object.hasOwn(INFERENCE_ADAPTERS, x.adapter) ? INFERENCE_ADAPTERS[x.adapter]!.maxDocumentBytes : Math.max(...Object.values(INFERENCE_ADAPTERS).map((d) => d.maxDocumentBytes));
+  if (typeof x.evidence === "string" && x.evidence.length > Math.ceil(limit / 3) * 4) p.push(`evidence is larger than ${limit} bytes, the limit of ${typeof x.adapter === "string" ? x.adapter : "any adapter"}`);
+  else if (!isCanonicalBase64(x.evidence)) p.push("evidence must be canonical base64");
   if (x.nonce !== undefined) p.push(...nonceShapeProblems(x.nonce));
   if (typeof x.evidence_sha256 !== "string" || !HEX64.test(x.evidence_sha256)) p.push("evidence_sha256 must be 64 hex characters");
   return p;
