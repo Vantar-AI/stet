@@ -15,7 +15,8 @@ import { actProblemsAll } from "./act";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import { isPinnedArk } from "./tee-roots";
 import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
-import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart } from "./tee";
+import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestation, type Attestation, type AttestNonce, type AttestPolicy, type HardwarePart, type SnpPolicy } from "./tee";
+import { inferenceListProblems, inferenceShapeProblems, MAX_REQUEST_BYTES, providerDomain, verifyInference, type InferenceAttestation, type InferencePart, type InferencePolicy } from "./inference";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
   loadIssuer,
@@ -177,6 +178,8 @@ export interface AgentRequest {
   links?: { kind: string; ref: string }[];
   evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
   attestation?: Attestation; // since 0.13: platform evidence bound to receipt_key and build (stet agent attest)
+  inference_attestations?: InferenceAttestation[]; // since 0.15: provider evidence for attested inference (stet agent attest-inference)
+  build_manifest?: BuildManifest; // since 0.15, with inference_attestations: the full manifest of agent.build (its model.revision)
   sig: string; // by agent.receipt_key: proves the operator holds that key
 }
 
@@ -193,6 +196,7 @@ export interface AgentCert {
   links?: { kind: string; ref: string }[];
   evidence?: CertEvidence[]; // since 0.13: signed tester statements (EVIDENCE.md)
   hardware?: HardwarePart; // since 0.13: set by the issuer only after the attestation verified ("attested")
+  inference?: InferencePart[]; // since 0.15: set by the issuer only after each inference attestation verified (INFERENCE.md)
   checks: Check[];
   auditor: { id: string; license: string | null };
   issued: string; // ISO time
@@ -448,6 +452,7 @@ export interface IssueOptions {
   attestPolicy?: AttestPolicy; // since 0.13: verify the request's attestation under this policy and set `hardware`
   extraRoot?: string; // since 0.14: sha256 of a vendor root key the issuer trusts beyond the pinned ones (--trust-extra-root, logged)
   recordNonce?: boolean; // since 0.14: put hardware.nonce_sha256 in the certificate (--record-nonce; needs verifiers >= 0.14)
+  inferencePolicy?: InferencePolicy; // since 0.15: verify the request's inference attestations under this policy and set `inference`
 }
 
 /** Sign a certificate for a checked request. All required checks must be present and pass. */
@@ -479,6 +484,23 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     hardware = { kind: "tee", platform: req.attestation.platform, measurement: a.measurement!, verified_on: day, evidence_sha256: req.attestation.evidence_sha256, root_sha256: a.root_sha256!, ...(n && o.recordNonce ? { nonce_sha256: nonceSha256(n.nonce) } : {}) };
     checks.push({ id: "attestation", result: "pass", on: day, method: `${req.attestation.platform} report, chain to vendor root ${a.root_sha256!.slice(0, 16)}…, report data = receipt key + build`, evidence_sha256: req.attestation.evidence_sha256 });
   }
+  // Attested inference (since 0.15): only with the issuer's inference policy; every entry must verify, else no certificate.
+  let inference: InferencePart[] | undefined;
+  if (o.inferencePolicy) {
+    // Size cap (all provider documents together): the request is read whole before any check.
+    if (Buffer.byteLength(JSON.stringify(req)) > MAX_REQUEST_BYTES) throw new Error(`the request is larger than ${MAX_REQUEST_BYTES} bytes`);
+    const list = req.inference_attestations;
+    if (list === undefined) throw new Error("--inference-policy was given, but the request has no inference attestations (stet agent attest-inference)");
+    const lp = inferenceListProblems(list);
+    if (lp.length) throw new Error(`the inference attestations do not verify: ${lp.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
+    inference = [];
+    for (const ia of list) {
+      const r = verifyInference(ia, { receiptKeyPem: req.agent.receipt_key, buildSha256: req.agent.build?.sha256, build: req.build_manifest, policy: o.inferencePolicy, at: new Date(issued), extraRoots: o.extraRoot ? [o.extraRoot] : [] });
+      if (!r.ok) throw new Error(`the inference attestation for ${r.provider} does not verify: ${r.problems.map((x) => `${x.problem} (${x.detail})`).join("; ")}`);
+      inference.push({ provider: ia.provider, adapter: ia.adapter, platform: r.platform as InferencePart["platform"], deployment_sha256: r.deployment_sha256!, model_sha256: r.model_sha256!, verified_on: day, evidence_sha256: ia.evidence_sha256, root_sha256: r.root_sha256!, ...(ia.nonce ? { nonce_sha256: nonceSha256(ia.nonce.nonce) } : {}) });
+      checks.push({ id: "inference", result: "pass", on: day, method: `${ia.provider} (${ia.adapter}): ${r.platform} report, chain to vendor root ${r.root_sha256!.slice(0, 16)}…, deployment ${r.deployment_sha256!.slice(0, 16)}…, model ${r.model_sha256!.slice(0, 16)}… = build model`, evidence_sha256: ia.evidence_sha256 });
+    }
+  }
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
@@ -486,6 +508,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     level: o.level,
     ...certBody(req),
     hardware,
+    inference,
     checks,
     auditor: o.keyDoc.role === "auditor" ? { id: o.keyDoc.auditor!, license: o.license ?? null } : { id: "auditor:stet", license: null },
     issued,
@@ -535,13 +558,14 @@ function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOpt
   const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
+  const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   mkdirSync(p.certs, { recursive: true });
   writeJson(join(p.certs, `${serial}.json`), cert);
   if (!existsSync(p.revoked) && keyDoc.role === "issuing") {
     writeJson(p.revoked, signRevocations(o.priv, keyDoc.key_id, [], issued));
   }
-  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot), ...inferenceLogField(cert, inferenceFields, o.extraRoot) }, issued);
   return cert;
 }
 
@@ -582,40 +606,110 @@ export function attestStateFields(state: string, req: AgentRequest, policy: Atte
   const snp = policy["sev-snp"];
   const reuse = snp?.allow_evidence_reuse === true;
   if (!reuse && typeof a.evidence_sha256 === "string") {
-    const cert = listCerts(state).find((c) => c.hardware?.evidence_sha256 === a.evidence_sha256);
-    const line = entries.find((e) => e.evidence_sha256 === a.evidence_sha256);
-    if (cert || line) throw new Error(`the attestation does not verify: evidence_reused (this report was used already for ${cert ? cert.serial : `log line ${line!.seq}`}: make a new report and run stet agent attest again)`);
+    const u = evidenceUse(state, entries, a.evidence_sha256);
+    if (u) throw new Error(`the attestation does not verify: evidence_reused (this report was used already for ${u.cert ? u.cert : `log line ${u.line}`}: make a new report and run stet agent attest again)`);
   }
   const n = a.nonce;
-  if (n !== undefined) {
-    const shape = nonceShapeProblems(n);
-    if (shape.length) throw new Error(`the attestation does not verify: nonce_invalid (${shape.join("; ")})`);
-    const why = signedByTrusted(n, n.key_id, issuer, [issuer.root], { on: n.issued.slice(0, 10), roles: ["issuing", "auditor"] });
-    if (why) throw new Error(`the attestation does not verify: nonce_invalid (not a nonce of this issuer: ${why})`);
-    const age = Date.parse(issued) - Date.parse(n.issued);
-    if (age < 0) throw new Error(`the attestation does not verify: nonce_invalid (the nonce is from ${n.issued}, after the issue time ${issued})`);
-    if (snp?.max_age_days !== undefined && age > snp.max_age_days * 86_400_000) throw new Error(`the attestation does not verify: nonce_expired (the nonce is from ${n.issued}, older than max_age_days ${snp.max_age_days}: get a new one with stet issuer attest-nonce)`);
-    // A nonce made for one agent or receipt key (review M-2) is not valid for another.
-    if (n.agent !== undefined && n.agent !== req.agent?.id) throw new Error(`the attestation does not verify: nonce_wrong_subject (the nonce is for ${n.agent}, the request for ${req.agent?.id})`);
-    if (n.receipt_key_sha256 !== undefined) {
-      let fp: string | undefined;
-      try {
-        fp = keyFingerprint(req.agent.receipt_key);
-      } catch {
-        fp = undefined;
-      }
-      if (n.receipt_key_sha256 !== fp) throw new Error(`the attestation does not verify: nonce_wrong_subject (the nonce is for receipt key ${n.receipt_key_sha256.slice(0, 16)}…, not this request's receipt key)`);
-    }
-    if (!reuse) {
-      const used = entries.find((e) => e.attest_nonce === n.nonce);
-      if (used) throw new Error(`the attestation does not verify: nonce_reused (log line ${used.seq} used this nonce: get a new one with stet issuer attest-nonce)`);
-      // Also every certificate in the state (review M-1): a log that lost lines or a copied certificate still counts.
-      const nsha = nonceSha256(n.nonce);
-      const cert = listCerts(state).find((c) => c.hardware?.nonce_sha256 === nsha);
-      if (cert) throw new Error(`the attestation does not verify: nonce_reused (${cert.serial} used this nonce: get a new one with stet issuer attest-nonce)`);
-    }
-  }
+  if (n !== undefined) checkStateNonce(state, req, n, snp, reuse, issuer, entries, issued, "the attestation does not verify", "stet issuer attest-nonce");
   return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) };
+}
+
+/**
+ * Where a report (evidence_sha256) was used already in the issuer state: a certificate's hardware or (since 0.15)
+ * inference entry, or a log line's evidence_sha256 or inference entry. Certificates first.
+ */
+function evidenceUse(state: string, entries: LogEntry[], ev: string): { cert?: string; line?: number } | undefined {
+  const cert = listCerts(state).find((c) => c.hardware?.evidence_sha256 === ev || (Array.isArray(c.inference) && c.inference.some((i) => i?.evidence_sha256 === ev)));
+  if (cert) return { cert: cert.serial };
+  const line = entries.find((e) => e.evidence_sha256 === ev || (Array.isArray(e.inference) && e.inference.some((i) => i?.evidence_sha256 === ev)));
+  return line ? { line: line.seq } : undefined;
+}
+
+/**
+ * The state checks of an issuer nonce (hardware attestation and, since 0.15, inference): signed by a key of this
+ * issuer valid on its day, not newer than the issue time, at most max_age_days old, for this agent and receipt key,
+ * and (unless `reuse`) used once in the log and the certificates.
+ */
+function checkStateNonce(state: string, req: AgentRequest, n: AttestNonce, snp: Pick<SnpPolicy, "max_age_days"> | undefined, reuse: boolean, issuer: IssuerDoc, entries: LogEntry[], issued: string, prefix: string, again: string): void {
+  const shape = nonceShapeProblems(n);
+  if (shape.length) throw new Error(`${prefix}: nonce_invalid (${shape.join("; ")})`);
+  const why = signedByTrusted(n, n.key_id, issuer, [issuer.root], { on: n.issued.slice(0, 10), roles: ["issuing", "auditor"] });
+  if (why) throw new Error(`${prefix}: nonce_invalid (not a nonce of this issuer: ${why})`);
+  const age = Date.parse(issued) - Date.parse(n.issued);
+  if (age < 0) throw new Error(`${prefix}: nonce_invalid (the nonce is from ${n.issued}, after the issue time ${issued})`);
+  if (snp?.max_age_days !== undefined && age > snp.max_age_days * 86_400_000) throw new Error(`${prefix}: nonce_expired (the nonce is from ${n.issued}, older than max_age_days ${snp.max_age_days}: get a new one with ${again})`);
+  // A nonce made for one agent or receipt key (review M-2) is not valid for another.
+  if (n.agent !== undefined && n.agent !== req.agent?.id) throw new Error(`${prefix}: nonce_wrong_subject (the nonce is for ${n.agent}, the request for ${req.agent?.id})`);
+  if (n.receipt_key_sha256 !== undefined) {
+    let fp: string | undefined;
+    try {
+      fp = keyFingerprint(req.agent.receipt_key);
+    } catch {
+      fp = undefined;
+    }
+    if (n.receipt_key_sha256 !== fp) throw new Error(`${prefix}: nonce_wrong_subject (the nonce is for receipt key ${n.receipt_key_sha256.slice(0, 16)}…, not this request's receipt key)`);
+  }
+  if (!reuse) {
+    const used = entries.find((e) => e.attest_nonce === n.nonce || (Array.isArray(e.inference) && e.inference.some((i) => i?.nonce === n.nonce)));
+    if (used) throw new Error(`${prefix}: nonce_reused (log line ${used.seq} used this nonce: get a new one with ${again})`);
+    // Also every certificate in the state (review M-1): a log that lost lines or a copied certificate still counts.
+    const nsha = nonceSha256(n.nonce);
+    const cert = listCerts(state).find((c) => c.hardware?.nonce_sha256 === nsha || (Array.isArray(c.inference) && c.inference.some((i) => i?.nonce_sha256 === nsha)));
+    if (cert) throw new Error(`${prefix}: nonce_reused (${cert.serial} used this nonce: get a new one with ${again})`);
+  }
+}
+
+/** One log item per inference entry (since 0.15). */
+export type InferenceLogItem = NonNullable<LogEntry["inference"]>[number];
+
+/**
+ * The state checks of the request's inference attestations (since 0.15), before issue or renew: each report and each
+ * nonce is used once in the whole state (certificates and log, hardware and inference), unless the provider's platform
+ * policy sets allow_evidence_reuse; inside one request no report or nonce may appear twice, also not shared with the
+ * hardware attestation. Returns the log items (provider, evidence_sha256, nonce, min_tcb "none").
+ */
+export function inferenceStateFields(state: string, req: AgentRequest, policy: InferencePolicy | undefined, issuer: IssuerDoc, entries: LogEntry[], issued: string): InferenceLogItem[] {
+  const list = req.inference_attestations;
+  if (!policy || !Array.isArray(list)) return [];
+  const seenEv = new Set<string>(typeof req.attestation?.evidence_sha256 === "string" ? [req.attestation.evidence_sha256] : []);
+  const seenNonce = new Set<string>(typeof req.attestation?.nonce?.nonce === "string" ? [req.attestation.nonce.nonce] : []);
+  const out: InferenceLogItem[] = [];
+  for (const ia of list) {
+    if (!ia || typeof ia !== "object") continue; // shape problems fail in issueCert
+    const prefix = `the inference attestation for ${String(ia.provider)} does not verify`;
+    const entry = typeof ia.provider === "string" && Object.prototype.hasOwnProperty.call(policy.providers ?? {}, ia.provider) ? policy.providers[ia.provider] : undefined;
+    const snp = entry?.platforms?.["sev-snp"];
+    const reuse = snp?.allow_evidence_reuse === true;
+    if (typeof ia.evidence_sha256 === "string") {
+      if (seenEv.has(ia.evidence_sha256)) throw new Error(`${prefix}: evidence_reused (the same report is in this request twice)`);
+      seenEv.add(ia.evidence_sha256);
+      if (!reuse) {
+        const u = evidenceUse(state, entries, ia.evidence_sha256);
+        if (u) throw new Error(`${prefix}: evidence_reused (this report was used already for ${u.cert ? u.cert : `log line ${u.line}`}: get a new report from the provider and run stet agent attest-inference again)`);
+      }
+    }
+    const n = ia.nonce;
+    if (n !== undefined) {
+      if (typeof n?.nonce === "string") {
+        if (seenNonce.has(n.nonce)) throw new Error(`${prefix}: nonce_reused (the same nonce is in this request twice: one nonce per attestation)`);
+        seenNonce.add(n.nonce);
+      }
+      checkStateNonce(state, req, n, snp, reuse, issuer, entries, issued, prefix, "stet issuer attest-nonce");
+    }
+    out.push({ provider: String(ia.provider), ...(typeof ia.evidence_sha256 === "string" ? { evidence_sha256: ia.evidence_sha256 } : {}), ...(n ? { nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) } as InferenceLogItem);
+  }
+  return out;
+}
+
+/** The log field for a certificate with `inference`: one item per entry, plus extra_root_sha256 when its chain ends in the extra root. */
+function inferenceLogField(cert: AgentCert, items: InferenceLogItem[], extraRoot: string | undefined): Pick<LogEntry, "inference"> {
+  if (!cert.inference) return {};
+  return {
+    inference: cert.inference.map((e) => {
+      const item = items.find((i) => i.provider === e.provider) ?? { provider: e.provider, evidence_sha256: e.evidence_sha256 };
+      return { ...item, ...(extraRoot && e.root_sha256 === extraRoot && !isPinnedArk(e.root_sha256) ? { extra_root_sha256: e.root_sha256 } : {}) };
+    }),
+  };
 }
 
 /**
@@ -688,7 +782,10 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
       if (!pass("behavior_retest")) throw new Error("a minor build change needs a passing behavior_retest check (stet behave on the new build)");
       if (day > old.expires) throw new Error(`${oldSerial} expired on ${old.expires}: use --reason scheduled`);
       // The old checks stay true for a minor change; the retest replaces an older one.
-      checks = [...old.checks.filter((c) => !o.checks.some((n) => n.id === c.id)), ...o.checks];
+      // An old "inference" check never carries over (since 0.15): only a fresh verification adds it again.
+      // An attestation or inference check is never carried: it was true for the old build only. A fresh report adds a
+      // new one (review #42 F-4, also PR #43).
+      checks = [...old.checks.filter((c) => !NEVER_CARRIED.has(c.id) && !o.checks.some((n) => n.id === c.id)), ...o.checks];
       days = Math.round((Date.parse(`${old.expires}T00:00:00Z`) - Date.parse(`${day}T00:00:00Z`)) / 86_400_000);
     } else if (level === "audited" && !pass("build_review")) {
       throw new Error("a material build change at audited needs a passing build_review check (the auditor reviewed the diff and the new behaviour report)");
@@ -704,9 +801,10 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, day, logCheck.entries);
   // A renewal with attestation needs a fresh report, not the old certificate's or any other (review F-5, N-1).
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logCheck.entries, issued);
+  const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logCheck.entries, issued);
   const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
-  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot) }, issued);
+  appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot), ...inferenceLogField(cert, inferenceFields, o.extraRoot) }, issued);
   return { cert, change };
 }
 
@@ -764,6 +862,8 @@ export interface CertCheck {
   hardware?: HardwarePart; // since 0.13: the issuer verified platform attestation for the receipt key
   key_storage?: KeyStorage; // since 0.14: where the operator says the receipt key is kept (declared, not checked)
   attested?: boolean; // since 0.13: valid and carries hardware (proof level "attested" on top of the level)
+  inference?: InferencePart[]; // since 0.15: the issuer verified attested inference at these providers
+  inference_attested?: string[]; // since 0.15: valid, and these providers' entries end in a pinned root (shown in the label)
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
 }
 
@@ -781,6 +881,9 @@ export interface VerifyOptions {
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
 }
 
+/** Checks a minor renewal never carries forward: each was true for the old build only. */
+const NEVER_CARRIED: ReadonlySet<string> = new Set(["attestation", "inference"]);
+
 const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runtime", "autonomy", "web_bot_auth", "build", "key_storage"];
 
 /** Why a gateway key cannot be named in a certificate, or undefined. Ed25519 or (since 0.13) P-256, not the receipt key. */
@@ -795,7 +898,7 @@ export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | u
   if (typeof receiptKey === "string" && samePublicKey(key, receiptKey)) return "must be another key than the receipt key";
   return undefined;
 }
-const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "hardware", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
+const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "hardware", "inference", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
 export function certShapeProblems(c: unknown): string[] {
@@ -845,6 +948,11 @@ export function certShapeProblems(c: unknown): string[] {
     p.push(...hardwareShapeProblems(x.hardware));
     // Only an issuer that checked the evidence may say "attested" (since 0.13).
     if (x.level === "self_declared") p.push("a self-declared certificate cannot carry hardware");
+  }
+  if (x.inference !== undefined) {
+    p.push(...inferenceShapeProblems(x.inference));
+    // Only an issuer that checked the provider's evidence may say "attested inference" (since 0.15).
+    if (x.level === "self_declared") p.push("a self-declared certificate cannot carry inference");
   }
   const i = x.issuer as AgentCert["issuer"] | undefined;
   if (!i || typeof i.key_id !== "string") p.push("issuer needs key_id");
@@ -1019,6 +1127,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     expires: cert.expires,
     issuer: cert.issuer.name,
     ...(cert.hardware ? { hardware: cert.hardware } : {}),
+    ...(cert.inference ? { inference: cert.inference } : {}),
     // A claim of the operator (since 0.14), shown as such: it never changes valid, level or attested.
     ...(cert.agent.key_storage ? { key_storage: cert.agent.key_storage } : {}),
   };
@@ -1101,7 +1210,13 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const rootOk = !!cert.hardware && (isPinnedArk(cert.hardware.root_sha256) || (o.extraTeeRoots ?? []).includes(cert.hardware.root_sha256));
   if (valid && cert.hardware && !rootOk) warnings.push(`hardware.root_sha256 ${cert.hardware.root_sha256} is not a pinned AMD root (the issuer used --trust-extra-root): not shown as attested`);
   const attested = valid && rootOk;
-  const label = valid ? (attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]) : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}) };
+  // Since 0.15: attested inference per provider, under the same root rule. It never changes the level or `attested`.
+  const infRootOk = (r: string) => isPinnedArk(r) || (o.extraTeeRoots ?? []).includes(r);
+  if (valid) for (const e of cert.inference ?? []) if (!infRootOk(e.root_sha256)) warnings.push(`inference ${e.provider}: root_sha256 ${e.root_sha256} is not a pinned AMD root (the issuer used --trust-extra-root): not shown as attested inference`);
+  const inference_attested = valid ? (cert.inference ?? []).filter((e) => infRootOk(e.root_sha256)).map((e) => e.provider) : [];
+  // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
+  const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
+  const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
+  return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
 }
 
