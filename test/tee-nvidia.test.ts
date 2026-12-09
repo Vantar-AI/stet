@@ -1,9 +1,10 @@
 // NVIDIA GPU attestation verifier (src/tee-nvidia.ts): the real nvtrust Hopper report with real NVIDIA OCSP answers,
 // a synthetic chain under a TEST root (scripts/make-nvidia-vectors.ts), and mutations. Pure: no network.
 import { describe, expect, test } from "bun:test";
-import { createPrivateKey, generateKeyPairSync, sign, X509Certificate } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { createHash, createPrivateKey, generateKeyPairSync, sign, X509Certificate } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { certExtensions } from "../src/der";
 import { keyFingerprint } from "../src/keys";
 import { splitPem } from "../src/tee";
 import { PINNED_NVIDIA_ROOT_SHA256 } from "../src/tee-roots";
@@ -309,11 +310,27 @@ describe("review F-002: the policy accounts for every measurement block", () => 
     expect(problems(r)).toEqual(["measurement_not_allowed"]);
     expect(r.problems[0]!.detail).toMatch(/RIM index 5/);
   });
-  test("a full policy passes; \"any\" marks a block whose value is not checked", () => {
-    expect(verifyNvidiaGpu(ev(), NONCE, policy, AT).ok).toBe(true);
+  test("a full policy passes; \"any\" marks a block whose value is not checked, and the result lists them", () => {
+    const r = verifyNvidiaGpu(ev(), NONCE, policy, AT);
+    expect(r.ok).toBe(true);
+    const anyIdx = [...Array(64).keys()].filter((i) => !ACTIVE.includes(i));
+    expect(r.measurements_unchecked).toEqual(anyIdx);
+    expect(r.measurements_unchecked!.length).toBe(64 - ACTIVE.length);
+  });
+  test("review R2-001: a policy where every index is \"any\" is refused", () => {
     const allAny: NvidiaGpuPolicy["measurements"] = {};
     for (let i = 0; i < 64; i++) allAny[String(i)] = NVIDIA_ANY;
-    expect(verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: allAny }, AT).ok).toBe(true);
+    expect(nvidiaGpuPolicyProblems({ ...policy, measurements: allAny })).toEqual([expect.stringMatching(/at least one index: a policy where every index is "any" checks no measurement/)]);
+    const r = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: allAny }, AT);
+    expect(problems(r)).toEqual(["no_policy"]);
+    // One concrete list is enough; the other 63 are reported as unchecked.
+    const oneList = { ...allAny, "1": policy.measurements["1"]! };
+    const r1 = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: oneList }, AT);
+    expect(r1.ok).toBe(true);
+    expect(r1.measurements_unchecked!.length).toBe(63);
+    expect(r1.measurements_unchecked).not.toContain(1);
+  });
+  test("policy field checks", () => {
     expect(nvidiaGpuPolicyProblems({ ...policy, measurements: { ...policy.measurements, "0": "all" } })).toEqual([expect.stringMatching(/must be "any" or a non-empty list/)]);
     expect(nvidiaGpuPolicyProblems({ ...policy, measurement_count: undefined })).toEqual([expect.stringMatching(/measurement_count must be a whole number/)]);
   });
@@ -410,11 +427,104 @@ describe("review F-004 / F-007: one check per test, with its detail", () => {
     expect(detail(r)).toEqual(["the leaf has an unknown critical extension 1.2.3.4"]);
   });
   test("a leaf with an extKeyUsage (the real NVIDIA leaf has none)", () => {
-    expect(new X509Certificate(certs[0]!).toString()).not.toContain("Extended Key Usage");
+    // Review R2-002: check the parsed extensions, and show the same check sees the EKU of leaf-eku.pem.
+    const hasEku = (pemText: string) => certExtensions(Buffer.from(new X509Certificate(pemText).raw)).has("2.5.29.37");
+    expect(hasEku(certs[0]!)).toBe(false);
+    expect(hasEku(readFileSync(join(TR, "leaf-eku.pem"), "utf8"))).toBe(true);
+    expect(new X509Certificate(certs[0]!).toLegacyObject().ext_key_usage).toBeUndefined();
     const r = variant(0, "leaf-eku.pem");
     expect(problems(r)).toEqual(["bad_chain"]);
     expect(detail(r)).toEqual(["the leaf has an extKeyUsage: NVIDIA GPU leaves have none"]);
   });
+});
+
+describe("review R2-003: isolated checks (one problem, its detail)", () => {
+  const one = (r: { problems: { problem: string; detail: string }[] }, problem: string, re: RegExp) => {
+    expect(r.problems.map((p) => p.problem)).toEqual([problem]);
+    expect(r.problems[0]!.detail).toMatch(re);
+  };
+  const brom = (file: string, at = T_AT, pol: NvidiaGpuPolicy = policy) => verifyNvidiaGpu(tEv({ ocsp: tOcsp(file) }), T_NONCE, pol, at, [tRoot]);
+  const cert = (i: number, file: string) => {
+    const c = [...tCerts];
+    c[i] = readFileSync(join(TR, file), "utf8");
+    return verifyNvidiaGpu(tEv({ certs: c }), T_NONCE, policy, T_AT, [tRoot]);
+  };
+  test("the synthetic baseline passes at T_AT (thisUpdate + 1 h)", () => {
+    expect(verifyNvidiaGpu(tEv(), T_NONCE, policy, T_AT, [tRoot]).problems).toEqual([]);
+  });
+  test("OCSP thisUpdate after the check time (producedAt before it)", () => one(brom("ocsp-brom-thisupdate-later.der"), "ocsp_stale", /thisUpdate .* is after the check time/));
+  test("OCSP after nextUpdate, inside the 24 h max age", () => one(brom("ocsp-brom-nextupdate-30min.der"), "ocsp_stale", /expired/));
+  for (const f of ["serial", "namehash", "keyhash"]) test(`OCSP CertID with only the ${f} changed`, () => one(brom(`ocsp-brom-certid-${f}.der`), "ocsp_invalid", /is for another certificate/));
+  test("OCSP CertID with only the hash algorithm changed", () => one(brom("ocsp-brom-certid-hashalg.der"), "ocsp_invalid", /CertID must use SHA-384/));
+  test("OCSP answer without a responder certificate", () => one(brom("ocsp-brom-no-certs.der"), "ocsp_invalid", /need exactly 1 responder certificate, got 0/));
+  test("OCSP responder with a P-256 key", () => one(brom("ocsp-brom-resp-p256.der"), "ocsp_invalid", /responder key .* is not P-384/));
+  test("OCSP responder that is a CA", () => one(brom("ocsp-brom-resp-ca.der"), "ocsp_invalid", /responder .* is a CA/));
+  test("OCSP responder without the OCSPSigning EKU", () => one(brom("ocsp-brom-resp-no-eku.der"), "ocsp_invalid", /is not for OCSP signing/));
+  test("OCSP responder whose key usage lacks digitalSignature", () => one(brom("ocsp-brom-resp-ku.der"), "ocsp_invalid", /responder key .* may not sign/));
+  test("OCSP responder with an unknown critical extension", () => one(brom("ocsp-brom-resp-critical-ext.der"), "ocsp_invalid", /unknown critical extension 1\.2\.3\.4/));
+  test("chain: leaf without digitalSignature", () => one(cert(0, "leaf-no-digitalsignature.pem"), "bad_chain", /^the leaf key usage must be digitalSignature and not keyCertSign$/));
+  test("chain: leaf with a P-256 key", () => one(cert(0, "leaf-p256.pem"), "bad_chain", /^the leaf key is not ECDSA P-384$/));
+  test("chain: leaf with a name that is not GH100", () => one(cert(0, "leaf-wrong-name.pem"), "unsupported_arch", /not a Hopper \(GH100\) chain/));
+  test("chain: certificate 1 is not a CA", () => {
+    const r = cert(1, "brom-not-ca.pem");
+    expect(r.problems.map((p) => p.detail)).toContain("certificate 1 (GH100 A01 GSP BROM (Stet TEST)) is not a CA certificate");
+    expect(problems(r)).toEqual(["bad_chain"]);
+  });
+  test("chain: certificate 1 without keyCertSign", () => {
+    // OpenSSL's checkIssued also refuses an issuer without keyCertSign, so "is not signed by" comes with it.
+    const r = cert(1, "brom-no-keycertsign.pem");
+    expect(r.problems.map((p) => p.detail)).toContain("certificate 1 (GH100 A01 GSP BROM (Stet TEST)) key usage lacks keyCertSign");
+    expect(problems(r)).toEqual(["bad_chain"]);
+  });
+  test("chain: a certificate signed with ecdsa-with-SHA256", () => one(cert(2, "ica-sha256.pem"), "bad_chain", /^certificate 2 \(.*\) is not signed with ECDSA SHA-384$/));
+  test("chain: the root is not self-signed", () => one(cert(4, "root-not-self-signed.pem"), "bad_chain", /^the root is not self-signed$/));
+  test("policy: the index rule alone", () => {
+    for (const bad of ["01", "-1", "254", "1.0", "a", " 1", "1e1"]) {
+      const m: NvidiaGpuPolicy["measurements"] = { ...policy.measurements };
+      const v = m["63"]!;
+      delete m["63"];
+      m[bad] = v;
+      expect(nvidiaGpuPolicyProblems({ ...policy, measurements: m })).toEqual([`measurements index ${JSON.stringify(bad)} must be a RIM index 0..253 (decimal, no leading zeros)`]);
+    }
+    expect(nvidiaGpuPolicyProblems(policy)).toEqual([]);
+  });
+});
+
+describe("review R2-004: evidence digest", () => {
+  const n = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+  const withS = (s: bigint) => {
+    const c = Buffer.from(report);
+    Buffer.from(s.toString(16).padStart(96, "0"), "hex").copy(c, c.length - 48);
+    return c;
+  };
+  const withR = (r: bigint) => {
+    const c = Buffer.from(report);
+    Buffer.from(r.toString(16).padStart(96, "0"), "hex").copy(c, c.length - 96);
+    return c;
+  };
+  test("s >= n is hashed raw: s = n + 1 and s = n + 2 give different digests", () => {
+    const d1 = nvidiaEvidenceDigest(withS(n + 1n));
+    const d2 = nvidiaEvidenceDigest(withS(n + 2n));
+    expect(d1).not.toBe(d2);
+    expect(d1).toBe(createHash("sha256").update(withS(n + 1n)).digest("hex"));
+    expect(nvidiaEvidenceDigest(withS(n))).not.toBe(nvidiaEvidenceDigest(withS(0n)));
+  });
+  test("r or s of 0, or r >= n, is hashed raw", () => {
+    for (const b of [withS(0n), withR(0n), withR(n), withR(n + 5n)]) expect(nvidiaEvidenceDigest(b)).toBe(createHash("sha256").update(b).digest("hex"));
+  });
+});
+
+test("review R2-005: no private key anywhere in test/vectors", () => {
+  const hits: string[] = [];
+  const walk = (dir: string) => {
+    for (const f of readdirSync(dir)) {
+      const full = join(dir, f);
+      if (statSync(full).isDirectory()) walk(full);
+      else if (readFileSync(full).includes(Buffer.from("PRIVATE KEY"))) hits.push(full);
+    }
+  };
+  walk(join(import.meta.dir, "vectors"));
+  expect(hits).toEqual([]);
 });
 
 test("the verifier is not wired: nvidia-cc stays refused at the certificate level", async () => {

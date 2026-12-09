@@ -91,6 +91,7 @@ export interface NvidiaGpuResult {
   driver_version?: string;
   vbios_version?: string;
   fwid?: string; // hex, 48 bytes
+  measurements_unchecked?: number[]; // RIM indexes the policy sets to "any": their values were not checked
   problems: { problem: NvidiaProblem; detail: string }[];
 }
 
@@ -102,6 +103,9 @@ export const NVIDIA_CHAIN_LEN = 5;
 export const NVIDIA_MAX_REPORT = 0x10000; // a Hopper report is about 4 KiB
 const OCSP_MAX_AGE_DEFAULT = 24;
 const P384_N = 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n;
+
+/** The text of a caught value, also when it is not an Error (review R2-006). */
+const errText = (e: unknown): string => String((e as Error | undefined)?.message ?? e);
 
 // ---------- SPDM 1.1 report ----------
 
@@ -257,12 +261,15 @@ export function vbiosVersion(v: Buffer): string {
 /**
  * evidence_sha256 of a report. (r, s) and (r, n - s) are both valid ECDSA signatures, so the digest is
  * sha256(signed part || r || low s); two reports that differ only there get the same digest (as for SEV-SNP, tee.ts).
- * Bytes that do not parse as a report: sha256 of the raw bytes.
+ * Bytes too short for a signature, or r or s outside 1..n-1 (such a signature never verifies): sha256 of the raw bytes.
  */
 export function nvidiaEvidenceDigest(report: Buffer): string {
   if (!Buffer.isBuffer(report) || report.length <= NVIDIA_SIG_LEN) return sha(Buffer.isBuffer(report) ? report : Buffer.alloc(0));
   const sig = report.subarray(report.length - NVIDIA_SIG_LEN);
+  const r = BigInt(`0x${sig.subarray(0, 48).toString("hex")}`);
   let s = BigInt(`0x${sig.subarray(48).toString("hex")}`);
+  // Only a signature with 0 < r < n and 0 < s < n can verify; anything else is hashed as raw bytes (review R2-004).
+  if (r <= 0n || r >= P384_N || s <= 0n || s >= P384_N) return sha(report);
   if (s > P384_N >> 1n) s = P384_N - s;
   return sha(Buffer.concat([report.subarray(0, report.length - NVIDIA_SIG_LEN), sig.subarray(0, 48), Buffer.from(s.toString(16).padStart(96, "0"), "hex")]));
 }
@@ -560,7 +567,7 @@ function checkOcsp(der: Buffer | undefined, subject: CertInfo, issuer: CertInfo,
   try {
     a = parseOcspResponse(der);
   } catch (e) {
-    return add("ocsp_invalid", `OCSP answer for ${name}: ${(e as Error).message}`);
+    return add("ocsp_invalid", `OCSP answer for ${name}: ${errText(e)}`);
   }
   // 1. For exactly this certificate.
   const h = (b: Buffer) => createHash("sha384").update(b).digest();
@@ -580,7 +587,7 @@ function checkOcsp(der: Buffer | undefined, subject: CertInfo, issuer: CertInfo,
     for (const [id, e] of resp.ext) if (e.critical && !KNOWN_CRITICAL.has(id)) return add("ocsp_invalid", `the OCSP responder for ${name} has an unknown critical extension ${id}`);
     if (!validAt(resp.cert, at)) return add("ocsp_stale", `the OCSP responder for ${name} is valid ${resp.cert.validFrom} to ${resp.cert.validTo}`);
   } catch (e) {
-    return add("ocsp_invalid", `OCSP responder for ${name}: ${(e as Error).message}`);
+    return add("ocsp_invalid", `OCSP responder for ${name}: ${errText(e)}`);
   }
   if (a.responderId.byKey && !a.responderId.byKey.equals(createHash("sha1").update(resp.spkiBits).digest())) return add("ocsp_invalid", `OCSP answer for ${name}: responderID is not the responder's key`);
   if (a.responderId.byName && !a.responderId.byName.equals(resp.subjectDer)) return add("ocsp_invalid", `OCSP answer for ${name}: responderID is not the responder's name`);
@@ -615,12 +622,17 @@ export function nvidiaGpuPolicyProblems(p: unknown, extraRoots: readonly string[
   const m = x.measurements as Record<string, unknown> | null;
   if (!m || typeof m !== "object" || Array.isArray(m) || !Object.keys(m).length) out.push("measurements must be an object with at least one RIM index");
   else
-    for (const [k, v] of Object.entries(m)) {
+    for (const k of Object.keys(m)) {
+      const v = m[k];
       if (!/^(0|[1-9]\d{0,2})$/.test(k) || +k > 253) out.push(`measurements index ${JSON.stringify(k)} must be a RIM index 0..253 (decimal, no leading zeros)`);
       if (v !== NVIDIA_ANY && (!Array.isArray(v) || !v.length || !v.every((h) => typeof h === "string" && HEX96.test(h)))) out.push(`measurements.${k} must be "any" or a non-empty list of 96 lowercase hex characters`);
     }
-  if (!(Number.isInteger(x.measurement_count) && (x.measurement_count as number) >= 1 && (x.measurement_count as number) <= 254)) out.push("measurement_count must be a whole number, 1 to 254");
-  else if (m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length !== x.measurement_count) out.push(`measurements must list every block: ${Object.keys(m).length} indexes for measurement_count ${x.measurement_count as number}`);
+  const mObj = m && typeof m === "object" && !Array.isArray(m) ? Object.keys(m) : [];
+  // Review R2-001: at least one concrete value list, or the policy checks no measurement at all.
+  if (mObj.length && mObj.every((k) => m![k] === NVIDIA_ANY)) out.push('measurements must give a value list for at least one index: a policy where every index is "any" checks no measurement');
+  const countOk = Number.isInteger(x.measurement_count) && (x.measurement_count as number) >= 1 && (x.measurement_count as number) <= 254;
+  if (!countOk) out.push("measurement_count must be a whole number, 1 to 254");
+  else if (mObj.length && mObj.length !== x.measurement_count) out.push(`measurements must list every block: ${mObj.length} indexes for measurement_count ${x.measurement_count as number}`);
   for (const f of ["driver_versions", "vbios_versions"]) {
     const v = x[f];
     if (!Array.isArray(v) || !v.length || !v.every((s) => typeof s === "string" && /^[0-9a-z._-]{1,32}$/i.test(s))) out.push(`${f} must be a non-empty list of version texts`);
@@ -641,7 +653,7 @@ export function verifyNvidiaGpu(ev: NvidiaGpuEvidence, nonce: Buffer, policy: Nv
   try {
     return verifyInner(ev, nonce, policy, at, extraRoots);
   } catch (e) {
-    return { ok: false, problems: [{ problem: "bad_evidence", detail: (e as Error).message }] };
+    return { ok: false, problems: [{ problem: "bad_evidence", detail: errText(e) }] };
   }
 }
 
@@ -688,7 +700,7 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
   try {
     rep = parseSpdmReport(ev.report);
   } catch (err) {
-    add("bad_evidence", (err as Error).message);
+    add("bad_evidence", errText(err));
     return done();
   }
   const op = rep.opaque;
@@ -721,7 +733,7 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
     res.vbios_version = vbios;
     res.fwid = f.toString("hex");
   } catch (err) {
-    add("bad_evidence", (err as Error).message);
+    add("bad_evidence", errText(err));
   }
   if (problems.length) return done();
 
@@ -737,7 +749,7 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
   try {
     chain = ev.certs.map(certInfo);
   } catch (err) {
-    add("bad_chain", `a certificate does not parse: ${(err as Error).message}`);
+    add("bad_chain", `a certificate does not parse: ${errText(err)}`);
     return done();
   }
   const root = chain[NVIDIA_CHAIN_LEN - 1]!;
@@ -780,7 +792,7 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
     // Hopper: the device identity CA is "NVIDIA GH100 Identity" and the leaf is a GH100 GSP certificate.
     if (cn(chain[3]!.cert) !== "NVIDIA GH100 Identity" || !/^GH100 /.test(cn(chain[0]!.cert)) || !/^GH100 /.test(cn(chain[1]!.cert))) add("unsupported_arch", "the chain is not a Hopper (GH100) chain");
   } catch (err) {
-    add("bad_chain", (err as Error).message);
+    add("bad_chain", errText(err));
   }
   if (problems.some((p) => ["bad_chain", "untrusted_root"].includes(p.problem))) return done();
 
@@ -795,7 +807,7 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
   try {
     if (!hopperFwid(chain[0]!).equals(fwid)) add("fwid_mismatch", "the leaf FWID is not the report's FWID");
   } catch (err) {
-    add("fwid_mismatch", (err as Error).message);
+    add("fwid_mismatch", errText(err));
   }
 
   // 6. OCSP for certs[1..3].
@@ -806,8 +818,11 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
   if (!policy.driver_versions.includes(driver)) add("driver_not_allowed", `driver ${driver} is not in the issuer's list`);
   if (!policy.vbios_versions.includes(vbios)) add("vbios_not_allowed", `VBIOS ${vbios} is not in the issuer's list`);
   if (rep.measurements.size !== policy.measurement_count) add("measurement_not_allowed", `the report has ${rep.measurements.size} measurement blocks, the policy expects ${policy.measurement_count}`);
-  for (const block of rep.measurements.keys()) if (!Object.hasOwn(policy.measurements, String(block - 1))) add("measurement_not_allowed", `the report has a measurement at RIM index ${block - 1} that the policy does not list`);
-  for (const [k, values] of Object.entries(policy.measurements)) {
+  const listed = Object.keys(policy.measurements);
+  for (const block of rep.measurements.keys()) if (!listed.includes(String(block - 1))) add("measurement_not_allowed", `the report has a measurement at RIM index ${block - 1} that the policy does not list`);
+  res.measurements_unchecked = listed.filter((k) => policy.measurements[k] === NVIDIA_ANY).map(Number).sort((a, b) => a - b);
+  for (const k of listed) {
+    const values = policy.measurements[k]!;
     const got = rep.measurements.get(Number(k) + 1);
     if (!got) add("measurement_not_allowed", `the report has no measurement at RIM index ${k}`);
     else if (values !== NVIDIA_ANY && !values.includes(got.toString("hex"))) add("measurement_not_allowed", `measurement at RIM index ${k} is ${got.toString("hex")}, not in the issuer's list`);

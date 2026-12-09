@@ -129,31 +129,76 @@ ssl("req", "-new", "-key", "resp-old.key", "-subj", "/O=Stet test/CN=Stet TEST O
 ext("resp-old", RESP);
 ssl("x509", "-req", "-in", "resp-old.csr", "-CA", "ica.pem", "-CAkey", "ica.key", "-set_serial", "0x2012", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z", "-sha384", "-extfile", "resp-old.ext", "-out", "resp-old.pem");
 answer("brom", "ica", "resp-old", "brom.idx", "ocsp-brom-expired-responder");
-// producedAt 2 hours after thisUpdate, re-signed by the BROM responder (signature length kept, so no length changes).
-{
-  const a = readFileSync(join(out, "ocsp-brom.der"));
-  const tAt = a.indexOf(Buffer.from([0x18, 0x0f])); // the first GeneralizedTime in ResponseData is producedAt
-  const produced = a.subarray(tAt + 2, tAt + 17).toString("latin1");
-  const later = new Date(Date.UTC(+produced.slice(0, 4), +produced.slice(4, 6) - 1, +produced.slice(6, 8), +produced.slice(8, 10) + 2, +produced.slice(10, 12), +produced.slice(12, 14)));
-  const txt = later.toISOString().replace(/[-:T]/g, "").slice(0, 14) + "Z";
-  const b = Buffer.from(a);
-  Buffer.from(txt, "latin1").copy(b, tAt + 2);
-  // tbsResponseData: the first SEQUENCE inside BasicOCSPResponse. Find it: OCTET STRING of the basic response.
-  const basicAt = b.indexOf(Buffer.from("06092b0601050507300101", "hex")) + 11; // OID id-pkix-ocsp-basic, then OCTET STRING
-  const hdr = (at: number) => (b[at + 1]! < 0x80 ? 2 : 2 + (b[at + 1]! & 0x7f));
-  const len = (at: number) => (b[at + 1]! < 0x80 ? b[at + 1]! : b.readUIntBE(at + 2, b[at + 1]! & 0x7f));
-  const basicSeq = basicAt + hdr(basicAt);
-  const tbsAt = basicSeq + hdr(basicSeq);
-  const tbs = b.subarray(tbsAt, tbsAt + hdr(tbsAt) + len(tbsAt));
+// Re-signed variants of the BROM answer: change bytes inside ResponseData (same length), sign again with the BROM
+// responder key, and keep the signature length so no DER length changes. Isolates one check each.
+const hdr = (b: Buffer, at: number) => (b[at + 1]! < 0x80 ? 2 : 2 + (b[at + 1]! & 0x7f));
+const tlvLen = (b: Buffer, at: number) => (b[at + 1]! < 0x80 ? b[at + 1]! : b.readUIntBE(at + 2, b[at + 1]! & 0x7f));
+function resign(name: string, mutate: (tbs: Buffer) => void, src = "ocsp-brom.der", keyFile = "resp-brom.key") {
+  const b = Buffer.from(readFileSync(join(out, src)));
+  const basicAt = b.indexOf(Buffer.from("06092b0601050507300101", "hex")) + 11; // id-pkix-ocsp-basic, then OCTET STRING
+  const basicSeq = basicAt + hdr(b, basicAt);
+  const tbsAt = basicSeq + hdr(b, basicSeq);
+  const tbs = b.subarray(tbsAt, tbsAt + hdr(b, tbsAt) + tlvLen(b, tbsAt));
+  mutate(tbs);
   const algAt = tbsAt + tbs.length;
-  const sigAt = algAt + hdr(algAt) + len(algAt); // BIT STRING
-  const oldSig = b.subarray(sigAt + hdr(sigAt) + 1, sigAt + hdr(sigAt) + len(sigAt));
+  const sigAt = algAt + hdr(b, algAt) + tlvLen(b, algAt); // BIT STRING
+  const oldSig = b.subarray(sigAt + hdr(b, sigAt) + 1, sigAt + hdr(b, sigAt) + tlvLen(b, sigAt));
   let sig = Buffer.alloc(0);
-  for (let i = 0; i < 200 && sig.length !== oldSig.length; i++) sig = sign("sha384", tbs, { key: createPrivateKey(readFileSync(T("resp-brom.key"))), dsaEncoding: "der" });
+  for (let i = 0; i < 500 && sig.length !== oldSig.length; i++) sig = sign("sha384", tbs, { key: createPrivateKey(readFileSync(T(keyFile))), dsaEncoding: "der" });
   if (sig.length !== oldSig.length) throw new Error("could not keep the signature length");
-  sig.copy(b, sigAt + hdr(sigAt) + 1);
-  writeFileSync(join(out, "ocsp-brom-produced-later.der"), b);
+  sig.copy(b, sigAt + hdr(b, sigAt) + 1);
+  writeFileSync(join(out, `${name}.der`), b);
 }
+// The n-th GeneralizedTime (15 bytes, YYYYMMDDHHMMSSZ) in ResponseData: 0 producedAt, 1 thisUpdate, 2 nextUpdate.
+const shiftTime = (tbs: Buffer, n: number, minutes: number) => {
+  let at = -1;
+  for (let i = 0; i <= n; i++) at = tbs.indexOf(Buffer.from([0x18, 0x0f]), at + 1);
+  const t = tbs.subarray(at + 2, at + 17).toString("latin1");
+  const d = new Date(Date.UTC(+t.slice(0, 4), +t.slice(4, 6) - 1, +t.slice(6, 8), +t.slice(8, 10), +t.slice(10, 12) + minutes, +t.slice(12, 14)));
+  Buffer.from(`${d.toISOString().replace(/[-:T]/g, "").slice(0, 14)}Z`, "latin1").copy(tbs, at + 2);
+};
+// CertID inside ResponseData: SEQUENCE { SEQUENCE { OID sha384, NULL }, OCTET STRING(48), OCTET STRING(48), INTEGER }.
+const certIdAt = (tbs: Buffer) => tbs.indexOf(Buffer.from("300d06096086480165030402020500", "hex"));
+resign("ocsp-brom-produced-later", (tbs) => shiftTime(tbs, 0, 120)); // producedAt 2 h after thisUpdate
+resign("ocsp-brom-thisupdate-later", (tbs) => {
+  shiftTime(tbs, 0, -60); // producedAt 1 h earlier, so only thisUpdate is after a check at +1 h
+  shiftTime(tbs, 1, 120); // thisUpdate 2 h after the original
+});
+resign("ocsp-brom-nextupdate-30min", (tbs) => {
+  // nextUpdate = thisUpdate + 30 min (from + 24 h): a check at + 1 h is after nextUpdate but inside 24 h max age.
+  shiftTime(tbs, 2, -24 * 60 + 30);
+});
+resign("ocsp-brom-certid-hashalg", (tbs) => {
+  tbs[certIdAt(tbs) + 12]! ^= 0x01; // the last OID byte: sha384 (…02 02) -> sha512 (…02 03)
+});
+resign("ocsp-brom-certid-namehash", (tbs) => {
+  tbs[certIdAt(tbs) + 15 + 2]! ^= 0x01;
+});
+resign("ocsp-brom-certid-keyhash", (tbs) => {
+  tbs[certIdAt(tbs) + 15 + 50 + 2]! ^= 0x01;
+});
+resign("ocsp-brom-certid-serial", (tbs) => {
+  const at = certIdAt(tbs) + 15 + 100; // INTEGER
+  tbs[at + 2 + tbs[at + 1]! - 1]! ^= 0x01; // last serial byte
+});
+// Responder certificate variants, each issued by the ICA (the BROM's issuer), each breaking one rule.
+const responder = (name: string, lines: string[], serial: string, curve = "P-384") => {
+  ssl("genpkey", "-algorithm", "EC", "-pkeyopt", `ec_paramgen_curve:${curve}`, "-out", `${name}.key`);
+  ssl("req", "-new", "-key", `${name}.key`, "-subj", `/O=Stet test/CN=Stet TEST OCSP Responder ICA (${name})`, "-out", `${name}.csr`);
+  ext(name, lines);
+  ssl("x509", "-req", "-in", `${name}.csr`, "-CA", "ica.pem", "-CAkey", "ica.key", "-set_serial", `0x${serial}`, "-days", "36500", "-sha384", "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+  answer("brom", "ica", name, "brom.idx", `ocsp-brom-${name}`);
+};
+const RESP_BASE = ["subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid"];
+responder("resp-p256", RESP, "2021", "P-256");
+responder("resp-ca", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,digitalSignature,keyCertSign", "extendedKeyUsage=critical,OCSPSigning", ...RESP_BASE], "2022");
+responder("resp-no-eku", ["basicConstraints=CA:FALSE", "keyUsage=critical,digitalSignature", "extendedKeyUsage=critical,clientAuth", ...RESP_BASE], "2023");
+responder("resp-ku", ["basicConstraints=CA:FALSE", "keyUsage=critical,keyAgreement", "extendedKeyUsage=critical,OCSPSigning", ...RESP_BASE], "2024");
+responder("resp-critical-ext", [...RESP, "1.2.3.4=critical,DER:0500"], "2025");
+// An answer without the responder certificate.
+writeFileSync(T("nocerts.req"), ocspRequest(readFileSync(T("brom.pem"), "utf8"), readFileSync(T("ica.pem"), "utf8"), Buffer.from(NONCE, "hex")));
+ssl("ocsp", "-index", "brom.idx", "-CA", "ica.pem", "-rsigner", "resp-brom.pem", "-rkey", "resp-brom.key", "-rmd", "sha384", "-reqin", "nocerts.req", "-respout", join(out, "ocsp-brom-no-certs.der"), "-ndays", "1", "-resp_key_id", "-resp_no_certs");
+
 // Chain variants (no report needed: the chain check runs before the signature).
 // An ICA with pathLen 0 (same key and name as the ICA, so the BROM still verifies under it): too short.
 ext("ica-pathlen0", ["basicConstraints=critical,CA:TRUE,pathlen:0", "keyUsage=critical,keyCertSign,cRLSign", "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid"]);
@@ -169,6 +214,33 @@ const leafVariant = (name: string, lines: string[], serial: string) => {
 leafVariant("leaf-keycertsign", ["keyUsage=critical,digitalSignature,keyCertSign"], "1031");
 leafVariant("leaf-critical-ext", ["keyUsage=critical,digitalSignature", "1.2.3.4=critical,DER:0500"], "1032");
 leafVariant("leaf-eku", ["keyUsage=critical,digitalSignature", "extendedKeyUsage=clientAuth"], "1033");
+leafVariant("leaf-no-digitalsignature", ["keyUsage=critical,nonRepudiation"], "1034");
+// A leaf with a P-256 key (the report signature is checked after the chain).
+ssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "leafp256.key");
+ssl("req", "-new", "-key", "leafp256.key", "-subj", "/O=Stet test/CN=GH100 A01 GSP FMC LF (Stet TEST P-256)", "-out", "leafp256.csr");
+ext("leafp256", ["keyUsage=critical,digitalSignature", "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid", `2.23.133.5.4.1=DER:${fwidExt.toString("hex")}`]);
+ssl("x509", "-req", "-in", "leafp256.csr", "-CA", "brom.pem", "-CAkey", "brom.key", "-set_serial", "0x1035", "-days", "36500", "-sha384", "-extfile", "leafp256.ext", "-out", "leaf-p256.pem");
+// A leaf whose name is not a GH100 name.
+ssl("req", "-new", "-key", "leaf.key", "-subj", "/O=Stet test/CN=GB100 A01 GSP FMC LF (Stet TEST)", "-out", "leafname.csr");
+ext("leafname", ["keyUsage=critical,digitalSignature", "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid", `2.23.133.5.4.1=DER:${fwidExt.toString("hex")}`]);
+ssl("x509", "-req", "-in", "leafname.csr", "-CA", "brom.pem", "-CAkey", "brom.key", "-set_serial", "0x1036", "-days", "36500", "-sha384", "-extfile", "leafname.ext", "-out", "leaf-wrong-name.pem");
+// BROM variants with the BROM key and name, so the leaf still verifies under them: not a CA; no keyCertSign.
+const bromVariant = (name: string, lines: string[], serial: string) => {
+  ssl("req", "-new", "-key", "brom.key", "-subj", "/O=Stet test/CN=GH100 A01 GSP BROM (Stet TEST)", "-out", `${name}.csr`);
+  ext(name, [...lines, "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid"]);
+  ssl("x509", "-req", "-in", `${name}.csr`, "-CA", "ica.pem", "-CAkey", "ica.key", "-set_serial", `0x${serial}`, "-days", "36500", "-sha384", "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+};
+bromVariant("brom-not-ca", ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,keyCertSign"], "1041");
+bromVariant("brom-no-keycertsign", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,digitalSignature"], "1042");
+// The ICA signed with ecdsa-with-SHA256 (same key and name).
+ssl("x509", "-req", "-in", "ica-pathlen0.csr", "-CA", "identity.pem", "-CAkey", "identity.key", "-set_serial", "0x1043", "-days", "36500", "-sha256", "-extfile", "ica.ext", "-out", "ica-sha256.pem");
+// The root, same key and name, but signed by another key: not self-signed.
+key("other-root");
+ssl("req", "-new", "-x509", "-key", "other-root.key", "-subj", "/O=Stet test/CN=Stet TEST NVIDIA Device Identity CA (not NVIDIA)", "-days", "36500", "-sha384", "-set_serial", "0x09", "-extensions", "v3", "-config", "root.cnf", "-out", "other-root.pem");
+ssl("req", "-new", "-key", "root.key", "-subj", "/O=Stet test/CN=Stet TEST NVIDIA Device Identity CA (not NVIDIA)", "-out", "root2.csr");
+writeFileSync(T("root2.ext"), "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n");
+ssl("x509", "-req", "-in", "root2.csr", "-CA", "other-root.pem", "-CAkey", "other-root.key", "-set_serial", "0x0a", "-days", "36500", "-sha384", "-extfile", "root2.ext", "-out", "root-not-self-signed.pem");
+for (const n of ["leaf-no-digitalsignature", "leaf-p256", "leaf-wrong-name", "brom-not-ca", "brom-no-keycertsign", "ica-sha256", "root-not-self-signed"]) writeFileSync(join(out, `${n}.pem`), readFileSync(T(`${n}.pem`)));
 for (const n of ["ica-pathlen0", "leaf-keycertsign", "leaf-critical-ext", "leaf-eku"]) writeFileSync(join(out, `${n}.pem`), readFileSync(T(`${n}.pem`)));
 
 writeFileSync(
@@ -185,8 +257,12 @@ ocsp-*.der  answers for brom / ica / identity with nonce = the report nonce, val
             its responder by name, the others by key; ocsp-brom-unknown (status unknown);
             ocsp-brom-lookalike-responder (responder issued by a look-alike ICA: same name and SKI, other key);
             ocsp-brom-expired-responder (responder valid only 2020-01-01..02); ocsp-brom-produced-later
-            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder)
-ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem  chain variants for negative tests
+            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder); re-signed the same way:
+            ocsp-brom-thisupdate-later, ocsp-brom-nextupdate-30min, ocsp-brom-certid-{hashalg,namehash,keyhash,serial};
+            responder variants ocsp-brom-resp-{p256,ca,no-eku,ku,critical-ext}; ocsp-brom-no-certs
+ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem, leaf-no-digitalsignature.pem,
+leaf-p256.pem, leaf-wrong-name.pem, brom-not-ca.pem, brom-no-keycertsign.pem, ica-sha256.pem,
+root-not-self-signed.pem  chain variants for negative tests
 `,
 );
 rmSync(tmp, { recursive: true, force: true });

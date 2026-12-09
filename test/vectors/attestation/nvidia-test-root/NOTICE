@@ -10,5 +10,9 @@ ocsp-*.der  answers for brom / ica / identity with nonce = the report nonce, val
             its responder by name, the others by key; ocsp-brom-unknown (status unknown);
             ocsp-brom-lookalike-responder (responder issued by a look-alike ICA: same name and SKI, other key);
             ocsp-brom-expired-responder (responder valid only 2020-01-01..02); ocsp-brom-produced-later
-            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder)
-ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem  chain variants for negative tests
+            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder); re-signed the same way:
+            ocsp-brom-thisupdate-later, ocsp-brom-nextupdate-30min, ocsp-brom-certid-{hashalg,namehash,keyhash,serial};
+            responder variants ocsp-brom-resp-{p256,ca,no-eku,ku,critical-ext}; ocsp-brom-no-certs
+ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem, leaf-no-digitalsignature.pem,
+leaf-p256.pem, leaf-wrong-name.pem, brom-not-ca.pem, brom-no-keycertsign.pem, ica-sha256.pem,
+root-not-self-signed.pem  chain variants for negative tests
