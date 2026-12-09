@@ -379,4 +379,6 @@ test("R2-006: CLI refuses --format without markdown and --seed without --sample"
   expect(run(["--format", "html"]).exitCode).toBe(2);
   expect(run(["--format"]).exitCode).toBe(2);
   expect(run(["--seed", "random"]).exitCode).toBe(2);
+  expect(run(["--cert", ""]).exitCode).toBe(2);
+  expect(run(["--head", ""]).exitCode).toBe(2);
 });
