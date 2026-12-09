@@ -864,6 +864,7 @@ export interface CertCheck {
   agent?: string;
   operator?: { legal_name: string; domain: string };
   mandate?: MandateSummary;
+  not_before?: string; // YYYY-MM-DD
   expires?: string;
   issuer?: string;
   reasons: Reason[];
@@ -1156,6 +1157,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     agent: cert.agent.id,
     operator: { legal_name: cert.operator.legal_name, domain: cert.operator.domain },
     mandate: cert.mandate.summary,
+    not_before: cert.not_before,
     expires: cert.expires,
     issuer: cert.issuer.name,
     ...(cert.hardware ? { hardware: cert.hardware } : {}),

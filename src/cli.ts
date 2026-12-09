@@ -46,6 +46,10 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   check [--stats] [--strict] [--format github]   List expired, unsourced, unsigned and conflicting facts. Exit 1 on errors.
   check --watch [--interval <s>]   Re-run the check (default every 2 s, terminal only), print changes, exit 0 once all facts are valid
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
+  report --audit --from YYYY-MM-DD --to YYYY-MM-DD [--cert <file|serial|agent-id>] [--receipts f.jsonl --key public.pem [--gateway-key pem]]
+         [--head <count>:<sha256>[:<day>]] [--sample N --seed random|<hex>] [--csv <file>] [--format markdown]
+         [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...]
+                               Evidence for auditors for one period: log integrity, actions, approvals by person, denied and blocked calls, builds (AUDITORS.md)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
   sources                      Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
@@ -442,6 +446,7 @@ async function main() {
         return;
       }
       case "report": {
+        if (flags.audit === true) return auditReportCommand(root, flags);
         const r = buildReport(root);
         const html = str(flags, "html");
         if (html) {
@@ -1101,6 +1106,107 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
 }
 
 // Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
+// `stet report --audit` (AUDITORS.md): read-only. With --cert it runs stet agent verify on the whole log first.
+async function auditReportCommand(root: string, flags: Flags) {
+  const A = await import("./audit");
+  const { readReceiptLines } = await import("./receipts");
+  // A flag given without a value would be silently ignored: refuse it.
+  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert"]) {
+    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
+  if (str(flags, "seed") !== undefined && str(flags, "sample") === undefined) fail("BAD_ARGS", "--seed works only with --sample N", flags);
+  if (str(flags, "format") !== undefined && str(flags, "format") !== "markdown") fail("BAD_ARGS", "--format markdown is the only format (JSON: --json)", flags);
+  const from = str(flags, "from") ?? fail("BAD_ARGS", "--from YYYY-MM-DD is required (the first day of the period, UTC)", flags);
+  const to = str(flags, "to") ?? fail("BAD_ARGS", "--to YYYY-MM-DD is required (the last day of the period, UTC)", flags);
+  const file = str(flags, "receipts");
+  let lines: string[];
+  let publicPem: string;
+  let gatewayPem: string | undefined;
+  let folderHead: { count: number; last_sha256: string } | undefined;
+  let stoppedNow: string | undefined;
+  let source: string;
+  const read = (f: string, what: string) => {
+    try {
+      return readFileSync(resolve(f), "utf8");
+    } catch (e) {
+      return fail("BAD_ARGS", `cannot read ${what} ${f}: ${(e as Error).message}`, flags);
+    }
+  };
+  if (file) {
+    const key = str(flags, "key") ?? fail("BAD_ARGS", "--receipts needs --key <public.pem> (the receipt key of the folder that wrote them)", flags);
+    // A copy may have got a BOM or CRLF line ends on the way; a receipt line never holds a raw CR (JSON escapes it).
+    lines = read(file, "--receipts").replace(/^\uFEFF/, "").split("\n").map((l) => l.replace(/\r$/, "")).filter(Boolean);
+    publicPem = read(key, "--key");
+    gatewayPem = str(flags, "gateway-key") ? read(str(flags, "gateway-key")!, "--gateway-key") : undefined;
+    source = resolve(file);
+  } else {
+    const keys = join(stetDir(root), "keys");
+    if (!existsSync(join(keys, "public.pem"))) fail("NOT_FOUND", `no receipt key in ${keys}: run in a Stet folder, or pass --receipts <file> --key <public.pem>`, flags);
+    lines = readReceiptLines(root);
+    publicPem = readFileSync(join(keys, "public.pem"), "utf8");
+    const gw = str(flags, "gateway-key") ?? (existsSync(join(keys, "gateway.pub.pem")) ? join(keys, "gateway.pub.pem") : undefined);
+    gatewayPem = gw ? read(gw, "--gateway-key") : undefined;
+    const { readHead } = await import("./anchor");
+    const h = readHead(root);
+    folderHead = h ? { count: h.count, last_sha256: h.last_sha256 } : undefined;
+    stoppedNow = (await import("./killswitch")).stopped(root);
+    source = root;
+  }
+  let keptHead: { count: number; last_sha256: string } | undefined;
+  try {
+    keptHead = str(flags, "head") ? A.parseHead(str(flags, "head")!) : undefined;
+  } catch (e) {
+    fail("BAD_ARGS", (e as Error).message, flags);
+  }
+  const sampleN = str(flags, "sample") !== undefined ? Number(str(flags, "sample")) : undefined;
+  let cert: CertCheck | undefined;
+  let certError: string | undefined;
+  const certRef = str(flags, "cert");
+  if (certRef) {
+    // stet agent verify reads the receipts from a file: give it the exact lines this report reads.
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "stet-audit-"));
+    const tmpFile = join(dir, "receipts.jsonl");
+    try {
+      writeFileSync(tmpFile, lines.map((l) => l + "\n").join(""));
+      const rep = await verifyTarget(certRef, {
+        registry: str(flags, "registry"),
+        offline: flags.offline === true,
+        issuerFile: str(flags, "issuer"),
+        revokedFile: str(flags, "revoked"),
+        logFile: str(flags, "log"),
+        receiptsFile: tmpFile,
+        forCerts: list(flags, "for-cert"),
+        // Dates are judged on the last day of the period (or today, while the period runs).
+        on: to! < today() ? to! : today(),
+      });
+      if (rep.results.length !== 1) certError = `${certRef} gave ${rep.results.length} certificates: pass one certificate file or serial`;
+      else cert = rep.results[0];
+    } catch (e) {
+      certError = `the certificate check failed: ${(e as Error).message}`;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  let r: import("./audit").AuditReport;
+  try {
+    // --seed random: 128 random bits, printed in the report so the sample can be repeated.
+    const seedFlag = str(flags, "seed");
+    const seed = seedFlag === "random" ? (await import("node:crypto")).randomBytes(16).toString("hex") : (seedFlag ?? "");
+    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
+  } catch (e) {
+    return fail("BAD_ARGS", (e as Error).message, flags);
+  }
+  const csv = str(flags, "csv");
+  if (csv) {
+    writeFileSync(resolve(csv), A.renderCsv(r.acts));
+  }
+  if (str(flags, "format") === "markdown") process.stdout.write(A.renderAuditMarkdown(r));
+  else out(r, () => A.renderAuditText(r) + (csv ? `\n\nWrote ${resolve(csv)}` : ""), flags);
+  process.exitCode = r.ok ? 0 : 1;
+}
+
 async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
