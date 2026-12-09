@@ -14,7 +14,7 @@ import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
 import { certStatus, stopped, type CertStatusOptions } from "./killswitch";
 import { ensureKeys } from "./receipts";
-import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult } from "./onbehalfcheck";
+import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
 
 const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
@@ -431,7 +431,7 @@ export class Gateway {
       // The request's nonce is reserved just before the approval's (review F-7): a request that cannot run never uses
       // up a person's approval.
       let requestUsedWhy: string | undefined;
-      const found = this.findApproval({ agent: this.agent, ...input, args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()));
+      const found = this.findApproval({ agent: this.agent, ...input, args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()), () => obo?.nonce && releaseRequest(this.root, obo.nonce));
       if (requestUsedWhy && !this.o.observe) return block("deny", "requester_unsigned", requestUsedWhy);
       if (found.approval) return this.run(id, full, "ask", forward, found.approval);
       if (this.o.observe) {
@@ -456,7 +456,7 @@ export class Gateway {
   }
 
   /** The first approval in the folder that approves this call and could be reserved. Problems of near misses. */
-  private findApproval(exp: Parameters<typeof checkApproval>[2], beforeReserve: () => string | undefined = () => undefined): { approval?: unknown; problems: string[] } {
+  private findApproval(exp: Parameters<typeof checkApproval>[2], beforeReserve: () => string | undefined = () => undefined, release: () => void = () => {}): { approval?: unknown; problems: string[] } {
     let gate: string | undefined | null = null; // null: not asked yet
     const problems: string[] = [];
     let files: string[] = [];
@@ -502,6 +502,7 @@ export class Gateway {
       }
       return { approval: doc, problems };
     }
+    if (gate === undefined) release(); // the request was reserved, but no approval: give it back (review N-4)
     return { problems };
   }
 

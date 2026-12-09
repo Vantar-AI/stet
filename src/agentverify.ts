@@ -3,7 +3,7 @@ import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
-import { SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList } from "./issuer";
+import { SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey } from "./wba";
@@ -50,7 +50,10 @@ export interface AgentVerifyOptions {
 function requesterViews(files: string[] | undefined, roots: TrustRoots, docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] }, warnings: string[]): Map<string, RequesterView> | undefined {
   if (!files?.length) return undefined;
   const out = new Map<string, RequesterView>();
-  if (!docs.revoked && !docs.log) warnings.push("--for-cert: no revocation list or log, so the requesters' revocations are not checked");
+  // A revocation list that is missing or does not verify is not available: a signed request then cannot be trusted
+  // (requester_status_unknown, review N-3). Offline: pass --revoked <file> (and --log <file>) from the registry.
+  const listCheck = docs.revoked ? verifyRevocations(docs.revoked, docs.issuer, roots.roots) : { ok: false, why: "no revocation list" };
+  const statusUnknown = listCheck.ok ? undefined : `the revocation list is not available (${listCheck.why ?? "invalid"}): pass --revoked <file> or a registry`;
   const logEntries = docs.log ? verifyLog(docs.log, docs.issuer, roots.roots) : undefined;
   for (const f of files) {
     let c: AgentCert;
@@ -67,9 +70,9 @@ function requesterViews(files: string[] | undefined, roots: TrustRoots, docs: { 
     else if (c.level === "self_declared") warnings.push(`--for-cert ${f}: not used (self-declared: anyone can make one)`);
     else if (Array.isArray(sd) && sd.length) warnings.push(`--for-cert ${f}: not used (it hides fields, so its mandate cannot be checked)`);
     else {
-      const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires };
+      const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires, ...(statusUnknown ? { status_unknown: statusUnknown } : {}) };
       if (v.reasons.includes("revoked")) {
-        const hit = docs.revoked?.entries?.find((e) => e.serial === c.serial);
+        const hit = listCheck.ok ? docs.revoked?.entries?.find((e) => e.serial === c.serial) : undefined;
         const inLog = logEntries?.ok ? logEntries.entries.find((e) => e.event === "revoke" && e.serial === c.serial) : undefined;
         const reason = hit?.reason ?? inLog?.reason;
         const at = hit?.revoked_at ?? inLog?.ts;

@@ -1,8 +1,8 @@
 // The on-behalf check (RECEIPTS.md, "On behalf of another agent", since 0.16), shared by stet act check and
 // stet gateway. Runs after the caller's own mandate decision and can only make it stricter.
 // SECURITY CODE: fail closed. Every unknown state (no policy, no certificate, bad signature, used nonce) denies.
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync, unlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { decide, spentTodayFor, type Decision, type MandateDoc, summaryAsMandate } from "./act";
 import { AGENT_ID_RE, type AgentCert } from "./agentcert";
 import { stetDir } from "./config";
@@ -44,7 +44,14 @@ export function policyOf(m: MandateDoc): OnBehalfPolicy | undefined {
   return m.on_behalf === undefined ? undefined : { on_behalf: m.on_behalf, on_behalf_actions: m.on_behalf_actions, on_behalf_requires_signature: m.on_behalf_requires_signature };
 }
 
-export const onBehalfDir = (root: string) => join(stetDir(root), "on-behalf");
+/**
+ * Where a request's nonce is reserved: .stet/on-behalf/ in the folder, or <STET_NONCE_DIR>/on-behalf/ (since 0.16,
+ * --nonce-dir) when replicas or gateways of one agent share one store (O_EXCL files work on a shared filesystem).
+ */
+export const onBehalfDir = (root: string) => {
+  const shared = process.env.STET_NONCE_DIR?.trim();
+  return shared ? join(resolve(shared), "on-behalf") : join(stetDir(root), "on-behalf");
+};
 
 /**
  * True when a receipt of a call that ran (not blocked) already carries a request with this nonce. A blocked call keeps
@@ -68,6 +75,14 @@ export function reserveRequest(root: string, nonce: string, info: object): boole
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
     throw e;
   }
+}
+
+/** Give a reserved request back, when the call will not run after all (no approval could be reserved). */
+export function releaseRequest(root: string, nonce: string): void {
+  if (!/^[0-9a-f]{32}$/.test(nonce)) return;
+  try {
+    unlinkSync(join(onBehalfDir(root), nonce));
+  } catch {}
 }
 
 /**

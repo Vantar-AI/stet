@@ -448,6 +448,7 @@ function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: 
     if (view?.revoked && (view.revoked.at === undefined || Date.parse(at) >= Date.parse(view.revoked.at))) p.push(`the certificate of ${requester} was revoked (key_compromise${view.revoked.at ? ` at ${view.revoked.at}` : ""}): its signature does not count`);
     if (view?.expires && at.slice(0, 10) > view.expires) p.push(`the certificate of ${requester} expired on ${view.expires}, before this call`);
     if (p.length) add("requester_unsigned", p.join("; "));
+    else if (view?.status_unknown) add("requester_status_unknown", `${requester}: ${view.status_unknown}`);
     const nonce = typeof (req as { nonce?: unknown })?.nonce === "string" ? (req as OnBehalfRequest).nonce : undefined;
     if (nonce !== undefined && ctx.nonces.has(nonce)) add("requester_unsigned", `the signed request (nonce ${nonce}) was used by an earlier receipt`);
     if (nonce !== undefined) ctx.nonces.add(nonce);
@@ -499,6 +500,7 @@ export interface RequesterView {
   receipt_key: string;
   revoked?: { at?: string }; // revoked for key_compromise (at unknown: every request is suspect)
   expires?: string; // YYYY-MM-DD
+  status_unknown?: string; // no valid revocation list: why (a signed request then gets requester_status_unknown)
 }
 
 export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = [], requesters?: Map<string, RequesterView>, executorKey?: (r: Receipt) => string | undefined): { id: string; problem: string; detail?: string }[] {
@@ -590,6 +592,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
     // signed_only (0.16): a plain call (no requester) needs a person's approval, so its decision must be ask.
     if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision !== "ask") add("unapproved", `${r.action} is signed_only: a call with no signed request needs a person's approval`);
+    // ... and that approval must be signed by a listed approver: a typed approved_by does not count (review N-2).
+    else if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision === "ask" && !approvers && !approved) add("unapproved", `${r.action} is signed_only: a plain call needs a signed approval by an approver the mandate lists`);
     const lim = m?.limits?.find((l) => l.action === r.action);
     if (!lim) continue;
     if (!okAmount || r.currency !== lim.currency) {

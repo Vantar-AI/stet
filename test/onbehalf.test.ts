@@ -1,19 +1,19 @@
 // 0.16: on behalf of another agent (the "help peer" gap). An authorised agent runs a tool for a peer: the mandate's
 // on_behalf decides, the receipt names the requester, and the requester may sign the request with its receipt key.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { decide, loadMandate, recordAction, RequestNotKept } from "../src/act";
+import { actProblemsAll, decide, loadMandate, recordAction, RequestNotKept, reserveNonce } from "../src/act";
 import { buildRequest, issueIntoState, selfDeclare, type AgentCert } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { argsHash } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, keyFingerprint, privateKeyFromPem, sha } from "../src/keys";
 import { makeOnBehalfRequest, modeFor, parseOnBehalf, requestProblems, type OnBehalfRequest } from "../src/onbehalf";
-import { checkOnBehalf, reserveRequest } from "../src/onbehalfcheck";
+import { checkOnBehalf, onBehalfDir, reserveRequest } from "../src/onbehalfcheck";
 import { makeApproval } from "../src/approval";
 import { ensureKeys, folderPrivateKey, publicKeyPem, readReceipts } from "../src/receipts";
 import { buildRegistry, PATHS } from "../src/registry";
@@ -39,6 +39,8 @@ const certs: Record<string, string> = {}; // agent id -> certificate file
 const clients: Client[] = [];
 
 const ARGS = { id: "c-1" };
+const JANE = generateEd25519(); // an approver, for mandates with signed_only
+const APPROVERS = [{ id: "person:jane@acme.com", key: JANE.publicPem }];
 const ARGS_SHA = sha(JSON.stringify(ARGS));
 
 const callerMandate = (extra: Record<string, unknown> = {}) => ({ v: 1, type: "stet-mandate", agent: CALLER, actions: ["answer", "delete_customer"], signed_by: "person:jane@acme.com", ...extra });
@@ -583,12 +585,13 @@ test("F-7: a request that cannot be reserved never uses up the person's approval
 });
 
 test("F-1 signed_only: a plain call becomes ask; for a peer only a signed request from a certified requester whose mandate allows it", async () => {
-  const m = { on_behalf: "own_mandate", on_behalf_actions: { delete_customer: "signed_only" } };
+  const m = { on_behalf: "own_mandate", on_behalf_actions: { delete_customer: "signed_only" }, approvers: APPROVERS };
   const doc = loadMandate(writeMandate(m)).doc;
   // A helper that hides the requester: the plain call needs a person.
   expect(decide(doc, { action: "delete_customer" }).decision).toBe("ask");
   expect(decide(doc, { action: "answer" }).decision).toBe("allow");
   expect(() => parseOnBehalf({ on_behalf: "signed_only" })).toThrow();
+  expect(() => parseOnBehalf({ on_behalf: "deny", on_behalf_actions: { delete_customer: "signed_only" } })).toThrow("needs approvers");
   writeFileSync(join(tmp, "args.json"), JSON.stringify(ARGS));
   const plain = cli(["act", "check", "--root", callerDir, "--action", "delete_customer", "--mandate", join(tmp, "caller-mandate.json")]);
   expect(plain.code).toBe(4);
@@ -609,7 +612,7 @@ test("F-1 signed_only: a plain call becomes ask; for a peer only a signed reques
 });
 
 test("F-1 gateway: a plain call to a signed_only action needs a person's approval", async () => {
-  const { c } = await gateway({ on_behalf: "own_mandate", on_behalf_actions: { delete_customer: "signed_only" } });
+  const { c } = await gateway({ on_behalf: "own_mandate", on_behalf_actions: { delete_customer: "signed_only" }, approvers: APPROVERS });
   const r = await c.callTool({ name: "delete_customer", arguments: ARGS });
   expect(detail(r)).toMatchObject({ decision: "ask", reason: "approval_required" });
   const peer = await c.callTool({ name: "delete_customer", arguments: ARGS, _meta: meta(PEER) });
@@ -617,3 +620,170 @@ test("F-1 gateway: a plain call to a signed_only action needs a person's approva
   expect(detail(await c.callTool({ name: "delete_customer", arguments: ARGS, _meta: meta(PEER) })).why).toContain("signed_only");
   expect(reached()).toBe(0);
 }, 60_000);
+
+// ================= round-2 review of PR #48 (R48b): each proof now expects the fixed behaviour =================
+
+test("R48b-A both: the requester's max_per_day is enforced from this folder", async () => {
+  const m = loadMandate(writeMandate({ actions: ["pay"], on_behalf: "both" })).doc;
+  let passed = 0;
+  for (let i = 0; i < 3; i++) {
+    const r = await checkOnBehalf(callerDir, m, { agent: CALLER, requester: PAYER, action: "pay", amount: "40.00", currency: "USD", args_sha256: ARGS_SHA, forCert: certs[PAYER] }, status());
+    if (r.ok) {
+      passed++;
+      recordAction(callerDir, { agent: CALLER, action: "pay", amount: "40.00", currency: "USD", argsSha256: ARGS_SHA, outcome: "ok", decision: "allow", onBehalfOf: PAYER });
+    }
+  }
+  expect(passed).toBe(2);
+});
+
+test("R48b-B (N-1) replicas share the receipt key: a shared nonce store (STET_NONCE_DIR) runs a request once in all", async () => {
+  const m = loadMandate(writeMandate({ on_behalf: "own_mandate", on_behalf_requires_signature: true })).doc;
+  const replica = join(tmp, "replica");
+  mkdirSync(join(replica, ".stet"), { recursive: true });
+  cpSync(join(callerDir, ".stet", "keys"), join(replica, ".stet", "keys"), { recursive: true }); // same key = the cert's receipt_key
+  const run = async (root: string, q: OnBehalfRequest) => {
+    const r = await checkOnBehalf(root, m, { agent: CALLER, requester: PEER, request: q, action: "answer", args_sha256: ARGS_SHA, executor_key_sha256: keyFingerprint(publicKeyPem(root)), forCert: certs[PEER] }, status());
+    return r.ok && reserveRequest(root, r.nonce!, {});
+  };
+  // Without a shared store: once per folder (documented limit).
+  const q1 = sign();
+  expect([await run(callerDir, q1), await run(replica, q1)]).toEqual([true, true]);
+  // With one: once in all replicas.
+  process.env.STET_NONCE_DIR = join(tmp, "shared-nonces");
+  try {
+    const q2 = sign();
+    expect([await run(callerDir, q2), await run(replica, q2)]).toEqual([true, false]);
+    expect(existsSync(join(tmp, "shared-nonces", "on-behalf", q2.nonce))).toBe(true);
+    expect(onBehalfDir(callerDir)).toBe(onBehalfDir(replica));
+  } finally {
+    delete process.env.STET_NONCE_DIR;
+  }
+});
+
+test("R48b-C an approval is bound to on_behalf_of; null or empty on_behalf_of is refused, not read as absent", () => {
+  writeFileSync(join(tmp, "args.json"), JSON.stringify(ARGS));
+  const mf = writeMandate({ actions: ["pay"], human_approval_over: "100.00 USD", approvers: APPROVERS, on_behalf: "own_mandate" });
+  const a = makeApproval(privateKeyFromPem(JANE.privatePem), { agent: CALLER, action: "pay", amount: "150.00", currency: "USD", argsSha256: ARGS_SHA, by: "person:jane@acme.com" });
+  writeFileSync(join(tmp, "a.json"), JSON.stringify(a));
+  const base = ["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", "150.00", "--currency", "USD", "--args-file", join(tmp, "args.json"), "--mandate", mf];
+  expect(cli([...base, "--approval", join(tmp, "a.json"), "--for", NOBODY]).code).not.toBe(0);
+  for (const v of [null, ""]) {
+    writeFileSync(join(tmp, "b.json"), JSON.stringify({ ...a, on_behalf_of: v }));
+    expect(cli([...base, "--approval", join(tmp, "b.json")]).code).not.toBe(0);
+  }
+});
+
+test("R48b-D (N-2) signed_only needs approvers; verify: a typed approved_by on a plain call is unapproved", async () => {
+  await expect(verifyWith({ on_behalf: "deny", on_behalf_actions: { answer: "signed_only" } }, [{ decision: "ask", approvedBy: "person:anyone@x.com" }])).rejects.toThrow("needs approvers");
+  // A summary that slipped through (older issuer): verify still refuses the typed name.
+  recordAction(callerDir, { agent: CALLER, action: "answer", argsSha256: ARGS_SHA, outcome: "ok", decision: "ask", approvedBy: "person:anyone@x.com" });
+  const summary = { actions: ["answer"], on_behalf: "deny" as const, on_behalf_actions: { answer: "signed_only" as const } };
+  const p = actProblemsAll(summary, readReceipts(callerDir).map((x) => x.receipt));
+  expect(p.map((x) => x.problem)).toEqual(["unapproved"]);
+  expect(p[0]!.detail).toContain("signed approval");
+});
+
+test("R48b-E verify with the revocation list: a key_compromise-revoked requester's request does not count", async () => {
+  const gq = makeOnBehalfRequest(folderPrivateKey(join(tmp, "gone")), { requester: GONE, agent: CALLER, action: "answer", argsSha256: ARGS_SHA, executorKeySha256: callerExec() });
+  const r = await verifyWith({ on_behalf: "own_mandate", on_behalf_requires_signature: true }, [{ onBehalfOf: GONE, onBehalfRequest: gq }], [certs[GONE]!]);
+  expect(problems(r)).toEqual(["requester_unsigned"]);
+});
+
+test("R48b-F a request's amount is an exact string: 1.0 is not 1, usd is refused", async () => {
+  const m = loadMandate(writeMandate({ actions: ["pay"], on_behalf: "own_mandate", on_behalf_requires_signature: true })).doc;
+  const q = sign({ action: "pay", amount: "1.0", currency: "USD" });
+  const r = await checkOnBehalf(callerDir, m, { agent: CALLER, requester: PEER, request: q, action: "pay", amount: "1", currency: "USD", args_sha256: ARGS_SHA, executor_key_sha256: callerExec(), forCert: certs[PEER] }, status());
+  expect(r.ok).toBe(false);
+  expect(() => sign({ action: "pay", amount: "1", currency: "usd" })).toThrow();
+});
+
+test("R48b-G (N-2) signed_only plain call via CLI: refused without approvers, ask (exit 4) with them", () => {
+  writeFileSync(join(tmp, "args.json"), JSON.stringify(ARGS));
+  const base = ["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "delete_customer", "--args-file", join(tmp, "args.json"), "--mandate"];
+  const bad = cli([...base, writeMandate({ on_behalf: "deny", on_behalf_actions: { delete_customer: "signed_only" } })]);
+  expect([0, 4]).not.toContain(bad.code);
+  expect(JSON.stringify(bad.json)).toContain("needs approvers");
+  expect(cli([...base, writeMandate({ on_behalf: "deny", on_behalf_actions: { delete_customer: "signed_only" }, approvers: APPROVERS })]).code).toBe(4);
+});
+
+test("R48b-E2 (N-3) verify with no valid revocation list: a signed request is requester_status_unknown", async () => {
+  const gq = makeOnBehalfRequest(folderPrivateKey(join(tmp, "gone")), { requester: GONE, agent: CALLER, action: "answer", argsSha256: ARGS_SHA, executorKeySha256: callerExec() });
+  const req = buildRequest(callerDir, { id: CALLER, operator: "Acme", domain: "acme.com", mandateFile: writeMandate({ on_behalf: "own_mandate", on_behalf_requires_signature: true }) });
+  const certFile = join(tmp, "caller-cert.json");
+  writeFileSync(certFile, JSON.stringify(selfDeclare(callerDir, req)));
+  recordAction(callerDir, { agent: CALLER, action: "answer", argsSha256: ARGS_SHA, outcome: "ok", decision: "allow", onBehalfOf: GONE, onBehalfRequest: gq });
+  writeFileSync(join(tmp, "receipts.jsonl"), readReceipts(callerDir).map((x) => x.line).join("\n") + "\n");
+  const opts = { offline: true, receiptsFile: join(tmp, "receipts.jsonl"), forCerts: [certs[GONE]!], issuerFile: join(reg, PATHS.issuer) };
+  const none = (await verifyTarget(certFile, opts)).results[0]!.receipts!;
+  expect(none.problems.map((p) => p.problem)).toEqual(["requester_status_unknown"]);
+  // A list that does not verify (bad_revocation_list) is not available either.
+  const list = JSON.parse(readFileSync(join(reg, PATHS.revoked), "utf8"));
+  writeFileSync(join(tmp, "bad-revoked.json"), JSON.stringify({ ...list, entries: [] }));
+  const bad = (await verifyTarget(certFile, { ...opts, revokedFile: join(tmp, "bad-revoked.json") })).results[0]!.receipts!;
+  expect(bad.problems.map((p) => p.problem)).toEqual(["requester_status_unknown"]);
+});
+
+test("N-4: a request reserved before an approval that cannot be reserved is given back", () => {
+  writeFileSync(join(tmp, "args.json"), JSON.stringify(ARGS));
+  const mf = writeMandate({ actions: ["pay"], human_approval_over: "100.00 USD", approvers: APPROVERS, on_behalf: "own_mandate" });
+  const q = sign({ action: "pay", amount: "150.00", currency: "USD" });
+  writeFileSync(join(tmp, "q.json"), JSON.stringify(q));
+  const a = makeApproval(privateKeyFromPem(JANE.privatePem), { agent: CALLER, action: "pay", amount: "150.00", currency: "USD", argsSha256: ARGS_SHA, onBehalfOf: PEER, by: "person:jane@acme.com" });
+  writeFileSync(join(tmp, "a.json"), JSON.stringify(a));
+  expect(reserveNonce(callerDir, a.nonce, {})).toBe(true); // another call took the approval
+  const r = cli(["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", "150.00", "--currency", "USD", "--args-file", join(tmp, "args.json"), "--mandate", mf, "--approval", join(tmp, "a.json"), "--for", PEER, "--for-request", join(tmp, "q.json"), "--for-cert", certs[PEER]!, "--registry", reg, "--status-max-age", "0"]);
+  expect(r.code).toBe(4);
+  expect(existsSync(join(onBehalfDir(callerDir), q.nonce))).toBe(false); // the requester's request still works
+});
+
+test("arg_rules + on behalf (both): bad recipient denies, good one with a signed request allows, approval needs args_sha256", () => {
+  const PAYER_DIR = join(tmp, "payer");
+  const mf = writeMandate({ actions: ["pay"], on_behalf: "both", human_approval_over: "50.00 USD", approvers: APPROVERS, arg_rules: { pay: { to: { email_domain: ["acme.com"] } } } });
+  const call = (to: string, amount: string, extra: string[] = []) => {
+    const f = join(tmp, `args-${to}-${amount}.json`);
+    writeFileSync(f, JSON.stringify({ to }));
+    const q = makeOnBehalfRequest(folderPrivateKey(PAYER_DIR), { requester: PAYER, agent: CALLER, action: "pay", argsSha256: sha(readFileSync(f)), executorKeySha256: callerExec(), amount, currency: "USD" });
+    const qf = join(tmp, `q-${to}-${amount}.json`);
+    writeFileSync(qf, JSON.stringify(q));
+    return { f, qf, run: (more: string[] = []) => cli(["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", amount, "--currency", "USD", "--args-file", f, "--mandate", mf, "--for", PAYER, "--for-request", qf, "--for-cert", certs[PAYER]!, "--registry", reg, "--status-max-age", "0", ...extra, ...more]) };
+  };
+  // Bad recipient: the argument rule denies, before the on-behalf check.
+  const bad = call("eve@evil.com", "10.00").run();
+  expect(bad.code).toBe(3);
+  expect(bad.json.why).toContain("arg_rules");
+  // Good recipient, valid signed request from a requester whose mandate allows pay: allow.
+  const good = call("bob@acme.com", "10.00").run();
+  expect(good.code).toBe(0);
+  expect(good.json).toMatchObject({ decision: "allow", on_behalf: { ok: true, signed: true } });
+  expect(good.json.args_checked).toEqual(["to"]);
+  // Over human_approval_over: ask. An approval without args_sha256 is refused (arg_rules), even with on_behalf_of.
+  const big = call("bob@acme.com", "60.00");
+  const noArgs = makeApproval(privateKeyFromPem(JANE.privatePem), { agent: CALLER, action: "pay", amount: "60.00", currency: "USD", onBehalfOf: PAYER, by: "person:jane@acme.com" });
+  writeFileSync(join(tmp, "no-args.json"), JSON.stringify(noArgs));
+  const refused = big.run(["--approval", join(tmp, "no-args.json")]);
+  expect(refused.code).toBe(4);
+  expect(refused.json.approval.problems.join()).toContain("args_sha256");
+  const withArgs = makeApproval(privateKeyFromPem(JANE.privatePem), { agent: CALLER, action: "pay", amount: "60.00", currency: "USD", argsSha256: sha(readFileSync(big.f)), onBehalfOf: PAYER, by: "person:jane@acme.com" });
+  writeFileSync(join(tmp, "with-args.json"), JSON.stringify(withArgs));
+  expect(big.run(["--approval", join(tmp, "with-args.json")]).code).toBe(0);
+});
+
+test("both: the requester's own arg_rules apply to the call's arguments (check); verify warns it cannot re-check them", async () => {
+  const id = "agent:strict.com/r";
+  const dir = join(tmp, "strict");
+  mkdirSync(dir, { recursive: true });
+  const rmf = join(tmp, "strict-mandate.json");
+  writeFileSync(rmf, JSON.stringify({ v: 1, type: "stet-mandate", agent: id, actions: ["answer"], arg_rules: { answer: { id: { one_of: ["c-1"] } } }, signed_by: "person:ops@x.com" }));
+  const c = issueIntoState(state, buildRequest(dir, { id, operator: "X", domain: "strict.com", mandateFile: rmf }), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: "https://registry.test" });
+  buildRegistry(state, reg, { url: "https://registry.test" });
+  writeFileSync(join(tmp, "strict.json"), JSON.stringify(c));
+  const m = { on_behalf: "both" };
+  expect(await check(m, { requester: id, forCert: join(tmp, "strict.json"), args: { id: "c-1" } })).toMatchObject({ ok: true });
+  const no = await check(m, { requester: id, forCert: join(tmp, "strict.json"), args: { id: "c-2" } });
+  expect(no).toMatchObject({ ok: false, code: "requester_not_allowed" });
+  expect(no.why).toContain("arg_rules");
+  expect(await check(m, { requester: id, forCert: join(tmp, "strict.json") })).toMatchObject({ ok: false, code: "requester_not_allowed" }); // no arguments: fail closed
+  const v = await verifyWith(m, [{ onBehalfOf: id }], [join(tmp, "strict.json")]);
+  expect(problems(v)).toEqual([]);
+  expect(v.warnings?.join() ?? "").toContain("requester_args_unchecked");
+});

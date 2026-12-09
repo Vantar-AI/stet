@@ -290,7 +290,7 @@
             },
             "on_behalf_actions": {
               "type": "object",
-              "description": "Since 0.16: copied from the mandate. The on_behalf mode per action.",
+              "description": "Since 0.16: copied from the mandate. The on_behalf mode per action. signed_only needs approvers.",
               "additionalProperties": { "enum": ["deny", "own_mandate", "both", "signed_only"] }
             },
             "on_behalf_requires_signature": {

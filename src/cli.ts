@@ -100,7 +100,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe] [--args-file f|-]
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]]
-             [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>]]
+             [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
                                (0.16) the call is made for another agent: the mandate's on_behalf decides (deny,
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
@@ -134,6 +134,7 @@ Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy i
           [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30]
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
           [--peer-certs a.json,b.json]   (0.16) requesters' certificates for calls made on behalf of another agent
+          [--nonce-dir d]                (0.16) a nonce store for signed requests shared by gateways and replicas (or STET_NONCE_DIR)
                                          (params._meta "stet/on_behalf_of"); others are looked up in the registry
                                Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
                                and gets an act receipt signed with the gateway key (checked_by: gateway)
@@ -1069,6 +1070,10 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
     if (!/^\d{1,9}$/.test(v) || Number(v) < min) die(`--${k} must be a whole number, at least ${min}`);
     return Number(v);
   };
+  // --nonce-dir (since 0.16): one nonce store for the requests of all gateways and replicas of this agent.
+  const nonceDir = str(flags, "nonce-dir");
+  if (flags["nonce-dir"] === true) die("--nonce-dir needs a directory");
+  if (nonceDir) process.env.STET_NONCE_DIR = resolve(nonceDir);
   const grace = int("cancel-grace", 0);
   const maxSessions = int("max-sessions", 1);
   const idle = int("session-idle", 1);
@@ -1100,9 +1105,11 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
   // A value flag without a value (--amount --observe) is an error, never a boolean (review G-001).
-  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at", "for", "for-cert", "for-request", "requester", "executor-key"]) {
+  for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at", "for", "for-cert", "for-request", "requester", "executor-key", "nonce-dir"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
+  // --nonce-dir (since 0.16), else STET_NONCE_DIR: a nonce store shared by replicas of one agent (signed requests).
+  if (str(flags, "nonce-dir")) process.env.STET_NONCE_DIR = resolve(str(flags, "nonce-dir")!);
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
@@ -1217,7 +1224,11 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       // Valid: the approval's nonce is reserved for this call (.stet/approvals/<nonce>), so a parallel call cannot use it too.
       if (approvalDoc && r.decision === "ask") {
         if (A.reserveNonce(root, approvalDoc.nonce, { agent: approvalDoc.agent, action, args_sha256: approvalDoc.args_sha256 })) approval = { approved_by: approvalDoc.approver, reserved: true };
-        else approval = { problems: ["this approval is reserved by another call already (same nonce): ask the person again"] };
+        else {
+          approval = { problems: ["this approval is reserved by another call already (same nonce): ask the person again"] };
+          // The call will not run: give the requester's request back (review N-4).
+          if (obo?.nonce && !observe) (await import("./onbehalfcheck")).releaseRequest(root, obo.nonce);
+        }
       }
       // --observe: report the decision but never block (shadow mode before you enforce).
       if (!observe) process.exitCode = r.decision === "allow" || (r.decision === "ask" && approval?.approved_by) ? 0 : r.decision === "ask" ? 4 : 3;

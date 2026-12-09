@@ -45,6 +45,8 @@ export function parseOnBehalf(d: Record<string, unknown>, where = "mandate"): On
       map[k] = v as ActionMode;
     }
     out.on_behalf_actions = map;
+    // signed_only lets a plain call run only with a person's signed approval: without approvers, a typed name would do.
+    if (Object.values(map).includes("signed_only") && !(Array.isArray(d.approvers) && d.approvers.length > 0)) throw new Error(`${where}: signed_only in on_behalf_actions needs approvers (who may sign the approval for a plain call)`);
   }
   if (sig !== undefined) {
     if (sig !== true) throw new Error(`${where}: on_behalf_requires_signature must be true or left out`);

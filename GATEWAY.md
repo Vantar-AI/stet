@@ -93,7 +93,9 @@ In a swarm, the client may run a call for another agent. It names that agent in 
 - A malformed `stet/on_behalf_of`, the gateway's own agent id, or a request without `stet/on_behalf_of` is `on_behalf_denied`. A mandate without `on_behalf` denies every call that names a requester.
 - The receipt gets `on_behalf_of` and, when given, `on_behalf_request`, also for a blocked call. An `approval_required` error names `on_behalf_of` in its `approval_request`, and its `stet act approve` command has `--for`: the approval is valid only for a call made for that agent. `_meta` goes upstream unchanged.
 - A signed request must name the gateway key as `executor_key_sha256` (`stet act request --executor-key <gateway.pub.pem or the certificate>`), and its `args_sha256` is the canonical JSON hash (`stet act request --canonical`). With an amount, it must name the mapped amount and currency.
-- A plain call (no `_meta`) to an action marked `signed_only` in `on_behalf_actions` is `approval_required`: it runs only with a person's approval.
+- A plain call (no `_meta`) to an action marked `signed_only` in `on_behalf_actions` is `approval_required`: it runs only with a person's approval (the mandate must list `approvers`).
+- Replicas: `--nonce-dir <dir>` (or `STET_NONCE_DIR`) gives several gateways of one agent one store for request nonces, so a signed request runs once in all of them. If no approval can be reserved, the reserved request is given back.
+- With `arg_rules`, the gateway checks them on `arguments` before the on-behalf check. In mode `both` the requester's `arg_rules` apply to the same arguments.
 - Without `stet/on_behalf_request`, the requester is the client's claim. A client that leaves `_meta` out makes a normal call, checked only against the gateway agent's mandate, unless the action is `signed_only`. Set `on_behalf_requires_signature` so that a named requester must have signed the call.
 
 ## Mapping
