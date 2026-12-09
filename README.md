@@ -183,7 +183,7 @@ The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a fa
 
 ![stet act check: share_report to team@acme.com is allowed, to attacker@evil.example and with a hidden bcc it is denied](docs/media/recipient-limits.gif)
 
-Demo: [examples/recipient-demo](examples/recipient-demo/).
+Demo: [examples/recipient-demo](examples/recipient-demo/). Full swarm-attack replay through `stet gateway` (planted lines, a peer asking for a restricted call, a signed approval, the kill switch, an auditor's check): [examples/trust-demo](examples/trust-demo/).
 
 Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
 
