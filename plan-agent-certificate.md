@@ -11,7 +11,7 @@ Direction (Malte, 05.12.2026): Stet is a for-profit business. Vantar Group LLC o
 2. Vantar Group LLC owns the Stet Standard (spec text and versions), the "Stet Certified" mark, the Stet root key and the registry. The code (CLI, verify library, MCP tool) stays MIT, so every agent stack can read and check certificates for free.
 3. Only certificates that chain to the Stet root show "Stet Certified". Other parties can only issue as **licensed Stet auditors** under our root.
 4. Four revenue lines: certificate issuing per agent, registry and verification API for platforms, audits, auditor licenses (fee plus royalty per certificate).
-5. Levels: Self-declared (free), Verified (USD 1,500 per agent per year), Audited (from USD 12,000 per agent per year).
+5. Levels: Self-declared (free), Verified and Audited (price on request, quoted per agent).
 6. A buyer runs `npx @stetdev/stet agent verify <agent>`, opens `https://<registry>/a/<id>`, or calls the MCP tool `stet_agent_verify`.
 7. The moat is the registry: every issued, renewed and revoked certificate plus receipt history in one signed public log. Buyers check there, so operators must be there.
 8. v0 is static files on Cloudflare Pages and a manual check by Malte. Automation and a paid API come when volume needs them.
@@ -124,8 +124,8 @@ Rules:
 | Level | Who signs | What is checked | Shows the mark | Price |
 |---|---|---|---|---|
 | **Self-declared** | The operator's own key | Nothing by Stet. Format and signature valid. | No. Label: "Self-declared, not checked by Stet" | Free |
-| **Verified** | Stet issuing key | Legal entity, domain control, key possession, mandate signed by a named responsible person, receipts chain valid, 30-minute call | "Stet Certified Agent: Verified" | USD 1,500 per agent per year |
-| **Audited** | Stet issuing key (Stet or licensed auditor did the work) | All of Verified, plus: 30 days of receipts reviewed, mandate limits tested in a sandbox, facts folder `stet check --strict` clean, quarterly re-review | "Stet Certified Agent: Audited" | From USD 12,000 per agent per year (quote) |
+| **Verified** | Stet issuing key | Legal entity, domain control, key possession, mandate signed by a named responsible person, receipts chain valid, 30-minute call | "Stet Certified Agent: Verified" | On request |
+| **Audited** | Stet issuing key (Stet or licensed auditor did the work) | All of Verified, plus: 30 days of receipts reviewed, mandate limits tested in a sandbox, facts folder `stet check --strict` clean, quarterly re-review | "Stet Certified Agent: Audited" | From On request (quote) |
 
 ### 2.4 Validity, renewal, revocation
 
@@ -172,14 +172,14 @@ Later (v1): agents sign HTTP requests with `receipt_key` and send `Stet-Agent: <
 
 | Line | Price | Why this number |
 |---|---|---|
-| **Issuing: Verified** | USD 1,500 per agent per year. 10-agent pack USD 12,000 per year. Enterprise (unlimited agents of one operator): from USD 50,000 per year. | About 3 hours of manual work in year 1, later minutes when automated. Far below an ISO 42001 audit (USD 6k to 15k fee). Small enough for a card payment. |
-| **Issuing: Audited** | From USD 12,000 per agent per year, quoted | About 3 to 4 days of work per year. Same band as a small ISO 42001 audit, but per agent and with live receipts. |
-| **Registry and verification API** | Verify through CLI, MCP and the verify page: free, always. API: free up to 10,000 calls per month. Platform: USD 1,000 per month (bulk verify, webhooks, receipt history, 99.9% SLA). Insurer data feed: from USD 25,000 per year. | Free verify spreads the mark. Platforms and insurers that build on the registry pay for volume, uptime and history. |
-| **Audits** | Audited level work, plus incident review after a mandate breach (from USD 5,000) | Revenue per hour is high, it also trains the checklist that auditors will use. |
-| **Auditor licenses** | USD 10,000 per year per firm plus USD 300 royalty per certificate issued through them | Lets audit firms (SOC 2 / ISO firms, ZeroSlide-type agencies) sell Stet certificates. Scales issuing without Vantar staff. Schellman for AIUC-1 is the pattern. |
+| **Issuing: Verified** | On request, quoted per agent. | About 3 hours of manual work per agent per year. |
+| **Issuing: Audited** | On request, quoted per agent. | About 3 to 4 days of work per year. |
+| **Registry and verification API** | Verify through CLI, MCP and the verify page: free, always. Paid API tiers: on request. | Free verify spreads the mark. Platforms and insurers that build on the registry pay for volume, uptime and history. |
+| **Audits** | Audited level work, plus incident review after a mandate breach | Revenue per hour is high, it also trains the checklist that auditors will use. |
+| **Auditor licenses** | Annual license plus a fee per certificate, terms private | Lets audit firms (SOC 2 / ISO firms, ZeroSlide-type agencies) sell Stet certificates. Scales issuing without Vantar staff. Schellman for AIUC-1 is the pattern. |
 | **Marketplace / network partnership** | Revenue share, or a per-agent fee the platform pays to list "Stet Certified" agents | Only after the first marketplace requires the certificate. |
 
-Prices in USD, invoiced by Vantar Group LLC (Stripe). No public discount or pilot price. Prices to review after the first 10 sales.
+Prices are not public. Invoiced in USD by Vantar Group LLC (Stripe). No public discount or pilot price.
 
 ### 4.2 Who must REQUIRE the certificate
 

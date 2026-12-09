@@ -114,5 +114,5 @@ Decision (05.12.2026): a separate page, not mandatory.
 - **Not mandatory.** No law requires a Stet audit, and claiming that would be false. Stet software and Verified work without it.
 - **Recommended** when the agent moves money alone, quotes prices or policies in finance, insurance or health, or an insurer or buyer asks how it was tested. The page has a "Which level you need" table with these cases.
 - **Later, a soft requirement inside Stet itself:** a `stet deal verify` option `--min-level audited` for buyers who want only audited counterparties above an amount. That makes the audit required by the market, not by us. Build it only when a buyer asks.
-- Page content comes from `REQUIRED_CHECKS.audited` and AGENT-CERT.md: every check id, how it runs (6 steps), what you get, price from USD 12,000 per agent per year.
+- Page content comes from `REQUIRED_CHECKS.audited` and AGENT-CERT.md: every check id, how it runs (6 steps), what you get, price on request.
 - Form: POST waitlist.vantar.xyz/audit. Stored in D1 `audit_requests`, then mailed by Cloudflare Email Routing to the secret `NOTIFY_TO`. PR 0xShortx/vantar#22. Needs Malte: migration, secret, worker deploy, then one test request.
