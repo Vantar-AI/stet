@@ -250,7 +250,7 @@ c=$?
 bun -e '
 const r = JSON.parse(await Bun.file("verify.json").text()).results[0];
 const rc = r.receipts ?? {};
-const short = (w) => w.replace(/receipt [0-9a-f-]{36}: /, "").slice(0, 120);
+const short = (w) => w.replace(/receipt [0-9a-f-]{36}: /, "").slice(0, 135);
 console.log(`  ${r.valid ? "VALID" : "NOT VALID"}: ${r.label ?? r.status}${r.reasons?.length ? ` (${r.reasons.join(", ")})` : ""}`);
 console.log(`  receipts: ${rc.count} checked, ${rc.problems?.length ?? "?"} problems, signed by the gateway: ${rc.checked_by?.gateway} of ${rc.count}`);
 for (const w of r.warnings ?? []) console.log(`  warning: ${short(w)}`);
