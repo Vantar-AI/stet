@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { keyFingerprint } from "../src/keys";
 import { splitPem } from "../src/tee";
 import { PINNED_NVIDIA_ROOT_SHA256 } from "../src/tee-roots";
-import { driverVersion, NVIDIA_SIG_LEN, nvidiaEvidenceDigest, nvidiaGpuPolicyProblems, type NvidiaGpuEvidence, type NvidiaGpuPolicy, parseOcspResponse, parseSpdmReport, tokenRefusal, vbiosVersion, verifyNvidiaGpu } from "../src/tee-nvidia";
+import { driverVersion, NVIDIA_ANY, NVIDIA_SIG_LEN, nvidiaEvidenceDigest, nvidiaGpuPolicyProblems, type NvidiaGpuEvidence, type NvidiaGpuPolicy, parseOcspResponse, parseSpdmReport, tokenRefusal, vbiosVersion, verifyNvidiaGpu } from "../src/tee-nvidia";
 
 const V = join(import.meta.dir, "vectors", "attestation");
 const HOP = join(V, "nvidia-hopper");
@@ -24,7 +24,13 @@ const parsed = parseSpdmReport(report);
 const measurementsOf = (r: typeof parsed, idx: number[]) => Object.fromEntries(idx.map((i) => [String(i), [r.measurements.get(i + 1)!.toString("hex")]]));
 // Non-zero measurement indexes of the sample (RIM index = SPDM block index - 1).
 const ACTIVE = [1, 2, 3, 4, 5, 6, 7, 9, 11, 21, 22, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40];
-const policy: NvidiaGpuPolicy = { measurements: measurementsOf(parsed, ACTIVE), driver_versions: ["550.90.07"], vbios_versions: ["96.00.9f.00.01"] };
+// Every block of the report: the non-zero ones with their value, the others "any" (as inactive RIM entries).
+const fullMeasurements = (): NvidiaGpuPolicy["measurements"] => {
+  const m: NvidiaGpuPolicy["measurements"] = {};
+  for (const b of parsed.measurements.keys()) m[String(b - 1)] = NVIDIA_ANY;
+  return { ...m, ...measurementsOf(parsed, ACTIVE) };
+};
+const policy: NvidiaGpuPolicy = { measurement_count: 64, measurements: fullMeasurements(), driver_versions: ["550.90.07"], vbios_versions: ["96.00.9f.00.01"] };
 const ev = (over: Partial<NvidiaGpuEvidence> = {}): NvidiaGpuEvidence => ({ arch: "hopper", report, certs, ocsp, ...over });
 const problems = (r: { problems: { problem: string }[] }) => [...new Set(r.problems.map((p) => p.problem))];
 const flip = (b: Buffer, at: number) => {
@@ -156,7 +162,9 @@ describe("the real nvtrust Hopper report", () => {
   test("chain order, count and leaf swaps fail", () => {
     expect(problems(verifyNvidiaGpu(ev({ certs: certs.slice(0, 4) }), NONCE, policy, AT))).toEqual(["bad_chain"]);
     expect(problems(verifyNvidiaGpu(ev({ certs: [...certs].reverse() }), NONCE, policy, AT))).toContain("bad_chain");
-    expect(problems(verifyNvidiaGpu(ev({ certs: [certs[1]!, certs[1]!, ...certs.slice(2)] }), NONCE, policy, AT))).toContain("bad_chain"); // the BROM as leaf: a CA
+    const bromAsLeaf = verifyNvidiaGpu(ev({ certs: [certs[1]!, certs[1]!, ...certs.slice(2)] }), NONCE, policy, AT);
+    expect(problems(bromAsLeaf)).toContain("bad_chain");
+    expect(bromAsLeaf.problems.map((p) => p.detail)).toContain("the leaf is a CA certificate");
     expect(problems(verifyNvidiaGpu(ev({ certs: ["junk", ...certs.slice(1)] }), NONCE, policy, AT))).toEqual(["bad_chain"]);
   });
 
@@ -187,7 +195,7 @@ describe("the real nvtrust Hopper report", () => {
     expect(verifyNvidiaGpu(ev(), NONCE, { ...policy, ocsp_max_age_hours: 1 }, new Date("2026-12-09T09:00:00Z")).ok).toBe(true);
   });
 
-  test("OCSP: a flipped byte in an answer fails", () => {
+  test("OCSP: a byte flipped at offset 200 or a truncated answer fails", () => {
     for (const i of [0, 1, 2]) {
       const bad = [...ocsp];
       bad[i] = flip(ocsp[i]!, 200); // inside the signed ResponseData
@@ -205,7 +213,12 @@ describe("the real nvtrust Hopper report", () => {
     // Two allowed values for one index: one matches.
     const m2 = { ...policy.measurements, "2": ["00".repeat(48), policy.measurements["2"]![0]!] };
     expect(verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: m2 }, AT).ok).toBe(true);
-    expect(problems(verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: { "70": ["00".repeat(48)] } }, AT))).toEqual(["measurement_not_allowed"]);
+    // An index the report does not have (the policy lists 64 keys, one of them unknown to the report).
+    const m3: NvidiaGpuPolicy["measurements"] = { ...policy.measurements, "70": ["00".repeat(48)] };
+    delete m3["63"];
+    const r3 = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: m3 }, AT);
+    expect(problems(r3)).toEqual(["measurement_not_allowed"]);
+    expect(r3.problems.map((p) => p.detail)).toEqual(expect.arrayContaining([expect.stringMatching(/no measurement at RIM index 70/), expect.stringMatching(/RIM index 63 that the policy does not list/)]));
   });
 
   test("Blackwell and unknown architectures are refused", () => {
@@ -262,7 +275,7 @@ describe("synthetic chain under a test root", () => {
     expect(problems(verifyNvidiaGpu(tEv({ ocsp: tOcsp("ocsp-brom-no-next-update.der") }), T_NONCE, policy, T_AT, [tRoot]))).toEqual(["ocsp_stale"]);
     expect(parseOcspResponse(tOcsp()[2]!).responderId.byName).toBeDefined();
   });
-  test("an OCSP answer signed by another responder of the right name fails", () => {
+  test("a real NVIDIA answer in the synthetic chain fails: its CertID is for another certificate", () => {
     // A real NVIDIA answer in the synthetic chain: CertID is for another certificate.
     expect(problems(verifyNvidiaGpu(tEv({ ocsp: [ocsp[0]!, ...tOcsp().slice(1)] }), T_NONCE, policy, T_AT, [tRoot]))).toEqual(["ocsp_invalid"]);
   });
@@ -275,6 +288,132 @@ describe("synthetic chain under a test root", () => {
     const c = Buffer.from(tReport);
     sign("sha384", c.subarray(0, c.length - NVIDIA_SIG_LEN), { key: createPrivateKey(privateKey.export({ type: "pkcs8", format: "pem" })), dsaEncoding: "ieee-p1363" }).copy(c, c.length - NVIDIA_SIG_LEN);
     expect(problems(verifyNvidiaGpu(tEv({ report: c }), T_NONCE, policy, T_AT, [tRoot]))).toEqual(["bad_signature"]);
+  });
+});
+
+describe("review F-002: the policy accounts for every measurement block", () => {
+  test("a partial policy is refused (count does not match the listed indexes)", () => {
+    const partial = { ...policy, measurements: { "1": policy.measurements["1"]! } };
+    expect(nvidiaGpuPolicyProblems(partial)).toEqual([expect.stringMatching(/must list every block: 1 indexes for measurement_count 64/)]);
+    expect(problems(verifyNvidiaGpu(ev(), NONCE, partial, AT))).toEqual(["no_policy"]);
+  });
+  test("a partial policy with a matching count fails on the unlisted blocks", () => {
+    const r = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurement_count: 1, measurements: { "1": policy.measurements["1"]! } }, AT);
+    expect(problems(r)).toEqual(["measurement_not_allowed"]);
+    expect(r.problems[0]!.detail).toMatch(/64 measurement blocks, the policy expects 1/);
+    expect(r.problems.filter((p) => /does not list/.test(p.detail)).length).toBe(63);
+  });
+  test("every block is now checked: block 6 (RIM 5) with a value the policy does not allow fails", () => {
+    const m = { ...policy.measurements, "5": ["11".repeat(48)] };
+    const r = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: m }, AT);
+    expect(problems(r)).toEqual(["measurement_not_allowed"]);
+    expect(r.problems[0]!.detail).toMatch(/RIM index 5/);
+  });
+  test("a full policy passes; \"any\" marks a block whose value is not checked", () => {
+    expect(verifyNvidiaGpu(ev(), NONCE, policy, AT).ok).toBe(true);
+    const allAny: NvidiaGpuPolicy["measurements"] = {};
+    for (let i = 0; i < 64; i++) allAny[String(i)] = NVIDIA_ANY;
+    expect(verifyNvidiaGpu(ev(), NONCE, { ...policy, measurements: allAny }, AT).ok).toBe(true);
+    expect(nvidiaGpuPolicyProblems({ ...policy, measurements: { ...policy.measurements, "0": "all" } })).toEqual([expect.stringMatching(/must be "any" or a non-empty list/)]);
+    expect(nvidiaGpuPolicyProblems({ ...policy, measurement_count: undefined })).toEqual([expect.stringMatching(/measurement_count must be a whole number/)]);
+  });
+  test("the wrong measurement count fails", () => {
+    const m: NvidiaGpuPolicy["measurements"] = { ...policy.measurements, "64": NVIDIA_ANY };
+    const r = verifyNvidiaGpu(ev(), NONCE, { ...policy, measurement_count: 65, measurements: m }, AT);
+    expect(r.problems.map((p) => p.detail)).toEqual(expect.arrayContaining([expect.stringMatching(/64 measurement blocks, the policy expects 65/), expect.stringMatching(/no measurement at RIM index 64/)]));
+  });
+});
+
+describe("review F-004 / F-007: one check per test, with its detail", () => {
+  const detail = (r: { problems: { detail: string }[] }) => r.problems.map((p) => p.detail);
+  const withAnswer = (i: number, a: Buffer): Buffer[] => {
+    const o: Buffer[] = [...ocsp];
+    o[i] = a;
+    return o;
+  };
+  const find = (b: Buffer, hex: string) => {
+    const at = b.indexOf(Buffer.from(hex, "hex"));
+    expect(at).toBeGreaterThan(0);
+    return at;
+  };
+  test("OCSP signature: the last nonce byte flipped inside a real answer", () => {
+    const a = Buffer.from(ocsp[1]!);
+    const at = find(a, NONCE.toString("hex")) + 31;
+    a[at]! ^= 1;
+    const r = verifyNvidiaGpu(ev({ ocsp: withAnswer(1, a) }), NONCE, policy, AT);
+    expect(problems(r)).toEqual(["ocsp_invalid"]);
+    expect(detail(r)[0]).toMatch(/the signature does not verify/);
+  });
+  test("OCSP responder from a look-alike ICA (same name and SKI, other key)", () => {
+    const r = verifyNvidiaGpu(tEv({ ocsp: tOcsp("ocsp-brom-lookalike-responder.der") }), T_NONCE, policy, T_AT, [tRoot]);
+    expect(problems(r)).toEqual(["ocsp_invalid"]);
+    expect(detail(r)[0]).toMatch(/is not issued by/);
+  });
+  test("OCSP responder outside its validity", () => {
+    const r = verifyNvidiaGpu(tEv({ ocsp: tOcsp("ocsp-brom-expired-responder.der") }), T_NONCE, policy, T_AT, [tRoot]);
+    expect(problems(r)).toEqual(["ocsp_stale"]);
+    expect(detail(r)[0]).toMatch(/the OCSP responder for .* is valid .*2020/);
+  });
+  test("OCSP responderID byKey that is not the responder's key", () => {
+    const a = Buffer.from(ocsp[0]!);
+    a[find(a, "a2160414") + 4]! ^= 1;
+    const r = verifyNvidiaGpu(ev({ ocsp: withAnswer(0, a) }), NONCE, policy, AT);
+    expect(problems(r)).toEqual(["ocsp_invalid"]);
+    expect(detail(r)[0]).toMatch(/responderID is not the responder's key/);
+  });
+  test("OCSP responderID byName that is not the responder's name", () => {
+    const o = tOcsp();
+    const a = Buffer.from(o[2]!);
+    const at = a.indexOf(Buffer.from("Stet TEST OCSP Responder Root", "latin1"));
+    expect(at).toBeGreaterThan(0);
+    a[at]! ^= 0x20; // "s" for "S" in the responderID only (the first occurrence)
+    const r = verifyNvidiaGpu(tEv({ ocsp: [o[0]!, o[1]!, a] }), T_NONCE, policy, T_AT, [tRoot]);
+    expect(problems(r)).toEqual(["ocsp_invalid"]);
+    expect(detail(r)[0]).toMatch(/responderID is not the responder's name/);
+  });
+  test("OCSP signature algorithm other than ecdsa-with-SHA384", () => {
+    const a = Buffer.from(ocsp[0]!);
+    const tbsEnd = find(a, "300a06082a8648ce3d040303"); // the first one after ResponseData is the response sigAlg
+    a[tbsEnd + 11] = 0x02; // ecdsa-with-SHA256
+    const r = verifyNvidiaGpu(ev({ ocsp: withAnswer(0, a) }), NONCE, policy, AT);
+    expect(problems(r)).toEqual(["ocsp_invalid"]);
+    expect(detail(r)[0]).toMatch(/signature must be ECDSA with SHA-384/);
+  });
+  test("OCSP producedAt after the check time", () => {
+    const r = verifyNvidiaGpu(tEv({ ocsp: tOcsp("ocsp-brom-produced-later.der") }), T_NONCE, policy, T_AT, [tRoot]);
+    expect(problems(r)).toEqual(["ocsp_stale"]);
+    expect(detail(r)[0]).toMatch(/producedAt .* is after the check time/);
+  });
+  test("OCSP status unknown has its own problem code", () => {
+    const r = verifyNvidiaGpu(tEv({ ocsp: tOcsp("ocsp-brom-unknown.der") }), T_NONCE, policy, T_AT, [tRoot]);
+    expect(problems(r)).toEqual(["ocsp_unknown"]);
+    expect(detail(r)[0]).toMatch(/is unknown/);
+  });
+  const variant = (i: number, file: string) => {
+    const c = [...tCerts];
+    c[i] = readFileSync(join(TR, file), "utf8");
+    return verifyNvidiaGpu(tEv({ certs: c }), T_NONCE, policy, T_AT, [tRoot]);
+  };
+  test("a CA path length too short for the chain", () => {
+    const r = variant(2, "ica-pathlen0.pem");
+    expect(problems(r)).toEqual(["bad_chain"]);
+    expect(detail(r)).toEqual([expect.stringMatching(/path length 0 is too short/)]);
+  });
+  test("a leaf with keyCertSign", () => {
+    const r = variant(0, "leaf-keycertsign.pem");
+    expect(problems(r)).toEqual(["bad_chain"]);
+    expect(detail(r)).toEqual(["the leaf key usage must be digitalSignature and not keyCertSign"]);
+  });
+  test("a leaf with an unknown critical extension", () => {
+    const r = variant(0, "leaf-critical-ext.pem");
+    expect(problems(r)).toEqual(["bad_chain"]);
+    expect(detail(r)).toEqual(["the leaf has an unknown critical extension 1.2.3.4"]);
+  });
+  test("a leaf with an extKeyUsage (the real NVIDIA leaf has none)", () => {
+    expect(new X509Certificate(certs[0]!).toString()).not.toContain("Extended Key Usage");
+    const r = variant(0, "leaf-eku.pem");
+    expect(problems(r)).toEqual(["bad_chain"]);
+    expect(detail(r)).toEqual(["the leaf has an extKeyUsage: NVIDIA GPU leaves have none"]);
   });
 });
 

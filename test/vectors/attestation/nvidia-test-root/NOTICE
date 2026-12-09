@@ -7,4 +7,8 @@ chain.pem   leaf, BROM, ICA, "NVIDIA GH100 Identity" (test), root; the leaf FWID
 report-other-fwid.bin, chain-other-fwid.pem  the same report signed by a second leaf whose FWID differs (first byte)
 ocsp-*.der  answers for brom / ica / identity with nonce = the report nonce, valid 1 day from generation;
             ocsp-brom-revoked (status revoked), ocsp-brom-no-nonce, ocsp-brom-no-next-update; ocsp-identity names
-            its responder by name, the others by key
+            its responder by name, the others by key; ocsp-brom-unknown (status unknown);
+            ocsp-brom-lookalike-responder (responder issued by a look-alike ICA: same name and SKI, other key);
+            ocsp-brom-expired-responder (responder valid only 2020-01-01..02); ocsp-brom-produced-later
+            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder)
+ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem  chain variants for negative tests

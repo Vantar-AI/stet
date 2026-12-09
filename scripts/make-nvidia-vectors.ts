@@ -114,6 +114,62 @@ answer("identity", "root", "resp-identity", "identity.idx", "ocsp-identity", { b
 answer("brom", "ica", "resp-brom", "brom-revoked.idx", "ocsp-brom-revoked");
 answer("brom", "ica", "resp-brom", "brom.idx", "ocsp-brom-no-nonce", { nonce: false });
 answer("brom", "ica", "resp-brom", "brom.idx", "ocsp-brom-no-next-update", { next: false });
+writeFileSync(T("empty.idx"), "");
+answer("brom", "ica", "resp-brom", "empty.idx", "ocsp-brom-unknown"); // status unknown
+
+// Review F-004 variants.
+// A look-alike ICA: same subject and subjectKeyIdentifier as the ICA, another key. Its responder answers for the BROM.
+const skiHex = ssl("x509", "-in", "ica.pem", "-noout", "-ext", "subjectKeyIdentifier").split("\n")[1]!.trim().replace(/:/g, "");
+issue("ica-lookalike", "/O=Stet test/CN=Stet TEST GH100 Provisioner ICA", "identity", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign", `subjectKeyIdentifier=${skiHex}`, "authorityKeyIdentifier=keyid"], "1012");
+issue("resp-lookalike", "/O=Stet test/CN=Stet TEST OCSP Responder ICA", "ica-lookalike", RESP, "2011");
+answer("brom", "ica", "resp-lookalike", "brom.idx", "ocsp-brom-lookalike-responder");
+// A responder that is valid only in 2020.
+key("resp-old");
+ssl("req", "-new", "-key", "resp-old.key", "-subj", "/O=Stet test/CN=Stet TEST OCSP Responder ICA (2020)", "-out", "resp-old.csr");
+ext("resp-old", RESP);
+ssl("x509", "-req", "-in", "resp-old.csr", "-CA", "ica.pem", "-CAkey", "ica.key", "-set_serial", "0x2012", "-not_before", "20200101000000Z", "-not_after", "20200102000000Z", "-sha384", "-extfile", "resp-old.ext", "-out", "resp-old.pem");
+answer("brom", "ica", "resp-old", "brom.idx", "ocsp-brom-expired-responder");
+// producedAt 2 hours after thisUpdate, re-signed by the BROM responder (signature length kept, so no length changes).
+{
+  const a = readFileSync(join(out, "ocsp-brom.der"));
+  const tAt = a.indexOf(Buffer.from([0x18, 0x0f])); // the first GeneralizedTime in ResponseData is producedAt
+  const produced = a.subarray(tAt + 2, tAt + 17).toString("latin1");
+  const later = new Date(Date.UTC(+produced.slice(0, 4), +produced.slice(4, 6) - 1, +produced.slice(6, 8), +produced.slice(8, 10) + 2, +produced.slice(10, 12), +produced.slice(12, 14)));
+  const txt = later.toISOString().replace(/[-:T]/g, "").slice(0, 14) + "Z";
+  const b = Buffer.from(a);
+  Buffer.from(txt, "latin1").copy(b, tAt + 2);
+  // tbsResponseData: the first SEQUENCE inside BasicOCSPResponse. Find it: OCTET STRING of the basic response.
+  const basicAt = b.indexOf(Buffer.from("06092b0601050507300101", "hex")) + 11; // OID id-pkix-ocsp-basic, then OCTET STRING
+  const hdr = (at: number) => (b[at + 1]! < 0x80 ? 2 : 2 + (b[at + 1]! & 0x7f));
+  const len = (at: number) => (b[at + 1]! < 0x80 ? b[at + 1]! : b.readUIntBE(at + 2, b[at + 1]! & 0x7f));
+  const basicSeq = basicAt + hdr(basicAt);
+  const tbsAt = basicSeq + hdr(basicSeq);
+  const tbs = b.subarray(tbsAt, tbsAt + hdr(tbsAt) + len(tbsAt));
+  const algAt = tbsAt + tbs.length;
+  const sigAt = algAt + hdr(algAt) + len(algAt); // BIT STRING
+  const oldSig = b.subarray(sigAt + hdr(sigAt) + 1, sigAt + hdr(sigAt) + len(sigAt));
+  let sig = Buffer.alloc(0);
+  for (let i = 0; i < 200 && sig.length !== oldSig.length; i++) sig = sign("sha384", tbs, { key: createPrivateKey(readFileSync(T("resp-brom.key"))), dsaEncoding: "der" });
+  if (sig.length !== oldSig.length) throw new Error("could not keep the signature length");
+  sig.copy(b, sigAt + hdr(sigAt) + 1);
+  writeFileSync(join(out, "ocsp-brom-produced-later.der"), b);
+}
+// Chain variants (no report needed: the chain check runs before the signature).
+// An ICA with pathLen 0 (same key and name as the ICA, so the BROM still verifies under it): too short.
+ext("ica-pathlen0", ["basicConstraints=critical,CA:TRUE,pathlen:0", "keyUsage=critical,keyCertSign,cRLSign", "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid"]);
+ssl("req", "-new", "-key", "ica.key", "-subj", "/O=Stet test/CN=Stet TEST GH100 Provisioner ICA", "-out", "ica-pathlen0.csr");
+ssl("x509", "-req", "-in", "ica-pathlen0.csr", "-CA", "identity.pem", "-CAkey", "identity.key", "-set_serial", "0x1022", "-days", "36500", "-sha384", "-extfile", "ica-pathlen0.ext", "-out", "ica-pathlen0.pem");
+// Leaves (same key as the leaf, so the report signature would still verify): keyCertSign, an unknown critical
+// extension, an extKeyUsage.
+const leafVariant = (name: string, lines: string[], serial: string) => {
+  ssl("req", "-new", "-key", "leaf.key", "-subj", "/O=Stet test/CN=GH100 A01 GSP FMC LF (Stet TEST)", "-out", `${name}.csr`);
+  ext(name, [...lines, "subjectKeyIdentifier=hash", "authorityKeyIdentifier=keyid", `2.23.133.5.4.1=DER:${fwidExt.toString("hex")}`]);
+  ssl("x509", "-req", "-in", `${name}.csr`, "-CA", "brom.pem", "-CAkey", "brom.key", "-set_serial", `0x${serial}`, "-days", "36500", "-sha384", "-extfile", `${name}.ext`, "-out", `${name}.pem`);
+};
+leafVariant("leaf-keycertsign", ["keyUsage=critical,digitalSignature,keyCertSign"], "1031");
+leafVariant("leaf-critical-ext", ["keyUsage=critical,digitalSignature", "1.2.3.4=critical,DER:0500"], "1032");
+leafVariant("leaf-eku", ["keyUsage=critical,digitalSignature", "extendedKeyUsage=clientAuth"], "1033");
+for (const n of ["ica-pathlen0", "leaf-keycertsign", "leaf-critical-ext", "leaf-eku"]) writeFileSync(join(out, `${n}.pem`), readFileSync(T(`${n}.pem`)));
 
 writeFileSync(
   join(out, "NOTICE"),
@@ -126,7 +182,11 @@ chain.pem   leaf, BROM, ICA, "NVIDIA GH100 Identity" (test), root; the leaf FWID
 report-other-fwid.bin, chain-other-fwid.pem  the same report signed by a second leaf whose FWID differs (first byte)
 ocsp-*.der  answers for brom / ica / identity with nonce = the report nonce, valid 1 day from generation;
             ocsp-brom-revoked (status revoked), ocsp-brom-no-nonce, ocsp-brom-no-next-update; ocsp-identity names
-            its responder by name, the others by key
+            its responder by name, the others by key; ocsp-brom-unknown (status unknown);
+            ocsp-brom-lookalike-responder (responder issued by a look-alike ICA: same name and SKI, other key);
+            ocsp-brom-expired-responder (responder valid only 2020-01-01..02); ocsp-brom-produced-later
+            (producedAt 2 hours after thisUpdate, re-signed by the BROM responder)
+ica-pathlen0.pem, leaf-keycertsign.pem, leaf-critical-ext.pem, leaf-eku.pem  chain variants for negative tests
 `,
 );
 rmSync(tmp, { recursive: true, force: true });

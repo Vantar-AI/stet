@@ -23,7 +23,10 @@
 //    good, signed by a responder certificate that the certificate's issuer issued for OCSP signing, the nonce
 //    extension equal to the expected nonce, `at` inside thisUpdate..nextUpdate and at most ocsp_max_age_hours after
 //    thisUpdate. Missing, stale or unknown answers fail.
-// 7. Driver version, VBIOS version and measurements (per RIM index) are in the issuer's lists.
+// 7. Driver version and VBIOS version are in the issuer's lists. The policy accounts for every measurement block:
+//    the report has exactly measurement_count blocks, each block's RIM index is listed, and its value is in the list
+//    or the list is the explicit "any" marker. A block the policy does not list fails, so does a listed one that is
+//    missing.
 // Refused before anything else: NRAS tokens and nvtrust local-verifier JWTs (the local verifier signs its result with
 // HS256 and the literal key "secret", so such a token proves nothing). PPCIe (NVSwitch, protected PCIe) evidence is
 // refused in v1. Blackwell is refused until a real Blackwell report is in the test vectors.
@@ -46,11 +49,17 @@ export interface NvidiaGpuEvidence {
 /** The issuer's reference values for one GPU deployment. */
 export interface NvidiaGpuPolicy {
   root_sha256?: string[]; // narrows the pinned NVIDIA roots (SPKI DER sha256); default all pinned
-  measurements: Record<string, string[]>; // RIM index (decimal, 0-based = SPDM block index - 1) -> allowed 96-hex values
+  measurement_count: number; // the number of measurement blocks the report must have (Hopper sample: 64)
+  // RIM index (decimal, 0-based = SPDM block index - 1) -> allowed 96-hex values, or "any" for a block whose value the
+  // issuer does not check (as an inactive RIM entry). Must list every block of the report, measurement_count keys.
+  measurements: Record<string, string[] | typeof NVIDIA_ANY>;
   driver_versions: string[]; // e.g. "550.90.07"
   vbios_versions: string[]; // as nvtrust prints them, lowercase, e.g. "96.00.9f.00.01"
   ocsp_max_age_hours?: number; // 1..24, default 24
 }
+
+/** The explicit marker for a measurement block whose value the issuer does not check. */
+export const NVIDIA_ANY = "any" as const;
 
 export type NvidiaProblem =
   | "bad_evidence"
@@ -67,7 +76,8 @@ export type NvidiaProblem =
   | "ocsp_invalid"
   | "ocsp_stale"
   | "ocsp_nonce_mismatch"
-  | "ocsp_revoked" // status revoked or unknown
+  | "ocsp_revoked"
+  | "ocsp_unknown" // the responder does not know the certificate
   | "driver_not_allowed"
   | "vbios_not_allowed"
   | "measurement_not_allowed"
@@ -579,10 +589,12 @@ function checkOcsp(der: Buffer | undefined, subject: CertInfo, issuer: CertInfo,
   // 3. Nonce, status, time.
   if (!a.nonce) return add("ocsp_nonce_mismatch", `OCSP answer for ${name} has no nonce`);
   if (!a.nonce.equals(nonce)) return add("ocsp_nonce_mismatch", `OCSP answer for ${name}: the nonce is not the expected nonce`);
-  if (a.status !== "good") return add("ocsp_revoked", `OCSP status of ${name} is ${a.status}`);
+  if (a.status === "revoked") return add("ocsp_revoked", `OCSP status of ${name} is revoked`);
+  if (a.status !== "good") return add("ocsp_unknown", `OCSP status of ${name} is ${a.status}`);
   if (!a.nextUpdate) return add("ocsp_stale", `OCSP answer for ${name} has no nextUpdate`);
   const t = at.getTime();
-  if (t < a.thisUpdate.getTime() || t < a.producedAt.getTime()) return add("ocsp_stale", `OCSP answer for ${name} is from ${a.thisUpdate.toISOString()}, after the check time`);
+  if (t < a.thisUpdate.getTime()) return add("ocsp_stale", `OCSP answer for ${name}: thisUpdate ${a.thisUpdate.toISOString()} is after the check time`);
+  if (t < a.producedAt.getTime()) return add("ocsp_stale", `OCSP answer for ${name}: producedAt ${a.producedAt.toISOString()} is after the check time`);
   if (t > a.nextUpdate.getTime()) return add("ocsp_stale", `OCSP answer for ${name} expired ${a.nextUpdate.toISOString()}`);
   if (t - a.thisUpdate.getTime() > maxAgeHours * 3600_000) return add("ocsp_stale", `OCSP answer for ${name} is older than ${maxAgeHours} hours`);
 }
@@ -594,7 +606,7 @@ export function nvidiaGpuPolicyProblems(p: unknown, extraRoots: readonly string[
   const x = p as Record<string, unknown> | null;
   if (!x || typeof x !== "object" || Array.isArray(x)) return ["the GPU policy must be an object"];
   const out: string[] = [];
-  for (const k of Object.keys(x)) if (!["root_sha256", "measurements", "driver_versions", "vbios_versions", "ocsp_max_age_hours"].includes(k)) out.push(`unknown field ${k}`);
+  for (const k of Object.keys(x)) if (!["root_sha256", "measurement_count", "measurements", "driver_versions", "vbios_versions", "ocsp_max_age_hours"].includes(k)) out.push(`unknown field ${k}`);
   for (const r of extraRoots) if (!HEX64.test(r)) out.push(`an extra root must be 64 lowercase hex, got ${JSON.stringify(r)}`);
   if (x.root_sha256 !== undefined) {
     if (!Array.isArray(x.root_sha256) || !x.root_sha256.length || !x.root_sha256.every((r) => typeof r === "string" && HEX64.test(r))) out.push("root_sha256 must be a non-empty list of 64 lowercase hex characters");
@@ -605,8 +617,10 @@ export function nvidiaGpuPolicyProblems(p: unknown, extraRoots: readonly string[
   else
     for (const [k, v] of Object.entries(m)) {
       if (!/^(0|[1-9]\d{0,2})$/.test(k) || +k > 253) out.push(`measurements index ${JSON.stringify(k)} must be a RIM index 0..253 (decimal, no leading zeros)`);
-      if (!Array.isArray(v) || !v.length || !v.every((h) => typeof h === "string" && HEX96.test(h))) out.push(`measurements.${k} must be a non-empty list of 96 lowercase hex characters`);
+      if (v !== NVIDIA_ANY && (!Array.isArray(v) || !v.length || !v.every((h) => typeof h === "string" && HEX96.test(h)))) out.push(`measurements.${k} must be "any" or a non-empty list of 96 lowercase hex characters`);
     }
+  if (!(Number.isInteger(x.measurement_count) && (x.measurement_count as number) >= 1 && (x.measurement_count as number) <= 254)) out.push("measurement_count must be a whole number, 1 to 254");
+  else if (m && typeof m === "object" && !Array.isArray(m) && Object.keys(m).length !== x.measurement_count) out.push(`measurements must list every block: ${Object.keys(m).length} indexes for measurement_count ${x.measurement_count as number}`);
   for (const f of ["driver_versions", "vbios_versions"]) {
     const v = x[f];
     if (!Array.isArray(v) || !v.length || !v.every((s) => typeof s === "string" && /^[0-9a-z._-]{1,32}$/i.test(s))) out.push(`${f} must be a non-empty list of version texts`);
@@ -752,6 +766,9 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
       if (k === 0) {
         if (bc.ca) add("bad_chain", "the leaf is a CA certificate");
         if (!ku || !ku.digitalSignature || ku.keyCertSign) add("bad_chain", "the leaf key usage must be digitalSignature and not keyCertSign");
+        // NVIDIA's Hopper leaf has no extKeyUsage (checked on the nvtrust sample, 2026-12-09). Its key signs SPDM
+        // reports only and no EKU purpose names that, so a leaf with any EKU is not the shape we know: refused.
+        if (c.ext.has(OID_EKU)) add("bad_chain", "the leaf has an extKeyUsage: NVIDIA GPU leaves have none");
       } else {
         if (!bc.ca) add("bad_chain", `${label} is not a CA certificate`);
         if (!ku || !ku.keyCertSign) add("bad_chain", `${label} key usage lacks keyCertSign`);
@@ -788,10 +805,12 @@ function verifyInner(ev: NvidiaGpuEvidence, nonce: Buffer, policy: NvidiaGpuPoli
   // 7. Reference values.
   if (!policy.driver_versions.includes(driver)) add("driver_not_allowed", `driver ${driver} is not in the issuer's list`);
   if (!policy.vbios_versions.includes(vbios)) add("vbios_not_allowed", `VBIOS ${vbios} is not in the issuer's list`);
+  if (rep.measurements.size !== policy.measurement_count) add("measurement_not_allowed", `the report has ${rep.measurements.size} measurement blocks, the policy expects ${policy.measurement_count}`);
+  for (const block of rep.measurements.keys()) if (!Object.hasOwn(policy.measurements, String(block - 1))) add("measurement_not_allowed", `the report has a measurement at RIM index ${block - 1} that the policy does not list`);
   for (const [k, values] of Object.entries(policy.measurements)) {
     const got = rep.measurements.get(Number(k) + 1);
     if (!got) add("measurement_not_allowed", `the report has no measurement at RIM index ${k}`);
-    else if (!values.includes(got.toString("hex"))) add("measurement_not_allowed", `measurement at RIM index ${k} is ${got.toString("hex")}, not in the issuer's list`);
+    else if (values !== NVIDIA_ANY && !values.includes(got.toString("hex"))) add("measurement_not_allowed", `measurement at RIM index ${k} is ${got.toString("hex")}, not in the issuer's list`);
   }
   return done();
 }
