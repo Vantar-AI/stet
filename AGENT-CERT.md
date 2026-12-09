@@ -82,9 +82,11 @@ The operator runs `stet agent init`. It writes `.stet/agent/request.json`: type 
 
 ## Mandate
 
-A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `tool_map` (since 0.13), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `tool_map` (since 0.13), `arg_rules` (since 0.16), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
 
 `approvers` (optional, since 0.13) is a list of `{ "id": "person:<email>", "key": "<Ed25519 SPKI PEM>" }`: the people who may sign approvals for `ask` actions ([RECEIPTS.md](RECEIPTS.md#signed-approvals-since-013)). The summary in the certificate carries the same list, so the issuer signs who may approve. With it, `stet agent verify --receipts` counts an `ask` as approved only with a valid signed approval. A malformed list makes the certificate `bad_format`. Verifiers before 0.13 ignore the field.
+
+`arg_rules` (optional, since 0.16) limits the values of named arguments per action: recipient domains (`email_domain`), URL hosts (`url_host`), fixed values (`one_of`), `max_length` ([RECEIPTS.md](RECEIPTS.md#argument-rules-since-016)). A malformed or unknown rule makes the mandate invalid. The summary in the certificate carries `arg_rules` as written, so `stet agent verify --receipts` can check each `act` receipt's `args_checked` and `args_rules_sha256` against it. A summary with a rule the verifier does not know is `bad_format`. Verifiers before 0.16 ignore the field. Minimum verifier: 0.16.
 
 `tool_map` (optional, since 0.13) maps MCP tool names to actions for `stet gateway`, and names the arguments that hold the amount and currency ([GATEWAY.md](GATEWAY.md#mapping)). It is not in the certificate's summary; the mandate hash covers it.
 
