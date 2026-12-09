@@ -86,7 +86,7 @@ export function moneyArg(args: Record<string, unknown>): string | undefined {
 /** Reason codes of a blocked call (GATEWAY.md). */
 export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed" | OnBehalfCode;
 
-/** The tools/call params._meta keys a client sets for a call made on behalf of another agent (since 0.16). */
+/** The tools/call params._meta keys a client sets for a call made on behalf of another agent (since 0.15). */
 export const META_ON_BEHALF_OF = "stet/on_behalf_of";
 export const META_ON_BEHALF_REQUEST = "stet/on_behalf_request";
 
@@ -96,7 +96,7 @@ export interface ToolMapEntry {
   currency_arg?: string;
   strict_args?: boolean; // only allowed_args (plus amount_arg and currency_arg) may be passed (review F-5)
   allowed_args?: string[];
-  arg_names?: Record<string, string>; // since 0.16: argument name in the mandate's arg_rules -> the tool's argument name
+  arg_names?: Record<string, string>; // since 0.15: argument name in the mandate's arg_rules -> the tool's argument name
 }
 
 const ENTRY_KEYS = ["action", "amount_arg", "currency_arg", "strict_args", "allowed_args", "arg_names"];
@@ -143,7 +143,7 @@ export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMap
 export type Mapped = { ok: true; action: string; amount?: string; currency?: string } | { ok: false; reason: GatewayReason; why: string; action: string };
 
 /**
- * The arguments as the mandate's arg_rules name them (since 0.16), and the names that may pass without a rule.
+ * The arguments as the mandate's arg_rules name them (since 0.15), and the names that may pass without a rule.
  * Own properties only. With arg_names, the rule name reads the named tool argument (that tool argument is consumed),
  * and a call that also passes the rule name itself is refused: the tool could read either one (review F-4).
  * allowed: only the amount and currency arguments (validated as a decimal and an ISO 4217 code). tool_map allowed_args
@@ -241,7 +241,7 @@ export interface GatewayOptions {
   status?: Omit<CertStatusOptions, "gatewayKey">;
   log?: (line: string) => void;
   cancelGraceMs?: number; // a cancelled call waits this long for the upstream's answer (default 30 s)
-  peerCerts?: string[]; // since 0.16: requesters' certificate files; other requesters are looked up in the registry by agent id
+  peerCerts?: string[]; // since 0.15: requesters' certificate files; other requesters are looked up in the registry by agent id
 }
 
 /** Answers the gateway makes up when the call was sent but no upstream answer came: outcome unknown. */
@@ -348,7 +348,7 @@ export class Gateway {
     const args = (argsOk ? rawArgs : {}) as Record<string, unknown>;
     const args_sha256 = sha(canonical(rawArgs ?? null));
     const mapped = argsOk ? mapTool(this.toolMap, tool, args) : ({ ok: false, reason: "bad_arguments", action: this.toolMap?.get(tool)?.action ?? tool, why: "params.arguments must be an object" } as Mapped);
-    // On behalf of another agent (since 0.16): the client names the requester in params._meta. A claim unless signed.
+    // On behalf of another agent (since 0.15): the client names the requester in params._meta. A claim unless signed.
     const meta = p._meta && typeof p._meta === "object" && !Array.isArray(p._meta) ? (p._meta as Record<string, unknown>) : {};
     const forRaw = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_OF) ? meta[META_ON_BEHALF_OF] : undefined;
     const forReq = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_REQUEST) ? meta[META_ON_BEHALF_REQUEST] : undefined;
@@ -561,7 +561,7 @@ interface ReceiptBase {
   currency?: string;
   args_sha256: string;
   started_at: string;
-  args_checked?: string[]; // since 0.16: from decide
+  args_checked?: string[]; // since 0.15: from decide
   args_rules_sha256?: string;
 }
 

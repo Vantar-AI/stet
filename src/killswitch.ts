@@ -16,7 +16,7 @@ export const DEFAULT_STATUS_MAX_AGE = 300; // seconds
 export const stopPath = (root: string) => join(stetDir(root), "agent", "STOP");
 export const statusCachePath = (root: string) => join(stetDir(root), "cache", "status.json");
 /**
- * Since 0.16: requesters' certificates have their own cache, one file per registry, so a requester from another
+ * Since 0.15: requesters' certificates have their own cache, one file per registry, so a requester from another
  * registry never replaces the agent's own status cache (or another registry's peer cache).
  */
 export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
@@ -144,7 +144,7 @@ export interface CertStatusOptions {
   now?: Date;
   on?: string;
   gatewayKey?: string; // stet gateway (GATEWAY.md): the certificate must name this key as agent.gateway_key
-  // Since 0.16 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
+  // Since 0.15 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
   // agent id, Stet issued (never self-declared) and hide no fields; the receipt key is not compared with this folder's.
   peer?: string;
 }

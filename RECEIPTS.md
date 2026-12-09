@@ -39,7 +39,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), and `on_behalf_of` and `on_behalf_request` (0.16, only written for a call made for another agent). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), and `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -57,10 +57,10 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. When it counts, `approved_by` equals its `approver`. When it does not count, `approved_by` is left out and the approval stays as evidence. See [Signed approvals](#signed-approvals-since-013). |
 | `started_at` | no | (0.13) ISO time in UTC when the call started (the time of `stet act check`). Not after `ts`. Approvals are checked at this time. |
 | `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. |
-| `args_checked` | no | (0.16) The names of the mandate's argument rules for this action that passed, sorted. Only when the mandate has `arg_rules` for the action. See [Argument rules](#argument-rules-since-016). |
-| `args_rules_sha256` | with `args_checked` | (0.16) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
-| `on_behalf_of` | no | (0.16) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-016). |
-| `on_behalf_request` | no | (0.16) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
+| `args_checked` | no | (0.15) The names of the mandate's argument rules for this action that passed, sorted. Only when the mandate has `arg_rules` for the action. See [Argument rules](#argument-rules-since-015). |
+| `args_rules_sha256` | with `args_checked` | (0.15) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
+| `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
+| `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -70,7 +70,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 2. The action is not in `actions`: `deny`.
 3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`.
 4. Today's `act` receipts for the action with outcome `ok` or `unknown`, plus this amount, are over `max_per_day`: `deny`. `unknown` (since 0.13) counts because the call may have run. `error` and `blocked` do not count, as before 0.13.
-5. (0.16) The mandate has `arg_rules` for the action: the call's arguments are checked ([Argument rules](#argument-rules-since-016)). No arguments, or a failed rule with `on_fail: "deny"`: `deny`. A failed rule with `on_fail: "ask"`: `ask`.
+5. (0.15) The mandate has `arg_rules` for the action: the call's arguments are checked ([Argument rules](#argument-rules-since-015)). No arguments, or a failed rule with `on_fail: "deny"`: `deny`. A failed rule with `on_fail: "ask"`: `ask`.
 6. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse gives `deny`.
 7. Else `allow`.
 
@@ -89,12 +89,12 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; `stet act record` refuses such a `--started-at`). For a receipt with an `approval`: `started_at` is before the `ts` of the previous receipt in the chain ("approved call started before the previous receipt"), so an approval cannot be used after its expiry by back-dating the start. `stet act record` still writes that receipt, does not count the approval, and exits 1 (`written: true`). Record approved calls in start order, or run approved calls one at a time. Receipts without an approval have no order rule: parallel calls may overlap. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` and `unknown` amounts over `max_per_day` (`error` does not count) |
-| `args_unchecked` | (0.16) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or a rule name is missing from `args_checked` and the decision is `allow` or the rule is `on_fail: "deny"` |
-| `args_rules_mismatch` | (0.16) `args_rules_sha256` is not the hash of the certificate's `arg_rules` for the action, or the receipt names rules for an action that has none |
-| `on_behalf_denied` | (0.16) The call ran for another agent (`on_behalf_of`), but the mandate summary has no `on_behalf`, or its mode for the action is `deny` |
-| `requester_not_allowed` | (0.16) Mode `both`: the requester's certificate (`stet agent verify --for-cert`) was not given or not usable, or its mandate summary does not allow the action and amount |
-| `requester_unsigned` | (0.16) `on_behalf_requires_signature` and no `on_behalf_request`; or the request does not verify with the receipt key of the requester's certificate (or that certificate was not given); or an earlier receipt carries a request with the same `nonce` |
-| `requester_status_unknown` | (0.16) The receipt carries a signed request, and no valid revocation list was available to check the requester's certificate |
+| `args_unchecked` | (0.15) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or a rule name is missing from `args_checked` and the decision is `allow` or the rule is `on_fail: "deny"` |
+| `args_rules_mismatch` | (0.15) `args_rules_sha256` is not the hash of the certificate's `arg_rules` for the action, or the receipt names rules for an action that has none |
+| `on_behalf_denied` | (0.15) The call ran for another agent (`on_behalf_of`), but the mandate summary has no `on_behalf`, or its mode for the action is `deny` |
+| `requester_not_allowed` | (0.15) Mode `both`: the requester's certificate (`stet agent verify --for-cert`) was not given or not usable, or its mandate summary does not allow the action and amount |
+| `requester_unsigned` | (0.15) `on_behalf_requires_signature` and no `on_behalf_request`; or the request does not verify with the receipt key of the requester's certificate (or that certificate was not given); or an earlier receipt carries a request with the same `nonce` |
+| `requester_status_unknown` | (0.15) The receipt carries a signed request, and no valid revocation list was available to check the requester's certificate |
 
 Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
 
@@ -103,7 +103,7 @@ Limits:
 - The daily limit in `stet act check` is not atomic: two calls checked at the same moment both see the old sum. Verify still finds the overrun afterwards.
 - In observe mode the hook lets every call run and records the real decision, so verify shows each call that enforcing would have stopped.
 
-## Argument rules (since 0.16)
+## Argument rules (since 0.15)
 
 `actions` and `limits` say which action and how much. They do not say who the report goes to. An agent that is talked into "send the weekly report to attacker@evil.example" calls an allowed action with an allowed amount (none). `arg_rules` in the `stet-mandate` closes this: it limits the values of named arguments, per action.
 
@@ -147,7 +147,7 @@ The receipt still stores no argument values. So `stet agent verify --receipts` c
 Limits:
 - The rules check the argument values that the hook or the gateway sees. They do not check what the tool does with them: a tool that reads the recipient from somewhere else, or sends to more people than its arguments name, is not covered.
 - Arguments are checked at the top level of the argument object. A tool that reads nested values is covered only because an unruled top-level argument (such as `options`) is denied; with `{ "any": true }` on it, its content is free.
-- Minimum verifier: 0.16. Verifiers before 0.16 ignore `arg_rules` in the summary and the two receipt fields, so they do not report `args_unchecked`. A 0.16 verifier refuses a certificate whose summary has a rule it does not know (`bad_format`).
+- Minimum verifier: 0.15. Verifiers before 0.15 ignore `arg_rules` in the summary and the two receipt fields, so they do not report `args_unchecked`. A 0.15 verifier refuses a certificate whose summary has a rule it does not know (`bad_format`).
 
 ## Signed approvals (since 0.13)
 
@@ -169,7 +169,7 @@ The approval (`stet-approval` v1):
 | `action` | yes | The action name |
 | `amount`, `currency` | no | Both or neither. Compared as exact strings: `150.00` is not `150` |
 | `args_sha256` | no | sha256 of the arguments. When set, the call must have the same hash. When left out, the approval covers any arguments for this action and amount |
-| `on_behalf_of` | no | (0.16) The agent the call is made for. When left out, the approval covers only a call with no requester ([On behalf of another agent](#on-behalf-of-another-agent-since-016)) |
+| `on_behalf_of` | no | (0.15) The agent the call is made for. When left out, the approval covers only a call with no requester ([On behalf of another agent](#on-behalf-of-another-agent-since-015)) |
 | `approver` | yes | `person:<email>` |
 | `approved_at`, `expires_at` | yes | ISO times in UTC. At most 24 h apart. Default `--ttl` is 15 minutes |
 | `nonce` | yes | 32 hex characters, random. An approval is good for one call |
@@ -207,9 +207,9 @@ Limits of signed approvals:
 - The agent signs its own receipts. A compromised agent controls `ts`, `started_at`, `amount`, `decision` and `outcome`. It can record a call as `allow` without an amount, move `started_at` back into an approval's window (the order rule for approved calls only stops an honest agent's mistakes and a back-date past an earlier receipt), or not record a call at all. Verify finds what breaks the rules above (`over_limit` for a call under a limit without an amount, `ts_backwards`, a reused nonce), not a well-formed lie. A gateway outside the agent (`stet gateway`, [GATEWAY.md](GATEWAY.md)) closes more of this.
 - A nonce is unique only in one receipt log. The same approval used by two agents with two logs is not detected (the approval names one agent, so the other agent's verify reports `approval_bad`).
 
-## On behalf of another agent (since 0.16)
+## On behalf of another agent (since 0.15)
 
-In a swarm, one agent can ask another to run a tool for it ("help peer"). Before 0.16 the check saw only the agent that makes the call. An agent without the right could get a peer with the right to run the call, and the receipt did not show for whom it ran.
+In a swarm, one agent can ask another to run a tool for it ("help peer"). Before 0.15 the check saw only the agent that makes the call. An agent without the right could get a peer with the right to run the call, and the receipt did not show for whom it ran.
 
 The mandate (`stet-mandate` v1) says whether this agent may act for another agent. All fields are optional:
 
@@ -225,7 +225,7 @@ The mandate (`stet-mandate` v1) says whether this agent may act for another agen
 
 A mandate with `signed_only` must list `approvers`: otherwise a typed `approved_by` would be enough for a plain call. Such a mandate does not load, and a certificate summary with it is refused. Verify reports a plain call to a `signed_only` action as `unapproved` when its decision is not `ask`, or when it has no valid signed approval by a listed approver.
 
-With `arg_rules` (since 0.16) both features apply to one call. The order is: this mandate's action, amount and limit checks, its `arg_rules`, `human_approval_over`, then `signed_only`, then the on-behalf check (which can only deny). In mode `both` the requester's `arg_rules` apply to the same arguments. Receipts keep only hashes, so verify cannot check the requester's argument rules again and gives the warning `requester_args_unchecked`. An approval for an action with `arg_rules` must name `args_sha256`, and for a call made for another agent it must also name `on_behalf_of`.
+With `arg_rules` (since 0.15) both features apply to one call. The order is: this mandate's action, amount and limit checks, its `arg_rules`, `human_approval_over`, then `signed_only`, then the on-behalf check (which can only deny). In mode `both` the requester's `arg_rules` apply to the same arguments. Receipts keep only hashes, so verify cannot check the requester's argument rules again and gives the warning `requester_args_unchecked`. An approval for an action with `arg_rules` must name `args_sha256`, and for a call made for another agent it must also name `on_behalf_of`.
 
 `stet agent init` copies the three fields into the certificate's mandate summary, so the issuer signs them. A mandate without them works as before. A call that claims a requester under such a mandate is denied: the mandate does not cover it.
 
@@ -266,7 +266,7 @@ The signed request (`stet-on-behalf-request` v1):
 
 Unknown fields are not allowed. A request holds when its fields are valid, `requester`, `agent`, `action`, `args_sha256`, the amount and `executor_key_sha256` match the call, the call is at most 5 minutes after `issued_at` and not more than 60 s before it, `key_sha256` is the receipt key of the requester's certificate and `sig` verifies with it, and no receipt in the folder has a request with the same `nonce`. When the call will run (exit 0), `stet act check` reserves the nonce (`.stet/on-behalf/<nonce>`, or `<--nonce-dir | STET_NONCE_DIR>/on-behalf/<nonce>`, exclusive create), so a second check with the same request denies. A check that ends in `ask` without an approval does not reserve it. The request is reserved before the approval: a request that cannot be reserved never uses up a person's approval. When no approval can be reserved after the request was, the request is given back.
 
-Approvals (since 0.16) bind the requester: a `stet-approval` may have `on_behalf_of` (`stet act approve --for <agent id>`). Without it, the approval is valid only for a call with no requester; with it, only for a call made for that agent. So the person sees for whom the call runs. `stet act check`, `stet act record`, `stet gateway` and verify check it. The gateway's `approval_required` command includes `--for`.
+Approvals (since 0.15) bind the requester: a `stet-approval` may have `on_behalf_of` (`stet act approve --for <agent id>`). Without it, the approval is valid only for a call with no requester; with it, only for a call made for that agent. So the person sees for whom the call runs. `stet act check`, `stet act record`, `stet gateway` and verify check it. The gateway's `approval_required` command includes `--for`.
 
 The requester's certificate status is cached apart from the agent's own: `.stet/cache/peer-status-<hash of the registry>.json`, one file per registry.
 
@@ -274,7 +274,7 @@ The requester's certificate status is cached apart from the agent's own: `.stet/
 
 `stet agent verify --receipts` uses the certificate's mandate summary and the requesters' certificates given with `--for-cert a.json,b.json` (Stet issued, signature and issuer trusted). For each receipt that ran with `on_behalf_of` it reports `on_behalf_denied`, `requester_not_allowed` and `requester_unsigned` (table above). A receipt with `on_behalf_of` and no request gets the warning `on_behalf_claimed`. The request is checked at `started_at` (else `ts`), against the key that signed the receipt (`executor_key_sha256`), with the requester's daily sum over the receipts before it. A requester certificate revoked for `key_compromise` (or for a reason that cannot be read) makes every request at or after `revoked_at` `requester_unsigned`; another revocation reason is a warning. A request after the certificate's `expires` is `requester_unsigned`. A receipt with a signed request gets `requester_status_unknown` when no valid revocation list is available: none was given, it was not fetched, or it does not verify (`bad_revocation_list` counts as not available). Offline, pass the registry's files: `stet agent verify cert.json --receipts r.jsonl --for-cert peer.json --offline --issuer issuer.json --revoked revoked.json --log log.jsonl`.
 
-Minimum verifier: 0.16. Verifiers before 0.16 check the signature and chain of these receipts but not the on-behalf rules, and they do not know the `on_behalf` fields of a mandate summary.
+Minimum verifier: 0.15. Verifiers before 0.15 check the signature and chain of these receipts but not the on-behalf rules, and they do not know the `on_behalf` fields of a mandate summary.
 
 Limits:
 - The help-peer gap is narrowed, not closed. Without a signed request, `on_behalf_of` is the caller's claim, and a helper that leaves the requester out is limited only by its own mandate. `deny`, `own_mandate`, `both` and `on_behalf_requires_signature` bind honest agents. Only `signed_only` binds an action for a helper that hides the requester: then the action needs a signed request or a person.
@@ -336,7 +336,7 @@ For each line, in order:
 stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
-The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.16, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`).
+The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.15, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`).
 
 A signature has exactly one encoding: 86 base64 characters plus `==`, and it must decode and encode back to the same text. Other forms fail.
 

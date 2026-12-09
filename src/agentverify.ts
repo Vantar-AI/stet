@@ -37,11 +37,11 @@ export interface AgentVerifyOptions {
   evidenceUrl?: (operatorDomain: string, sha256: string) => string; // tests: where a statement is published
   evidenceKeysUrl?: (domain: string) => string; // tests: where a tester's keys are published
   evidenceDeadlineMs?: number; // all evidence fetches together; default 20 s
-  forCerts?: string[]; // since 0.16: certificate files of requesters (on_behalf_of in the receipts)
+  forCerts?: string[]; // since 0.15: certificate files of requesters (on_behalf_of in the receipts)
 }
 
 /**
- * The requesters' certificates for the on-behalf receipt rules (since 0.16). Only a Stet certificate whose signature
+ * The requesters' certificates for the on-behalf receipt rules (since 0.15). Only a Stet certificate whose signature
  * and issuer are trusted counts; a self-declared one or one that hides fields is left out with a warning, so the
  * receipts that need it get requester_not_allowed or requester_unsigned (fail closed). Revocation: a certificate
  * revoked for key_compromise (or for an unknown reason) makes every request signed at or after revoked_at not count;

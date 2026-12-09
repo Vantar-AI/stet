@@ -101,7 +101,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]]
              [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
-                               (0.16) the call is made for another agent: the mandate's on_behalf decides (deny,
+                               (0.15) the call is made for another agent: the mandate's on_behalf decides (deny,
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
                                --args-file: the call's arguments (JSON object), checked against the mandate's
@@ -113,7 +113,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
-             [--for agent:<id> [--for-request <request.json>]]   (0.16) the call was made for another agent
+             [--for agent:<id> [--for-request <request.json>]]   (0.15) the call was made for another agent
                                Signed receipt for one tool call (hashes of arguments and result only).
                                --approval: a signed approval; it must match the call (at --started-at) and a key in the
                                mandate's approvers (no mandate: .stet/people.yml). If not, the receipt is still written
@@ -123,7 +123,7 @@ Behaviour check (see AGENT-CERT.md#behaviour-report):
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
   act request --requester agent:<id> --agent agent:<id> --action <name> (--args-file f|- [--canonical] | --args-sha256 h)
              --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
-                               (0.16) The requester signs one call that another agent makes for it, with this folder's
+                               (0.15) The requester signs one call that another agent makes for it, with this folder's
                                receipt key. Valid 5 minutes, for one call
   act stop [--reason ".."]     Kill switch: every stet act check denies until stet act resume. STET_STOP=1 does the same
   act resume                   Remove the stop
@@ -133,8 +133,8 @@ Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy i
           [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
           [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30]
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
-          [--peer-certs a.json,b.json]   (0.16) requesters' certificates for calls made on behalf of another agent
-          [--nonce-dir d]                (0.16) a nonce store for signed requests shared by gateways and replicas (or STET_NONCE_DIR)
+          [--peer-certs a.json,b.json]   (0.15) requesters' certificates for calls made on behalf of another agent
+          [--nonce-dir d]                (0.15) a nonce store for signed requests shared by gateways and replicas (or STET_NONCE_DIR)
                                          (params._meta "stet/on_behalf_of"); others are looked up in the registry
                                Forwards every message; each tools/call is checked (kill switch, mandate, signed approval)
                                and gets an act receipt signed with the gateway key (checked_by: gateway)
@@ -172,7 +172,7 @@ Certified agents (see AGENT-CERT.md):
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
   agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
-             [--for-cert a.json,b.json]   (0.16) certificates of requesters named in on_behalf_of (RECEIPTS.md)
+             [--for-cert a.json,b.json]   (0.15) certificates of requesters named in on_behalf_of (RECEIPTS.md)
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
   agent show <target>          Same check, longer human summary
 
@@ -1070,7 +1070,7 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
     if (!/^\d{1,9}$/.test(v) || Number(v) < min) die(`--${k} must be a whole number, at least ${min}`);
     return Number(v);
   };
-  // --nonce-dir (since 0.16): one nonce store for the requests of all gateways and replicas of this agent.
+  // --nonce-dir (since 0.15): one nonce store for the requests of all gateways and replicas of this agent.
   const nonceDir = str(flags, "nonce-dir");
   if (flags["nonce-dir"] === true) die("--nonce-dir needs a directory");
   if (nonceDir) process.env.STET_NONCE_DIR = resolve(nonceDir);
@@ -1108,7 +1108,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   for (const k of ["action", "amount", "currency", "mandate", "agent", "tool", "decision", "outcome", "approved-by", "args-sha256", "result-sha256", "args-file", "result-file", "args", "result", "approval", "cert", "registry", "status-max-age", "receipts", "by", "key", "ttl", "out", "reason", "started-at", "for", "for-cert", "for-request", "requester", "executor-key", "nonce-dir"]) {
     if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
-  // --nonce-dir (since 0.16), else STET_NONCE_DIR: a nonce store shared by replicas of one agent (signed requests).
+  // --nonce-dir (since 0.15), else STET_NONCE_DIR: a nonce store shared by replicas of one agent (signed requests).
   if (str(flags, "nonce-dir")) process.env.STET_NONCE_DIR = resolve(str(flags, "nonce-dir")!);
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
@@ -1161,7 +1161,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           parsedArgs = undefined; // not JSON, or a duplicate key: an action with argument rules then denies (fail closed)
         }
       }
-      // --for (since 0.16): the call is made for another agent. Checked after the own decision; it only makes it stricter.
+      // --for (since 0.15): the call is made for another agent. Checked after the own decision; it only makes it stricter.
       const forAgent = str(flags, "for");
       const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs }, str(flags, "mandate"), forAgent !== undefined);
       let obo: Awaited<ReturnType<typeof import("./onbehalfcheck").checkOnBehalf>> | undefined;
@@ -1266,7 +1266,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       return out({ ok: true, file: resolve(file), approver: a.approver, nonce: a.nonce, expires_at: a.expires_at }, () => `Wrote ${file}: ${a.approver} approves ${action} for ${a.agent} until ${a.expires_at}`, flags);
     }
     if (pos[0] === "request") {
-      // The requester (since 0.16) signs one call that another agent makes for it, with its own receipt key.
+      // The requester (since 0.15) signs one call that another agent makes for it, with its own receipt key.
       const { makeOnBehalfRequest } = await import("./onbehalf");
       const { folderPrivateKey } = await import("./receipts");
       const { canonical, keyFingerprint, sha } = await import("./keys");

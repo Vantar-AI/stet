@@ -47,11 +47,11 @@ export interface Receipt {
   approved_by?: string;
   started_at?: string; // since 0.13, kind act: when the call started (the check time)
   approval?: Approval; // since 0.13: the signed approval for an ask (RECEIPTS.md, Signed approvals)
-  args_checked?: string[]; // since 0.16, kind act: the mandate's argument rules that passed (names), RECEIPTS.md
-  args_rules_sha256?: string; // since 0.16, kind act: sha256 of the action's arg_rules as written in the mandate
+  args_checked?: string[]; // since 0.15, kind act: the mandate's argument rules that passed (names), RECEIPTS.md
+  args_rules_sha256?: string; // since 0.15, kind act: sha256 of the action's arg_rules as written in the mandate
   checked_by?: "gateway"; // since 0.13, kind act: checked by stet gateway, signed with agent.gateway_key (GATEWAY.md)
-  on_behalf_of?: string; // since 0.16, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
-  on_behalf_request?: OnBehalfRequest; // since 0.16: the requester's signed request for this call, when it signed one
+  on_behalf_of?: string; // since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
+  on_behalf_request?: OnBehalfRequest; // since 0.15: the requester's signed request for this call, when it signed one
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }

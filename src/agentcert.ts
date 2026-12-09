@@ -66,10 +66,10 @@ export interface MandateSummary {
   counterparties?: string;
   human_approval_over?: string;
   approvers?: Approver[]; // since 0.13: who may sign approvals (RECEIPTS.md, Signed approvals)
-  arg_rules?: Record<string, unknown>; // since 0.16: copied from the mandate as written (RECEIPTS.md, Argument rules)
-  // since 0.16: may this agent act for another agent (RECEIPTS.md, On behalf of another agent). Only when set.
+  arg_rules?: Record<string, unknown>; // since 0.15: copied from the mandate as written (RECEIPTS.md, Argument rules)
+  // since 0.15: may this agent act for another agent (RECEIPTS.md, On behalf of another agent). Only when set.
   on_behalf?: OnBehalfMode;
-  on_behalf_actions?: Record<string, ActionMode>; // signed_only (0.16): see onbehalf.ts
+  on_behalf_actions?: Record<string, ActionMode>; // signed_only (0.15): see onbehalf.ts
   on_behalf_requires_signature?: true;
 }
 
@@ -277,7 +277,7 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
       approvers: parseApprovers(doc.approvers, "stet mandate"),
       ...parseOnBehalf(doc, "stet mandate"),
     };
-    // Since 0.16: a malformed rule fails here, before a certificate names this mandate.
+    // Since 0.15: a malformed rule fails here, before a certificate names this mandate.
     if (doc.arg_rules !== undefined) {
       parseArgRules(doc.arg_rules, "stet mandate");
       summary.arg_rules = doc.arg_rules as Record<string, unknown>;
@@ -892,7 +892,7 @@ export interface VerifyOptions {
   now?: Date; // for next_update of the revocation list; default the clock
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
-  requesters?: Map<string, RequesterView>; // since 0.16: certificates of agents that receipts name in on_behalf_of
+  requesters?: Map<string, RequesterView>; // since 0.15: certificates of agents that receipts name in on_behalf_of
 }
 
 /** Checks a minor renewal never carries forward: each was true for the old build only. */

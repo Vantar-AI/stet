@@ -1,4 +1,4 @@
-// 0.16: on behalf of another agent (the "help peer" gap). An authorised agent runs a tool for a peer: the mandate's
+// 0.15: on behalf of another agent (the "help peer" gap). An authorised agent runs a tool for a peer: the mandate's
 // on_behalf decides, the receipt names the requester, and the requester may sign the request with its receipt key.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

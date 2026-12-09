@@ -1,4 +1,4 @@
-// Regenerates test/vectors/receipts/on-behalf (since 0.16): an act receipt made on behalf of another agent, with the
+// Regenerates test/vectors/receipts/on-behalf (since 0.15): an act receipt made on behalf of another agent, with the
 // requester's signed request (stet-on-behalf-request v1) in it. Only public keys are kept.
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

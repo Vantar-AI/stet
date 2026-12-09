@@ -54,27 +54,27 @@
           "currency_arg": { "type": "string", "minLength": 1 },
           "strict_args": { "const": true },
           "allowed_args": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-          "arg_names": { "type": "object", "description": "Since 0.16: argument name in arg_rules -> the tool's argument name.", "additionalProperties": { "type": "string", "minLength": 1 } }
+          "arg_names": { "type": "object", "description": "Since 0.15: argument name in arg_rules -> the tool's argument name.", "additionalProperties": { "type": "string", "minLength": 1 } }
         },
         "dependentRequired": { "amount_arg": ["currency_arg"], "currency_arg": ["amount_arg"], "strict_args": ["allowed_args"], "allowed_args": ["strict_args"] }
       }
     },
     "on_behalf": {
       "enum": ["deny", "own_mandate", "both"],
-      "description": "Since 0.16 (RECEIPTS.md, On behalf of another agent): may this agent run a call for another agent. deny: never. own_mandate: when this mandate allows it; the requester is recorded. both: this mandate and the requester's certificate mandate must both allow it. Left out: no requester concept, and a call claimed for another agent is denied."
+      "description": "Since 0.15 (RECEIPTS.md, On behalf of another agent): may this agent run a call for another agent. deny: never. own_mandate: when this mandate allows it; the requester is recorded. both: this mandate and the requester's certificate mandate must both allow it. Left out: no requester concept, and a call claimed for another agent is denied."
     },
     "on_behalf_actions": {
       "type": "object",
-      "description": "Since 0.16: the on_behalf mode for single actions; other actions use on_behalf. signed_only: the action runs only for a request signed by a certified requester whose mandate allows it, or with a person's approval; a plain call becomes ask Needs approvers.",
+      "description": "Since 0.15: the on_behalf mode for single actions; other actions use on_behalf. signed_only: the action runs only for a request signed by a certified requester whose mandate allows it, or with a person's approval; a plain call becomes ask Needs approvers.",
       "additionalProperties": { "enum": ["deny", "own_mandate", "both", "signed_only"] }
     },
     "on_behalf_requires_signature": {
       "const": true,
-      "description": "Since 0.16: a call for another agent needs the requester's signed request (stet act request). Without one, the requester is only the caller's claim."
+      "description": "Since 0.15: a call for another agent needs the requester's signed request (stet act request). Without one, the requester is only the caller's claim."
     },
     "arg_rules": {
       "type": "object",
-      "description": "Since 0.16 (RECEIPTS.md, Argument rules): action -> argument name -> rule. Every value of a named argument (a string, or each string of an array) must pass. A missing argument or an empty array fails unless optional. Every argument of the call needs a rule (any: true for a free one). Unknown rules make the mandate invalid. Copied into the certificate's summary.",
+      "description": "Since 0.15 (RECEIPTS.md, Argument rules): action -> argument name -> rule. Every value of a named argument (a string, or each string of an array) must pass. A missing argument or an empty array fails unless optional. Every argument of the call needs a rule (any: true for a free one). Unknown rules make the mandate invalid. Copied into the certificate's summary.",
       "additionalProperties": {
         "type": "object",
         "minProperties": 1,
