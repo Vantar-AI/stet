@@ -47,7 +47,8 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   check --watch [--interval <s>]   Re-run the check (default every 2 s, terminal only), print changes, exit 0 once all facts are valid
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   report --audit --from YYYY-MM-DD --to YYYY-MM-DD [--cert <file|serial|agent-id>] [--receipts f.jsonl --key public.pem [--gateway-key pem]]
-         [--head <count>:<sha256>] [--sample N --seed <text>] [--csv <file>] [--format markdown] [--registry r] [--offline]
+         [--head <count>:<sha256>] [--sample N --seed <hex>|random] [--csv <file>] [--format markdown]
+         [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...]
                                Evidence for auditors for one period: log integrity, actions, approvals by person, denied and blocked calls, builds (AUDITORS.md)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
@@ -1109,6 +1110,10 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
 async function auditReportCommand(root: string, flags: Flags) {
   const A = await import("./audit");
   const { readReceiptLines } = await import("./receipts");
+  // A flag given without a value would be silently ignored: refuse it.
+  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "registry", "issuer", "revoked", "log", "for-cert"]) {
+    if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
   const from = str(flags, "from") ?? fail("BAD_ARGS", "--from YYYY-MM-DD is required (the first day of the period, UTC)", flags);
   const to = str(flags, "to") ?? fail("BAD_ARGS", "--to YYYY-MM-DD is required (the last day of the period, UTC)", flags);
   const file = str(flags, "receipts");
@@ -1127,7 +1132,8 @@ async function auditReportCommand(root: string, flags: Flags) {
   };
   if (file) {
     const key = str(flags, "key") ?? fail("BAD_ARGS", "--receipts needs --key <public.pem> (the receipt key of the folder that wrote them)", flags);
-    lines = read(file, "--receipts").split("\n").filter(Boolean);
+    // A copy may have got a BOM or CRLF line ends on the way; a receipt line never holds a raw CR (JSON escapes it).
+    lines = read(file, "--receipts").replace(/^\uFEFF/, "").split("\n").map((l) => l.replace(/\r$/, "")).filter(Boolean);
     publicPem = read(key, "--key");
     gatewayPem = str(flags, "gateway-key") ? read(str(flags, "gateway-key")!, "--gateway-key") : undefined;
     source = resolve(file);
@@ -1183,7 +1189,10 @@ async function auditReportCommand(root: string, flags: Flags) {
   }
   let r: import("./audit").AuditReport;
   try {
-    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(sampleN !== undefined ? { sample: { n: sampleN, seed: str(flags, "seed") ?? "" } } : {}) });
+    // --seed random: 128 random bits, printed in the report so the sample can be repeated.
+    const seedFlag = str(flags, "seed");
+    const seed = seedFlag === "random" ? (await import("node:crypto")).randomBytes(16).toString("hex") : (seedFlag ?? "");
+    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
   } catch (e) {
     return fail("BAD_ARGS", (e as Error).message, flags);
   }

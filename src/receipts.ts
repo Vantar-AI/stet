@@ -248,6 +248,11 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
       prevLine = line;
       continue;
     }
+    if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
+      problems.push({ id: `line ${i + 1}`, problem: "bad_json", detail: "not a JSON object" });
+      prevLine = line;
+      continue;
+    }
     const { sig, ...rest } = receipt;
     const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem, { allowP256: true });
     if (!verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
