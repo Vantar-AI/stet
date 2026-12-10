@@ -61,7 +61,18 @@ Decision for Malte: test the attested relay first (CPU confidential VM, no GPU),
 - [ ] Opt-in only (rule from 08.12.: new certificate or receipt fields are opt-in; name the minimum verifier version).
 - [ ] Short section "What this does not prove" (provider identity, GPU checks through the coordinator, `tls-transcript` does not prove the model).
 - [x] Review round 1 (10.12.): 22 findings, all answered in draft 2.
-- [ ] Review round 2 on draft 2, then send it to Felix.
+- [x] Review round 2 (10.12.): 4 high, 8 medium, 5 low, answered in draft 3. The 4 high fixes depend on Privatemode internals (marked [provider]).
+- [ ] Ask Felix the questions below, then review round 3, then send the spec.
+
+### Questions for Felix (call)
+1. Is there a pod in the mesh that sees the decrypted request and the plain answer, and could hold a signing key made at start (not a workload secret)?
+2. Can that pod read the deployment (manifest hash) from the coordinator over the mesh, and the model disk hash from the worker's mesh identity?
+3. Can the pod policy deny exec, attach, debug containers and other report-device access in that pod?
+4. Is request encryption whole-body, byte for byte? Can a 32-byte binding travel inside the encrypted request?
+5. Does any server part outside the enclave copy client bytes into the response? (matters for the TLS route too)
+6. Contrast version: is HOST_DATA the initdata hash, and what does initdata hold besides the policy?
+7. Can a pod get a fresh SEV-SNP report every 48 hours (re-attest with a beacon)?
+8. Are Privatemode workers SEV-SNP only, or also TDX?
 
 ### PR 2: `enclave` verifier with test keys
 - [ ] `src/inference-receipt.ts`: verify an enclave receipt against an attestation document (reuse `generic/1` + `contrast/1` checks).
