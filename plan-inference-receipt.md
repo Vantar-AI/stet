@@ -42,6 +42,17 @@ One hardware report per deployment start, not per answer. So it is cheap for the
 
 Two Privatemode tracks run side by side: (a) Edgeless builds receipt signing into their mesh (spec section "Privatemode"), (b) we prove Privatemode answers ourselves through the TLS route, if the spike says go.
 
+## TLS spike result (10.12.)
+
+Verdict: go with conditions. Note: `~/Business/VantarGroup/Projects/Stet/Research/2026-12-10_TLS-Transcript/note.md`.
+- OpenAI, Anthropic, Google sign no API replies (confirmed in docs).
+- TLSNotary v0.1.0-beta.1: TLS 1.2 only (all 4 hosts still accept 1.2, can end any day); MPC mode 3 to 13 s per small call; streamed 2,000-token answer not benchmarked anywhere.
+- Notary must run in our own attested enclave in MPC mode; proxy mode lets the operator forge.
+- Privatemode: reply encryption is symmetric (AES-256-GCM from HPKE), so client decryption alone proves nothing; TLS proof + key reveal is close to `enclave` strength. Open question for Felix: does any non-enclave server part copy client bytes into the response?
+- Simpler path found: an "attested relay". Our own open-source enclave makes the API call itself and signs request and response hashes. Works with TLS 1.3, streaming, any size, no ZK code. Cost: the relay sees prompt and API key. Same receipt format as `enclave`, with `proof: relay` (server of domain X sent these bytes, checked by an attested relay).
+
+Decision for Malte: test the attested relay first (CPU confidential VM, no GPU), or the TLSNotary test (Rust tooling + 1 test API key, about 1 day)?
+
 ## To do
 
 ### PR 1: spec only (no code)
