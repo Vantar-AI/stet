@@ -33,14 +33,23 @@ The format is independent of any provider. A provider is only a signer that fits
 
 One hardware report per deployment start, not per answer. So it is cheap for the provider.
 
+## Order (Malte 10.12.: start; build without outside dependency, and Privatemode integration wanted)
+
+1. Spec `INFERENCE-RECEIPT.md` (draft in this PR), with a Privatemode section as a proposal for Edgeless.
+2. `enclave` verifier with test keys (`generic/2` + later `contrast/2`).
+3. TLS transcript spike (running 10.12., note in `~/Business/VantarGroup/Projects/Stet/Research/2026-12-10_TLS-Transcript/`). Also checks a Privatemode integration without their help.
+4. Own signer image only if Privatemode says no and the TLS route fails.
+
+Two Privatemode tracks run side by side: (a) Edgeless builds receipt signing into their mesh (spec section "Privatemode"), (b) we prove Privatemode answers ourselves through the TLS route, if the spike says go.
+
 ## To do
 
 ### PR 1: spec only (no code)
-- [ ] `INFERENCE-RECEIPT.md`: the 3 levels, the receipt object, canonical JSON (RECEIPTS.md rules), hash rules for input and output (exact bytes: request body as sent, full answer text after streaming ends), key binding in report data, error codes.
-- [ ] Decide: what is "input" (full request JSON, or messages only)? Streaming: hash of the final text, or of the event stream?
+- [x] `INFERENCE-RECEIPT.md` draft (10.12.): the 3 levels, the receipt object, canonical JSON (RECEIPTS.md rules), hash rules for input and output (exact bytes: request body as sent, full answer text after streaming ends), key binding in report data, error codes.
+- [x] Draft decision: input = exact request body bytes after transport decryption; streamed output = exact event-stream bytes without the receipt event. Malte/Felix to confirm.
 - [ ] Opt-in only (rule from 08.12.: new certificate or receipt fields are opt-in; name the minimum verifier version).
 - [ ] Short section "What this does not prove" (provider identity, GPU checks through the coordinator, `tls-transcript` does not prove the model).
-- [ ] Send the spec to Felix before or after the call.
+- [ ] Review the spec (independent review agent), then send it to Felix.
 
 ### PR 2: `enclave` verifier with test keys
 - [ ] `src/inference-receipt.ts`: verify an enclave receipt against an attestation document (reuse `generic/1` + `contrast/1` checks).
