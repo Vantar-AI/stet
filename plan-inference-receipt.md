@@ -49,7 +49,8 @@ Two Privatemode tracks run side by side: (a) Edgeless builds receipt signing int
 - [x] Draft decision: input = exact request body bytes after transport decryption; streamed output = exact event-stream bytes without the receipt event. Malte/Felix to confirm.
 - [ ] Opt-in only (rule from 08.12.: new certificate or receipt fields are opt-in; name the minimum verifier version).
 - [ ] Short section "What this does not prove" (provider identity, GPU checks through the coordinator, `tls-transcript` does not prove the model).
-- [ ] Review the spec (independent review agent), then send it to Felix.
+- [x] Review round 1 (10.12.): 22 findings, all answered in draft 2.
+- [ ] Review round 2 on draft 2, then send it to Felix.
 
 ### PR 2: `enclave` verifier with test keys
 - [ ] `src/inference-receipt.ts`: verify an enclave receipt against an attestation document (reuse `generic/1` + `contrast/1` checks).
