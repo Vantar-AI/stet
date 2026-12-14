@@ -3,7 +3,8 @@ import type { Approval } from "./approval";
 import type { OnBehalfRequest } from "./onbehalf";
 import { canonical, privateKeyFromPem, sha, signWith, verifyWith, type AlgOpts, type SigningKey } from "./keys";
 import { hardwarePath, loadHardwareSigner, readHardwareKeyFile } from "./hwkeys";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { advanceHead, readHead } from "./anchor";
 import { loadConfig, stetDir } from "./config";
@@ -110,7 +111,8 @@ export function lastLine(root: string): string | null {
   if (!existsSync(dir)) return null;
   const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
   for (let i = files.length - 1; i >= 0; i--) {
-    const lines = readFileSync(join(dir, files[i]!), "utf8").trim().split("\n").filter(Boolean);
+    // No trim: the last line exactly as the readers see it (a torn line may end in a space).
+    const lines = readFileSync(join(dir, files[i]!), "utf8").split("\n").filter(Boolean);
     if (lines.length) return lines[lines.length - 1]!;
   }
   return null;
@@ -317,6 +319,14 @@ const OPTIMISTIC_TRIES = 3;
  * When the lock cannot be taken, the unsigned fields go to .stet/receipts-failed/ and the error names the file.
  * A signer error is thrown as it is (no failed file).
  */
+/** Remove a lock file left by this very process (same host and pid). Never touches another holder's lock. */
+function dropOwnLock(path: string): void {
+  try {
+    const d = JSON.parse(readFileSync(path, "utf8")) as { pid?: unknown; host?: unknown };
+    if (d.pid === process.pid && d.host === hostname()) unlinkSync(path);
+  } catch {}
+}
+
 /** withStateLock failed before `fn` ran: the lock was not taken (timeout, or the lock file could not be made). */
 class LockNotTaken extends Error {}
 
@@ -328,14 +338,24 @@ export function writeReceipt(root: string, r: ReceiptInput, key?: SigningKey): R
   let last: { body: Receipt } | undefined;
   const locked = (fn: () => void) => {
     let entered = false;
+    let done = false;
     try {
       withStateLock(dir, () => {
         entered = true;
         fn();
+        done = true;
       }, { what: "receipt log", timeoutMs: receiptLockTimeout() });
     } catch (e) {
       if (!entered) throw new LockNotTaken((e as Error).message);
-      throw e;
+      if (!done) throw e; // fn itself failed (signer, disk): thrown as it is
+      // fn ran, only the unlock failed. Our lock file may still be there: remove it if it is ours (same host, this
+      // process), else every later writer would wait for it.
+      dropOwnLock(join(dir, ".lock"));
+      if (written) {
+        process.stderr.write(`stet: receipt ${(written as Receipt).id} written, but the receipt log lock was not released cleanly: ${(e as Error).message}\n`);
+        return;
+      }
+      throw new LockNotTaken(`the receipt log lock was not released cleanly: ${(e as Error).message}`);
     }
   };
   try {
@@ -359,11 +379,7 @@ export function writeReceipt(root: string, r: ReceiptInput, key?: SigningKey): R
     }
     return written!;
   } catch (e) {
-    // The line is in the log; only releasing the lock failed (withStateLock's cleanup). Not a lost receipt.
-    if (written) {
-      process.stderr.write(`stet: receipt ${written.id} written, but the receipt log lock was not released cleanly: ${(e as Error).message}\n`);
-      return written;
-    }
+    if (written) return written;
     if (!(e instanceof LockNotTaken)) throw e;
     // The lock was never taken: keep what the receipt would have said, so the call is not lost without a trace.
     const reason = e.message;
@@ -405,8 +421,15 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
   if (!existsSync(dir)) return [];
   const out: { line: string; receipt: Receipt }[] = [];
   for (const f of readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort()) {
-    for (const line of readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean)) {
-      out.push({ line, receipt: JSON.parse(line) as Receipt });
+    for (const [i, line] of readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean).entries()) {
+      let receipt: Receipt;
+      try {
+        receipt = JSON.parse(line) as Receipt;
+      } catch {
+        // Fail closed: limits, nonces and proofs must not be computed over a log with a line nobody can read.
+        throw new Error(`the receipt log has a line that is not JSON (${f}, line ${i + 1}; a torn append?): stet receipts verify shows it as bad_json. Commands that read receipts stop until a person repairs the log (RECEIPTS.md, One writer at a time)`);
+      }
+      out.push({ line, receipt });
     }
   }
   return out;

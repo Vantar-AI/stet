@@ -1,7 +1,7 @@
 // Receipt lock follow-up (R2-003, since 0.17): sign outside the lock, append under it; failed receipts are kept.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { sign } from "node:crypto";
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Signer } from "../src/keys";
@@ -194,4 +194,29 @@ test("R3-006: an old lock file is a warning; verify --strict exits 1 on warnings
   expect(run(["receipts", "verify", "--json"]).exitCode).toBe(0);
   expect(run(["receipts", "verify", "--json", "--strict"]).exitCode).toBe(1);
   rmSync(lockFile());
+});
+
+test("R4-003: a torn line that ends in a space: the next prev is the hash of the raw line, the chain holds", () => {
+  const dir = join(root, ".stet", "receipts");
+  const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
+  appendFileSync(join(dir, f), '{"v":1,"query":"foo ');
+  writeReceipt(root, read("after"));
+  expect(verifyReceipts(root).problems.map((p) => p.problem)).toEqual(["bad_json"]);
+});
+
+test("R4-002: commands that compute over receipts stop with a clear error on a torn line", () => {
+  const dir = join(root, ".stet", "receipts");
+  const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
+  appendFileSync(join(dir, f), '{"v":1,"id":"torn');
+  writeReceipt(root, read("after"));
+  expect(() => readReceipts(root)).toThrow(/not JSON .*line 2.*repairs the log/);
+});
+
+test("R4-005: verify --strict with warnings says so and reports ok false", () => {
+  mkdirSync(failedDir(root), { recursive: true });
+  writeFileSync(join(failedDir(root), "a.json"), "{}");
+  const cli = join(import.meta.dir, "..", "src", "cli.ts");
+  const r = Bun.spawnSync(["bun", cli, "receipts", "verify", "--json", "--strict"], { cwd: root, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  expect(r.exitCode).toBe(1);
+  expect(JSON.parse(r.stdout.toString())).toMatchObject({ ok: false, strict_failed: true });
 });

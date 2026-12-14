@@ -551,7 +551,7 @@ async function main() {
           }
           const v = AR.verifyRecords(parsed.lines, { strict: flags.strict === true, manifest, receipts });
           const warn = v.warnings.length ? `\n${v.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
-          out(v, () => (v.ok ? `✓ ${v.count} audit records (${AR.CANONICAL_FORM}): every event_hash recomputes, the chain is continuous${receipts ? ", each record matches its signed receipt" : ""}${v.proposed_extensions.length ? `\n  not conformant under C-REC-1 yet: ${v.proposed_extensions.join(", ")} not registered (--strict fails)` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
+          out(v, () => (v.ok ? `✓ ${v.count} audit records (${AR.CANONICAL_FORM}): every event_hash recomputes, the chain is continuous${receipts ? ", each record matches its signed receipt" : ""}${v.proposed_extensions.length ? `\n  not conformant under C-REC-1 yet: ${v.proposed_extensions.join(", ")} not registered (--strict fails)` : ""}` : (v.problems.length ? `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}` : `✗ ${v.count} receipts intact, but --strict fails on the warnings below`)) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
         }
@@ -638,10 +638,14 @@ async function main() {
               for (const p of w.problems) v.problems.push({ id: p.id, problem: p.problem, ...(p.detail ? { detail: p.detail } : {}) });
             }
           }
+          // --strict (since 0.17): warnings (receipts_failed, receipt_lock_held, witness warnings) fail too.
+          if (flags.strict === true && (v.warnings?.length || v.witness?.warnings.length)) {
+            v.ok = false;
+            (v as { strict_failed?: boolean }).strict_failed = true;
+          }
           const warn = (v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "") + (v.warnings?.length ? `\n${v.warnings.map((w) => `  warning ${w}`).join("\n")}` : "");
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
-          // --strict (since 0.17): warnings (receipts_failed, receipt_lock_held, witness warnings) fail too.
-          process.exitCode = v.ok && !(flags.strict === true && (v.warnings?.length || v.witness?.warnings.length)) ? 0 : 1;
+          process.exitCode = v.ok ? 0 : 1;
           return;
         }
         if (pos[0] === "export" && str(flags, "format") === "audit-record") {
@@ -1167,7 +1171,7 @@ async function auditReportCommand(root: string, flags: Flags) {
   } else {
     const keys = join(stetDir(root), "keys");
     if (!existsSync(join(keys, "public.pem"))) fail("NOT_FOUND", `no receipt key in ${keys}: run in a Stet folder, or pass --receipts <file> --key <public.pem>`, flags);
-    lines = readReceipts(root).map((r) => r.line);
+    lines = readReceiptLines(root);
     publicPem = readFileSync(join(keys, "public.pem"), "utf8");
     const gw = str(flags, "gateway-key") ?? (existsSync(join(keys, "gateway.pub.pem")) ? join(keys, "gateway.pub.pem") : undefined);
     gatewayPem = gw ? read(gw, "--gateway-key") : undefined;
