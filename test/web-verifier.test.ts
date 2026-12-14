@@ -360,3 +360,12 @@ test("T-001/T-002: the bundle Buffer decodes invalid UTF-8 and upper-case encodi
   }
   expect(BB.isEncoding("BASE64URL")).toBe(true);
 });
+
+test("T-543/S-006: the bundle refuses small-order keys like the CLI", () => {
+  const forged = Buffer.concat([Buffer.from("01" + "00".repeat(31), "hex"), Buffer.alloc(32)]).toString("base64");
+  for (const h of ["01" + "00".repeat(31), "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"]) {
+    const pem = edPem(Buffer.from(h, "hex"));
+    expect({ h, web: web.verifyWith(pem, { m: 1 }, forged) }).toEqual({ h, web: false });
+    expect({ h, node: verifyWith(pem, { m: 1 }, forged) }).toEqual({ h, node: false });
+  }
+});

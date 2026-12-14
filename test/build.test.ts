@@ -1,3 +1,4 @@
+import { generateEd25519 } from "../src/keys";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -267,7 +268,8 @@ test("a certificate without a build warns when receipts name one", () => {
 });
 
 test("bad agent.build shapes are refused", () => {
-  const shape = (b: unknown) => certShapeProblems({ v: 1, type: "stet-agent-cert", serial: "sac_2026_000001", level: "self_declared", agent: { id: "agent:acme.com/bot", receipt_key: "k", build: b }, operator: { legal_name: "A", domain: "acme.com" }, mandate: { sha256: "x" }, checks: [], auditor: {}, issued: "2026-12-10T00:00:00Z", not_before: "2026-12-10", expires: "2027-03-10", issuer: { key_id: "k" }, sig: "s" });
+  const RK = generateEd25519().publicPem;
+  const shape = (b: unknown) => certShapeProblems({ v: 1, type: "stet-agent-cert", serial: "sac_2026_000001", level: "self_declared", agent: { id: "agent:acme.com/bot", receipt_key: RK, build: b }, operator: { legal_name: "A", domain: "acme.com" }, mandate: { sha256: "x" }, checks: [], auditor: {}, issued: "2026-12-10T00:00:00Z", not_before: "2026-12-10", expires: "2027-03-10", issuer: { key_id: "k" }, sig: "s" });
   expect(shape(B)).toEqual([]);
   expect(shape({ ...B, proof: "attested" }).join()).toContain("proof must be declared");
   expect(shape({ ...B, sha256: "abc" }).join()).toContain("sha256 hex");

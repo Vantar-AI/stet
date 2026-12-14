@@ -28,9 +28,40 @@ export type KeyAlg = "ed25519" | "p256";
 export const P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
 const P256_HALF_N = P256_N >> 1n;
 
-/** The algorithm of a public or private key, or undefined for any other key type or curve. */
+/**
+ * Ed25519 points of small order (libsodium's blocklist), compared without the sign bit, so each entry also
+ * covers its other-sign and non-canonical encodings. A key of small order verifies forged signatures for any
+ * message (R = identity, S = 0), so Stet never accepts one (web verifier review S-006).
+ */
+const SMALL_ORDER_ED25519 = [
+  "0000000000000000000000000000000000000000000000000000000000000000", // order 4
+  "0100000000000000000000000000000000000000000000000000000000000000", // identity
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", // order 8
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", // order 8
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // order 2 (p - 1)
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p (= 0, non-canonical)
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p + 1 (= 1, non-canonical)
+].map((h) => Buffer.from(h, "hex"));
+
+/** True when 32 raw Ed25519 public key bytes are a point of small order (any sign, any encoding). */
+export function isSmallOrderEd25519(raw: Uint8Array): boolean {
+  if (raw.length !== 32) return false;
+  return SMALL_ORDER_ED25519.some((b) => {
+    for (let i = 0; i < 31; i++) if (raw[i] !== b[i]) return false;
+    return (raw[31]! & 0x7f) === (b[31]! & 0x7f);
+  });
+}
+
+/** The 32 raw bytes of an Ed25519 key (public or private KeyObject). */
+function ed25519Raw(key: KeyObject): Buffer {
+  const pub = key.type === "private" ? createPublicKey(key) : key;
+  const der = pub.export({ type: "spki", format: "der" }) as Buffer;
+  return der.subarray(der.length - 32);
+}
+
+/** The algorithm of a public or private key, or undefined for any other key type or curve, or a weak key. */
 export function keyAlgOf(key: KeyObject): KeyAlg | undefined {
-  if (key.asymmetricKeyType === "ed25519") return "ed25519";
+  if (key.asymmetricKeyType === "ed25519") return isSmallOrderEd25519(ed25519Raw(key)) ? undefined : "ed25519";
   if (key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1") return "p256";
   return undefined;
 }

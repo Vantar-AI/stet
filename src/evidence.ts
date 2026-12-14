@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createPublicKey, type KeyObject } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { canonical, keyFingerprint, publicPemOf, sha, signWith, verifyWith, type SigningKey } from "./keys";
+import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sha, signWith, verifyWith, type SigningKey } from "./keys";
 import { addDays, today } from "./spec";
 import { EXTERNAL_FRAMEWORKS } from "./frameworks";
 import type { BehaviorReport } from "./behave";
@@ -246,7 +246,7 @@ export function keysDocProblems(v: unknown): string[] {
     if (typeof x.public_key !== "string") return void p.push(`keys[${i}].public_key must be a PEM`);
     let fp: string | undefined;
     try {
-      if (createPublicKey(x.public_key).asymmetricKeyType !== "ed25519") p.push(`keys[${i}].public_key must be Ed25519`);
+      if (createPublicKey(x.public_key).asymmetricKeyType !== "ed25519" || publicKeyAlg(x.public_key) !== "ed25519") p.push(`keys[${i}].public_key must be Ed25519, not of small order`);
       else fp = keyFingerprint(x.public_key);
     } catch {
       p.push(`keys[${i}].public_key is not a valid public key`);
