@@ -7,7 +7,9 @@ export interface Config {
   expiring_days: number;
   search: "auto" | "qmd" | "builtin";
   qmd_collection?: string;
-  receipts: { query: "hmac" | "plain" | "none" }; // search text in receipts: keyed hash (default), clear text, or left out
+  // query: search text in receipts: keyed hash (default), clear text, or left out.
+  // seq (since 0.17, opt-in): each receipt carries its signed 0-based position in the log (RECEIPTS.md, Sequence numbers).
+  receipts: { query: "hmac" | "plain" | "none"; seq?: boolean };
   publish: { people: "pseudonym" | "show" }; // person ids in stet.json: stable pseudonym (default) or as written
   risk: { high_paths: string[] }; // globs: facts here are always high risk (an edit to risk: low does not lower them)
 }

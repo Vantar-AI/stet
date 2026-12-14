@@ -6,7 +6,8 @@ import { hardwarePath, loadHardwareSigner, readHardwareKeyFile } from "./hwkeys"
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { advanceHead, readHead } from "./anchor";
-import { stetDir } from "./config";
+import { loadConfig, stetDir } from "./config";
+import { withStateLock } from "./issuer";
 import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
 import { BuildError, buildManifest, buildPath, loadBuildInput, mandateHash, manifestProblems, type BuildManifest } from "./build";
@@ -52,6 +53,7 @@ export interface Receipt {
   checked_by?: "gateway"; // since 0.13, kind act: checked by stet gateway, signed with agent.gateway_key (GATEWAY.md)
   on_behalf_of?: string; // since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
   on_behalf_request?: OnBehalfRequest; // since 0.15: the requester's signed request for this call, when it signed one
+  seq?: number; // since 0.17, opt-in (receipts.seq): 0-based position of this line in the log, signed (RECEIPTS.md, Sequence numbers)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields
 }
@@ -190,17 +192,39 @@ export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "buil
 }
 
 /** `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md). */
-export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "sig">, key?: KeyObject): Receipt {
+/** True when this raw line is a receipt that carries `seq` (once on, a log keeps it on). */
+function lineHasSeq(line: string | null): boolean {
+  if (!line) return false;
+  try {
+    const r = JSON.parse(line) as { seq?: unknown };
+    return r !== null && typeof r === "object" && r.seq !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md).
+ * Since 0.17 one writer at a time: the lock on .stet/receipts covers reading the last line, signing and appending, so
+ * two processes (CLI, MCP, gateway) cannot take the same `prev` or the same `seq`.
+ */
+export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "seq" | "sig">, key?: KeyObject): Receipt {
   ensureKeys(root);
-  const prevLine = lastLine(root);
-  const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...currentMandate(), ...currentBuild(root), ...r };
-  body.sig = key ? signWith(key, body) : signCanonical(root, body);
   const dir = receiptDir(root);
   mkdirSync(dir, { recursive: true });
-  const line = JSON.stringify(body);
-  appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), line + "\n");
-  advanceHead(root, body.prev, line, () => readReceipts(root).length);
-  return body;
+  return withStateLock(dir, () => {
+    const prevLine = lastLine(root);
+    // seq = the line's 0-based position. On when the config says so, and kept on once a line has it (switching it
+    // off later would hide gaps).
+    const seqOn = loadConfig(root).receipts.seq === true || lineHasSeq(prevLine);
+    const seq = seqOn ? { seq: readReceiptLines(root).length } : {};
+    const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...seq, ...currentMandate(), ...currentBuild(root), ...r };
+    body.sig = key ? signWith(key, body) : signCanonical(root, body);
+    const line = JSON.stringify(body);
+    appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), line + "\n");
+    advanceHead(root, body.prev, line, () => readReceipts(root).length);
+    return body;
+  }, { what: "receipt log" });
 }
 
 /** The raw lines of the folder's receipt log, in order, without parsing (a line that is not JSON stays in). */
@@ -227,7 +251,7 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
 export interface VerifyResult {
   ok: boolean;
   count: number;
-  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | import("./witness").WitnessProblem; detail?: string }[];
+  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | "bad_seq" | "seq_missing" | import("./witness").WitnessProblem; detail?: string }[];
 }
 
 /**
@@ -238,6 +262,7 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
   let count = 0;
+  let seqStarted = false; // since 0.17: once a line has seq, every later line must have it
   for (const [i, line] of lines.entries()) {
     count++;
     let receipt: Receipt;
@@ -257,6 +282,10 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
     const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem, { allowP256: true });
     if (!verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
+    if (receipt.seq !== undefined) {
+      if (receipt.seq !== i) problems.push({ id: receipt.id, problem: "bad_seq", detail: `seq ${JSON.stringify(receipt.seq)} on line ${i + 1} (expected ${i})` });
+      seqStarted = true;
+    } else if (seqStarted) problems.push({ id: receipt.id, problem: "seq_missing", detail: `line ${i + 1} has no seq after a line that had one` });
     prevLine = line;
   }
   return { ok: problems.length === 0, count, problems };

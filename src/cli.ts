@@ -68,6 +68,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
   receipts verify-proof <proof.json> --key <public.pem>   Check such a proof (insurers, auditors)
+  receipts compare <a> <b> --key <public.pem> [--gateway-key <pem>]   Two receipts at one place in the log (same seq or prev) = the key signed two histories (exit 3)
   receipts export --format scitt [--file f.jsonl] [--out dir] [--issuer id]   Each receipt as a SCITT signed statement (COSE_Sign1, EdDSA)
   receipts verify --format scitt <dir|file.cose> [--key public.pem] [--file f.jsonl]   COSE signatures + payload = the receipt line
   receipts export --format audit-record [--file f.jsonl] [--key public.pem] [--gateway-key pem] [--out records.jsonl] [--principal id]
@@ -755,6 +756,26 @@ async function main() {
           const v = verifyProof(JSON.parse(readFileSync(resolve(f!), "utf8")), keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
           out(v, () => (v.valid ? `✓ receipt ${v.receipt?.id} (${v.receipt?.kind} by ${v.receipt?.agent}) is in the signed log` : `✗ ${v.problems.join("; ")}`), flags);
           process.exitCode = v.valid ? 0 : 1;
+          return;
+        }
+        if (pos[0] === "compare") {
+          const fa = pos[1] ?? fail("BAD_ARGS", "missing <a> <b>: two receipt files (one receipt line each, or proofs from stet receipts prove)", flags);
+          const fb = pos[2] ?? fail("BAD_ARGS", "missing <b>: a second receipt file", flags);
+          const keyFile = str(flags, "key") ?? fail("BAD_ARGS", "--key <public.pem> is required: pin the log's receipt key (a key read from the receipts proves nothing)", flags);
+          const gwFile = str(flags, "gateway-key");
+          const { compareReceipts, receiptFromText } = await import("./compare");
+          let a, b;
+          try {
+            a = receiptFromText(readFileSync(resolve(fa!), "utf8"));
+            b = receiptFromText(readFileSync(resolve(fb!), "utf8"));
+          } catch (e) {
+            fail("BAD_ARGS", (e as Error).message, flags);
+          }
+          const c = compareReceipts(a!, b!, readFileSync(resolve(keyFile!), "utf8"), gwFile ? readFileSync(resolve(gwFile), "utf8") : undefined);
+          const pos2 = (x?: { seq?: number; id: string }) => (x ? `${x.id}${x.seq !== undefined ? ` (seq ${x.seq})` : ""}` : "");
+          out(c, () => (c.ok ? `✓ ${c.result === "same" ? "the same receipt" : `two different places in one log: ${pos2(c.a)} and ${pos2(c.b)}`}` : `✗ ${c.problems.join("; ")}`), flags);
+          // 3 = the key signed two histories (equivocation or fork); 2 = a receipt did not verify or is malformed.
+          process.exitCode = c.ok ? 0 : c.result ? 3 : 2;
           return;
         }
         if (pos[0] === "query") {
