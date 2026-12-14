@@ -2,6 +2,7 @@
 // functions so the tests can give them the test root and compare them with the Node build. Never shipped.
 import "./prelude";
 export { verifyCert } from "../agentcert";
-export { verifyDocument } from "../agentverify";
+export { verifyDocument, verifyTarget } from "../agentverify";
 export { verifyWith, verifySealed, keyFingerprint, samePublicKey } from "../keys";
 export { verifyText, verifyLookup } from "./verify";
+export { applyDisclosures } from "../disclose";

@@ -37,6 +37,13 @@ const nodeShims: BunPlugin = {
   name: "stet-node-shims",
   setup(build) {
     build.onResolve({ filter: /^node:crypto$/ }, () => ({ path: join(root, "src/browser/crypto-shim.ts") }));
+    // A module-scoped Buffer in every src file that uses the Node global, never a page global.
+    const bufferFile = join(root, "src/browser/buffer.ts");
+    build.onLoad({ filter: /\/src\/.*\.ts$/ }, async (a) => {
+      const text = await Bun.file(a.path).text();
+      if (!a.path.startsWith(join(root, "src") + "/") || a.path === bufferFile || !/\bBuffer\b/.test(text) || /import\s*\{[^}]*\bBuffer\b[^}]*\}\s*from/.test(text)) return { contents: text, loader: "ts" };
+      return { contents: `import { Buffer } from ${JSON.stringify(bufferFile)};\n${text}`, loader: "ts" };
+    });
     build.onResolve({ filter: /^node:/ }, (a) => ({ path: a.path, namespace: "stet-stub" }));
     build.onLoad({ filter: /.*/, namespace: "stet-stub" }, (a) => {
       const list = [...(names.get(a.path) ?? [])];

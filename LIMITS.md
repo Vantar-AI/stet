@@ -47,7 +47,7 @@ The page at [vantar.xyz/stet/verify](https://www.vantar.xyz/stet/verify) runs th
 
 - It trusts the pinned Stet root only. A test root cannot be set.
 - The pasted certificate is not sent anywhere. The page reads the public registry `https://stet.vantar.xyz`. For a certificate whose format, signature and issuer hold, it also tries the URLs that certificate names (the operator domain's agent list, the Web Bot Auth key directory, tester statements), like the CLI. A forged certificate makes none of these fetches.
-- Browsers block reads from most other domains. So the operator domain check usually gives "domain not checked", and a certificate with a Web Bot Auth key or tester evidence may fail where the CLI passes. Run `stet agent verify` for the full check.
+- Browsers block reads from most other domains. So the operator domain check usually gives "domain not checked", and a certificate with a Web Bot Auth key may fail where the CLI passes. Tester evidence is never checked on the page, so an Audited certificate with tester statements always shows as not valid there. Run `stet agent verify` for the full check.
 - Its crypto code accepts only the key encodings Stet writes. Where Node would accept other encodings (for example a compressed P-256 key), the page says invalid. Ed25519 uses the same cofactorless check as OpenSSL.
 - It uses the clock of your computer, as the CLI uses the clock of its machine.
 - It does not check receipts.

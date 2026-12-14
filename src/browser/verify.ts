@@ -10,7 +10,7 @@ import { DEFAULT_REGISTRY, PINNED_ROOTS } from "../trust";
 
 export const STET_VERSION = "__STET_VERSION__";
 
-const opts = () => ({ registry: DEFAULT_REGISTRY, roots: { roots: [...PINNED_ROOTS], source: "pinned" as const } });
+const opts = () => ({ registry: DEFAULT_REGISTRY, roots: { roots: [...PINNED_ROOTS], source: "pinned" as const }, noFiles: true });
 
 /** Check pasted JSON: a certificate, a registry record { certificate }, or a presentation. */
 export async function verifyText(text: string): Promise<AgentVerifyReport> {
@@ -32,4 +32,6 @@ export async function verifyLookup(input: string): Promise<AgentVerifyReport> {
 }
 
 // The page loads this file with <script type="module" integrity=...> and calls window.StetVerify.
-(globalThis as unknown as { StetVerify?: unknown }).StetVerify = Object.freeze({ STET_VERSION, verifyText, verifyLookup });
+// Not writable, not configurable: if something on the page already took the name, this throws and the page
+// shows "the checker did not start" instead of calling a stand-in (review S-005).
+Object.defineProperty(globalThis, "StetVerify", { value: Object.freeze({ STET_VERSION, verifyText, verifyLookup }), writable: false, configurable: false, enumerable: false });

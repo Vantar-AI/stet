@@ -38,6 +38,7 @@ export interface AgentVerifyOptions {
   evidenceKeysUrl?: (domain: string) => string; // tests: where a tester's keys are published
   evidenceDeadlineMs?: number; // all evidence fetches together; default 20 s
   forCerts?: string[]; // since 0.15: certificate files of requesters (on_behalf_of in the receipts)
+  noFiles?: boolean; // web verifier: the target is never a local file (there is no file system)
 }
 
 /**
@@ -274,7 +275,8 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   // document must not make the verifier fetch URLs it names (web verifier review R-002; evidence does the same).
   let ds = known.domainSerials;
   if (ds === undefined && cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain)) {
-    if (untrusted(verifyCert(cert, base))) warnings.push("domain not checked: the certificate itself is not trusted");
+    if (!issuer) warnings.push("domain not checked: no issuer document, so the certificate cannot be trusted yet");
+    else if (untrusted(verifyCert(cert, base))) warnings.push("domain not checked: the certificate itself is not trusted");
     else ds = await domainSerials(cert.operator.domain, o, warnings);
   }
   const r = verifyCert(cert, { ...base, domainSerials: ds });
@@ -341,7 +343,7 @@ export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): 
   const results: CertCheck[] = [];
   const done = (): AgentVerifyReport => ({ target, valid: results.length > 0 && results.every((r) => r.valid), results });
 
-  if (existsSync(target)) return { ...(await verifyDocument(JSON.parse(readFile(target)), o)), target };
+  if (!o.noFiles && existsSync(target)) return { ...(await verifyDocument(JSON.parse(readFile(target)), o)), target };
   if (/^https?:\/\//.test(target)) {
     if (o.offline) throw new Error("--offline cannot fetch a URL");
     const p = unwrapPresentation(await getJson<unknown>(target));

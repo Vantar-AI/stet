@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifyCert, type AgentCert, type VerifyOptions } from "../src/agentcert";
 import type { IssuerDoc, RevocationList } from "../src/issuer";
-import { verifyDocument } from "../src/agentverify";
+import { verifyDocument, verifyTarget } from "../src/agentverify";
 import { canonical, keyFingerprint, lowS, P256_N, verifyWith } from "../src/keys";
 import { bundle } from "../scripts/build-web-verifier";
 
@@ -28,6 +28,7 @@ type Web = {
   keyFingerprint: typeof keyFingerprint;
   verifyText: (t: string) => Promise<unknown>;
   verifyLookup: (t: string) => Promise<unknown>;
+  verifyTarget: typeof verifyTarget;
 };
 let web: Web;
 let dir: string;
@@ -47,6 +48,8 @@ beforeAll(async () => {
     "/v1/revoked.json": text("revoked-list.json"),
     "/v1/log.jsonl": text("log.jsonl"),
     "/stet-agent.json": text("stet-agent.json"),
+    [`/v1/agents/${vec("valid.json").serial}.json`]: text("valid.json"),
+    "/v1/index.json": JSON.stringify({ v: 1, agents: { [vec("valid.json").agent.id]: vec("valid.json").serial }, domains: {} }),
   };
   server = Bun.serve({ port: 0, fetch: (r) => (files[new URL(r.url).pathname] !== undefined ? new Response(files[new URL(r.url).pathname]) : new Response("no", { status: 404 })) });
 });
@@ -281,4 +284,63 @@ test("R-002: a forged certificate makes no fetch to the URLs it names (domain, W
 test("R-003: the bundle reads no process.env, so page globals cannot set the date or the roots", async () => {
   const js = await bundle(join(import.meta.dir, "..", "src/browser/verify.ts"));
   expect(js).not.toContain("process.env");
+});
+
+test("S-001: lookup by serial and by agent id works in the bundle (no file system) and matches Node", async () => {
+  const base = `http://localhost:${server.port}`;
+  const c = vec("valid.json");
+  const o = { registry: base, roots: { roots: [ROOT], source: "override" as const }, on: ON, wellKnown: () => `${base}/stet-agent.json`, noFiles: true };
+  for (const t of [c.serial, c.agent.id]) {
+    const [n, w] = [await verifyTarget(t, o), await web.verifyTarget(t, o)];
+    expect(w).toEqual(n);
+    expect(w.valid).toBe(true);
+  }
+  // the production entry no longer dies in the file branch: it reaches the (real, pinned) registry path
+  const err = await (web.verifyLookup("sac_2099_999999") as Promise<unknown>).then(() => "", (e: Error) => e.message);
+  expect(err).not.toContain("not available in the browser verifier");
+});
+
+test("S-003: with no issuer document the domain warning says so (not 'not trusted')", async () => {
+  const empty = Bun.serve({ port: 0, fetch: () => new Response("no", { status: 404 }) });
+  try {
+    const o = { registry: `http://localhost:${empty.port}`, roots: { roots: [ROOT], source: "override" as const }, on: ON, wellKnown: () => `http://localhost:${empty.port}/x` };
+    for (const v of [verifyDocument, web.verifyDocument]) {
+      const r = await v(vec("valid.json"), o);
+      expect(r.valid).toBe(false);
+      expect(r.results[0]!.warnings.join(" ")).toContain("no issuer document, so the certificate cannot be trusted yet");
+    }
+  } finally {
+    empty.stop(true);
+  }
+});
+
+test("non-canonical Ed25519 public keys: the bundle refuses them (stricter than native, never looser)", () => {
+  const a = 4242424242n;
+  const body = { q: 1 };
+  for (const hex of ["edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "0100000000000000000000000000000000000000000000000000000000000080"]) {
+    const raw = Buffer.from(hex, "hex");
+    const sig = edSignRaw(a, raw, body);
+    expect({ hex, web: web.verifyWith(edPem(raw), body, sig) }).toEqual({ hex, web: false });
+  }
+});
+
+test("S-005: the bundle uses its own Buffer (with base64url), not a page global; disclosures match Node", async () => {
+  const { hideFields, applyDisclosures } = await import("../src/disclose");
+  const c = vec("valid.json");
+  const hidden = hideFields(c as unknown as Record<string, unknown>, ["mandate.summary.actions", "agent.purpose"]);
+  const node = applyDisclosures(hidden.body as unknown as AgentCert, hidden.disclosures);
+  const nodeHalf = applyDisclosures(hidden.body as unknown as AgentCert, hidden.disclosures.slice(0, 1));
+  const nodeCheck = verifyCert(vec("valid.json"), fullOpts());
+  const saved = globalThis.Buffer;
+  try {
+    // A page with no Buffer, or with a wrong one: the bundle must not care.
+    (globalThis as { Buffer?: unknown }).Buffer = undefined;
+    const w = web as Web & { applyDisclosures: typeof applyDisclosures };
+    expect(w.applyDisclosures(hidden.body as unknown as AgentCert, hidden.disclosures)).toEqual(node);
+    expect(w.applyDisclosures(hidden.body as unknown as AgentCert, hidden.disclosures.slice(0, 1))).toEqual(nodeHalf);
+    expect(web.verifyCert(vec("valid.json"), fullOpts())).toEqual(nodeCheck);
+  } finally {
+    globalThis.Buffer = saved;
+  }
+  expect(node.revealed.length).toBe(2);
 });
