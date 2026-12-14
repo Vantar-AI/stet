@@ -148,7 +148,7 @@ The Stet root decides whose evidence counts for the audited level. The issuer do
 
 `valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid.
 
-Online, a check fails closed (since 0.7): when the revocation list or the issuance log cannot be read, the reason is `status_unchecked` and `valid` is false. A `revoke` entry in the log counts as `revoked` even when the revocation list does not show it, so serving an old signed list does not help. With `--offline`, a step that could not run (a file was not given) stays a warning such as "revocation not checked". A registry other than the one in the certificate's `status_uri` gives a warning.
+Online, a check fails closed (since 0.7): when the revocation list or the issuance log cannot be read, the reason is `status_unchecked` and `valid` is false. A `revoke` entry in the log counts as `revoked` even when the revocation list does not show it, so serving an old signed list does not help. With `--offline`, a step that could not run (a file was not given) stays a warning such as "revocation not checked". A registry other than the one in the certificate's `status_uri` gives a warning. Since 0.17, without `--registry` or `STET_REGISTRY`, verify reads only the public registry (`https://stet.vantar.xyz`): a `status_uri` at another host is named in a warning and not read, because a forged file could point anywhere before any trust check. Pass `--registry <url>` for a private registry.
 
 `STET_TRUST_ROOTS` replaces the pinned roots only in test mode (`STET_TEST=1`, or under `bun test`). Otherwise `stet` refuses to start the check. The same holds for `STET_TODAY`.
 

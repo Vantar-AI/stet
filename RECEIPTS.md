@@ -317,6 +317,8 @@ Limits:
 
 The public key is an Ed25519 key in SPKI PEM (`.stet/keys/public.pem`). Commit or publish the public key. Never the private key.
 
+An Ed25519 key of small order (the 7 encodings of libsodium's blocklist, with either sign bit) is refused wherever Stet reads a key: every signature under it is invalid, and a certificate that names one as `receipt_key` or `gateway_key` is `bad_format`. Such a key would verify a forged signature (R = identity, S = 0) for any message. Since 0.17.
+
 **ECDSA P-256 (ES256, since 0.13).** The folder (receipt) key and the gateway key may also be ECDSA P-256, so they can live in a Secure Enclave, TPM or PKCS#11 token (most do not do Ed25519). There is no `alg` field: the SPKI public key decides the algorithm, so a signature can never be checked with another algorithm than its key's. For P-256:
 
 - Hash the canonical JSON bytes with SHA-256 and sign with ECDSA.

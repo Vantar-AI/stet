@@ -22,7 +22,7 @@ export interface AgentList {
 }
 
 export interface AgentVerifyOptions {
-  registry?: string; // URL or folder of a registry; default STET_REGISTRY, else from the certificate's status_uri
+  registry?: string; // URL or folder of a registry; default STET_REGISTRY, else the public registry (a status_uri elsewhere is only named in a warning)
   offline?: boolean; // never use the network
   issuerFile?: string;
   revokedFile?: string;
@@ -254,7 +254,13 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
 
   // Where the issuer document, revocation list and log come from. Trust comes from the pinned roots, not from the location.
   let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
-  if (!registry && !o.offline && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) registry = cert.status_uri.split("/v1/agents/")[0];
+  // The registry named in the certificate is used on its own only when it is the public Stet registry. A forged
+  // file could name any host, and reading it happens before any trust check (web verifier review S-004).
+  if (!registry && !o.offline && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) {
+    const named = cert.status_uri.split("/v1/agents/")[0]!;
+    registry = DEFAULT_REGISTRY;
+    if (named !== DEFAULT_REGISTRY) warnings.push(`the certificate names the registry ${named}; it is not read unless you pass --registry ${named} (or set STET_REGISTRY)`);
+  }
   if (o.offline && registry && /^https?:\/\//.test(registry)) registry = undefined;
 
   let issuer: IssuerDoc | undefined;

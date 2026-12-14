@@ -5,7 +5,7 @@ import { randomBytes, type KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
-import { canonical, keyAlgOf, keyFingerprint, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
+import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
 import { addDays, today } from "./spec";
@@ -905,7 +905,7 @@ const AGENT_KEYS = ["id", "name", "purpose", "receipt_key", "gateway_key", "runt
 export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | undefined {
   if (typeof key !== "string") return "must be an Ed25519 or P-256 public key (SPKI PEM)";
   try {
-    if (!keyAlgOf(createPublicKey(key))) return "must be an Ed25519 or P-256 key";
+    if (!keyAlgOf(createPublicKey(key))) return "must be an Ed25519 or P-256 key, not of small order";
   } catch {
     return "is not a valid public key PEM";
   }
@@ -928,6 +928,7 @@ export function certShapeProblems(c: unknown): string[] {
   if (x._sd === undefined && x.sd_alg !== undefined) p.push("sd_alg without _sd");
   const a = x.agent as AgentPart | undefined;
   if (!a || typeof a.id !== "string" || typeof a.receipt_key !== "string") p.push("agent needs id and receipt_key");
+  else if (!publicKeyAlg(a.receipt_key)) p.push("agent.receipt_key must be an Ed25519 or P-256 public key, not of small order");
   // Unknown agent fields fail closed, so a future field is never silently ignored (review F-002).
   if (a && typeof a === "object") for (const k of Object.keys(a)) if (!AGENT_KEYS.includes(k)) p.push(`unknown field agent.${k}`);
   if (a && typeof a === "object" && a.gateway_key !== undefined) {
