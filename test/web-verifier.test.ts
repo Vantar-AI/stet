@@ -344,3 +344,19 @@ test("S-005: the bundle uses its own Buffer (with base64url), not a page global;
   }
   expect(node.revealed.length).toBe(2);
 });
+
+test("T-001/T-002: the bundle Buffer decodes invalid UTF-8 and upper-case encoding names as Node does", () => {
+  const BB = (web as unknown as { BundleBuffer: typeof Buffer }).BundleBuffer;
+  expect(BB).not.toBe(Buffer);
+  const cases = [[0xe7, 0xb4], [0xff], [0xc0, 0x80], [0xed, 0xa0, 0x80], [0xf0, 0x9f, 0x98], [0xef, 0xbb, 0xbf, 0x41], [0x41, 0xe2, 0x82]];
+  for (let i = 0; i < 2000; i++) cases.push(Array.from({ length: 1 + (i % 9) }, (_, j) => (i * 131 + j * 197) & 0xff));
+  for (const bytes of cases) {
+    expect({ bytes, s: BB.from(bytes).toString("utf8") }).toEqual({ bytes, s: Buffer.from(bytes).toString("utf8") });
+    expect(BB.from(bytes).toString()).toBe(Buffer.from(bytes).toString());
+    expect(BB.from(bytes).toString("utf8", 1)).toBe(Buffer.from(bytes).toString("utf8", 1));
+    const u = Buffer.from(bytes).toString("base64url");
+    expect(BB.from(bytes).toString("BASE64URL" as BufferEncoding)).toBe(u);
+    expect([...BB.from(u, "base64url")]).toEqual(bytes);
+  }
+  expect(BB.isEncoding("BASE64URL")).toBe(true);
+});

@@ -6,3 +6,4 @@ export { verifyDocument, verifyTarget } from "../agentverify";
 export { verifyWith, verifySealed, keyFingerprint, samePublicKey } from "../keys";
 export { verifyText, verifyLookup } from "./verify";
 export { applyDisclosures } from "../disclose";
+export { Buffer as BundleBuffer } from "./buffer";

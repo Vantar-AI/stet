@@ -67,7 +67,9 @@ export async function bundle(entry: string, opts: { minify?: boolean } = {}): Pr
     plugins: [nodeShims],
     // No settings from the page: every process.env read becomes an empty object at build time, so no
     // script on the page can set STET_TODAY, STET_TEST or STET_TRUST_ROOTS (review R-003).
-    define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" },
+    // Buffer: "undefined" rewrites only unbound references, so a file the Buffer injection missed fails
+    // closed instead of using a page global (review T-003).
+    define: { "process.env.NODE_ENV": '"production"', "process.env": "{}", Buffer: "undefined" },
   });
   if (!res.success) throw new Error(res.logs.map(String).join("\n"));
   return (await res.outputs[0]!.text()).replace("__STET_VERSION__", version);
