@@ -5,10 +5,12 @@
 // - same prev, different receipt: fork (works for every log, seq or not)
 // "Two signed lines claim one place" is what it shows. On one host with a local disk Stet 0.17 does not write such
 // lines by accident; older versions (two writers at once) and shared or synced folders can (RECEIPTS.md).
-// When the two sides are signed by different keys (log key and gateway key), a gateway that serves two logs could be
-// the reason: the result is mixed_signers, not an accusation.
+// A gateway key can serve more than one log. A match on seq alone or on "first line" alone, where the gateway key
+// signed a side, is mixed_signers (cannot judge), not an accusation. A match on id or on a non-null prev is not
+// explained by that: those belong to one log.
 // No network, no folder: anyone with the two receipts and the pinned public key can run it.
 // SECURITY CODE: a false "distinct" hides a forked log. Fail closed on anything that does not verify.
+import { createPublicKey } from "node:crypto";
 import { canonical, verifyCanonical, type Receipt } from "./receipts";
 
 export type CompareResult = "same" | "rewrite" | "equivocation" | "fork" | "mixed_signers" | "distinct";
@@ -75,7 +77,17 @@ function signer(r: Receipt, publicPem: string, gatewayPem?: string): "log" | "ga
 const summary = (r: Receipt, by: "log" | "gateway"): ReceiptSummary => ({ id: r.id, signer: by, ...(r.seq !== undefined ? { seq: r.seq } : {}), prev: r.prev, ts: r.ts });
 
 export function compareReceipts(a: Receipt, b: Receipt, publicPem: string, gatewayPem?: string): CompareReport {
-  const problems = [...formProblems(a, "a"), ...formProblems(b, "b")];
+  const problems: string[] = [];
+  for (const [name, pem] of [["--key", publicPem], ["--gateway-key", gatewayPem]] as const) {
+    if (pem === undefined) continue;
+    try {
+      createPublicKey(pem);
+    } catch {
+      problems.push(`${name} is not a public key (PEM)`);
+    }
+  }
+  if (problems.length) return { ok: false, problems };
+  problems.push(...formProblems(a, "a"), ...formProblems(b, "b"));
   const sa = problems.length ? undefined : signer(a, publicPem, gatewayPem);
   const sb = problems.length ? undefined : signer(b, publicPem, gatewayPem);
   if (!problems.length) {
@@ -92,18 +104,27 @@ export function compareReceipts(a: Receipt, b: Receipt, publicPem: string, gatew
     return canonical(rest);
   };
   if (body(a) === body(b)) return { ok: true, result: "same", problems: [], a: A, b: B };
-  const samePlace = a.id === b.id || (a.seq !== undefined && a.seq === b.seq) || a.prev === b.prev;
-  if (samePlace && sa !== sb) {
-    return { ok: false, result: "mixed_signers", problems: ["mixed_signers: the two receipts claim one place but one is signed by the gateway key, which may serve another log: check the full log"], a: A, b: B };
-  }
+  // Places that only one log can have, whoever signed: a random id, or prev = the hash of a line of that log.
   if (a.id === b.id) {
     return { ok: false, result: "rewrite", problems: [`rewrite: receipt ${a.id} was signed twice with different content`], a: A, b: B };
   }
-  if (a.seq !== undefined && a.seq === b.seq) {
+  const sameSeq = a.seq !== undefined && a.seq === b.seq;
+  const samePrev = a.prev !== null && a.prev === b.prev; // the hash of a line of one log: not explained by a shared gateway key
+  const bothFirst = a.prev === null && b.prev === null;
+  const gatewaySide = sa === "gateway" || sb === "gateway";
+  if (sameSeq && (samePrev || !gatewaySide)) {
     return { ok: false, result: "equivocation", problems: [`equivocation: two different receipts signed for seq ${a.seq}`], a: A, b: B };
   }
-  if (a.prev === b.prev) {
-    return { ok: false, result: "fork", problems: [`fork: two different receipts signed after the same line (prev ${a.prev === null ? "null, both claim to be the first line" : `${a.prev.slice(0, 16)}…`})`], a: A, b: B };
+  if (samePrev) {
+    return { ok: false, result: "fork", problems: [`fork: two different receipts signed after the same line (prev ${a.prev!.slice(0, 16)}…)`], a: A, b: B };
+  }
+  // seq n and "first line" (prev null) exist in every log: when the gateway key signed either side, two logs that
+  // share one gateway key explain the match, so it is not an accusation.
+  if ((sameSeq || bothFirst) && gatewaySide) {
+    return { ok: false, result: "mixed_signers", problems: ["mixed_signers: the two receipts claim one place, but the gateway key signed at least one, and a gateway key can serve more than one log: check the full log"], a: A, b: B };
+  }
+  if (bothFirst) {
+    return { ok: false, result: "fork", problems: ["fork: two different receipts both signed as the first line (prev null)"], a: A, b: B };
   }
   return { ok: true, result: "distinct", problems: [], a: A, b: B };
 }

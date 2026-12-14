@@ -237,8 +237,8 @@ test("R-005 compare: a gateway-signed receipt at the same place is mixed_signers
   const g = generateEd25519();
   w();
   const gw = writeReceipt(root, { kind: "act", agent: "agent:t", tool: "pay", action: "pay", facts: [], outcome: "ok", decision: "allow", checked_by: "gateway" }, createPrivateKey(g.privatePem));
-  // A log-key receipt that claims the same place as the gateway one.
-  const rival = parse(resign({ ...parse(lines()[0]!), id: "00000000-0000-4000-8000-0000000000bb", prev: gw.prev, seq: gw.seq }));
+  // A log-key receipt with the same seq but another prev (it could come from another log that shares the gateway key).
+  const rival = parse(resign({ ...parse(lines()[0]!), id: "00000000-0000-4000-8000-0000000000bb", prev: "e".repeat(64), seq: gw.seq }));
   const c = compareReceipts(gw, rival, pub(), g.publicPem);
   expect(c).toMatchObject({ ok: false, result: "mixed_signers", a: { signer: "gateway" }, b: { signer: "log" } });
   const same = compareReceipts(parse(lines()[0]!), parse(lines()[0]!), pub(), g.publicPem);
@@ -257,17 +257,18 @@ test("R-008: a torn last line does not switch seq off", () => {
   expect(r.seq).toBe(3); // counted: two receipts, one torn line, then this one
 });
 
-test("R-009: seq continues from the last line without counting the whole log", () => {
+test("R-009 / R2-004: seq continues from the last line when the head agrees, else the true position is counted", () => {
   seqOn();
   w();
   w();
+  expect(w().seq).toBe(2); // fast path (head count 2 = last seq 1 + 1)
   const dir = join(root, ".stet", "receipts");
   const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
-  // Re-sign the last line with seq 41: the next write takes 42 (verify flags the jump, the writer does not hide it).
+  // A hand-edited last line with a wild seq: the head no longer agrees, so the writer counts and writes 3.
   const l = lines();
-  writeFileSync(join(dir, f), [l[0]!, resign({ ...parse(l[1]!), seq: 41 })].join("\n") + "\n");
-  expect(w().seq).toBe(42);
-  expect(verifyReceipts(root).problems.map((p) => p.problem)).toContain("bad_seq");
+  writeFileSync(join(dir, f), [l[0]!, l[1]!, resign({ ...parse(l[2]!), seq: 41 })].join("\n") + "\n");
+  expect(w().seq).toBe(3);
+  expect(verifyReceipts(root).problems.map((p) => p.problem)).toEqual(["bad_seq"]);
 });
 
 test("R-010: a caller cannot set v, prev or seq at runtime; key order stays as before", () => {
@@ -284,4 +285,60 @@ test("R-011: receiptFromText refuses nested proofs, huge input and objects that 
   expect(() => receiptFromText(JSON.stringify({ type: "stet-receipt-proof", receipt: inner }))).toThrow("proof inside a proof");
   expect(() => receiptFromText(" ".repeat(1_000_001))).toThrow("too large");
   expect(() => receiptFromText(JSON.stringify({ v: 1 }))).toThrow("no ts or kind");
+});
+
+// ---- review round 2 (R2-001 .. R2-007) ----
+
+const gatewayAct = (g: { privatePem: string }) => writeReceipt(root, { kind: "act", agent: "agent:t", tool: "pay", action: "pay", facts: [], outcome: "ok", decision: "allow", checked_by: "gateway" }, createPrivateKey(g.privatePem));
+
+test("R2-001: one gateway key in two logs, same seq on both sides: mixed_signers, not equivocation", () => {
+  const g = generateEd25519();
+  seqOn();
+  w();
+  const x = gatewayAct(g);
+  const other = mkdtempSync(join(tmpdir(), "stet-seq-y-"));
+  try {
+    ensureKeys(other);
+    writeFileSync(join(other, ".stet", "config.yml"), "receipts:\n  seq: true\n");
+    writeReceipt(other, { kind: "read", agent: "agent:y", tool: "search", facts: [] });
+    const y = writeReceipt(other, { kind: "act", agent: "agent:y", tool: "pay", action: "pay", facts: [], outcome: "ok", decision: "allow", checked_by: "gateway" }, createPrivateKey(g.privatePem));
+    expect(x.seq).toBe(y.seq);
+    expect(compareReceipts(x, y, pub(), g.publicPem)).toMatchObject({ ok: false, result: "mixed_signers", a: { signer: "gateway" }, b: { signer: "gateway" } });
+  } finally {
+    rmSync(other, { recursive: true, force: true });
+  }
+});
+
+test("R2-002: a rewrite or a fork on a non-null prev is judged even when the gateway key signed one side", () => {
+  const g = generateEd25519();
+  seqOn();
+  w();
+  const gw = gatewayAct(g);
+  // The operator signs the same act again with the log key, changed.
+  const relog = parse(resign({ ...gw, outcome: "error" }));
+  expect(compareReceipts(gw, relog, pub(), g.publicPem)).toMatchObject({ ok: false, result: "rewrite", a: { signer: "gateway" }, b: { signer: "log" } });
+  const sibling = parse(resign({ ...gw, id: "00000000-0000-4000-8000-0000000000cc", outcome: "error" }));
+  expect(compareReceipts(gw, sibling, pub(), g.publicPem)).toMatchObject({ ok: false, result: "equivocation" }); // same seq and prev
+  const { seq: _s1, ...gwNoSeq } = gw;
+  const siblingNoSeq = parse(resign({ ...(gwNoSeq as Receipt), id: "00000000-0000-4000-8000-0000000000dd", outcome: "error" }));
+  const gwRelogged = parse(resign({ ...(gwNoSeq as Receipt), outcome: "blocked" }));
+  expect(compareReceipts({ ...gwRelogged, id: gwRelogged.id }, siblingNoSeq, pub(), g.publicPem)).toMatchObject({ ok: false, result: "fork" }); // prev only
+});
+
+test("R2-005: a stray .jsonl name does not capture new lines", () => {
+  seqOn();
+  w();
+  const dir = join(root, ".stet", "receipts");
+  writeFileSync(join(dir, "zz-backup.jsonl"), "");
+  const r = w();
+  expect(readFileSync(join(dir, `${r.ts.slice(0, 10)}.jsonl`), "utf8")).toContain(r.id);
+  expect(readFileSync(join(dir, "zz-backup.jsonl"), "utf8")).toBe("");
+});
+
+test("R2-007: a --key that is not a public key is an input problem, not a match", () => {
+  seqOn();
+  w();
+  const r = parse(lines()[0]!);
+  expect(compareReceipts(r, r, "not a pem")).toEqual({ ok: false, problems: ["--key is not a public key (PEM)"] });
+  expect(compareReceipts(r, r, pub(), "nope").problems).toEqual(["--gateway-key is not a public key (PEM)"]);
 });

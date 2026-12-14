@@ -192,22 +192,25 @@ export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "buil
 }
 
 /** `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md). */
-/** The newest day file name, and the seq of the newest line that parses (torn or non-JSON lines are skipped). */
-function logTail(dir: string): { lastFile?: string; lastSeq?: unknown; lastIsParsed: boolean } {
+/** The newest day file name (YYYY-MM-DD.jsonl), and the seq of the newest line that parses (torn or non-JSON lines are skipped). */
+const DAY_FILE = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
+
+function logTail(dir: string): { lastDayFile?: string; lastSeq?: unknown; lastIsParsed: boolean } {
   if (!existsSync(dir)) return { lastIsParsed: false };
   const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+  const lastDayFile = files.filter((f) => DAY_FILE.test(f)).at(-1);
   let first = true;
   for (let i = files.length - 1; i >= 0; i--) {
     const lines = readFileSync(join(dir, files[i]!), "utf8").split("\n").filter(Boolean);
     for (let j = lines.length - 1; j >= 0; j--) {
       try {
         const r = JSON.parse(lines[j]!) as { seq?: unknown };
-        if (r !== null && typeof r === "object" && !Array.isArray(r)) return { lastFile: files.at(-1), lastSeq: r.seq, lastIsParsed: first };
+        if (r !== null && typeof r === "object" && !Array.isArray(r)) return { lastDayFile, lastSeq: r.seq, lastIsParsed: first };
       } catch {}
       first = false;
     }
   }
-  return { lastFile: files.at(-1), lastIsParsed: false };
+  return { lastDayFile, lastIsParsed: false };
 }
 
 /** How long a writer waits for the receipt log lock (a hardware signer may hold it during a Touch ID prompt). */
@@ -233,7 +236,11 @@ export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | 
     if (seqOn) {
       const n = tail.lastSeq;
       // Fast path: the last line is a receipt with a valid seq. Else (first switch-on, torn line) count the lines.
-      seq = tail.lastIsParsed && typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n + 1 : readReceiptLines(root).length;
+      // The fast path also needs the kept head to agree (same last line, count = seq + 1): a log edited by hand or a
+      // foreign line with a wild seq is counted instead, so the true position is written.
+      const head = readHead(root);
+      const fast = tail.lastIsParsed && typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && prevLine !== null && head?.last_sha256 === sha(prevLine) && head.count === n + 1;
+      seq = fast ? (n as number) + 1 : readReceiptLines(root).length;
     }
     const body = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: null, ...(seq !== undefined ? { seq } : {}), ...currentMandate(), ...currentBuild(root), ...r } as Receipt;
     // Set after the caller's fields (same key order as before): a caller cannot set v, prev or seq, which carry the
@@ -247,8 +254,9 @@ export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | 
     const line = JSON.stringify(body);
     // Never append to a day file older than the newest one: readers order lines by file name, so a clock behind the
     // newest file (NTP step, another host) would otherwise put this line before its own prev.
+    // Only day files (YYYY-MM-DD.jsonl) count: a stray name like backup.jsonl never captures the log.
     const today = `${body.ts.slice(0, 10)}.jsonl`;
-    const file = tail.lastFile && tail.lastFile > today ? tail.lastFile : today;
+    const file = tail.lastDayFile && tail.lastDayFile > today ? tail.lastDayFile : today;
     appendFileSync(join(dir, file), line + "\n");
     advanceHead(root, body.prev, line, () => readReceiptLines(root).length); // raw lines: a torn line must not block the next receipt
     return body;
