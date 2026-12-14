@@ -222,6 +222,9 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
   return r;
 }
 
+/** Format, signature or issuer failed: nothing in the certificate may be trusted, not even its URLs. */
+const untrusted = (r: CertCheck) => r.reasons.some((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
+
 async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }, ctx: EvidenceCtx = {}): Promise<CertCheck> {
   const warnings: string[] = [];
   const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
@@ -265,9 +268,16 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
     warnings.push(`registry not fully read: ${(e as Error).message}`);
   }
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
-  const ds = known.domainSerials ?? (cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain) ? await domainSerials(cert.operator.domain, o, warnings) : undefined);
   const requesters = receipts ? requesterViews(o.forCerts, roots, { issuer, revoked, log }, warnings) : undefined;
-  const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, domainSerials: ds, receipts, on: o.on, mandate, requesters });
+  const base: VerifyOptions = { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, receipts, on: o.on, mandate, requesters };
+  // Fetch the operator's domain list only for a certificate whose format, signature and issuer hold. A forged
+  // document must not make the verifier fetch URLs it names (web verifier review R-002; evidence does the same).
+  let ds = known.domainSerials;
+  if (ds === undefined && cert?.operator?.domain && DOMAIN_RE.test(cert.operator.domain)) {
+    if (untrusted(verifyCert(cert, base))) warnings.push("domain not checked: the certificate itself is not trusted");
+    else ds = await domainSerials(cert.operator.domain, o, warnings);
+  }
+  const r = verifyCert(cert, { ...base, domainSerials: ds });
   ctx.issuer = issuer;
   if (log) {
     const l = verifyLog(log, issuer, roots.roots);
@@ -276,7 +286,8 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   // Web Bot Auth: the request-signing key named in the certificate must be in the operator's key directory.
   const wba = cert?.agent?.web_bot_auth;
   if (wba && r.status !== "self_declared") {
-    if (o.offline) r.warnings.push("web bot auth key not checked (offline)");
+    if (untrusted(r)) r.warnings.push("web bot auth key not checked: the certificate itself is not trusted");
+    else if (o.offline) r.warnings.push("web bot auth key not checked (offline)");
     else {
       try {
         const dir = await getJson<unknown>(o.wbaDirectory ? o.wbaDirectory(cert.operator.domain) : wba.directory);

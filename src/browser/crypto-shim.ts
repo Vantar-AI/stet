@@ -3,12 +3,14 @@
 // Rule: when this shim and Node could disagree, the shim must fail closed (reject), never accept more.
 // - Public keys: only the two SPKI DER forms Stet writes (Ed25519, P-256 uncompressed). Anything else throws,
 //   so verifyWith returns false. Node accepts more inputs (certificates, private keys, compressed points).
-// - Ed25519: RFC 8032 strict (zip215: false), like OpenSSL. ZIP-215 would accept more encodings.
+// - Ed25519: the cofactorless check of OpenSSL/BoringSSL: S < L, A decodes strictly, then the encoding of
+//   [S]B - [k]A must equal R byte for byte. noble's own verify is cofactored ([8](R + kA - SB) == 0), which
+//   accepts signatures with a torsion part that Node rejects (review R-001), so it is not used.
 // - P-256: SHA-256 prehash, raw r||s; keys.ts strictP256 still decides the low-S rule before this runs.
 // Signing, private keys, X.509 and HMAC are not part of verify: they throw.
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { p256 } from "@noble/curves/nist.js";
-import { sha256 } from "@noble/hashes/sha2.js";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
 import { Buffer } from "buffer";
 
 const ED_PREFIX = Buffer.from("302a300506032b6570032100", "hex"); // SPKI header, Ed25519, 32-byte key follows
@@ -76,6 +78,31 @@ export function createPublicKey(input: unknown): KeyObject {
   throw new Error("createPublicKey: PEM string or KeyObject only");
 }
 
+const ED_L = ed25519.Point.Fn.ORDER;
+const leInt = (b: Uint8Array) => {
+  let n = 0n;
+  for (let i = b.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(b[i]!);
+  return n;
+};
+
+/** Ed25519 verify as OpenSSL does it (cofactorless, encoding compare). Never throws. */
+function ed25519Strict(sig: Uint8Array, msg: Uint8Array, pub: Uint8Array): boolean {
+  try {
+    const rBytes = sig.subarray(0, 32);
+    const S = leInt(sig.subarray(32));
+    if (S >= ED_L) return false;
+    const A = ed25519.Point.fromBytes(pub, false);
+    const k = leInt(sha512(Buffer.concat([rBytes, pub, msg]))) % ED_L;
+    const check = ed25519.Point.BASE.multiplyUnsafe(S).subtract(A.multiplyUnsafe(k)).toBytes();
+    if (check.length !== 32) return false;
+    let diff = 0;
+    for (let i = 0; i < 32; i++) diff |= check[i]! ^ rBytes[i]!;
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+
 /** node:crypto verify(alg, data, key, sig): Ed25519 (alg null) or ES256 with ieee-p1363 (alg "sha256"). */
 export function verify(alg: string | null | undefined, data: Uint8Array, keyArg: unknown, sig: Uint8Array): boolean {
   const opts = keyArg && typeof keyArg === "object" && !(keyArg instanceof KeyObject) ? (keyArg as { key: unknown; dsaEncoding?: string }) : undefined;
@@ -85,7 +112,7 @@ export function verify(alg: string | null | undefined, data: Uint8Array, keyArg:
   if (key.asymmetricKeyType === "ed25519") {
     if (alg != null) throw new Error("Ed25519 takes no digest");
     if (s.length !== 64) return false;
-    return ed25519.verify(s, msg, key.raw, { zip215: false });
+    return ed25519Strict(s, msg, key.raw);
   }
   if (alg !== "sha256" || opts?.dsaEncoding !== "ieee-p1363") throw new Error("P-256: sha256 with ieee-p1363 only");
   if (s.length !== 64) return false;

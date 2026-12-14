@@ -1,6 +1,7 @@
 // Web verifier entry (vantar.xyz/stet/verify). Same checks as `stet agent verify`: it calls the CLI's
-// verifyDocument / verifyTarget with the pinned roots and the public registry. Nothing is sent anywhere
-// except reads of the public registry (and, like the CLI, the operator domain's well-known files).
+// verifyDocument / verifyTarget with the pinned roots and the public registry. The certificate is not sent
+// anywhere. The page reads the public registry; for a certificate whose signature and issuer hold, it also
+// reads the operator domain's list and Web Bot Auth keys, like the CLI (a forged one makes no such fetch).
 import "./prelude";
 import { verifyDocument, verifyTarget, type AgentVerifyReport } from "../agentverify";
 import { AGENT_ID_RE } from "../agentcert";
@@ -29,3 +30,6 @@ export async function verifyLookup(input: string): Promise<AgentVerifyReport> {
   if (!SERIAL_RE.test(t) && !AGENT_ID_RE.test(t)) throw new Error("enter a serial (sac_2026_000001) or an agent id (agent:example.com/name)");
   return verifyTarget(t, opts());
 }
+
+// The page loads this file with <script type="module" integrity=...> and calls window.StetVerify.
+(globalThis as unknown as { StetVerify?: unknown }).StetVerify = Object.freeze({ STET_VERSION, verifyText, verifyLookup });

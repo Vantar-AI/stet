@@ -23,11 +23,11 @@ If you find a limit that is not on this page, report it ([SECURITY.md](SECURITY.
 - With agent-side hooks, the agent signs its own receipts. A compromised agent can leave a call out or record a well-formed lie. Verify finds broken rules (`over_limit`, `ts_backwards`, a reused nonce), not a lie that follows them. A gateway outside the agent closes more of this ([RECEIPTS.md, Limits of signed approvals](RECEIPTS.md), [GATEWAY.md](GATEWAY.md)).
 - The daily limit in `stet act check` is not atomic. Two calls at the same moment both see the old sum. Verify still finds the overrun afterwards.
 - A receipt does not prove that the facts were true, or what the model did with them ([RECEIPTS.md, What a receipt does not prove](RECEIPTS.md#what-a-receipt-does-not-prove)).
-- Delegation is not covered: Stet does not check that an agent hands on less authority than it has. Other formats cover this (for example AMEP, invariant I1).
+- Delegation chains are covered only at receipt level. Since 0.15 an `act` receipt made on behalf of another agent can be checked against that agent's mandate (`on_behalf` mode `both`, [RECEIPTS.md](RECEIPTS.md)). A certificate does not check that a delegated mandate is narrower than its parent. Other formats cover this (for example AMEP, invariant I1).
 
 ## Hardware and attested inference
 
-- Hardware attestation is AMD SEV-SNP only. NVIDIA GPU reports are not wired into certificates yet.
+- Hardware attestation is AMD SEV-SNP only. Intel TDX and TPM are not verified, and NVIDIA GPU reports are not wired into certificates yet.
 - Attestation proves which code ran with the key on the day it was checked, not that the decisions were right ([AGENT-CERT.md, Limits](AGENT-CERT.md#limits)).
 - Attested inference proves the provider's deployment at issue time, not that every later request went there. It does not prove who runs the hardware: the label says "deployment listed for" ([INFERENCE.md, Limits](INFERENCE.md#limits)).
 - No revocation of AMD keys (CRL) yet.
@@ -46,7 +46,8 @@ If you find a limit that is not on this page, report it ([SECURITY.md](SECURITY.
 The page at [vantar.xyz/stet/verify](https://www.vantar.xyz/stet/verify) runs the same check code as `stet agent verify`, built for the browser (`scripts/build-web-verifier.ts`, parity tests in `test/web-verifier.test.ts`). Differences:
 
 - It trusts the pinned Stet root only. A test root cannot be set.
-- It reads the public registry `https://stet.vantar.xyz`. The pasted certificate is not sent anywhere.
+- The pasted certificate is not sent anywhere. The page reads the public registry `https://stet.vantar.xyz`. For a certificate whose format, signature and issuer hold, it also tries the URLs that certificate names (the operator domain's agent list, the Web Bot Auth key directory, tester statements), like the CLI. A forged certificate makes none of these fetches.
 - Browsers block reads from most other domains. So the operator domain check usually gives "domain not checked", and a certificate with a Web Bot Auth key or tester evidence may fail where the CLI passes. Run `stet agent verify` for the full check.
-- Its crypto code accepts only the key encodings Stet writes. Where Node would accept other encodings (for example a compressed P-256 key), the page says invalid.
+- Its crypto code accepts only the key encodings Stet writes. Where Node would accept other encodings (for example a compressed P-256 key), the page says invalid. Ed25519 uses the same cofactorless check as OpenSSL.
+- It uses the clock of your computer, as the CLI uses the clock of its machine.
 - It does not check receipts.

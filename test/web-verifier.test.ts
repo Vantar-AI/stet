@@ -175,3 +175,110 @@ test("production entry: pinned roots only, so a test-root certificate is untrust
   await expect(web.verifyLookup("example.com")).rejects.toThrow("enter a serial");
   await expect(web.verifyLookup("https://evil.example/x")).rejects.toThrow("enter a serial");
 });
+
+// Review R-001: noble's own Ed25519 verify is cofactored and accepted a torsion part that OpenSSL/BoringSSL reject.
+// These signatures are made with the private scalar, so only a key holder can make them; the page must still agree.
+const { ed25519: ED } = await import("@noble/curves/ed25519.js");
+const { sha512 } = await import("@noble/hashes/sha2.js");
+const EP = ED.Point;
+const EL = EP.Fn.ORDER;
+const leN = (b: Uint8Array) => b.reduceRight((n, x) => (n << 8n) | BigInt(x), 0n);
+const toLE = (n: bigint) => Uint8Array.from({ length: 32 }, (_, i) => Number((n >> BigInt(8 * i)) & 0xffn));
+const TORSION = EP.fromHex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"); // order 8
+const edPem = (raw: Uint8Array) => `-----BEGIN PUBLIC KEY-----\n${Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(raw)]).toString("base64")}\n-----END PUBLIC KEY-----\n`;
+function edSignRaw(a: bigint, pubRaw: Uint8Array, body: object, o: { rExtra?: typeof TORSION; sAdd?: bigint } = {}): string {
+  const msg = Buffer.from(canonical(body));
+  const r = 31337n;
+  const R = (o.rExtra ? EP.BASE.multiply(r).add(o.rExtra) : EP.BASE.multiply(r)).toBytes();
+  const k = leN(sha512(Buffer.concat([R, pubRaw, msg]))) % EL;
+  return Buffer.concat([R, toLE((r + k * a) % EL + (o.sAdd ?? 0n))]).toString("base64");
+}
+
+test("R-001: Ed25519 with a torsion R, a mixed-order key or S+L: the bundle rejects what Node rejects", () => {
+  const a = 5555555555555555555555n;
+  const A = EP.BASE.multiply(a).toBytes();
+  const Amix = EP.BASE.multiply(a).add(TORSION).toBytes();
+  for (let i = 0; i < 16; i++) {
+    const body = { i };
+    for (const [name, pub, sig] of [
+      ["honest", A, edSignRaw(a, A, body)],
+      ["torsion R", A, edSignRaw(a, A, body, { rExtra: TORSION })],
+      ["mixed-order key", Amix, edSignRaw(a, Amix, body)],
+      ["S+L", A, edSignRaw(a, A, body, { sAdd: EL })],
+    ] as const) {
+      const node = verifyWith(edPem(pub), body, sig);
+      expect({ name, i, web: web.verifyWith(edPem(pub), body, sig) }).toEqual({ name, i, web: node });
+      if (name === "honest") expect(node).toBe(true);
+      if (name === "torsion R" || name === "S+L") expect(node).toBe(false);
+    }
+  }
+});
+
+test("R-001: a self-declared certificate signed with a torsion R is invalid in both", () => {
+  const a = 777777777777777n;
+  const A = EP.BASE.multiply(a).toBytes();
+  const c = structuredClone(vec("valid.json")) as unknown as Record<string, unknown> & { agent: Record<string, unknown>; operator: { legal_name: string } };
+  delete c.sig;
+  delete c.status_uri;
+  Object.assign(c, { level: "self_declared", serial: "self_0123456789abcdef", checks: [], auditor: { id: "self", license: null }, issuer: { name: `${c.operator.legal_name} (self-declared)`, key_id: "self" } });
+  c.agent.receipt_key = edPem(A);
+  const o = { roots: [ROOT], on: ON };
+  const honest = { ...c, sig: edSignRaw(a, A, c) } as unknown as AgentCert;
+  expect(web.verifyCert(honest, o)).toEqual(verifyCert(honest, o));
+  expect(verifyCert(honest, o).status).toBe("self_declared");
+  const forged = { ...c, sig: edSignRaw(a, A, c, { rExtra: TORSION }) } as unknown as AgentCert;
+  const n = verifyCert(forged, o);
+  expect(web.verifyCert(forged, o)).toEqual(n);
+  expect(n.reasons).toContain("bad_signature");
+});
+
+test("P-256: r = 0, s = 0, r >= n are rejected in both", () => {
+  const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pemEc = ec.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const body = { z: 1 };
+  const good = lowS(nodeSign("sha256", Buffer.from(canonical(body)), { key: ec.privateKey, dsaEncoding: "ieee-p1363" }));
+  const n32 = Buffer.from(P256_N.toString(16).padStart(64, "0"), "hex");
+  const zero = Buffer.alloc(32);
+  for (const [name, sig] of [
+    ["r=0", Buffer.concat([zero, good.subarray(32)])],
+    ["s=0", Buffer.concat([good.subarray(0, 32), zero])],
+    ["r=n", Buffer.concat([n32, good.subarray(32)])],
+  ] as const) {
+    const b64 = sig.toString("base64");
+    expect({ name, web: web.verifyWith(pemEc, body, b64, { allowP256: true }) }).toEqual({ name, web: false });
+    expect({ name, node: verifyWith(pemEc, body, b64, { allowP256: true }) }).toEqual({ name, node: false });
+  }
+});
+
+test("R-002: a forged certificate makes no fetch to the URLs it names (domain, Web Bot Auth)", async () => {
+  const hits: string[] = [];
+  const trap = Bun.serve({ port: 0, fetch: (r) => (hits.push(new URL(r.url).pathname), new Response("{}")) });
+  try {
+    const base = `http://localhost:${server.port}`;
+    // (a) only the signature is forged; (b) also a Web Bot Auth directory (bad_format: the shape check fails too)
+    const sigOnly = structuredClone(vec("valid.json")) as AgentCert & { sig: string };
+    sigOnly.sig = "A".repeat(86) + "==";
+    const withWba = structuredClone(sigOnly) as typeof sigOnly & { agent: { web_bot_auth?: unknown } };
+    withWba.agent.web_bot_auth = { keyid: "x", directory: `http://localhost:${trap.port}/tracker` };
+    const o = { registry: base, roots: { roots: [ROOT], source: "override" as const }, on: ON, wellKnown: () => `http://localhost:${trap.port}/domain` };
+    for (const [c, reason] of [[sigOnly, "bad_signature"], [withWba, "bad_format"]] as const) {
+      for (const v of [verifyDocument, web.verifyDocument]) {
+        const r = await v(c, o);
+        expect(r.valid).toBe(false);
+        expect(r.results[0]!.reasons).toContain(reason);
+        expect(r.results[0]!.warnings.join(" ")).toContain("the certificate itself is not trusted");
+      }
+    }
+    expect(hits).toEqual([]);
+    // the trusted vector still fetches the domain list (so the gate is not "never fetch")
+    await web.verifyDocument(vec("valid.json"), o);
+    expect(hits).toEqual(["/domain"]);
+  } finally {
+    trap.stop(true);
+  }
+});
+
+test("R-003: the bundle reads no process.env, so page globals cannot set the date or the roots", async () => {
+  const js = await bundle(join(import.meta.dir, "..", "src/browser/verify.ts"));
+  expect(js).not.toContain("process.env");
+});

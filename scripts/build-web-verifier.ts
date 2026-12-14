@@ -1,8 +1,9 @@
 // Build the web verifier bundle: dist/web/stet-verify-<version>.js (+ .sri, the integrity value for the <script> tag).
 // The bundle is the CLI's own verify code. Only Node built-ins are swapped:
 // - node:crypto -> src/browser/crypto-shim.ts (Ed25519 / P-256 verify, sha256; no signing)
-// - every other node:* module -> a stub whose functions throw. The verify path never calls them;
-//   test/web-verifier.test.ts proves it. A throw shows up as an error, never as "valid".
+// - every other node:* module -> a stub that records the call and throws. The certificate checks do not call
+//   them (test/web-verifier.test.ts). The evidence fetch calls node:dns lookup; its catch turns the throw into
+//   "statement missing", which fails closed for evidence that counts (review R-004).
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -57,7 +58,9 @@ export async function bundle(entry: string, opts: { minify?: boolean } = {}): Pr
     format: "esm",
     minify: opts.minify ?? true,
     plugins: [nodeShims],
-    define: { "process.env.NODE_ENV": '"production"' },
+    // No settings from the page: every process.env read becomes an empty object at build time, so no
+    // script on the page can set STET_TODAY, STET_TEST or STET_TRUST_ROOTS (review R-003).
+    define: { "process.env.NODE_ENV": '"production"', "process.env": "{}" },
   });
   if (!res.success) throw new Error(res.logs.map(String).join("\n"));
   return (await res.outputs[0]!.text()).replace("__STET_VERSION__", version);
