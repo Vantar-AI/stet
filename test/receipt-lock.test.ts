@@ -1,7 +1,7 @@
 // Receipt lock follow-up (R2-003, since 0.17): sign outside the lock, append under it; failed receipts are kept.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { sign } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Signer } from "../src/keys";
@@ -53,20 +53,55 @@ test("no conflict: one signature, and the lock is not held while signing", () =>
   expect(verifyReceipts(root)).toMatchObject({ ok: true, count: 2, problems: [] });
 });
 
-test("another writer appends while we sign: we sign again under the lock, chain and seq stay right", () => {
-  let lockedOnRetry: boolean | undefined;
+test("another writer appends while we sign: we sign again outside the lock, chain and seq stay right", () => {
+  const locked: boolean[] = [];
   const s = signerWith((call) => {
+    locked.push(existsSync(lockFile()));
     if (call === 1) writeReceipt(root, read("other")); // the other writer takes the lock and appends
-    else lockedOnRetry = existsSync(lockFile());
   });
   const r = writeReceipt(root, read("mine"), s);
   expect(s.calls).toBe(2);
-  expect(lockedOnRetry).toBe(true);
+  expect(locked).toEqual([false, false]);
   const all = readReceipts(root).map((x) => x.receipt);
   expect(all.map((x) => x.tool)).toEqual(["search", "other", "mine"]);
   expect(all.map((x) => x.seq)).toEqual([undefined, 1, 2]);
   expect(r.seq).toBe(2);
   expect(verifyReceipts(root)).toMatchObject({ ok: true, count: 3, problems: [] });
+});
+
+test("R3-001: losing the race 3 times, the 4th signature happens under the lock", () => {
+  const locked: boolean[] = [];
+  const s = signerWith((call) => {
+    locked.push(existsSync(lockFile()));
+    if (call <= 3) writeReceipt(root, read(`other${call}`));
+  });
+  writeReceipt(root, read("mine"), s);
+  expect(s.calls).toBe(4);
+  expect(locked).toEqual([false, false, false, true]);
+  expect(readReceipts(root).map((x) => x.receipt.tool)).toEqual(["search", "other1", "other2", "other3", "mine"]);
+  expect(verifyReceipts(root)).toMatchObject({ ok: true, problems: [] });
+});
+
+test("R3-003: seq switched on while we sign: the line is signed again with seq", () => {
+  writeFileSync(join(root, ".stet", "config.yml"), "receipts:\n  seq: false\n");
+  const s = signerWith((call) => {
+    if (call === 1) writeFileSync(join(root, ".stet", "config.yml"), "receipts:\n  seq: true\n");
+  });
+  const r = writeReceipt(root, read("mine"), s);
+  expect(s.calls).toBe(2);
+  expect(r.seq).toBe(1);
+});
+
+test("R3-002: a torn last line stays one bad_json line; the next receipt is whole and verify does not crash", () => {
+  const dir = join(root, ".stet", "receipts");
+  const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
+  appendFileSync(join(dir, f), '{"v":1,"id":"torn');
+  const r = writeReceipt(root, read("after"));
+  const raw = readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean);
+  expect(raw.at(-2)).toBe('{"v":1,"id":"torn');
+  expect(JSON.parse(raw.at(-1)!).id).toBe(r.id);
+  const v = verifyReceipts(root);
+  expect(v.problems.map((p) => p.problem)).toContain("bad_json");
 });
 
 test("a slow signer in one process does not stall quick writers in others", async () => {
@@ -119,11 +154,44 @@ test("lock never free: the fields are kept in receipts-failed, the error names t
   expect(v.warnings?.[0]).toContain("receipts_failed: 1");
 });
 
-test("an error inside the lock is not mistaken for a lock timeout (no failed file)", () => {
-  const s = signerWith((call) => {
-    if (call === 1) writeReceipt(root, read("other")); // force the retry under the lock
-    else throw new Error("signer broke");
+test("an error while signing is not mistaken for a lock timeout (no failed file)", () => {
+  const s = signerWith(() => {
+    throw new Error("signer broke");
   });
   expect(() => writeReceipt(root, read("mine"), s)).toThrow("signer broke");
   expect(existsSync(failedDir(root))).toBe(false);
+});
+
+test("R3-005: the failed file name ignores a caller id, and it keeps mandate fields", () => {
+  process.env.STET_RECEIPT_LOCK_TIMEOUT_MS = "200";
+  process.env.STET_MANDATE = "https://acme.example/mandates/1";
+  writeFileSync(lockFile(), JSON.stringify({ pid: process.pid, host: hostname(), ts: Date.now(), token: "x" }));
+  try {
+    expect(() => writeReceipt(root, { ...read(), id: "../../../escaped" } as unknown as Parameters<typeof writeReceipt>[1])).toThrow("receipt not written");
+  } finally {
+    rmSync(lockFile());
+    delete process.env.STET_MANDATE;
+  }
+  expect(existsSync(join(root, ".stet", "escaped.json"))).toBe(false);
+  const files = readdirSync(failedDir(root));
+  expect(files.length).toBe(1);
+  expect(files[0]).not.toContain("escaped");
+  const doc = JSON.parse(readFileSync(join(failedDir(root), files[0]!), "utf8"));
+  expect(doc.fields.mandate).toBe("https://acme.example/mandates/1");
+  expect(doc.fields.sig).toBeUndefined();
+  expect(doc.fields.prev).toBeUndefined();
+});
+
+test("R3-006: an old lock file is a warning; verify --strict exits 1 on warnings", () => {
+  writeFileSync(lockFile(), JSON.stringify({ pid: 1, host: hostname(), ts: 0, token: "x" }));
+  const old = new Date(Date.now() - 10 * 60_000);
+  utimesSync(lockFile(), old, old);
+  const v = verifyReceipts(root);
+  expect(v.ok).toBe(true);
+  expect(v.warnings?.some((w) => w.startsWith("receipt_lock_held"))).toBe(true);
+  const cli = join(import.meta.dir, "..", "src", "cli.ts");
+  const run = (args: string[]) => Bun.spawnSync(["bun", cli, ...args], { cwd: root, env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+  expect(run(["receipts", "verify", "--json"]).exitCode).toBe(0);
+  expect(run(["receipts", "verify", "--json", "--strict"]).exitCode).toBe(1);
+  rmSync(lockFile());
 });

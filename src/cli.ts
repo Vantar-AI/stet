@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
 import { loadConfig, stetDir, writeDefaultConfig } from "./config";
-import { ensureKeys, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
+import { ensureKeys, readReceiptLines, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
 import { buildFactsDoc, fetchVerified, LLMS_LINE, writeDiscovery, writeFactsDoc } from "./publish";
 import { conflictedPaths } from "./check";
 import { factValidity } from "./validity";
@@ -64,6 +64,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+                               [--strict]: warnings (receipts_failed, receipt_lock_held, witness) exit 1 too
                                [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
@@ -596,14 +597,14 @@ async function main() {
           else if (keyPem) {
             // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
             const folder = verifyReceipts(root);
-            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem, gwPem);
+            v = verifyLines(readReceiptLines(root), keyPem, gwPem); // raw lines: a torn line is bad_json, not a crash
             v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
             if (folder.warnings) v.warnings = folder.warnings;
             v.ok = v.problems.length === 0;
           } else v = verifyReceipts(root);
           if (witness) {
             const W = await import("./witness");
-            const receiptLines = lines ?? readReceipts(root).map((r) => r.line);
+            const receiptLines = lines ?? readReceiptLines(root);
             const wpub = readFileSync(witnessPub!, "utf8");
             const pins: import("./witness").WitnessPins = {};
             const head = str(flags, "witness-head");
@@ -639,7 +640,8 @@ async function main() {
           }
           const warn = (v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "") + (v.warnings?.length ? `\n${v.warnings.map((w) => `  warning ${w}`).join("\n")}` : "");
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
-          process.exitCode = v.ok ? 0 : 1;
+          // --strict (since 0.17): warnings (receipts_failed, receipt_lock_held, witness warnings) fail too.
+          process.exitCode = v.ok && !(flags.strict === true && (v.warnings?.length || v.witness?.warnings.length)) ? 0 : 1;
           return;
         }
         if (pos[0] === "export" && str(flags, "format") === "audit-record") {
@@ -1165,7 +1167,7 @@ async function auditReportCommand(root: string, flags: Flags) {
   } else {
     const keys = join(stetDir(root), "keys");
     if (!existsSync(join(keys, "public.pem"))) fail("NOT_FOUND", `no receipt key in ${keys}: run in a Stet folder, or pass --receipts <file> --key <public.pem>`, flags);
-    lines = readReceiptLines(root);
+    lines = readReceipts(root).map((r) => r.line);
     publicPem = readFileSync(join(keys, "public.pem"), "utf8");
     const gw = str(flags, "gateway-key") ?? (existsSync(join(keys, "gateway.pub.pem")) ? join(keys, "gateway.pub.pem") : undefined);
     gatewayPem = gw ? read(gw, "--gateway-key") : undefined;
