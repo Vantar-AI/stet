@@ -1,0 +1,52 @@
+# Limits
+
+What Stet proves, and what it does not. Each line links to the section with the details.
+If you find a limit that is not on this page, report it ([SECURITY.md](SECURITY.md)).
+
+## A valid certificate proves
+
+- A key that chains to the pinned Stet root (or a licensed auditor key) signed it, and it is not expired.
+- It is in the public issuance log and not revoked, when the verifier could read the log and the revocation list. Online, a verifier that cannot read them says `status_unchecked`, not valid ([AGENT-CERT.md](AGENT-CERT.md)).
+- Which checks passed for this agent, by whom, and on which day.
+
+## A certificate does not prove
+
+- That the agent is safe or always stays inside its mandate ([AGENT-CERT.md, What a certificate does not prove](AGENT-CERT.md#what-a-certificate-does-not-prove)).
+- Anything about the model's output outside the behaviour report. That report is a sample on one day.
+- Which build really runs, at `proof: declared`. The operator reports the build ([Limits of `declared`](AGENT-CERT.md#limits-of-declared)).
+- Anything after the issuing key leaked. The root then revokes the key, and the log shows when.
+- **Self-declared** certificates are signed by the operator. Stet did not check them, and they never show the Stet mark.
+
+## Receipts and actions
+
+- Only actions that go through `stet act` or `stet gateway` have receipts. An agent can act outside them, and Stet does not see that.
+- With agent-side hooks, the agent signs its own receipts. A compromised agent can leave a call out or record a well-formed lie. Verify finds broken rules (`over_limit`, `ts_backwards`, a reused nonce), not a lie that follows them. A gateway outside the agent closes more of this ([RECEIPTS.md, Limits of signed approvals](RECEIPTS.md), [GATEWAY.md](GATEWAY.md)).
+- The daily limit in `stet act check` is not atomic. Two calls at the same moment both see the old sum. Verify still finds the overrun afterwards.
+- A receipt does not prove that the facts were true, or what the model did with them ([RECEIPTS.md, What a receipt does not prove](RECEIPTS.md#what-a-receipt-does-not-prove)).
+- Delegation is not covered: Stet does not check that an agent hands on less authority than it has. Other formats cover this (for example AMEP, invariant I1).
+
+## Hardware and attested inference
+
+- Hardware attestation is AMD SEV-SNP only. NVIDIA GPU reports are not wired into certificates yet.
+- Attestation proves which code ran with the key on the day it was checked, not that the decisions were right ([AGENT-CERT.md, Limits](AGENT-CERT.md#limits)).
+- Attested inference proves the provider's deployment at issue time, not that every later request went there. It does not prove who runs the hardware: the label says "deployment listed for" ([INFERENCE.md, Limits](INFERENCE.md#limits)).
+- No revocation of AMD keys (CRL) yet.
+
+## Status and the log
+
+- Revocation is only as fresh as the revocation list. A list past its `next_update` gives the warning `status_stale`.
+- The log has no signed head yet. Someone who serves an old issuer document with an older log prefix can show an accreditation the root has since removed. Reading the newest `revoked.json` and log narrows this.
+
+## Tester evidence
+
+- A tester statement proves who signed which numbers about which build. It does not prove that the test was good or that the tester is independent ([EVIDENCE.md, Limits](EVIDENCE.md#limits)).
+
+## The web verifier
+
+The page at [vantar.xyz/stet/verify](https://www.vantar.xyz/stet/verify) runs the same check code as `stet agent verify`, built for the browser (`scripts/build-web-verifier.ts`, parity tests in `test/web-verifier.test.ts`). Differences:
+
+- It trusts the pinned Stet root only. A test root cannot be set.
+- It reads the public registry `https://stet.vantar.xyz`. The pasted certificate is not sent anywhere.
+- Browsers block reads from most other domains. So the operator domain check usually gives "domain not checked", and a certificate with a Web Bot Auth key or tester evidence may fail where the CLI passes. Run `stet agent verify` for the full check.
+- Its crypto code accepts only the key encodings Stet writes. Where Node would accept other encodings (for example a compressed P-256 key), the page says invalid.
+- It does not check receipts.

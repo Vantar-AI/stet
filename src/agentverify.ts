@@ -314,16 +314,23 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   return r;
 }
 
+/**
+ * Check a certificate or presentation that is already parsed (the file branch of verifyTarget).
+ * The web verifier calls this with pasted JSON, so the page and the CLI run the same checks.
+ */
+export async function verifyDocument(doc: unknown, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+  const roots = o.roots ?? trustRoots();
+  const p = unwrapPresentation(doc);
+  const results = [await checkOne(p.cert, o, roots, { disclosures: p.disclosures })];
+  return { target: "document", valid: results.every((r) => r.valid), results };
+}
+
 export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
   const roots = o.roots ?? trustRoots();
   const results: CertCheck[] = [];
   const done = (): AgentVerifyReport => ({ target, valid: results.length > 0 && results.every((r) => r.valid), results });
 
-  if (existsSync(target)) {
-    const p = unwrapPresentation(JSON.parse(readFile(target)));
-    results.push(await checkOne(p.cert, o, roots, { disclosures: p.disclosures }));
-    return done();
-  }
+  if (existsSync(target)) return { ...(await verifyDocument(JSON.parse(readFile(target)), o)), target };
   if (/^https?:\/\//.test(target)) {
     if (o.offline) throw new Error("--offline cannot fetch a URL");
     const p = unwrapPresentation(await getJson<unknown>(target));
