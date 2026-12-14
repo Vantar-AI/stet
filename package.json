@@ -17,6 +17,7 @@
     "TRADEMARKS.md",
     "AGENT-CERT.md",
     "SECURITY.md",
+    "LIMITS.md",
     "DEALS.md",
     "EVIDENCE.md",
     "INFERENCE.md",
@@ -33,6 +34,7 @@
   },
   "scripts": {
     "build": "bun build src/cli.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
+    "build:web": "bun scripts/build-web-verifier.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "bun run build && bun test"
@@ -57,11 +59,13 @@
     "url": "https://github.com/Vantar-AI/stet/issues"
   },
   "devDependencies": {
-    "@types/bun": "latest",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
+    "@types/bun": "latest",
+    "typescript": "^5",
     "yaml": "^2.9.1",
-    "zod": "^4.6.7",
-    "typescript": "^5"
+    "zod": "^4.6.7"
   },
   "publishConfig": {
     "access": "public"
