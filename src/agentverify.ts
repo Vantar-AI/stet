@@ -22,7 +22,7 @@ export interface AgentList {
 }
 
 export interface AgentVerifyOptions {
-  registry?: string; // URL or folder of a registry; default STET_REGISTRY, else the public registry (a status_uri elsewhere is only named in a warning)
+  registry?: string; // URL or folder of a registry; default STET_REGISTRY, else the public registry when the certificate's status_uri names any https registry (another host is only named in a warning)
   offline?: boolean; // never use the network
   issuerFile?: string;
   revokedFile?: string;
@@ -223,6 +223,16 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
   return r;
 }
 
+/** A URL for comparison: lower-case origin without the default port, path without trailing slashes. */
+function normUrl(u: string): string {
+  try {
+    const x = new URL(u);
+    return `${x.origin}${x.pathname.replace(/\/+$/, "")}`.replace(/^[a-z]+:\/\/[^/]+/i, (o) => o.toLowerCase());
+  } catch {
+    return u;
+  }
+}
+
 /** Format, signature or issuer failed: nothing in the certificate may be trusted, not even its URLs. */
 const untrusted = (r: CertCheck) => r.reasons.some((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
 
@@ -256,10 +266,15 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
   // The registry named in the certificate is used on its own only when it is the public Stet registry. A forged
   // file could name any host, and reading it happens before any trust check (web verifier review S-004).
+  // Without a status_uri (or with a non-https one) no registry is read, so the result is status_unchecked (fails closed).
+  let namedElsewhere = false;
   if (!registry && !o.offline && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) {
     const named = cert.status_uri.split("/v1/agents/")[0]!;
     registry = DEFAULT_REGISTRY;
-    if (named !== DEFAULT_REGISTRY) warnings.push(`the certificate names the registry ${named}; it is not read unless you pass --registry ${named} (or set STET_REGISTRY)`);
+    if (normUrl(named) !== normUrl(DEFAULT_REGISTRY)) {
+      namedElsewhere = true;
+      warnings.push(`the certificate names the registry ${named}; it is not read unless you pass --registry ${named} (or set STET_REGISTRY)`);
+    }
   }
   if (o.offline && registry && /^https?:\/\//.test(registry)) registry = undefined;
 
@@ -324,7 +339,7 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
     r.status = "invalid";
     r.label = null;
   }
-  if (!o.offline && registry && /^https?:\/\//.test(registry) && typeof cert?.status_uri === "string" && !cert.status_uri.startsWith(registry.replace(/\/$/, "") + "/")) {
+  if (!o.offline && !namedElsewhere && registry && /^https?:\/\//.test(registry) && typeof cert?.status_uri === "string" && !normUrl(cert.status_uri).startsWith(normUrl(registry) + "/")) {
     warnings.push(`registry ${registry} is not the one named in the certificate (${cert.status_uri})`);
   }
   // A missing revocation list or log means "not checked", which verifyCert reports as a warning.

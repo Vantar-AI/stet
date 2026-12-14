@@ -2,7 +2,7 @@
 // before it runs. The `act` receipt carries the full approval, so a verifier checks who approved, not a typed name.
 // SECURITY CODE: the checks here decide whether an `ask` action counts as approved.
 import { randomBytes, createPublicKey, type KeyObject } from "node:crypto";
-import { keyFingerprint, publicPemOf, signWith, verifyWith } from "./keys";
+import { keyFingerprint, publicKeyAlg, publicPemOf, signWith, verifyWith } from "./keys";
 
 export interface Approver {
   id: string; // person:<email>
@@ -87,7 +87,7 @@ function approverProblem(x: unknown): string | undefined {
   if (typeof a.id !== "string" || !/^person:.+/.test(a.id)) return "id must be person:<email>";
   if (typeof a.key !== "string") return "key must be an Ed25519 public key (SPKI PEM)";
   try {
-    if (createPublicKey(a.key).asymmetricKeyType !== "ed25519") return "key must be Ed25519";
+    if (createPublicKey(a.key).asymmetricKeyType !== "ed25519" || publicKeyAlg(a.key) !== "ed25519") return "key must be Ed25519, not of small order";
   } catch {
     return "key is not a valid public key PEM";
   }

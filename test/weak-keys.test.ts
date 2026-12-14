@@ -93,3 +93,43 @@ test("S-004: a registry named only by status_uri is not read; the public registr
   expect(r2.results[0]!.warnings.join(" ")).not.toContain("not read unless");
   void canonical;
 });
+
+test("U-002: evidence keys and approver keys of small order are refused at the shape check", async () => {
+  const { keysDocProblems } = await import("../src/evidence");
+  const { parseApprovers } = await import("../src/approval");
+  const id = pemOf(Buffer.from(SMALL[1]!, "hex"));
+  const probs = keysDocProblems({ v: 1, type: "stet-evidence-keys", domain: "tester.example", keys: [{ key_sha256: "0".repeat(64), public_key: id, not_after: "2027-01-01" }] });
+  expect(probs.join(" ")).toContain("not of small order");
+  expect(() => parseApprovers([{ id: "person:a@b.example", key: id }])).toThrow("not of small order");
+  expect(parseApprovers([{ id: "person:a@b.example", key: generateEd25519().publicPem }])).toHaveLength(1);
+});
+
+test("U-009: harmless off-list encodings are not flagged; keyAlgOf works on private keys", async () => {
+  const { createPrivateKey } = await import("node:crypto");
+  const { keyAlgOf } = await import("../src/keys");
+  // y = 2..18 (non-small-order, some off-curve) with both signs: not in the blocklist
+  for (let y = 2; y <= 18; y++) {
+    const b = Buffer.alloc(32);
+    b[0] = y;
+    expect(isSmallOrderEd25519(b)).toBe(false);
+    b[31] = 0x80;
+    expect(isSmallOrderEd25519(b)).toBe(false);
+  }
+  const k = generateEd25519();
+  expect(keyAlgOf(createPrivateKey(k.privatePem))).toBe("ed25519");
+});
+
+test("U-003: the public registry in status_uri with another case, port or slash gives no false warning", async () => {
+  globalThis.fetch = (async () => new Response("no", { status: 404 })) as unknown as typeof fetch;
+  for (const base of ["https://STET.vantar.xyz", "https://stet.vantar.xyz:443", "https://stet.vantar.xyz/"]) {
+    const c = { ...vec("valid.json"), status_uri: `${base}/v1/agents/sac_2026_000001.json` };
+    const r = await verifyDocument(c, { roots: { roots: [ROOT], source: "override" }, on: "2026-12-10", wellKnown: () => "https://domain.example/x" });
+    const w = r.results[0]!.warnings.join(" | ");
+    expect({ base, w: w.includes("not read unless") || w.includes("is not the one named") }).toEqual({ base, w: false });
+  }
+  // another host: exactly one registry warning
+  const e = { ...vec("valid.json"), status_uri: "https://evil.example/v1/agents/sac_2026_000001.json" };
+  const r = await verifyDocument(e, { roots: { roots: [ROOT], source: "override" }, on: "2026-12-10", wellKnown: () => "https://domain.example/x" });
+  const ws = r.results[0]!.warnings.filter((x) => x.includes("registry"));
+  expect(ws.filter((x) => x.includes("not read unless") || x.includes("is not the one named"))).toHaveLength(1);
+});

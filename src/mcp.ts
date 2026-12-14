@@ -168,7 +168,7 @@ export async function startMcp(rootIn: string) {
       description: "Check another agent's Stet certificate: who owns it, what it may do and up to which amount, and whether the certificate is valid (signature, Stet root, expiry, revocation, log, domain). Read-only; uses the network unless offline. valid is true only for a Stet Certified agent.",
       inputSchema: {
         target: z.string().describe("serial (sac_YYYY_NNNNNN), agent id (agent:<domain>/<name>), operator domain, certificate URL, or a local file"),
-        registry: z.string().optional().describe("registry URL; default STET_REGISTRY or the certificate's status_uri"),
+        registry: z.string().optional().describe("registry URL; default STET_REGISTRY, else the public registry (a status_uri at another host is not read)"),
         offline: z.boolean().optional(),
         issuer_file: z.string().optional().describe("local stet-issuer.json, for offline checks"),
       },
