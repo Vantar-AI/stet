@@ -8,7 +8,7 @@ Status: draft v1. Schema: [`schema/receipt.v1.schema.json`](schema/receipt.v1.sc
 
 ## Format
 
-JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `.stet/receipts/YYYY-MM-DD.jsonl`.
+JSON Lines. One receipt per line, UTF-8, written in order. Stet writes them to `.stet/receipts/YYYY-MM-DD.jsonl` and reads the files in name order. Since 0.17 a new line never goes into a day file older than the newest one, so after a clock step back (or a file from a host whose clock was ahead) a line can sit in a file whose date is later than its `ts`.
 
 Since 0.12 each receipt names the agent build it was made with, when there is one: from `STET_BUILD` (path to a `build.json`), else recomputed from `agent.build` in `.stet/config.yml`, else `.stet/agent/build.json`. When `agent.build` is set but the build does not compute, or a manifest does not match its hashes, the receipt carries `build_error` instead of the hashes.
 
@@ -36,10 +36,11 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `build_material_sha256` | no | `material_sha256` of that build |
 | `build_prompts_sha256` | no | `prompts_sha256` of that build |
 | `build_error` | no | (0.12) `agent.build` is set, but the build could not be computed, for example an unpinned model or a missing prompt file. The value is the error code. The receipt is still written; a verifier treats it as `build_changed`. |
+| `seq` | no | (0.17, opt-in) 0-based position of this line in the log, signed. See [Sequence numbers](#sequence-numbers-since-017) |
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), and `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), and `seq` (0.17, only with `receipts: { seq: true }`). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -351,6 +352,35 @@ Config `receipts.query`: `hmac` (default), `plain` (clear text, for local debugg
 ## Mandates
 
 A mandate is the permission an agent acts under: who it acts for, what it may do, and limits. Stet does not define the mandate format. It records which mandate was used, so a receipt links facts and permission in one signed line. Set it with `--mandate <id|uri|file>` or `STET_MANDATE`. When it is a local file, Stet also records its sha256.
+
+## Sequence numbers (since 0.17)
+
+The `prev` chain gives the order, but only to someone who holds the lines before. With `seq` each receipt also states its own place in the log, under its signature. Turn it on in `.stet/config.yml`:
+
+```yaml
+receipts:
+  seq: true
+```
+
+The rule: when a receipt has `seq`, `seq` is its 0-based line position in the log. Switched on in the middle of a log, the first receipt with `seq` gets its line position, not 0. Once one line has `seq`, Stet keeps writing it even if the config is changed back, because a gap must stay visible. The count is per log (one folder): receipts that `stet gateway` signs into the same log ([GATEWAY.md](GATEWAY.md)) count too.
+
+What it adds:
+
+- A party that holds receipt n can ask for line n of the log, or for a proof (`stet receipts prove`). If line n is another receipt, the key signed a receipt that is not in the log. `stet receipts verify-proof` reports `seq_index_mismatch` when a receipt's `seq` is not the position its proof shows.
+- Two receipts that both verify with the pinned key and claim the same place, but differ, show two signed lines for one place in the log. `stet receipts compare a.json b.json --key public.pem` reports `rewrite` (same `id`: a line was signed again, for example after an earlier line was removed), `equivocation` (same `seq`) or `fork` (same `prev`, works without `seq` too) and exits 3. Each side names the key that signed it (`log` or `gateway`). A gateway key can serve more than one log: when the gateway key signed a side and the match is only on `seq` or on "first line", the result is `mixed_signers` (exit 1), so check the full log. A match on `id` or on a non-null `prev` belongs to one log and is judged whoever signed. Each file holds one receipt (one line from a log, or a proof from `stet receipts prove`). The key must be pinned; a key read from the receipts proves nothing.
+- A receipt with `seq` n shows that the log claimed at least n lines before it. It does not prove the lines exist: check them with `prove` or the full log.
+
+`stet receipts verify` reports `bad_seq` (not the line position) and `seq_missing` (a line without `seq` after one that had it). Give `--file` the whole log: one day file alone starts in the middle and every line gets `bad_seq` (and the first one `broken_chain`).
+
+What it does not add: a receipt that nobody outside ever saw stays unseen. Pin heads with a witness for that ([Witness log](#witness-log)).
+
+Privacy: every holder of a receipt learns about how many receipts the log had before it, and two holders who compare near numbers learn that their receipts came from one agent close in time. The receipts hold no content (hashes only), but the volume shows. A new receipt key starts a new log and a new count. Keep `seq` off when that matters more than the check.
+
+**One writer at a time (since 0.17).** A lock on `.stet/receipts` covers reading the last line, signing and appending, so two processes in one operating system on a local disk (CLI, MCP server, gateway) cannot take the same `prev` or `seq`. Containers or VMs that share the folder through a mount are not one operating system here. A writer waits up to 60 seconds for the lock (a hardware key may hold it during a Touch ID prompt), then fails with an error and writes no receipt; the error names the lock file. The lock does not cover a folder shared between hosts or containers, or synced (Dropbox, Syncthing), and it can be broken as stale when clocks differ by minutes. A gateway or MCP server waits in the same way and does not answer other requests while it waits. A new line never goes into a day file older than the newest one, so a clock that steps back does not reorder the log; a file named far in the future (a wrong clock) keeps getting the new lines until that date, so remove such a file only together with the whole log.
+
+What `compare` shows is that two signed lines claim one place, not why. Logs written before 0.17 can hold a `broken_chain` from two writers at once, and a shared or synced folder can produce the same; `compare` reports such lines as a `fork` too. Read the result together with how the log was written.
+
+Schema checkers that use `schema/receipt.v1.schema.json` need the 0.17 schema to accept `seq`.
 
 ## What a receipt does not prove
 

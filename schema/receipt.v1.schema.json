@@ -96,6 +96,11 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Since 0.17, opt-in (receipts.seq in .stet/config.yml): 0-based position of this line in the log. Once a line has seq, every later line has it."
+    },
     "prev": {
       "type": [
         "string",
