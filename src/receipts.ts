@@ -112,10 +112,36 @@ export function lastLine(root: string): string | null {
   const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
   for (let i = files.length - 1; i >= 0; i--) {
     // No trim: the last line exactly as the readers see it (a torn line may end in a space).
-    const lines = readFileSync(join(dir, files[i]!), "utf8").split("\n").filter(Boolean);
+    const path = join(dir, files[i]!);
+    let { lines, whole } = tailLines(path);
+    if (!lines.length && !whole) lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
     if (lines.length) return lines[lines.length - 1]!;
   }
   return null;
+}
+
+/** Bytes read from the end of a log file to find its last lines (a receipt line is far smaller). */
+const TAIL_BYTES = 64 * 1024;
+
+/**
+ * The last non-empty lines of a file, read from its end only (since 0.18; before, writers read the whole day file,
+ * so each receipt took longer as the log grew). `whole`: the lines are all the lines of the file. Else they are its
+ * last lines exactly (the first, maybe cut, piece of the read is dropped), and a caller that needs more reads the file.
+ */
+export function tailLines(path: string, bytes = TAIL_BYTES): { lines: string[]; whole: boolean } {
+  const size = statSync(path).size;
+  if (size <= bytes) return { lines: readFileSync(path, "utf8").split("\n").filter(Boolean), whole: true };
+  const buf = Buffer.alloc(bytes);
+  const fd = openSync(path, "r");
+  try {
+    readSync(fd, buf, 0, bytes, size - bytes);
+  } finally {
+    closeSync(fd);
+  }
+  // Cut at the first newline in the chunk: the bytes before it may be part of a longer line (or a split UTF-8 char).
+  const nl = buf.indexOf(0x0a);
+  if (nl < 0) return { lines: [], whole: false };
+  return { lines: buf.subarray(nl + 1).toString("utf8").split("\n").filter(Boolean), whole: false };
 }
 
 /** Sign the canonical JSON of `body` (all fields except `sig`) with the folder key. */
@@ -202,14 +228,26 @@ function logTail(dir: string): { lastDayFile?: string; lastSeq?: unknown; lastIs
   const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
   const lastDayFile = files.filter((f) => DAY_FILE.test(f)).at(-1);
   let first = true;
-  for (let i = files.length - 1; i >= 0; i--) {
-    const lines = readFileSync(join(dir, files[i]!), "utf8").split("\n").filter(Boolean);
+  const scan = (lines: string[]) => {
     for (let j = lines.length - 1; j >= 0; j--) {
       try {
         const r = JSON.parse(lines[j]!) as { seq?: unknown };
         if (r !== null && typeof r === "object" && !Array.isArray(r)) return { lastDayFile, lastSeq: r.seq, lastIsParsed: first };
       } catch {}
       first = false;
+    }
+    return undefined;
+  };
+  for (let i = files.length - 1; i >= 0; i--) {
+    const path = join(dir, files[i]!);
+    // The end of the file first; the rest only when no line there parses (torn lines at the end).
+    const tail = tailLines(path);
+    const hit = scan(tail.lines);
+    if (hit) return hit;
+    if (!tail.whole) {
+      const all = readFileSync(path, "utf8").split("\n").filter(Boolean);
+      const rest = scan(all.slice(0, all.length - tail.lines.length));
+      if (rest) return rest;
     }
   }
   return { lastDayFile, lastIsParsed: false };
@@ -420,19 +458,102 @@ export function readReceipts(root: string): { line: string; receipt: Receipt }[]
   const dir = receiptDir(root);
   if (!existsSync(dir)) return [];
   const out: { line: string; receipt: Receipt }[] = [];
-  for (const f of readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort()) {
-    for (const [i, line] of readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean).entries()) {
-      let receipt: Receipt;
-      try {
-        receipt = JSON.parse(line) as Receipt;
-      } catch {
-        // Fail closed: limits, nonces and proofs must not be computed over a log with a line nobody can read.
-        throw new Error(`the receipt log has a line that is not JSON (${f}, line ${i + 1}; a torn append?): stet receipts verify shows it as bad_json. Commands that read receipts stop until a person repairs the log (RECEIPTS.md, One writer at a time)`);
-      }
-      out.push({ line, receipt });
-    }
-  }
+  for (const f of readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort()) for (const e of readParsedFile(join(dir, f), f)) out.push(e);
   return out;
+}
+
+type ParsedLine = { line: string; receipt: Receipt };
+
+/**
+ * Parsed receipt files of this process (since 0.18). A long-running process (stet gateway, stet mcp) checks limits
+ * and nonces on every call; before, each check read and parsed the whole log, so a call took longer as the log grew.
+ * A file is read again from the start when it is shorter than before, is another file (device or inode), changed
+ * without growing, or its bytes before the cached end are not the cached ones. Else only the bytes added since are read.
+ * Only complete lines (ending in a newline) are kept; a last line without one is parsed on each call.
+ */
+interface ParsedFile {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  upto: number; // byte offset after the last newline that is cached
+  tail: Buffer; // the bytes before `upto` (up to TAIL_CHECK), compared before reuse
+  entries: ParsedLine[];
+}
+const parsedFiles = new Map<string, ParsedFile>();
+const TAIL_CHECK = 256;
+/** Above this many cached lines in all files, the cache is dropped (memory bound; reads stay correct, only slower). */
+const MAX_CACHED_LINES = 500_000;
+let cachedLines = 0;
+
+function parseInto(out: ParsedLine[], text: string, f: string): void {
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    let receipt: Receipt;
+    try {
+      receipt = JSON.parse(line) as Receipt;
+    } catch {
+      // Fail closed: limits, nonces and proofs must not be computed over a log with a line nobody can read.
+      throw new Error(`the receipt log has a line that is not JSON (${f}, line ${out.length + 1}; a torn append?): stet receipts verify shows it as bad_json. Commands that read receipts stop until a person repairs the log (RECEIPTS.md, One writer at a time)`);
+    }
+    // Shared by later reads in this process: frozen, so no caller can change what the next one sees.
+    if (receipt !== null && typeof receipt === "object") Object.freeze(receipt);
+    out.push(Object.freeze({ line, receipt }));
+  }
+}
+
+function readBytes(path: string, from: number, to: number): Buffer {
+  const buf = Buffer.alloc(to - from);
+  if (!buf.length) return buf;
+  const fd = openSync(path, "r");
+  try {
+    let n = 0;
+    while (n < buf.length) {
+      const r = readSync(fd, buf, n, buf.length - n, from + n);
+      if (r <= 0) break;
+      n += r;
+    }
+    return n === buf.length ? buf : buf.subarray(0, n);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readParsedFile(path: string, f: string): ParsedLine[] {
+  const st = statSync(path);
+  let c = parsedFiles.get(path);
+  const reuse =
+    c !== undefined &&
+    c.dev === st.dev &&
+    c.ino === st.ino &&
+    st.size >= c.upto &&
+    !(st.size === c.size && st.mtimeMs !== c.mtimeMs) &&
+    readBytes(path, c.upto - c.tail.length, c.upto).equals(c.tail);
+  if (!reuse) {
+    if (c) cachedLines -= c.entries.length;
+    parsedFiles.delete(path);
+    c = { dev: st.dev, ino: st.ino, size: 0, mtimeMs: 0, upto: 0, tail: Buffer.alloc(0), entries: [] };
+  }
+  const cur = c!;
+  // Read what was added (everything on a fresh read). The size is the one from stat: bytes appended after it wait for the next call.
+  const added = readBytes(path, cur.upto, st.size);
+  const nl = added.lastIndexOf(0x0a);
+  const entries = cur.entries.slice();
+  if (nl >= 0) parseInto(entries, added.subarray(0, nl + 1).toString("utf8"), f);
+  const complete = entries.length;
+  const rest = nl >= 0 ? added.subarray(nl + 1) : added;
+  if (rest.length) parseInto(entries, rest.toString("utf8"), f); // a last line without a newline: not cached
+  // Keep the complete lines for the next call (only when nothing threw above).
+  const upto = cur.upto + (nl >= 0 ? nl + 1 : 0);
+  if (cachedLines - cur.entries.length + complete > MAX_CACHED_LINES) {
+    parsedFiles.clear();
+    cachedLines = 0;
+  } else {
+    cachedLines += complete - cur.entries.length;
+    const prefix = Buffer.concat([cur.tail, nl >= 0 ? added.subarray(0, nl + 1) : Buffer.alloc(0)]);
+    parsedFiles.set(path, { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, upto, tail: Buffer.from(prefix.subarray(Math.max(0, prefix.length - TAIL_CHECK))), entries: entries.slice(0, complete) });
+  }
+  return entries;
 }
 
 export interface VerifyResult {
@@ -446,7 +567,7 @@ export interface VerifyResult {
  * Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md).
  * `gatewayPem` (since 0.13, GATEWAY.md): also accept an `act` receipt with checked_by "gateway" signed by this key.
  */
-export function verifyLines(lines: string[], publicPem: string, gatewayPem?: string): VerifyResult {
+export function verifyLines(lines: string[], publicPem: string, gatewayPem?: string, opts: { signatures?: boolean } = {}): VerifyResult {
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
   let count = 0;
@@ -468,7 +589,8 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
     }
     const { sig, ...rest } = receipt;
     const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem, { allowP256: true });
-    if (!verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
+    // signatures: false (since 0.18) only for a caller that checks every signature itself (checkReceipts).
+    if (opts.signatures !== false && !verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     if (receipt.seq !== undefined) {
       if (receipt.seq !== i) problems.push({ id: receipt.id, problem: "bad_seq", detail: `seq ${JSON.stringify(receipt.seq)} on line ${i + 1} (expected ${i})` });

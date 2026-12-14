@@ -998,13 +998,15 @@ export function certShapeProblems(c: unknown): string[] {
  * as undisclosed. Hidden fields may be mandate fields (actions, limits, human_approval_over), so the receipts cannot
  * be checked against the full mandate: problem mandate_hidden (fail closed).
  */
-export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }, requesters?: Map<string, RequesterView>): NonNullable<CertCheck["receipts"]> {
+export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }, requesters?: Map<string, RequesterView>, signers?: Map<string, Signer>): NonNullable<CertCheck["receipts"]> {
   const sd = (cert as unknown as { _sd?: unknown })._sd;
   const hidden = view ? view.hidden : Array.isArray(sd) ? sd.length : 0;
   const summary = view ? view.summary : cert.mandate.summary;
   // Signatures: each line by agent.receipt_key, or (since 0.13) an act receipt by agent.gateway_key (GATEWAY.md).
-  const v = verifyLines(lines, cert.agent.receipt_key);
+  // Chain, seq and JSON only: every signature is checked once below (receiptSigner), not twice (since 0.18).
+  const v = verifyLines(lines, cert.agent.receipt_key, undefined, { signatures: false });
   const problems: { id: string; problem: string; detail?: string }[] = v.problems.filter((x) => x.problem !== "bad_signature");
+  const signerOf = new Map<Receipt, Signer>();
   const gk = cert.agent.gateway_key;
   const acts: Receipt[] = [];
   const by = { gateway: 0, agent: 0 };
@@ -1019,6 +1021,8 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     }
     if (!r || typeof r !== "object") continue;
     const signer = receiptSigner(cert, r);
+    signerOf.set(r, signer);
+    signers?.set(line, signer);
     if (!signer) problems.push({ id: r.id, problem: "bad_signature" });
     else if (signer === "gateway" && (r.kind !== "act" || r.checked_by !== "gateway")) problems.push({ id: r.id, problem: "bad_signature", detail: "the gateway key signs only act receipts with checked_by gateway" });
     if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
@@ -1040,7 +1044,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
   }
   if (unproven) warnings.push(`gateway_unproven: ${unproven} act receipt${unproven === 1 ? " says" : "s say"} checked_by gateway but ${unproven === 1 ? "is" : "are"} signed by the receipt key${gk ? "" : " (the certificate names no gateway key)"}`);
   const signerKey = (r: Receipt) => {
-    const k = receiptSigner(cert, r);
+    const k = signerOf.has(r) ? signerOf.get(r) : receiptSigner(cert, r);
     return k === "gateway" ? cert.agent.gateway_key : k === "agent" ? cert.agent.receipt_key : undefined;
   };
   problems.push(...actProblemsAll(summary, acts, warnings, requesters, signerKey));
@@ -1049,7 +1053,8 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
 }
 
 /** Which certificate key signed a receipt: "agent" (receipt_key), "gateway" (gateway_key, since 0.13) or undefined. */
-export function receiptSigner(cert: AgentCert, r: Receipt): "agent" | "gateway" | undefined {
+type Signer = "agent" | "gateway" | undefined;
+export function receiptSigner(cert: AgentCert, r: Receipt): Signer {
   const { sig, ...rest } = r;
   if (verifyWith(cert.agent.receipt_key, rest, sig, { allowP256: true })) return "agent";
   if (typeof cert.agent.gateway_key === "string" && verifyWith(cert.agent.gateway_key, rest, sig, { allowP256: true })) return "gateway";
@@ -1174,14 +1179,15 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   let receipts: CertCheck["receipts"];
   let retest_due = false;
   if (o.receipts) {
-    receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters);
+    const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
+    receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
     const forBuild = o.receipts.filter((line) => {
       try {
         const r = JSON.parse(line) as Receipt;
-        return !(r && typeof r === "object" && !r.build_sha256 && !r.build_material_sha256 && !r.build_error && receiptSigner(cert, r) === "gateway");
+        return !(r && typeof r === "object" && !r.build_sha256 && !r.build_material_sha256 && !r.build_error && (signers.has(line) ? signers.get(line) : receiptSigner(cert, r)) === "gateway");
       } catch {
         return true;
       }
