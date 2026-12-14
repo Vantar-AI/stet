@@ -14,6 +14,8 @@ npx @stetdev/stet check         # what in this folder cannot be trusted right no
 
 Install it once with `npm i -g @stetdev/stet` (Node 20+) and the command is `stet`. `bunx @stetdev/stet` works too.
 
+**New here? [START.md](START.md)** gives the step-by-step paths (facts, MCP, guarding tool calls, verifying agents) with the exact commands and what they return, and a map of all documents.
+
 **The core is three commands: `stet check`, `stet attest`, `stet renew`.** Everything else (receipts, agent certificates, hardware attestation, deals) is optional and builds on them.
 
 ```
