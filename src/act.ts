@@ -165,15 +165,39 @@ function amountActions(v: unknown): string[] | undefined {
  */
 export const countsToday = (outcome: unknown) => outcome === "ok" || outcome === "unknown";
 
+const PLAIN_AMOUNT = /^\d+(?:\.\d+)?$/;
+
+/**
+ * The same sum as adding with addDecimal one by one (since 0.18, faster on long logs): plain amounts are added as
+ * integers per number of decimals and written out once. Any other amount string: the one-by-one sum, as before.
+ */
+export function sumDecimals(amounts: string[]): string {
+  // typeof: a non-string (e.g. ["12"] in a foreign line) must take the old path, which throws (review P-002).
+  if (!amounts.every((a) => typeof a === "string" && PLAIN_AMOUNT.test(a))) return amounts.reduce(addDecimal, "0");
+  const byScale = new Map<number, bigint>();
+  for (const a of amounts) {
+    const dot = a.indexOf(".");
+    const scale = dot < 0 ? 0 : a.length - dot - 1;
+    const digits = dot < 0 ? a : a.slice(0, dot) + a.slice(dot + 1);
+    byScale.set(scale, (byScale.get(scale) ?? 0n) + BigInt(digits));
+  }
+  let total = "0";
+  for (const [scale, x] of [...byScale].sort((p, q) => p[0] - q[0])) {
+    const s = x.toString().padStart(scale + 1, "0");
+    total = addDecimal(total, scale ? `${s.slice(0, -scale)}.${s.slice(-scale)}` : s);
+  }
+  return total;
+}
+
 /** Sum of today's `act` receipts with outcome ok or unknown for this action and currency. */
 export function spentToday(root: string, action: string, currency: string | undefined, on = today()): string {
-  let total = "0";
+  const amounts: string[] = [];
   for (const { receipt: r } of readReceipts(root)) {
     if (r.kind !== "act" || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
     if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
-    total = addDecimal(total, r.amount);
+    amounts.push(r.amount);
   }
-  return total;
+  return sumDecimals(amounts);
 }
 
 export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
@@ -184,13 +208,13 @@ export function checkAction(root: string, a: ActInput, mandateFile?: string, wit
 
 /** Since 0.15: today's ok and unknown amounts in this folder for calls made on behalf of `requester` (mode both). */
 export function spentTodayFor(root: string, requester: string, action: string, currency: string | undefined, on = today()): string {
-  let total = "0";
+  const amounts: string[] = [];
   for (const { receipt: r } of readReceipts(root)) {
     if (r.kind !== "act" || r.on_behalf_of !== requester || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
     if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
-    total = addDecimal(total, r.amount);
+    amounts.push(r.amount);
   }
-  return total;
+  return sumDecimals(amounts);
 }
 
 export interface RecordInput extends Omit<ActInput, "args"> {
