@@ -1,4 +1,4 @@
-import { createPublicKey, generateKeyPairSync, randomUUID, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, generateKeyPairSync, randomUUID, type Hash, type KeyObject } from "node:crypto";
 import type { Approval } from "./approval";
 import type { OnBehalfRequest } from "./onbehalf";
 import { canonical, privateKeyFromPem, sha, signWith, verifyWith, type AlgOpts, type SigningKey } from "./keys";
@@ -133,11 +133,14 @@ export function tailLines(path: string, bytes = TAIL_BYTES): { lines: string[]; 
   if (size <= bytes) return { lines: readFileSync(path, "utf8").split("\n").filter(Boolean), whole: true };
   const buf = Buffer.alloc(bytes);
   const fd = openSync(path, "r");
+  let n: number;
   try {
-    readSync(fd, buf, 0, bytes, size - bytes);
+    n = readSync(fd, buf, 0, bytes, size - bytes);
   } finally {
     closeSync(fd);
   }
+  // The file got shorter between stat and read: read it whole instead of using zero bytes.
+  if (n < bytes) return { lines: readFileSync(path, "utf8").split("\n").filter(Boolean), whole: true };
   // Cut at the first newline in the chunk: the bytes before it may be part of a longer line (or a split UTF-8 char).
   const nl = buf.indexOf(0x0a);
   if (nl < 0) return { lines: [], whole: false };
@@ -475,13 +478,25 @@ interface ParsedFile {
   dev: number;
   ino: number;
   size: number;
-  mtimeMs: number;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  hash: Hash; // sha256 of bytes [0, upto)
+  verifiedAt: number; // Date.now() when [0, upto) was last compared with the file in full
   upto: number; // byte offset after the last newline that is cached
   tail: Buffer; // the bytes before `upto` (up to TAIL_CHECK), compared before reuse
   entries: ParsedLine[];
 }
 const parsedFiles = new Map<string, ParsedFile>();
 const TAIL_CHECK = 256;
+/**
+ * At most this long (ms) a file is reused without comparing all cached bytes with it. A file system with coarse
+ * time stamps can keep size and times the same after an edit in place; this bounds how long such an edit stays
+ * unseen (review P-001). STET_RECEIPT_CACHE_VERIFY_MS changes it (0: compare on every read, as slow as no cache).
+ */
+function verifyEveryMs(): number {
+  const n = Number(process.env.STET_RECEIPT_CACHE_VERIFY_MS);
+  return Number.isFinite(n) && n >= 0 && n <= 60_000 ? n : 1000;
+}
 /** Above this many cached lines in all files, the cache is dropped (memory bound; reads stay correct, only slower). */
 const MAX_CACHED_LINES = 500_000;
 let cachedLines = 0;
@@ -520,23 +535,32 @@ function readBytes(path: string, from: number, to: number): Buffer {
 }
 
 function readParsedFile(path: string, f: string): ParsedLine[] {
-  const st = statSync(path);
+  const st = statSync(path, { bigint: true });
+  const size = Number(st.size);
   let c = parsedFiles.get(path);
-  const reuse =
+  const now = Date.now();
+  let verifiedAt = c?.verifiedAt ?? now;
+  let reuse =
     c !== undefined &&
-    c.dev === st.dev &&
-    c.ino === st.ino &&
-    st.size >= c.upto &&
-    !(st.size === c.size && st.mtimeMs !== c.mtimeMs) &&
+    c.dev === Number(st.dev) &&
+    c.ino === Number(st.ino) &&
+    size >= c.upto &&
+    !(size === c.size && (st.mtimeNs !== c.mtimeNs || st.ctimeNs !== c.ctimeNs)) &&
     readBytes(path, c.upto - c.tail.length, c.upto).equals(c.tail);
+  if (reuse && now - c!.verifiedAt >= verifyEveryMs()) {
+    // Compare every cached byte with the file (bounded staleness for edits the checks above cannot see).
+    reuse = createHash("sha256").update(readBytes(path, 0, c!.upto)).digest().equals(c!.hash.copy().digest());
+    verifiedAt = now;
+  }
   if (!reuse) {
     if (c) cachedLines -= c.entries.length;
     parsedFiles.delete(path);
-    c = { dev: st.dev, ino: st.ino, size: 0, mtimeMs: 0, upto: 0, tail: Buffer.alloc(0), entries: [] };
+    c = { dev: Number(st.dev), ino: Number(st.ino), size: 0, mtimeNs: 0n, ctimeNs: 0n, hash: createHash("sha256"), verifiedAt: now, upto: 0, tail: Buffer.alloc(0), entries: [] };
+    verifiedAt = now;
   }
   const cur = c!;
   // Read what was added (everything on a fresh read). The size is the one from stat: bytes appended after it wait for the next call.
-  const added = readBytes(path, cur.upto, st.size);
+  const added = readBytes(path, cur.upto, size);
   const nl = added.lastIndexOf(0x0a);
   const entries = cur.entries.slice();
   if (nl >= 0) parseInto(entries, added.subarray(0, nl + 1).toString("utf8"), f);
@@ -550,8 +574,10 @@ function readParsedFile(path: string, f: string): ParsedLine[] {
     cachedLines = 0;
   } else {
     cachedLines += complete - cur.entries.length;
-    const prefix = Buffer.concat([cur.tail, nl >= 0 ? added.subarray(0, nl + 1) : Buffer.alloc(0)]);
-    parsedFiles.set(path, { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, upto, tail: Buffer.from(prefix.subarray(Math.max(0, prefix.length - TAIL_CHECK))), entries: entries.slice(0, complete) });
+    const newBytes = nl >= 0 ? added.subarray(0, nl + 1) : Buffer.alloc(0);
+    const prefix = Buffer.concat([cur.tail, newBytes]);
+    const hash = cur.hash.copy().update(newBytes);
+    parsedFiles.set(path, { dev: Number(st.dev), ino: Number(st.ino), size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, hash, verifiedAt, upto, tail: Buffer.from(prefix.subarray(Math.max(0, prefix.length - TAIL_CHECK))), entries: entries.slice(0, complete) });
   }
   return entries;
 }

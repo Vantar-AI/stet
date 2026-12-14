@@ -152,3 +152,32 @@ test("checkReceipts: one signature check per receipt gives the same problems as 
   const v = verifyCert(cert, { roots: [], receipts: lines, on: "2026-12-07" });
   expect(v.reasons).toContain("bad_receipts");
 });
+
+test("P-001: a same-size rewrite with no pause is seen at once (verify every read) and within 1 s by default", () => {
+  for (let i = 0; i < 5; i++) writeReceipt(tmp, money("10.00"));
+  const f = dayFile();
+  const rewrite = (from: string, to: string) => writeFileSync(f, readFileSync(f, "utf8").replace(`"amount":"${from}"`, `"amount":"${to}"`));
+  // every read compared in full
+  process.env.STET_RECEIPT_CACHE_VERIFY_MS = "0";
+  try {
+    for (let k = 0; k < 50; k++) {
+      readReceipts(tmp);
+      rewrite(k % 2 ? "99.00" : "10.00", k % 2 ? "10.00" : "99.00");
+      expect(plain(readReceipts(tmp))).toEqual(plain(fullRead()));
+    }
+  } finally {
+    delete process.env.STET_RECEIPT_CACHE_VERIFY_MS;
+  }
+  // default: an edit the time stamps do not show is seen after at most 1 s, also when the file grew
+  readReceipts(tmp);
+  rewrite("10.00", "77.00");
+  writeReceipt(tmp, money("1.00"));
+  Bun.sleepSync(1100);
+  expect(plain(readReceipts(tmp))).toEqual(plain(fullRead()));
+  expect(readReceipts(tmp).some((e) => e.receipt.amount === "77.00")).toBe(true);
+});
+
+test("P-002: a non-string amount still throws, as before", () => {
+  expect(() => sumDecimals([["12"]] as unknown as string[])).toThrow();
+  expect(() => [["12"]].reduce((a, b) => addDecimal(a, b as unknown as string), "0")).toThrow();
+});

@@ -172,7 +172,8 @@ const PLAIN_AMOUNT = /^\d+(?:\.\d+)?$/;
  * integers per number of decimals and written out once. Any other amount string: the one-by-one sum, as before.
  */
 export function sumDecimals(amounts: string[]): string {
-  if (!amounts.every((a) => PLAIN_AMOUNT.test(a))) return amounts.reduce(addDecimal, "0");
+  // typeof: a non-string (e.g. ["12"] in a foreign line) must take the old path, which throws (review P-002).
+  if (!amounts.every((a) => typeof a === "string" && PLAIN_AMOUNT.test(a))) return amounts.reduce(addDecimal, "0");
   const byScale = new Map<number, bigint>();
   for (const a of amounts) {
     const dot = a.indexOf(".");
