@@ -598,6 +598,7 @@ async function main() {
             const folder = verifyReceipts(root);
             v = verifyLines(readReceipts(root).map((r) => r.line), keyPem, gwPem);
             v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
+            if (folder.warnings) v.warnings = folder.warnings;
             v.ok = v.problems.length === 0;
           } else v = verifyReceipts(root);
           if (witness) {
@@ -636,7 +637,7 @@ async function main() {
               for (const p of w.problems) v.problems.push({ id: p.id, problem: p.problem, ...(p.detail ? { detail: p.detail } : {}) });
             }
           }
-          const warn = v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
+          const warn = (v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "") + (v.warnings?.length ? `\n${v.warnings.map((w) => `  warning ${w}`).join("\n")}` : "");
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
