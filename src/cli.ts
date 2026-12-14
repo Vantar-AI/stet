@@ -4,7 +4,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
 import { loadConfig, stetDir, writeDefaultConfig } from "./config";
-import { ensureKeys, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
+import { ensureKeys, readReceiptLines, readReceipts, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
 import { buildFactsDoc, fetchVerified, LLMS_LINE, writeDiscovery, writeFactsDoc } from "./publish";
 import { conflictedPaths } from "./check";
 import { factValidity } from "./validity";
@@ -64,6 +64,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
+                               [--strict]: warnings (receipts_failed, receipt_lock_held, witness) exit 1 too
                                [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
@@ -550,7 +551,7 @@ async function main() {
           }
           const v = AR.verifyRecords(parsed.lines, { strict: flags.strict === true, manifest, receipts });
           const warn = v.warnings.length ? `\n${v.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
-          out(v, () => (v.ok ? `✓ ${v.count} audit records (${AR.CANONICAL_FORM}): every event_hash recomputes, the chain is continuous${receipts ? ", each record matches its signed receipt" : ""}${v.proposed_extensions.length ? `\n  not conformant under C-REC-1 yet: ${v.proposed_extensions.join(", ")} not registered (--strict fails)` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
+          out(v, () => (v.ok ? `✓ ${v.count} audit records (${AR.CANONICAL_FORM}): every event_hash recomputes, the chain is continuous${receipts ? ", each record matches its signed receipt" : ""}${v.proposed_extensions.length ? `\n  not conformant under C-REC-1 yet: ${v.proposed_extensions.join(", ")} not registered (--strict fails)` : ""}` : (v.problems.length ? `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}` : `✗ ${v.count} receipts intact, but --strict fails on the warnings below`)) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
         }
@@ -596,13 +597,14 @@ async function main() {
           else if (keyPem) {
             // The folder's log with a pinned key: the chain is checked with that key too, plus the head kept outside the folder.
             const folder = verifyReceipts(root);
-            v = verifyLines(readReceipts(root).map((r) => r.line), keyPem, gwPem);
+            v = verifyLines(readReceiptLines(root), keyPem, gwPem); // raw lines: a torn line is bad_json, not a crash
             v.problems.push(...folder.problems.filter((p) => p.problem === "truncated"));
+            if (folder.warnings) v.warnings = folder.warnings;
             v.ok = v.problems.length === 0;
           } else v = verifyReceipts(root);
           if (witness) {
             const W = await import("./witness");
-            const receiptLines = lines ?? readReceipts(root).map((r) => r.line);
+            const receiptLines = lines ?? readReceiptLines(root);
             const wpub = readFileSync(witnessPub!, "utf8");
             const pins: import("./witness").WitnessPins = {};
             const head = str(flags, "witness-head");
@@ -636,7 +638,12 @@ async function main() {
               for (const p of w.problems) v.problems.push({ id: p.id, problem: p.problem, ...(p.detail ? { detail: p.detail } : {}) });
             }
           }
-          const warn = v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "";
+          // --strict (since 0.17): warnings (receipts_failed, receipt_lock_held, witness warnings) fail too.
+          if (flags.strict === true && (v.warnings?.length || v.witness?.warnings.length)) {
+            v.ok = false;
+            (v as { strict_failed?: boolean }).strict_failed = true;
+          }
+          const warn = (v.witness?.warnings.length ? `\n${v.witness.warnings.map((w) => `  warning ${w.warning}: ${w.detail}`).join("\n")}` : "") + (v.warnings?.length ? `\n${v.warnings.map((w) => `  warning ${w}`).join("\n")}` : "");
           out(v, () => (v.ok ? `✓ ${v.count} receipts, signatures and chain intact${v.witness ? `, matches ${v.witness.checkpoints} witnessed checkpoints` : ""}` : `✗ ${v.problems.length} problems:\n${v.problems.map((p) => `  ${p.id} ${p.problem}${p.detail ? ` (${p.detail})` : ""}`).join("\n")}`) + warn, flags);
           process.exitCode = v.ok ? 0 : 1;
           return;
