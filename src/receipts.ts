@@ -192,21 +192,32 @@ export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "buil
 }
 
 /** `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md). */
-/** True when this raw line is a receipt that carries `seq` (once on, a log keeps it on). */
-function lineHasSeq(line: string | null): boolean {
-  if (!line) return false;
-  try {
-    const r = JSON.parse(line) as { seq?: unknown };
-    return r !== null && typeof r === "object" && r.seq !== undefined;
-  } catch {
-    return false;
+/** The newest day file name, and the seq of the newest line that parses (torn or non-JSON lines are skipped). */
+function logTail(dir: string): { lastFile?: string; lastSeq?: unknown; lastIsParsed: boolean } {
+  if (!existsSync(dir)) return { lastIsParsed: false };
+  const files = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).sort();
+  let first = true;
+  for (let i = files.length - 1; i >= 0; i--) {
+    const lines = readFileSync(join(dir, files[i]!), "utf8").split("\n").filter(Boolean);
+    for (let j = lines.length - 1; j >= 0; j--) {
+      try {
+        const r = JSON.parse(lines[j]!) as { seq?: unknown };
+        if (r !== null && typeof r === "object" && !Array.isArray(r)) return { lastFile: files.at(-1), lastSeq: r.seq, lastIsParsed: first };
+      } catch {}
+      first = false;
+    }
   }
+  return { lastFile: files.at(-1), lastIsParsed: false };
 }
+
+/** How long a writer waits for the receipt log lock (a hardware signer may hold it during a Touch ID prompt). */
+const RECEIPT_LOCK_TIMEOUT_MS = 60_000;
 
 /**
  * `key`: sign with this key instead of the folder key (stet gateway signs with the gateway key, GATEWAY.md).
  * Since 0.17 one writer at a time: the lock on .stet/receipts covers reading the last line, signing and appending, so
- * two processes (CLI, MCP, gateway) cannot take the same `prev` or the same `seq`.
+ * two processes (CLI, MCP, gateway) on one host with a local disk cannot take the same `prev` or the same `seq`. A
+ * shared or synced folder, or hosts with clocks far apart, are not covered (RECEIPTS.md, Sequence numbers).
  */
 export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | "prev" | "seq" | "sig">, key?: KeyObject): Receipt {
   ensureKeys(root);
@@ -214,17 +225,34 @@ export function writeReceipt(root: string, r: Omit<Receipt, "v" | "id" | "ts" | 
   mkdirSync(dir, { recursive: true });
   return withStateLock(dir, () => {
     const prevLine = lastLine(root);
+    const tail = logTail(dir);
     // seq = the line's 0-based position. On when the config says so, and kept on once a line has it (switching it
-    // off later would hide gaps).
-    const seqOn = loadConfig(root).receipts.seq === true || lineHasSeq(prevLine);
-    const seq = seqOn ? { seq: readReceiptLines(root).length } : {};
-    const body: Receipt = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: prevLine ? sha(prevLine) : null, ...seq, ...currentMandate(), ...currentBuild(root), ...r };
+    // off later would hide gaps; a torn last line does not switch it off).
+    const seqOn = loadConfig(root).receipts.seq === true || tail.lastSeq !== undefined;
+    let seq: number | undefined;
+    if (seqOn) {
+      const n = tail.lastSeq;
+      // Fast path: the last line is a receipt with a valid seq. Else (first switch-on, torn line) count the lines.
+      seq = tail.lastIsParsed && typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n + 1 : readReceiptLines(root).length;
+    }
+    const body = { v: 1, id: randomUUID(), ts: new Date().toISOString(), prev: null, ...(seq !== undefined ? { seq } : {}), ...currentMandate(), ...currentBuild(root), ...r } as Receipt;
+    // Set after the caller's fields (same key order as before): a caller cannot set v, prev or seq, which carry the
+    // chain. id and ts stay overridable as before (tests write back-dated receipts; no product caller passes them).
+    body.v = 1;
+    body.prev = prevLine ? sha(prevLine) : null;
+    if (seq !== undefined) body.seq = seq;
+    else delete body.seq;
+    delete body.sig;
     body.sig = key ? signWith(key, body) : signCanonical(root, body);
     const line = JSON.stringify(body);
-    appendFileSync(join(dir, `${body.ts.slice(0, 10)}.jsonl`), line + "\n");
-    advanceHead(root, body.prev, line, () => readReceipts(root).length);
+    // Never append to a day file older than the newest one: readers order lines by file name, so a clock behind the
+    // newest file (NTP step, another host) would otherwise put this line before its own prev.
+    const today = `${body.ts.slice(0, 10)}.jsonl`;
+    const file = tail.lastFile && tail.lastFile > today ? tail.lastFile : today;
+    appendFileSync(join(dir, file), line + "\n");
+    advanceHead(root, body.prev, line, () => readReceiptLines(root).length); // raw lines: a torn line must not block the next receipt
     return body;
-  }, { what: "receipt log" });
+  }, { what: "receipt log", timeoutMs: RECEIPT_LOCK_TIMEOUT_MS });
 }
 
 /** The raw lines of the folder's receipt log, in order, without parsing (a line that is not JSON stays in). */

@@ -1,7 +1,7 @@
 // Signed sequence numbers in receipts (RECEIPTS.md, Sequence numbers, since 0.17) and stet receipts compare.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createPrivateKey } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareReceipts, receiptFromText } from "../src/compare";
@@ -202,4 +202,86 @@ test("vectors: test/vectors/receipts/seq", () => {
   expect(verifyLines(read("seq-missing.jsonl"), key).problems.map((p) => p.problem)).toEqual(["seq_missing"]);
   const c = compareReceipts(receiptFromText(readFileSync(vec("equivocation-a.json"), "utf8")), receiptFromText(readFileSync(vec("equivocation-b.json"), "utf8")), key);
   expect(c).toMatchObject({ ok: false, result: "equivocation" });
+});
+
+// ---- review round 1 (R-001 .. R-011) ----
+
+test("R-001 compare: a line signed again after an earlier one was removed is a rewrite, not distinct", () => {
+  seqOn();
+  w();
+  w("get");
+  const [, l1] = lines();
+  const old = parse(l1!);
+  // The key drops line 0 and signs line 1 again as the first line.
+  const again = parse(resign({ ...old, prev: null, seq: 0 }));
+  expect(verifyLines([JSON.stringify(again)], pub()).ok).toBe(true); // the rewritten log alone looks fine
+  expect(compareReceipts(old, again, pub())).toMatchObject({ ok: false, result: "rewrite" });
+});
+
+test("R-002: a day file newer than the clock gets the next line; no false fork", () => {
+  seqOn();
+  w();
+  // A line from a host whose clock was ahead, in a later-named file.
+  const dir = join(root, ".stet", "receipts");
+  const future = parse(resign({ ...parse(lines()[0]!), id: "00000000-0000-4000-8000-0000000000aa", ts: "2099-01-01T00:00:00.000Z", prev: sha(lines()[0]!), seq: 1 }));
+  writeFileSync(join(dir, "2099-01-01.jsonl"), JSON.stringify(future) + "\n");
+  w();
+  w();
+  expect(readdirSync(dir).filter((f) => f.endsWith(".jsonl")).length).toBe(2);
+  expect(verifyReceipts(root)).toMatchObject({ ok: true, count: 4, problems: [] });
+  expect(readReceipts(root).map((r) => r.receipt.seq)).toEqual([0, 1, 2, 3]);
+});
+
+test("R-005 compare: a gateway-signed receipt at the same place is mixed_signers, and each side names its signer", () => {
+  seqOn();
+  const g = generateEd25519();
+  w();
+  const gw = writeReceipt(root, { kind: "act", agent: "agent:t", tool: "pay", action: "pay", facts: [], outcome: "ok", decision: "allow", checked_by: "gateway" }, createPrivateKey(g.privatePem));
+  // A log-key receipt that claims the same place as the gateway one.
+  const rival = parse(resign({ ...parse(lines()[0]!), id: "00000000-0000-4000-8000-0000000000bb", prev: gw.prev, seq: gw.seq }));
+  const c = compareReceipts(gw, rival, pub(), g.publicPem);
+  expect(c).toMatchObject({ ok: false, result: "mixed_signers", a: { signer: "gateway" }, b: { signer: "log" } });
+  const same = compareReceipts(parse(lines()[0]!), parse(lines()[0]!), pub(), g.publicPem);
+  expect(same.a?.signer).toBe("log");
+});
+
+test("R-008: a torn last line does not switch seq off", () => {
+  seqOn();
+  w();
+  w();
+  seqOn(false);
+  const dir = join(root, ".stet", "receipts");
+  const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
+  appendFileSync(join(dir, f), '{"v":1,"id":"torn\n');
+  const r = w();
+  expect(r.seq).toBe(3); // counted: two receipts, one torn line, then this one
+});
+
+test("R-009: seq continues from the last line without counting the whole log", () => {
+  seqOn();
+  w();
+  w();
+  const dir = join(root, ".stet", "receipts");
+  const f = readdirSync(dir).filter((x) => x.endsWith(".jsonl")).sort().at(-1)!;
+  // Re-sign the last line with seq 41: the next write takes 42 (verify flags the jump, the writer does not hide it).
+  const l = lines();
+  writeFileSync(join(dir, f), [l[0]!, resign({ ...parse(l[1]!), seq: 41 })].join("\n") + "\n");
+  expect(w().seq).toBe(42);
+  expect(verifyReceipts(root).problems.map((p) => p.problem)).toContain("bad_seq");
+});
+
+test("R-010: a caller cannot set v, prev or seq at runtime; key order stays as before", () => {
+  seqOn();
+  w();
+  const r = writeReceipt(root, { kind: "read", agent: "agent:t", tool: "x", facts: [], seq: 99, prev: "f".repeat(64), v: 2 } as unknown as Parameters<typeof writeReceipt>[1]);
+  expect(r).toMatchObject({ v: 1, seq: 1, prev: sha(lines()[0]!) });
+  expect(Object.keys(parse(lines()[1]!)).slice(0, 5)).toEqual(["v", "id", "ts", "prev", "seq"]);
+  expect(verifyReceipts(root).ok).toBe(true);
+});
+
+test("R-011: receiptFromText refuses nested proofs, huge input and objects that are not receipts", () => {
+  const inner = JSON.stringify({ type: "stet-receipt-proof", receipt: JSON.stringify({ v: 1, ts: "x", kind: "read" }) });
+  expect(() => receiptFromText(JSON.stringify({ type: "stet-receipt-proof", receipt: inner }))).toThrow("proof inside a proof");
+  expect(() => receiptFromText(" ".repeat(1_000_001))).toThrow("too large");
+  expect(() => receiptFromText(JSON.stringify({ v: 1 }))).toThrow("no ts or kind");
 });

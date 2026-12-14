@@ -367,16 +367,18 @@ The rule: when a receipt has `seq`, `seq` is its 0-based line position in the lo
 What it adds:
 
 - A party that holds receipt n can ask for line n of the log, or for a proof (`stet receipts prove`). If line n is another receipt, the key signed a receipt that is not in the log. `stet receipts verify-proof` reports `seq_index_mismatch` when a receipt's `seq` is not the position its proof shows.
-- Two receipts that both verify with the log key, claim the same place and differ show that the key signed two histories. `stet receipts compare a.json b.json --key public.pem` reports `equivocation` (same `seq`) or `fork` (same `prev`, works without `seq` too) and exits 3. Each file holds one receipt (one line from a log, or a proof from `stet receipts prove`). The key must be pinned; a key read from the receipts proves nothing.
-- The highest `seq` anyone has seen is a lower bound for the receipts the key signed.
+- Two receipts that both verify with the pinned key and claim the same place, but differ, show two signed lines for one place in the log. `stet receipts compare a.json b.json --key public.pem` reports `rewrite` (same `id`: a line was signed again, for example after an earlier line was removed), `equivocation` (same `seq`) or `fork` (same `prev`, works without `seq` too) and exits 3. Each side names the key that signed it (`log` or `gateway`). When one side is signed by the gateway key, the result is `mixed_signers` (exit 1): a gateway key that serves two logs can explain it, so check the full log. Each file holds one receipt (one line from a log, or a proof from `stet receipts prove`). The key must be pinned; a key read from the receipts proves nothing.
+- A receipt with `seq` n shows that the log claimed at least n lines before it. It does not prove the lines exist: check them with `prove` or the full log.
 
-`stet receipts verify` reports `bad_seq` (not the line position) and `seq_missing` (a line without `seq` after one that had it).
+`stet receipts verify` reports `bad_seq` (not the line position) and `seq_missing` (a line without `seq` after one that had it). Give `--file` the whole log: one day file alone starts in the middle and every line gets `bad_seq` (and the first one `broken_chain`).
 
 What it does not add: a receipt that nobody outside ever saw stays unseen. Pin heads with a witness for that ([Witness log](#witness-log)).
 
 Privacy: every holder of a receipt learns about how many receipts the log had before it, and two holders who compare near numbers learn that their receipts came from one agent close in time. The receipts hold no content (hashes only), but the volume shows. A new receipt key starts a new log and a new count. Keep `seq` off when that matters more than the check.
 
-Since 0.17 Stet writes receipts one at a time: a lock on `.stet/receipts` covers reading the last line, signing and appending, so two processes (CLI, MCP server, gateway) cannot take the same `prev` or `seq`. Logs written by older versions can hold a `broken_chain` from two writers at once; `compare` reports such two lines as a `fork` too.
+**One writer at a time (since 0.17).** A lock on `.stet/receipts` covers reading the last line, signing and appending, so two processes on one host with a local disk (CLI, MCP server, gateway) cannot take the same `prev` or `seq`. A writer waits up to 60 seconds for the lock (a hardware key may hold it during a Touch ID prompt), then fails with an error and writes no receipt; the error names the lock file. The lock does not cover a folder shared between hosts or synced (Dropbox, Syncthing), and it can be broken as stale when clocks differ by minutes. A new line never goes into a day file older than the newest one, so a clock that steps back does not reorder the log.
+
+What `compare` shows is that two signed lines claim one place, not why. Logs written before 0.17 can hold a `broken_chain` from two writers at once, and a shared or synced folder can produce the same; `compare` reports such lines as a `fork` too. Read the result together with how the log was written.
 
 Schema checkers that use `schema/receipt.v1.schema.json` need the 0.17 schema to accept `seq`.
 
