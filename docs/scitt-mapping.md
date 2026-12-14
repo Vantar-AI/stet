@@ -35,7 +35,7 @@ Encoding: deterministic CBOR (RFC 8949 section 4.2.1), as AEE section 5 requires
 |---|---|---|
 | `v` | none (`aee-type` 5 types the statement) | gap |
 | `id` | none: AEE names a receipt by `seq` and its record-hash | gap |
-| position in the log (implicit) | `seq` (2) | partial: Stet has no `seq` field |
+| `seq` (since 0.17, opt-in `receipts.seq`), else the position in the log | `seq` (2) | match when `receipts.seq` is on (0-based line position, signed); else partial (implicit position only) |
 | `ts` (ISO 8601) | `ts` (14), milliseconds since the Unix epoch | same meaning, other encoding |
 | `prev` (sha256 hex of the previous line, `null` first) | `prev_hash` (3): record-hash of seq-1, "32 zero octets when seq = 0" | same idea, other input: Stet hashes the raw JSON line, AEE hashes the canonical CBOR (or JCS) encoding |
 | `kind` `act` | `record_type` (4) `tool_call` | partial: one Stet `act` receipt holds call and result (`tool_call` + `tool_result` in AEE) |

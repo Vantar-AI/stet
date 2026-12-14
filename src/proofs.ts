@@ -81,6 +81,8 @@ export function verifyProof(p: ReceiptProof, publicPem: string): ProofCheck {
     problems.push("receipt is not JSON");
   }
   if (!Number.isInteger(p.index) || p.index < 0) problems.push("index must be a whole number");
+  // Since 0.17: a receipt that carries seq states its own position; it must be the position the path proves.
+  if (receipt && typeof receipt === "object" && receipt.seq !== undefined && receipt.seq !== p.index) problems.push(`seq_index_mismatch: the receipt says seq ${JSON.stringify(receipt.seq)}, the proof is for index ${p.index}`);
   if (rootFromPath(p.receipt, p.index, p.checkpoint?.size, p.path) !== p.checkpoint?.root) problems.push("the path does not lead to the checkpoint root");
   return { valid: problems.length === 0, problems, ...(receipt ? { receipt } : {}) };
 }

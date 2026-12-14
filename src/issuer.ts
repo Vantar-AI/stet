@@ -372,8 +372,9 @@ function removeIfSame(state: string, path: string, seen: { ino: number; doc?: Lo
  * Run `fn` holding the issuer state lock (<state>/.lock, created with O_EXCL). Reentrant in one process. Waits up to
  * timeoutMs for another holder. A lock is broken only when stale (see staleWhy) and only if it is still the same
  * file. Issue and renew hold it from the reuse checks to the log line (review M-3), appendLog always.
+ * `what` names the locked thing in the timeout error (default "issuer state"; writeReceipt uses "receipt log").
  */
-export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: number; staleMs?: number } = {}): T {
+export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: number; staleMs?: number; what?: string } = {}): T {
   mkdirSync(state, { recursive: true });
   const path = join(state, LOCK_FILE);
   const mine = held.get(path);
@@ -396,7 +397,7 @@ export function withStateLock<T>(state: string, fn: () => T, o: { timeoutMs?: nu
       removeIfSame(state, path, l, timeoutMs);
       continue;
     }
-    if (Date.now() - start > timeoutMs) throw new Error(`the issuer state ${state} is locked by another stet process${l?.doc ? ` (pid ${l.doc.pid} on ${l.doc.host})` : ""}: try again; if no stet issuer command runs, remove ${path}`);
+    if (Date.now() - start > timeoutMs) throw new Error(`the ${o.what ?? "issuer state"} ${state} is locked by another stet process${l?.doc ? ` (pid ${l.doc.pid} on ${l.doc.host})` : ""}: try again; if no stet ${o.what ? "" : "issuer "}command runs, remove ${path}`);
     sleepMs(25 + Math.floor(Math.random() * 25));
   }
   const ino = readLockAt(path)!.ino;
