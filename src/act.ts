@@ -11,6 +11,7 @@ import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval,
 import { compareDecimal } from "./deal";
 import { keyFingerprint, sha } from "./keys";
 import { loadPeople } from "./people";
+import { mandateSigProblem } from "./mandatesig";
 import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
@@ -202,6 +203,9 @@ export function spentToday(root: string, action: string, currency: string | unde
 
 export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
   const { doc, path } = loadMandate(mandateFile);
+  // Since 0.20: a mandate with a broken signature, or an unsigned one when the folder requires signatures, allows nothing.
+  const sigProblem = mandateSigProblem(root, path);
+  if (sigProblem) return { decision: "deny", why: `${sigProblem.why}: ${sigProblem.detail}`, mandate: path };
   const spent = a.amount !== undefined ? spentToday(root, a.action, a.currency) : "0";
   return { ...decide(doc, a, today(), spent, withRequester), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
 }
