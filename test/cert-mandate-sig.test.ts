@@ -35,7 +35,7 @@ test("a certificate with a signed mandate is valid and names the signer and key"
   const r = verify(vec("signed.json"));
   expect(r.valid).toBe(true);
   expect(r.reasons).toEqual([]);
-  expect(r.mandate_signature).toEqual({ signed_by: "person:jane@acme.example", signed_at: "2026-11-30T08:00:00Z", key_sha256: keyFingerprint(text("person.pub.pem")) });
+  expect(r.mandate_signature).toEqual({ signed_by: "person:jane@acme.example", signed_at: "2026-11-30T08:00:00Z", key_sha256: keyFingerprint(text("person.pub.pem")), key_confirmed: true });
   expect(r.warnings.join(" ")).not.toContain("mandate not signed");
   // The signature in the certificate is the same one stet mandate sign wrote next to the mandate file.
   expect(vec<any>("mandate.json.sig.json").sig).toBe(vec("signed.json").mandate.signature!.sig);
@@ -143,4 +143,48 @@ test("parseChecks reads key_sha256 and refuses a bad one; signed_by must be pers
   expect(() => parseChecks("- id: mandate_signed\n  result: pass\n  key_sha256: xyz\n")).toThrow("64 hex");
   const m = vec("signed.json").mandate;
   expect(mandateSignatureProblem({ ...m, signed_by: "person:" })).toContain("person:<email>");
+});
+
+test("G-001: a certificate whose issuer did not name the key (an issuer before 0.20) is valid but not key_confirmed", () => {
+  const { jane, req, state, priv, checks } = signedSetup();
+  const cert = issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv });
+  // What a 0.19 issuer would have signed: the same certificate without key_sha256 in mandate_signed.
+  const { sig: _s, ...body } = JSON.parse(JSON.stringify(cert)) as AgentCert & { sig: string };
+  delete body.checks.find((c) => c.id === "mandate_signed")!.key_sha256;
+  const old = sealWith(priv, body) as AgentCert;
+  const issuer = JSON.parse(readFileSync(join(state, "issuer.json"), "utf8"));
+  const r = verifyCert(old, { roots: [issuer.root], issuer, on: "2026-12-10" });
+  expect(r.reasons).toEqual([]);
+  expect(r.mandate_signature?.key_confirmed).toBe(false);
+  expect(r.warnings.join(" ")).toContain("mandate key not confirmed");
+  const ok = verifyCert(cert, { roots: [issuer.root], issuer, on: "2026-12-10" });
+  expect(ok.mandate_signature?.key_confirmed).toBe(true);
+  expect(ok.warnings.join(" ")).not.toContain("mandate key not confirmed");
+});
+
+test("G-003/G-005: two mandate_signed checks are refused; key_sha256 only on mandate_signed, as 64 hex", () => {
+  const { jane, req, state, priv, checks } = signedSetup();
+  const fp = keyFingerprint(jane.publicPem);
+  const two = [...checks(fp), { id: "mandate_signed", result: "pass" as const, key_sha256: keyFingerprint(generateEd25519().publicPem) }];
+  expect(() => issueIntoState(state, req, { level: "verified", checks: two, priv })).toThrow("add key_sha256");
+  const c = vec<any>("signed.json");
+  c.checks.find((x: Check) => x.id === "entity").key_sha256 = "a".repeat(64);
+  c.checks.find((x: Check) => x.id === "mandate_signed").key_sha256 = "XYZ";
+  const p = certShapeProblems(c).join(" ");
+  expect(p).toContain("key_sha256 only on mandate_signed");
+  expect(p).toContain("key_sha256 must be 64 hex");
+});
+
+test("G-002: a renew with a mandate signed by another key is material and needs that key confirmed", () => {
+  const { op, jane, req, state, priv, checks } = signedSetup();
+  const cert = issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv });
+  const mallory = generateEd25519();
+  addPerson(op, "person:jane@acme.example", mallory.publicPem);
+  signMandate(op, join(op, "mandate.json"), "person:jane@acme.example", privateKeyFromPem(mallory.privatePem));
+  const req2 = buildRequest(op, { id: "agent:acme.example/support-bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: join(op, "mandate.json"), responsible: "person:jane@acme.example" });
+  expect(req2.mandate.signature!.key).not.toBe(req.mandate.signature!.key);
+  // The old confirmed key does not carry over to the new signature.
+  expect(() => renewIntoState(state, cert.serial, req2, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv, reason: "scheduled" } as never)).toThrow("add key_sha256");
+  const r = renewIntoState(state, cert.serial, req2, { level: "verified", checks: checks(keyFingerprint(mallory.publicPem)), priv, reason: "scheduled" } as never);
+  expect(r.change).toBe("material");
 });

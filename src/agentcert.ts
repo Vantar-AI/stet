@@ -429,6 +429,20 @@ function certBody(req: AgentRequest) {
   return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links, evidence: req.evidence };
 }
 
+/**
+ * Since 0.20 (reviews F-001, G-001, G-003): the issuer confirmed the mandate signer's key when there is exactly one
+ * mandate_signed check, it passed, and its key_sha256 is the fingerprint of that key. Used by the issuer and the verifier.
+ */
+export function issuerConfirmedKey(checks: Check[] | undefined, key: string): boolean {
+  const ms = Array.isArray(checks) ? checks.filter((c) => c?.id === "mandate_signed") : [];
+  if (ms.length !== 1 || ms[0]!.result !== "pass") return false;
+  try {
+    return ms[0]!.key_sha256 === keyFingerprint(key);
+  } catch {
+    return false;
+  }
+}
+
 /** Since 0.20: the issuer refuses a request whose mandate signature does not verify. */
 function requestMandateSigCheck(req: AgentRequest): void {
   const p = req.mandate ? mandateSignatureProblem(req.mandate) : undefined;
@@ -528,8 +542,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   // belongs to signed_by, by naming its fingerprint in the mandate_signed check.
   if (req.mandate.signature) {
     const fp = keyFingerprint(req.mandate.signature.key);
-    const ms = checks.find((c) => c.id === "mandate_signed");
-    if (!ms || ms.key_sha256 !== fp) throw new Error(`the mandate is signed: confirm that the key belongs to ${req.mandate.signed_by}, then add key_sha256: ${fp} to the mandate_signed check`);
+    if (!issuerConfirmedKey(checks, req.mandate.signature.key)) throw new Error(`the mandate is signed: confirm that the key belongs to ${req.mandate.signed_by}, then add key_sha256: ${fp} to the (one) mandate_signed check`);
   }
   if (!checks.some((c) => c.id === "key_possession")) checks.push({ id: "key_possession", result: "pass", method: "request signed with agent.receipt_key" });
   const failed = checks.filter((c) => c.result !== "pass").map((c) => c.id);
@@ -929,7 +942,9 @@ export interface CertCheck {
   warnings: string[];
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
-  mandate_signature?: { signed_by: string; signed_at: string; key_sha256: string }; // since 0.20: a mandate signature that verifies
+  // since 0.20: a mandate signature that verifies. key_confirmed: the issuer named this key in its mandate_signed check
+  // (always false for self-declared: the operator's word only).
+  mandate_signature?: { signed_by: string; signed_at: string; key_sha256: string; key_confirmed: boolean };
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
   hardware?: HardwarePart; // since 0.13: the issuer verified platform attestation for the receipt key
   key_storage?: KeyStorage; // since 0.14: where the operator says the receipt key is kept (declared, not checked)
@@ -1042,6 +1057,12 @@ export function certShapeProblems(c: unknown): string[] {
     }
   }
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
+  else
+    for (const c of x.checks as Record<string, unknown>[]) {
+      if (c?.key_sha256 === undefined) continue;
+      if (c.id !== "mandate_signed") p.push(`check ${String(c.id)}: key_sha256 only on mandate_signed`);
+      else if (typeof c.key_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(c.key_sha256)) p.push("check mandate_signed: key_sha256 must be 64 hex characters");
+    }
   p.push(...certEvidenceProblems(x.evidence));
   if (x.hardware !== undefined) {
     p.push(...hardwareShapeProblems(x.hardware));
@@ -1272,7 +1293,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (msp) add("mandate_bad_signature", msp);
   else if (!cert.mandate.signature && cert.mandate.signed_by) warnings.push(`mandate not signed: signed_by ${cert.mandate.signed_by} is a name only (stet mandate sign, since 0.20)`);
   // Reported only for a certificate that holds (review B2 F-002): a field on an invalid certificate is no proof.
-  const mandate_signature = !msp && cert.mandate.signature && cert.mandate.signed_by ? { mandate_signature: { signed_by: cert.mandate.signed_by, signed_at: cert.mandate.signature.signed_at, key_sha256: keyFingerprint(cert.mandate.signature.key) } } : {};
+  const key_confirmed = cert.level !== "self_declared" && !!cert.mandate.signature && issuerConfirmedKey(cert.checks, cert.mandate.signature.key);
+  const mandate_signature = !msp && cert.mandate.signature && cert.mandate.signed_by ? { mandate_signature: { signed_by: cert.mandate.signed_by, signed_at: cert.mandate.signature.signed_at, key_sha256: keyFingerprint(cert.mandate.signature.key), key_confirmed } } : {};
+  // A certificate from an issuer before 0.20 (or another issuer) can carry a signature whose key nobody confirmed.
+  if (!msp && cert.mandate.signature && cert.level !== "self_declared" && !key_confirmed) warnings.push(`mandate key not confirmed: the mandate signature holds, but the issuer did not name its key for ${cert.mandate.signed_by} in the mandate_signed check`);
 
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
