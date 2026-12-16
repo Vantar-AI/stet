@@ -10,13 +10,17 @@ const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 let tmp: string;
 let state: string;
 let keys: string;
+const prevState = process.env.STET_STATE_DIR;
 
 beforeEach(() => {
   tmp = mkdtempSync(join(tmpdir(), "stet-ms-"));
   state = mkdtempSync(join(tmpdir(), "stet-ms-state-"));
   keys = mkdtempSync(join(tmpdir(), "stet-ms-keys-"));
+  process.env.STET_STATE_DIR = state; // the in-process library calls must see the same pins as the CLI
 });
 afterEach(() => {
+  if (prevState === undefined) delete process.env.STET_STATE_DIR;
+  else process.env.STET_STATE_DIR = prevState;
   for (const d of [tmp, state, keys]) rmSync(d, { recursive: true, force: true });
 });
 
@@ -106,4 +110,45 @@ test("require_signature: an unsigned mandate is denied; off by default", () => {
   const r = check();
   expect(r.code).toBe(3);
   expect(r.json.why).toContain("mandate_unsigned");
+});
+
+test("a person added to people.yml by hand after the pin cannot sign or pass (review M-001)", () => {
+  setup(); // person add pins the policy
+  const evil = generateEd25519();
+  writeFileSync(join(keys, "evil.pem"), evil.privatePem);
+  const ppl = join(tmp, ".stet", "people.yml");
+  writeFileSync(ppl, readFileSync(ppl, "utf8") + `  - id: person:evil@evil.example\n    key: |\n${evil.publicPem.trim().split("\n").map((l) => "      " + l).join("\n")}\n`);
+  mandate({ ...MANDATE, signed_by: "person:evil@evil.example" });
+  expect(cli(["mandate", "sign", "mandate.json", "--by", "person:evil@evil.example", "--key", join(keys, "evil.pem")]).code).toBe(2);
+  // Even a signature file made directly with the library is "bad" while the policy differs from the pin.
+  const raw = { v: 1, type: "stet-mandate-sig", mandate_sha256: require("node:crypto").createHash("sha256").update(readFileSync(join(tmp, "mandate.json"))).digest("hex"), signed_by: "person:evil@evil.example", signed_at: "2026-12-17T00:00:00Z", key_sha256: require("../src/keys").keyFingerprint(evil.publicPem) };
+  writeFileSync(join(tmp, "mandate.json.sig.json"), JSON.stringify(sealWith(privateKeyFromPem(evil.privatePem), raw)));
+  const st = mandateSigStatus(tmp, join(tmp, "mandate.json"));
+  expect(st.status).toBe("bad");
+  expect(JSON.stringify(st)).toContain("policy_changed");
+  expect(check().json.decision).toBe("deny");
+});
+
+test("turning require_signature off after the pin is a policy change; the env override cannot be edited in the folder (review M-002)", () => {
+  setup();
+  const cfgPath = join(tmp, ".stet", "config.yml");
+  writeFileSync(cfgPath, readFileSync(cfgPath, "utf8").replace("require_signature: false", "require_signature: true"));
+  expect(cli(["pin"]).code).toBe(0);
+  expect(check().json.why).toContain("mandate_unsigned");
+  writeFileSync(cfgPath, readFileSync(cfgPath, "utf8").replace("require_signature: true", "require_signature: false"));
+  // The flag is off again, but the policy no longer matches the pin: facts and mandates are not trusted.
+  const st = mandateSigStatus(tmp, join(tmp, "mandate.json"));
+  expect(st.status).toBe("unsigned"); // no signature file at all
+  const r = Bun.spawnSync(["bun", CLI, "act", "check", "--action", "refund", "--amount", "10.00", "--currency", "USD", "--mandate", "mandate.json", "--no-receipt", "--json"], { cwd: tmp, env: { ...process.env, STET_STATE_DIR: state, STET_REQUIRE_MANDATE_SIGNATURE: "1" } });
+  expect(r.exitCode).toBe(3);
+  expect(r.stdout.toString()).toContain("mandate_unsigned");
+});
+
+test("a malformed people.yml denies instead of crashing (review M-004)", () => {
+  const key = setup();
+  expect(cli(["mandate", "sign", "mandate.json", "--by", "person:anna@example.com", "--key", key]).code).toBe(0);
+  writeFileSync(join(tmp, ".stet", "people.yml"), "people:\n  - id: 5\n");
+  const r = check();
+  expect(r.code).toBe(3);
+  expect(r.json.why).toContain("mandate_bad_signature");
 });

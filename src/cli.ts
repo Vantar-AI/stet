@@ -901,7 +901,7 @@ async function main() {
         }
         const pubFile = str(flags, "pub");
         const st = mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
-        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : `✗ bad signature: ${st.why}`), flags);
+        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : `✗ bad signature: ${st.why}`), flags);
         process.exitCode = st.status === "signed" ? 0 : 1;
         return;
       }

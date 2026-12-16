@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { KeyObject } from "node:crypto";
+import { pinStatus } from "./anchor";
 import { loadConfig } from "./config";
 import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
 import { loadPeople, requireOwnKey } from "./people";
@@ -26,10 +27,10 @@ export type MandateSigStatus =
 
 export const mandateSigPath = (mandateFile: string) => resolve(mandateFile) + ".sig.json";
 
-function readMandate(mandateFile: string): { bytes: Buffer; signedBy?: string } {
+function readMandate(mandateFile: string, given?: Buffer): { bytes: Buffer; signedBy?: string } {
   const abs = resolve(mandateFile);
-  if (!existsSync(abs)) throw new Error(`no such mandate file: ${mandateFile}`);
-  const bytes = readFileSync(abs);
+  if (!given && !existsSync(abs)) throw new Error(`no such mandate file: ${mandateFile}`);
+  const bytes = given ?? readFileSync(abs);
   const d = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
   if (d.type !== "stet-mandate" || d.v !== 1) throw new Error(`${mandateFile} is not a stet-mandate v1`);
   return { bytes, signedBy: typeof d.signed_by === "string" ? d.signed_by : undefined };
@@ -41,6 +42,7 @@ export function signMandate(root: string, mandateFile: string, by: string, priv:
   const { bytes, signedBy } = readMandate(mandateFile);
   if (!signedBy) throw new Error(`${mandateFile} has no signed_by: add "signed_by": "${by}" to the mandate first`);
   if (signedBy.toLowerCase() !== by.toLowerCase()) throw new Error(`the mandate names ${signedBy} as signed_by, not ${by}`);
+  if (pinStatus(root).state === "changed") throw new Error("policy_changed: .stet/people.yml or the signing policy changed since it was pinned; a person reviews it and runs stet pin");
   const people = loadPeople(root);
   if (!people) throw new Error("this folder has no .stet/people.yml: list who may sign first (stet person add <id> --pub <public.pem>)");
   const pub = publicPemOf(priv);
@@ -61,8 +63,18 @@ export function signMandate(root: string, mandateFile: string, by: string, priv:
 /**
  * The signature state of a mandate, checked against root's .stet/people.yml (or `pubPem`, a key the caller gives).
  * "bad" whenever a signature file exists but does not hold: never treat a broken signature as "unsigned".
+ * `bytes`: the mandate bytes the caller already read and will act on (so both use the same content).
+ * Never throws: any error reading people.yml, the pin or the files is "bad" (fail closed).
  */
-export function mandateSigStatus(root: string, mandateFile: string, pubPem?: string): MandateSigStatus {
+export function mandateSigStatus(root: string, mandateFile: string, pubPem?: string, bytes?: Buffer): MandateSigStatus {
+  try {
+    return sigStatus(root, mandateFile, pubPem, bytes);
+  } catch (e) {
+    return { status: "bad", why: (e as Error).message };
+  }
+}
+
+function sigStatus(root: string, mandateFile: string, pubPem: string | undefined, bytes: Buffer | undefined): MandateSigStatus {
   const p = mandateSigPath(mandateFile);
   if (!existsSync(p)) return { status: "unsigned" };
   let s: Partial<MandateSig>;
@@ -75,12 +87,14 @@ export function mandateSigStatus(root: string, mandateFile: string, pubPem?: str
     return { status: "bad", why: "the signature file has the wrong shape" };
   let m: { bytes: Buffer; signedBy?: string };
   try {
-    m = readMandate(mandateFile);
+    m = readMandate(mandateFile, bytes);
   } catch (e) {
     return { status: "bad", why: (e as Error).message };
   }
   if (s.mandate_sha256 !== sha(m.bytes)) return { status: "bad", why: "the mandate changed after it was signed" };
   if (!m.signedBy || m.signedBy.toLowerCase() !== s.signed_by.toLowerCase()) return { status: "bad", why: `signed by ${s.signed_by}, but the mandate names ${m.signedBy ?? "nobody"}` };
+  // The people file counts only while it matches the pinned policy (as for fact signatures, review M-001).
+  if (!pubPem && pinStatus(root).state === "changed") return { status: "bad", why: "policy_changed: .stet/people.yml or the signing policy changed since it was pinned" };
   const key = pubPem ?? loadPeople(root)?.get(s.signed_by.toLowerCase());
   if (!key) return { status: "bad", why: `${s.signed_by} is not in .stet/people.yml` };
   if (keyFingerprint(key) !== s.key_sha256) return { status: "bad", why: `signed with another key than the one listed for ${s.signed_by}` };
@@ -92,9 +106,17 @@ export function mandateSigStatus(root: string, mandateFile: string, pubPem?: str
  * The rule for stet act check and stet gateway: a broken signature always denies; a missing one denies only when
  * .stet/config.yml says mandate.require_signature: true. Returns the deny reason, or undefined when the mandate may be used.
  */
-export function mandateSigProblem(root: string, mandateFile: string): { why: "mandate_bad_signature" | "mandate_unsigned"; detail: string } | undefined {
-  const st = mandateSigStatus(root, mandateFile);
+export function mandateSigProblem(root: string, mandateFile: string, bytes?: Buffer): { why: "mandate_bad_signature" | "mandate_unsigned"; detail: string } | undefined {
+  const st = mandateSigStatus(root, mandateFile, undefined, bytes);
   if (st.status === "bad") return { why: "mandate_bad_signature", detail: st.why };
-  if (st.status === "unsigned" && loadConfig(root).mandate.require_signature) return { why: "mandate_unsigned", detail: "mandate.require_signature is on in .stet/config.yml, and the mandate has no signature: the responsible person runs stet mandate sign" };
+  let required: boolean;
+  try {
+    // STET_REQUIRE_MANDATE_SIGNATURE=1 (set outside the folder, like STET_POLICY_SHA256) cannot be edited by an agent
+    // that writes the folder. The config flag is covered by the policy pin (anchor.ts policyHash).
+    required = process.env.STET_REQUIRE_MANDATE_SIGNATURE === "1" || loadConfig(root).mandate.require_signature;
+  } catch (e) {
+    return { why: "mandate_bad_signature", detail: `cannot read .stet/config.yml: ${(e as Error).message}` };
+  }
+  if (st.status === "unsigned" && required) return { why: "mandate_unsigned", detail: "mandate.require_signature is on in .stet/config.yml, and the mandate has no signature: the responsible person runs stet mandate sign" };
   return undefined;
 }

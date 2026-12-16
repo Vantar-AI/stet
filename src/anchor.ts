@@ -31,11 +31,15 @@ const mtime = (p: string) => {
 
 // ---------- policy pin ----------
 
-/** sha256 over what decides who may sign: the people file and the high-risk paths. */
+/**
+ * sha256 over what decides who may sign: the people file, the high-risk paths and (since 0.20, only when on, so
+ * older pins stay valid) mandate.require_signature. Turning that off then changes the policy like editing people.yml.
+ */
 export function policyHash(root: string): string {
   const people = join(stetDir(root), "people.yml");
   const text = existsSync(people) ? readFileSync(people, "utf8") : "";
-  return sha(`stet-policy-v1\n${text}\n${JSON.stringify(loadConfig(root).risk.high_paths)}`);
+  const cfg = loadConfig(root);
+  return sha(`stet-policy-v1\n${text}\n${JSON.stringify(cfg.risk.high_paths)}${cfg.mandate.require_signature ? "\nmandate.require_signature" : ""}`);
 }
 
 const pinPath = (id: string) => join(stateDir(), "pins", `${id}.json`);

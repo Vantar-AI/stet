@@ -139,7 +139,7 @@ stet mandate verify mandate.json
 # ✓ signed by person:owner@example.com; exit 1 for "not signed" or "bad"
 ```
 
-A mandate edited after signing, or signed with another key, makes `act check` deny (`mandate_bad_signature`, exit 3) and `stet gateway` refuse to start. To deny unsigned mandates too, set `mandate: { require_signature: true }` in `.stet/config.yml` (off by default).
+A mandate edited after signing, or signed with another key, makes `act check` deny (`mandate_bad_signature`, exit 3) and `stet gateway` refuse to start. To deny unsigned mandates too, set `mandate: { require_signature: true }` in `.stet/config.yml` (off by default) and run `stet pin`, or set `STET_REQUIRE_MANDATE_SIGNATURE=1` in the environment of the agent's runner. A hand edit of `people.yml` or of that flag after the pin makes every mandate check deny until a person runs `stet pin`.
 
 Kill switch: `stet act stop --reason "..."` makes every check deny (exit 3) until `stet act resume`.
 
