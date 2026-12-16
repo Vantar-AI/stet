@@ -359,6 +359,20 @@ export async function verifyDocument(doc: unknown, o: AgentVerifyOptions = {}): 
   return { target: "document", valid: results.every((r) => r.valid), results };
 }
 
+/** --strict (outside review 12.2026): a step that could not run (revocation, log, domain) fails the check instead of a warning. */
+export function applyStrict(report: AgentVerifyReport): AgentVerifyReport {
+  for (const r of report.results) {
+    const unchecked = r.warnings.filter((w) => /^(revocation|log|domain) not checked/.test(w));
+    if (!unchecked.length) continue;
+    r.valid = false;
+    r.label = null;
+    if (!r.reasons.includes("strict_unchecked")) r.reasons.push("strict_unchecked");
+    r.details.push(`strict: ${unchecked.join("; ")}`);
+  }
+  report.valid = report.results.length > 0 && report.results.every((r) => r.valid);
+  return report;
+}
+
 export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
   const roots = o.roots ?? trustRoots();
   const results: CertCheck[] = [];

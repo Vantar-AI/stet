@@ -1,3 +1,4 @@
+import { loadPeople } from "./people";
 // Maps `stet check` / `stet renew` results to a terminal state, and the small `stet check --watch` loop.
 import { check, type Finding } from "./check";
 import { loadConfig } from "./config";
@@ -39,7 +40,7 @@ export interface CheckRound {
 export function checkRound(root: string): CheckRound {
   const cfg = loadConfig(root);
   const files = scan(root);
-  const findings = check(files, { expiringDays: cfg.expiring_days });
+  const findings = check(files, { expiringDays: cfg.expiring_days, people: loadPeople(root) !== null });
   const errors = findings.filter((f) => f.level === "error").map((f) => `${f.code} ${f.file}`).sort();
   return { ok: errors.length === 0, state: checkState(files, findings), errors };
 }

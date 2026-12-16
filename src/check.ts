@@ -21,7 +21,10 @@ export type Code =
   | "BAD_SIGNER"
   | "RISK_POLICY"
   | "POLICY_CHANGED"
-  | "NO_HASH";
+  | "NO_HASH"
+  | "UNKEYED_SIGN"
+  | "NO_FACTS"
+  | "NONE_VALID";
 
 export interface Finding {
   code: Code;
@@ -35,6 +38,8 @@ export interface CheckOptions {
   on?: string;
   expiringDays?: number;
   strict?: boolean; // NO_CERT becomes an error
+  /** Whether the folder has .stet/people.yml. false: person signatures are unkeyed claims (UNKEYED_SIGN). undefined: not checked. */
+  people?: boolean;
 }
 
 // Words that say "this content is no longer current" while the certificate may still say valid.
@@ -46,6 +51,7 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
   const findings: Finding[] = [];
   const paths = new Set(files.map((f) => f.path));
   const add = (f: Finding) => findings.push(f);
+  let validCount = 0;
 
   for (const f of files) {
     if (f.frontmatterError) {
@@ -87,10 +93,13 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
       add({ code: "NEEDS_SIGN", level: "error", file: f.path, message: `high-risk fact not signed by a person${c.owner ? ` (owner: ${c.owner})` : ""}`, fix: `Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>` });
     }
     const v = factValidity(f, on);
+    if (v.valid) validCount++;
     if (!v.valid && v.reason === "bad_signer") add({ code: "BAD_SIGNER", level: "error", file: f.path, message: `no valid signature by ${c.checked_by} with the key in .stet/people.yml`, fix: `${c.checked_by} runs: stet sign ${f.path} --by ${c.checked_by} --key <their private.pem>` });
     if (!v.valid && v.reason === "policy_changed") add({ code: "POLICY_CHANGED", level: "error", file: f.path, message: ".stet/people.yml or risk.high_paths changed since it was pinned: no fact is served", fix: "A person reviews the change, then runs: stet pin (or restores the old file)" });
     if (!v.valid && v.reason === "no_hash") add({ code: "NO_HASH", level: "error", file: f.path, message: "high-risk fact without content_sha256: the text it was checked with is unknown", fix: `A person re-checks it, then runs: stet sign ${f.path} --by person:<email>` });
     if (!v.valid && v.reason === "risk_policy") add({ code: "RISK_POLICY", level: "error", file: f.path, message: "this path is listed in risk.high_paths, but the certificate says risk: low", fix: `A person checks it, then runs: stet sign ${f.path} --by person:<email>` });
+    if (opts.people === false && v.valid && c.risk === "high" && c.checked_by?.startsWith("person:"))
+      add({ code: "UNKEYED_SIGN", level: "warn", file: f.path, message: `signed as ${c.checked_by} without a key: this folder has no .stet/people.yml, so anyone could have typed that name`, fix: `List who may sign: stet person add ${c.checked_by} --pub <their public.pem>, then they re-sign: stet sign ${f.path} --by ${c.checked_by} --key <their private.pem>` });
     if (!v.valid && v.reason === "changed") add({ code: "CHANGED", level: "error", file: f.path, message: "the text changed after it was checked", fix: `Re-check the new text against ${c.source ?? "its source"}, then run: ${attestCmd}` });
     if (v.valid && STALE_RE.test(f.body + "\n" + String(f.frontmatter.description ?? ""))) {
       add({ code: "STALE_MARKER", level: "warn", file: f.path, message: "text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid", fix: `Set stet.superseded_by or stet.status: unconfirmed in ${f.path}.` });
@@ -104,6 +113,10 @@ export function check(files: FactFile[], opts: CheckOptions = {}): Finding[] {
       add({ code: "CONFLICT", level: "error", file: f.path, message: `subject "${f.cert!.subject}" has different values: ${desc}`, fix: `Decide which value is true. Set stet.superseded_by on the others, or mark them unconfirmed.` });
     }
   }
+
+  // A folder where nothing can be trusted must not look like a clean pass (outside review 12.2026).
+  if (files.length === 0) add({ code: "NO_FACTS", level: "warn", file: ".", message: "no Markdown facts found in this folder", fix: "Run stet in the folder that holds your facts, or pass --root <dir>." });
+  else if (validCount === 0) add({ code: "NONE_VALID", level: "warn", file: ".", message: `0 of ${files.length} facts have a valid certificate: an agent gets nothing through the gate`, fix: "Run: stet renew (the work queue), or stet check --strict to fail on uncertified facts." });
 
   const order: Record<Level, number> = { error: 0, warn: 1, info: 2 };
   return findings.sort((a, b) => order[a.level] - order[b.level] || a.file.localeCompare(b.file));

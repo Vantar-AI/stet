@@ -833,6 +833,7 @@ const readLogText = (path: string) => (existsSync(path) ? readFileSync(path, "ut
 // ---------- verify ----------
 
 export type Reason =
+  | "strict_unchecked" // stet agent verify --strict: revocation, log or domain could not be checked
   | "bad_format"
   | "bad_signature"
   | "untrusted_issuer"

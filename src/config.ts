@@ -58,7 +58,7 @@ receipts:
 publish:
   people: pseudonym # person ids in .well-known/stet.json: pseudonym (person:anon-…) or show; owner and note are only published with show
 risk:
-  high_paths: []    # e.g. ["pricing/**", "policies/**", "legal/**"]: always high risk, whatever the file says
+  high_paths: ["pricing/**", "policies/**", "legal/**"]  # always high risk, whatever the file says: a person must sign
 `,
     );
   }
