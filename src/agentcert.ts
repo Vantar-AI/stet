@@ -1319,8 +1319,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     const r = verifyRevocations(o.revoked, o.issuer, o.roots);
     const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
     if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
-    else if (head) add("bad_revocation_list", head);
     else {
+      // A log_head mismatch is a problem of its own; the signed list's entries still count (review S-002).
+      if (head) add("bad_revocation_list", head);
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
       if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
       const nu = o.revoked.next_update;

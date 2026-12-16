@@ -1,11 +1,11 @@
 // Status key (since 0.20, plan-status-key.md): it may re-sign the revocation list, nothing else. The list carries the
 // log head, so a fresh list cannot be served with an older log.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { issueIntoState, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
-import { appendLog, delegate, logHeadProblem, readLogLines, refreshRevocations, revokeCert, statePaths, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "../src/issuer";
+import { appendLog, delegate, logHeadProblem, readLogLines, refreshRevocations, revokeCert, revokeKey, statePaths, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem, sealWith } from "../src/keys";
 
 const VEC = join(import.meta.dir, "vectors", "agent-cert");
@@ -98,4 +98,46 @@ test("refresh refuses when the log revokes a serial the list lacks, and the same
   require("node:fs").writeFileSync(p, JSON.stringify(sealWith(s.ip, b)));
   expect(() => refreshRevocations(s.state, s.sp)).toThrow("does not");
   expect(() => delegate(s.state, s.rootKey, { publicPem: s.status.publicPem, role: "issuing", keyId: "issuing-2", validUntil: "2027-12-31" })).toThrow("delegated already");
+});
+
+test("S-001: retiring the issuing key does not stop the refresh; a compromised list signer does", () => {
+  const s = setup();
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  revokeKey(s.state, s.rootKey, "issuing-1", "retired");
+  expect(refreshRevocations(s.state, s.sp, "2026-12-03T00:00:00.000Z", 48).entries.length).toBe(1);
+  // The list is now signed by status-1. Revoke status-1 as compromised: a new status key must not vouch for its list.
+  const status2 = generateEd25519();
+  delegate(s.state, s.rootKey, { publicPem: status2.publicPem, role: "status", keyId: "status-2", validFrom: "2026-01-01", validUntil: "2027-12-31" });
+  revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
+  expect(() => refreshRevocations(s.state, privateKeyFromPem(status2.privatePem))).toThrow("not signed by a delegated key");
+});
+
+test("S-002: a log_head mismatch does not hide a revocation the list shows", () => {
+  const s = setup();
+  const before = s.log();
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  const list = refreshRevocations(s.state, s.sp, "2026-12-03T00:00:00.000Z", 48);
+  const r = verifyCert(s.cert, { roots: [s.issuer().root], issuer: s.issuer(), revoked: list, log: before, on: "2026-12-03" });
+  expect(r.reasons).toContain("revoked");
+  expect(r.reasons).toContain("bad_revocation_list");
+});
+
+test("S-005: a crash after the log line: revoke again only re-signs the list, no second log line", () => {
+  const s = setup();
+  appendLog(s.state, s.ip, "issuing-1", { event: "revoke", serial: s.cert.serial, reason: "mandate_breach" }, "2026-12-02T08:00:00.000Z");
+  const n = s.log().length;
+  expect(() => refreshRevocations(s.state, s.sp)).toThrow("run stet issuer revoke");
+  const list = revokeCert(s.state, s.ip, s.cert.serial, "operator_request");
+  expect(s.log().length).toBe(n);
+  expect(list.entries[0]).toMatchObject({ serial: s.cert.serial, reason: "mandate_breach", revoked_at: "2026-12-02T08:00:00.000Z" });
+});
+
+test("S-006: refresh refuses a list in the state that no delegated key signed", () => {
+  const s = setup();
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  const p = statePaths(s.state).revoked;
+  const list = JSON.parse(readFileSync(p, "utf8")) as RevocationList;
+  list.entries.push({ serial: "sac_2026_000999", reason: "operator_request", revoked_at: "2026-12-02T09:00:00.000Z" });
+  writeFileSync(p, JSON.stringify(list));
+  expect(() => refreshRevocations(s.state, s.sp)).toThrow("not signed by a delegated key");
 });

@@ -18,5 +18,6 @@ Rules:
 - Keys are never removed from `stet-issuer.json`, only revoked, so old certificates and log lines still verify.
 - Every key event is a line in the public issuance log.
 - `op read` output is never redirected with `2>&1`.
+- After a revoke on the issuer machine: push the registry state, then run the server job once by hand.
 
 Ceremony record: (filled in after the ceremony: date, device serials, fingerprints.)
