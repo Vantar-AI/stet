@@ -200,8 +200,8 @@ Evidence from testers (see EVIDENCE.md):
                                the next stet agent init lists it in the certificate request
 
 Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
-  issuer keygen --root|--issuing|--auditor --out <dir>
-  issuer delegate --root-key - --pub <pem> --role issuing|auditor --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
+  issuer keygen --root|--issuing|--auditor|--status --out <dir>
+  issuer delegate --root-key - --pub <pem> --role issuing|auditor|status --key-id <id> --valid-until <date> [--auditor auditor:<id>] --state <dir>
   issuer issue <request.json> --level verified|audited --checks checks.yml --key - --state <dir> [--registry <url>] [--days 90]
              [--evidence <dir>] [--evidence-keys a.json,b.json --trust-local-keys] [--offline]   Statements the request lists
                                must verify; audited needs an accredited tester's red-team statement for the request's build,
@@ -227,6 +227,7 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir> [--next-update 24h]
   issuer refresh-status --key - --state <dir> [--next-update 24h]   Sign the revocation list again (new next_update).
+                               The key may be an issuing key or a status key (since 0.20: it can sign only this list)
                                Run it and publish the registry before next_update, else kill switches deny (status_stale)
   issuer revoke-key <key-id> --reason key_compromise|license_end|retired --root-key - --state <dir>
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
@@ -1907,8 +1908,8 @@ async function issuerCommand(pos: string[], flags: Flags) {
   const state = () => resolve(need("state"));
   switch (sub) {
     case "keygen": {
-      const role = (str(flags, "role") ?? (flags.root === true ? "root" : flags.issuing === true ? "issuing" : flags.auditor === true ? "auditor" : undefined)) as "root" | KeyRole | undefined;
-      if (!role || !["root", "issuing", "auditor"].includes(role)) fail("BAD_ARGS", "pick one: --root, --issuing or --auditor", flags);
+      const role = (str(flags, "role") ?? (flags.root === true ? "root" : flags.issuing === true ? "issuing" : flags.auditor === true ? "auditor" : flags.status === true ? "status" : undefined)) as "root" | KeyRole | undefined;
+      if (!role || !["root", "issuing", "auditor", "status"].includes(role)) fail("BAD_ARGS", "pick one: --root, --issuing, --auditor or --status", flags);
       const k = keygen(role!, resolve(need("out")));
       return out({ ok: true, role, ...k }, () => `Wrote ${k.public} and ${k.private} (mode 600)\n  key sha256 ${k.sha256}\n  Move the private key into your password manager now, then delete the file.`, flags);
     }
