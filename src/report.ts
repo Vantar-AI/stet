@@ -59,7 +59,7 @@ export function buildReport(root: string, on: string = today()): Report {
   });
   const unconfirmed = of("UNCONFIRMED").map((f) => ({ file: f.file, note: byPath.get(f.file)?.cert?.note }));
   const shown = new Set(["NEEDS_SIGN", "CONFLICT", "EXPIRED", "EXPIRING", "UNCONFIRMED", "STALE_MARKER", "NO_CERT", "CHANGED"]);
-  const other_errors = findings.filter((f) => !shown.has(f.code));
+  const other_errors = findings.filter((f) => !shown.has(f.code)); // errors and the warnings without their own section (UNKEYED_SIGN, NO_FACTS, NONE_VALID)
   const valid = files
     .filter((f) => factValidity(f, on).valid && !conflicts.some((c) => c.facts.some((x) => x.file === f.path)))
     .map((f) => ({ file: f.path, risk: f.cert!.risk, expires: f.cert!.expires, checked_by: f.cert!.checked_by, value: f.cert!.value }));
@@ -135,7 +135,7 @@ export function renderText(r: Report, color = false): string {
   section("Expiring soon", r.expiring.length, r.expiring.map((x) => `  ${yellow("●")} ${x.file} ${dim(`· in ${x.days} days (${x.expires})`)}`));
   section("Marked unconfirmed (never served)", r.unconfirmed.length, r.unconfirmed.map((x) => `  ${yellow("●")} ${x.file}${x.note ? `\n    ${dim(x.note)}` : ""}`));
   section("Text says outdated but certificate is valid", r.stale_markers.length, r.stale_markers.map((f) => `  ${yellow("●")} ${f}`));
-  section("Other errors", r.other_errors.length, r.other_errors.map((f) => `  ${red("●")} ${f.code} ${f.file} ${dim(f.message)}`));
+  section(r.other_errors.some((f) => f.level === "error") ? "Other errors" : "Warnings", r.other_errors.length, r.other_errors.map((f) => `  ${f.level === "error" ? red("●") : dim("●")} ${f.code} ${f.file} ${dim(f.message)}`));
   section("Valid facts", r.valid.length, r.valid.map((x) => `  ${green("●")} ${x.file}${x.value ? `: ${x.value}` : ""} ${dim(`· ${x.risk} risk · until ${x.expires} · ${x.checked_by}`)}`), 10);
 
   const rc = r.receipts;
@@ -201,7 +201,7 @@ ${block("expired", "Expired", r.expired.length, "bad", table(["Fact", "Expired",
 ${block("expiring", "Expiring soon", r.expiring.length, "warn", table(["Fact", "Expires"], r.expiring.map((x) => [code(x.file), `${esc(x.expires)} (in ${x.days} days)`])))}
 ${block("unconfirmed", "Marked unconfirmed (never served)", r.unconfirmed.length, "warn", table(["Fact", "Why"], r.unconfirmed.map((x) => [code(x.file), `<span class="note">${esc(x.note ?? "")}</span>`])))}
 ${r.stale_markers.length ? block("stale", "Text says outdated but certificate is valid", r.stale_markers.length, "warn", table(["Fact"], r.stale_markers.map((f) => [code(f)]))) : ""}
-${r.other_errors.length ? block("other", "Other errors", r.other_errors.length, "bad", table(["Code", "Fact", "Message"], r.other_errors.map((f) => [esc(f.code), code(f.file), esc(f.message)]))) : ""}
+${r.other_errors.length ? block("other", r.other_errors.some((f) => f.level === "error") ? "Other errors" : "Warnings", r.other_errors.length, r.other_errors.some((f) => f.level === "error") ? "bad" : "warn", table(["Code", "Fact", "Message"], r.other_errors.map((f) => [esc(f.code), code(f.file), esc(f.message)]))) : ""}
 ${block("valid", "Valid facts", r.valid.length, "ok", table(["Fact", "Value", "Risk", "Valid until", "Checked by"], r.valid.map((x) => [code(x.file), esc(x.value ?? ""), esc(x.risk), esc(x.expires ?? ""), esc(x.checked_by ?? "")])))}
 <section id="receipts"><h2><span class="dot ${rc.chain_ok ? "ok" : "bad"}"></span>Receipts <span class="n">${rc.count}</span></h2>
 ${rc.count ? table(["", ""], [

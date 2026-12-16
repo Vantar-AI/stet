@@ -232,7 +232,7 @@ Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet 
 
 ## Who signed it, really
 
-A person's signature is bound to a key. Since 0.19, `stet sign` refuses without `.stet/people.yml` (`NEEDS_PEOPLE`); `--unkeyed` signs with a typed name only, and `stet check` warns `UNKEYED_SIGN`.
+A person's signature is bound to a key. Since 0.19, `stet sign` refuses without `.stet/people.yml` (`NEEDS_PEOPLE`); `--unkeyed` signs with a typed name only, and `stet check` warns `UNKEYED_SIGN` on each such high-risk fact.
 
 ```bash
 stet person keygen --out ~/.stet-person

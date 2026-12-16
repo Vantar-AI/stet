@@ -168,3 +168,20 @@ test("renew lists conflicts and says how many tasks are left", () => {
   const all = cli(["renew", "--max", "50"]);
   expect(all.json.tasks.filter((t: any) => t.why === "conflict").map((t: any) => t.file).sort()).toEqual(["faq/hours.md", "team/office.md"]);
 });
+
+test("github annotations for folder-level findings carry no empty file=", () => {
+  const r = Bun.spawnSync(["bun", CLI, "check", "--format", "github"], { cwd: tmp, env: { ...process.env, STET_STATE_DIR: state, STET_TERM_STATE: "0", GITHUB_STEP_SUMMARY: "" } });
+  const out = r.stdout.toString();
+  expect(out).toContain("title=stet NO_FACTS");
+  expect(out).not.toContain("file=,");
+});
+
+test("applyStrict is shared: the MCP tool and the CLI fail the same way", async () => {
+  const { applyStrict } = await import("../src/agentverify");
+  const rep: any = { target: "x", valid: true, results: [{ valid: true, label: "Stet Certified Agent: Verified", reasons: [], details: [], warnings: ["log not checked"] }] };
+  applyStrict(rep);
+  expect(rep.valid).toBe(false);
+  expect(rep.results[0].reasons).toEqual(["strict_unchecked"]);
+  applyStrict(rep); // idempotent
+  expect(rep.results[0].reasons).toEqual(["strict_unchecked"]);
+});

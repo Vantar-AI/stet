@@ -19,7 +19,7 @@ import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
 import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
-import { verifyTarget } from "./agentverify";
+import { verifyTarget, applyStrict } from "./agentverify";
 import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { X509Certificate } from "node:crypto";
@@ -54,8 +54,8 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
   sources                      Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
-  sign <file> --by person:<email> [--key <private.pem>|-] [--note "..."]   A person confirms a high-risk fact
-                               (with .stet/people.yml, --key is required and must match the listed key)
+  sign <file> --by person:<email> --key <private.pem>|- [--note "..."] [--unkeyed]   A person confirms a high-risk fact
+                               (needs .stet/people.yml with the person's key; --unkeyed signs a typed name only, check warns UNKEYED_SIGN)
   person keygen --out <dir>    A personal signing key, outside the fact folder
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
@@ -177,7 +177,7 @@ Certified agents (see AGENT-CERT.md):
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
-  agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline]
+  agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline] [--strict]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
              [--for-cert a.json,b.json]   (0.15) certificates of requesters named in on_behalf_of (RECEIPTS.md)
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
@@ -318,7 +318,8 @@ function githubReport(root: string, findings: Finding[], s: ReturnType<typeof st
   const cmd = { error: "error", warn: "warning", info: "notice" } as const;
   const lines = findings.map((f) => {
     const file = relative(process.cwd(), join(root, f.file)).split(sep).join("/");
-    return `::${cmd[f.level]} file=${escProp(file)},title=${escProp(`stet ${f.code}`)}::${esc(`${f.message}\nFix: ${f.fix}`)}`;
+    const at = f.file === "." ? "" : `file=${escProp(file)},`;
+    return `::${cmd[f.level]} ${at}title=${escProp(`stet ${f.code}`)}::${esc(`${f.message}\nFix: ${f.fix}`)}`;
   });
   const summary = process.env.GITHUB_STEP_SUMMARY;
   if (summary) {
@@ -508,7 +509,7 @@ async function main() {
         if (!by) fail("BAD_ARGS", "--by person:<email> is required", flags);
         // Without people.yml a person signature is only a typed name (outside review 12.2026): refuse unless asked for.
         if (loadPeople(root) === null && flags.unkeyed !== true)
-          fail("NEEDS_PEOPLE", `this folder has no .stet/people.yml, so anyone could sign as ${by}. List who may sign first: stet person add ${by} --pub <their public.pem> (see README, Who may sign). To sign without a key anyway, add --unkeyed; stet check then warns UNKEYED_SIGN.`, flags);
+          fail("NEEDS_PEOPLE", `this folder has no .stet/people.yml, so anyone could sign as ${by}. List who may sign first: stet person add ${by} --pub <their public.pem> (see README, Who may sign). To sign without a key anyway: stet sign <file> --by ${by} --unkeyed (put --unkeyed last); stet check then warns UNKEYED_SIGN.`, flags);
         const cert = sign(root, abs, by!, str(flags, "note"), str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined);
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "sign", agent: by!, tool: "sign", facts: [factRef(f)] });
@@ -1869,18 +1870,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         evidenceKeysFiles: list(flags, "evidence-keys"),
         forCerts: list(flags, "for-cert"),
       });
-      // --strict: a step that could not run fails the check instead of leaving a warning (outside review 12.2026).
-      if (flags.strict === true) {
-        for (const r of report.results) {
-          const unchecked = r.warnings.filter((w) => /^(revocation|log|domain) not checked/.test(w));
-          if (!unchecked.length) continue;
-          r.valid = false;
-          r.label = null;
-          r.reasons.push("strict_unchecked");
-          r.details.push(`strict: ${unchecked.join("; ")}`);
-        }
-        report.valid = report.results.length > 0 && report.results.every((r) => r.valid);
-      }
+      if (flags.strict === true) applyStrict(report);
       out(report, () => report.results.map((r) => verifyText(r, sub === "show")).join("\n\n"), flags);
       process.exitCode = report.valid ? 0 : 1;
       return;

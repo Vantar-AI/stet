@@ -13,7 +13,7 @@ import { factPath, readFact, scan } from "./scan";
 import { getFact, searchFacts } from "./serve";
 import { fetchVerified } from "./publish";
 import { sourceFingerprint } from "./sources";
-import { verifyTarget } from "./agentverify";
+import { verifyTarget, applyStrict } from "./agentverify";
 
 const INSTRUCTIONS = `Stet guards a folder of Markdown facts with certificates (source, who checked, when, expiry).
 - Read facts ONLY through stet_search / stet_get. Default mode "verified" serves only valid facts; anything withheld is listed with the reason. Do not present a withheld fact as true.
@@ -176,12 +176,14 @@ export async function startMcp(rootIn: string) {
         registry: z.string().optional().describe("registry URL; default STET_REGISTRY, else the public registry (a status_uri at another host is not read)"),
         offline: z.boolean().optional(),
         issuer_file: z.string().optional().describe("local stet-issuer.json, for offline checks"),
+        strict: z.boolean().optional().describe("true: fail (strict_unchecked) when revocation, log or domain could not be checked. Use it when a decision depends on the result."),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ target, registry, offline, issuer_file }) => {
+    async ({ target, registry, offline, issuer_file, strict }) => {
       try {
-        return json(await verifyTarget(target, { registry, offline, issuerFile: issuer_file }));
+        const report = await verifyTarget(target, { registry, offline, issuerFile: issuer_file });
+        return json(strict ? applyStrict(report) : report);
       } catch (e) {
         return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };
       }
