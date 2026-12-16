@@ -101,7 +101,7 @@ Stet root (pinned in the verifier)
 ```
 
 - The issuer document is served at `/.well-known/stet-issuer.json`: `name`, `root` (public key), `keys` (key documents), `revoked_keys` (key revocations). Each key document and key revocation is signed by the root and carries `root_sha256`, the sha256 of the root's SPKI DER bytes.
-- A verifier trusts only roots pinned in its code. `stet` pins the Stet root since 0.4.0 (`src/trust.ts`). For tests and demos, `STET_TEST=1 STET_TRUST_ROOTS=<pem>[,<pem>]` replaces the pinned roots, and every result then carries a warning.
+- A verifier trusts only roots pinned in its code. `stet` pins the Stet root since 0.4.0 (`src/trust.ts`). For tests and demos, `STET_TEST=1 STET_TRUST_ROOTS=<file.pem>[,<file.pem>]` (paths to PEM files) replaces the pinned roots, and every result then carries a warning.
 - The root signs key documents only. It never signs certificates.
 - An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
 

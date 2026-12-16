@@ -1,5 +1,6 @@
 // `stet report`: one view of a fact folder for people. Terminal text, a self-contained HTML page, or JSON.
 import { basename } from "node:path";
+import { loadPeople } from "./people";
 import { check, conflictGroups, stats, type Finding, type Stats } from "./check";
 import { loadConfig } from "./config";
 import { readReceipts, verifyReceipts } from "./receipts";
@@ -38,7 +39,7 @@ export interface Report {
 export function buildReport(root: string, on: string = today()): Report {
   const cfg = loadConfig(root);
   const files = scan(root);
-  const findings = check(files, { on, expiringDays: cfg.expiring_days });
+  const findings = check(files, { on, expiringDays: cfg.expiring_days, people: loadPeople(root) !== null });
   const s = stats(files, findings);
   const byPath = new Map<string, FactFile>(files.map((f) => [f.path, f]));
   const of = (code: Finding["code"]) => findings.filter((f) => f.code === code);

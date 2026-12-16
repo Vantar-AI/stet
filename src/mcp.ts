@@ -1,3 +1,4 @@
+import { loadPeople } from "./people";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { existsSync } from "node:fs";
@@ -58,7 +59,7 @@ export async function startMcp(rootIn: string) {
     async ({ include_uncertified }) => {
       const cfg = loadConfig(root);
       const files = scan(root);
-      const findings = check(files, { expiringDays: cfg.expiring_days });
+      const findings = check(files, { expiringDays: cfg.expiring_days, people: loadPeople(root) !== null });
       return json({ stats: stats(files, findings), findings: include_uncertified ? findings : findings.filter((f) => f.level !== "info") });
     },
   );
@@ -66,7 +67,11 @@ export async function startMcp(rootIn: string) {
   server.registerTool(
     "stet_renew_queue",
     { description: "Facts that need re-checking, most urgent first, each with the exact next step.", inputSchema: { max: z.number().int().min(1).max(200).optional() } },
-    async ({ max }) => json({ tasks: renewQueue(scan(root), { expiringDays: loadConfig(root).expiring_days, max: max ?? 20 }) }),
+    async ({ max }) => {
+      const all = renewQueue(scan(root), { expiringDays: loadConfig(root).expiring_days });
+      const tasks = all.slice(0, max ?? 20);
+      return json({ total: all.length, remaining: all.length - tasks.length, tasks });
+    },
   );
 
   server.registerTool(

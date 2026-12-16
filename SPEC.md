@@ -63,7 +63,7 @@ Evidence is required for every attest. A source is required unless the result is
 
 ## Who may sign
 
-Without a people file, `stet sign --by person:<id>` is a claim. Anyone who can write to the folder can type any name. That is fine for one person's notes. It is not enough when a buyer, an auditor or a team relies on "a person checked this price".
+Without a people file, `stet sign --by person:<id>` would be a claim: anyone who can write to the folder can type any name. Since 0.19 `stet sign` refuses then (`NEEDS_PEOPLE`, exit 2). `--unkeyed` still signs with a typed name, for one person's notes, and `stet check` warns `UNKEYED_SIGN` on each such fact.
 
 With `.stet/people.yml`, each person who may sign has an Ed25519 key:
 
@@ -183,3 +183,6 @@ For web pages, prefer `--quote`: the hash of a whole page changes with every unr
 | UNCONFIRMED | warn | marked unconfirmed |
 | CHANGED | error | the text changed after it was checked (`content_sha256`) |
 | STALE_MARKER | warn | text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid |
+| UNKEYED_SIGN | warn | a high-risk fact signed by a `person:` while the folder has no `.stet/people.yml` (`stet sign --unkeyed`) |
+| NO_FACTS | warn | no Markdown file in the folder |
+| NONE_VALID | warn | facts exist, but none has a valid certificate |

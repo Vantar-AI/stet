@@ -28,6 +28,7 @@ import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings,
 import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
+import { KNOWN_FLAGS, suggestFlag } from "./flags";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
@@ -232,7 +233,7 @@ Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · 
         --mandate <id|uri|file> (or STET_MANDATE): the permission the agent acts under, recorded in receipts
         --term-state (or STET_TERM_STATE=1; auto in Rex; STET_TERM_STATE=0 turns it off): check and renew report
           working/done/blocked/error to the terminal with OSC 7501, on stderr, only when stdout and stderr are a terminal
-Exit codes: 0 ok · 1 check found errors · 2 usage or input error`;
+Exit codes: 0 ok · 1 check found errors · 2 usage or input error · act check: 3 deny, 4 ask`;
 
 type Flags = Record<string, string | boolean>;
 
@@ -385,8 +386,10 @@ async function main() {
   const { cmd, pos, flags, repeated, multi } = parseArgs(process.argv.slice(2));
   multiFlags = multi;
   if (repeated.length) fail("BAD_ARGS", `flag given twice: --${repeated.join(", --")}`, flags);
-  if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
   if (cmd === "version" || flags.version) return void process.stdout.write(VERSION + "\n");
+  if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
+  const unknown = Object.keys(flags).filter((k) => !KNOWN_FLAGS.has(k));
+  if (unknown.length) fail("BAD_ARGS", `unknown flag: --${unknown.join(", --")}${unknown.map((k) => suggestFlag(k)).filter(Boolean).map((x) => ` (did you mean --${x}?)`).join("")}`, flags);
   const root = resolve(str(flags, "root") ?? process.cwd());
   if (!existsSync(root)) fail("NOT_FOUND", `root does not exist: ${root}`, flags);
   const agent = str(flags, "agent") ?? process.env.STET_AGENT ?? "unknown";
@@ -415,7 +418,7 @@ async function main() {
         termState.emit({ state: "working", msg: "checking facts" });
         const cfg = loadConfig(root);
         const files = scan(root);
-        const findings = check(files, { strict: flags.strict === true, expiringDays: cfg.expiring_days });
+        const findings = check(files, { strict: flags.strict === true, expiringDays: cfg.expiring_days, people: loadPeople(root) !== null });
         termState.emit(checkState(files, findings));
         const s = stats(files, findings);
         const errors = findings.filter((f) => f.level === "error").length;
@@ -471,7 +474,8 @@ async function main() {
         termState.emit({ state: "working", msg: "building the renew queue" });
         const cfg = loadConfig(root);
         const files = scan(root);
-        let tasks = renewQueue(files, { expiringDays: cfg.expiring_days, max: num(flags, "max") ?? 20, includeUncertified: flags["skip-uncertified"] !== true });
+        const all = renewQueue(files, { expiringDays: cfg.expiring_days, includeUncertified: flags["skip-uncertified"] !== true });
+        let tasks = all.slice(0, num(flags, "max") ?? 20);
         if (flags.sources === true) {
           const byPath = new Map(files.map((f) => [f.path, f]));
           const changed = (await checkSources(root, files)).filter(drifted);
@@ -479,7 +483,8 @@ async function main() {
           tasks = [...first, ...tasks.filter((t) => !changed.some((c) => c.file === t.file))].slice(0, num(flags, "max") ?? 20);
         }
         termState.emit(renewState(tasks));
-        return out({ on: today(), tasks }, () => tasks.map((t) => `[${t.risk}] ${t.why.padEnd(11)} ${t.file}\n  → ${t.next}`).join("\n") || "Nothing to renew.", flags);
+        const remaining = Math.max(0, all.length - tasks.length);
+        return out({ on: today(), total: all.length, remaining, tasks }, () => (tasks.map((t) => `[${t.risk}] ${t.why.padEnd(11)} ${t.file}\n  → ${t.next}`).join("\n") || "Nothing to renew.") + (remaining ? `\n\n${remaining} more tasks (${all.length} in total): run stet renew again after these, or --max <n>` : ""), flags);
       }
       case "attest": {
         const abs = fileArg(root, pos, flags);
@@ -501,6 +506,9 @@ async function main() {
         const abs = fileArg(root, pos, flags);
         const by = str(flags, "by");
         if (!by) fail("BAD_ARGS", "--by person:<email> is required", flags);
+        // Without people.yml a person signature is only a typed name (outside review 12.2026): refuse unless asked for.
+        if (loadPeople(root) === null && flags.unkeyed !== true)
+          fail("NEEDS_PEOPLE", `this folder has no .stet/people.yml, so anyone could sign as ${by}. List who may sign first: stet person add ${by} --pub <their public.pem> (see README, Who may sign). To sign without a key anyway, add --unkeyed; stet check then warns UNKEYED_SIGN.`, flags);
         const cert = sign(root, abs, by!, str(flags, "note"), str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined);
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "sign", agent: by!, tool: "sign", facts: [factRef(f)] });
@@ -1861,6 +1869,18 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         evidenceKeysFiles: list(flags, "evidence-keys"),
         forCerts: list(flags, "for-cert"),
       });
+      // --strict: a step that could not run fails the check instead of leaving a warning (outside review 12.2026).
+      if (flags.strict === true) {
+        for (const r of report.results) {
+          const unchecked = r.warnings.filter((w) => /^(revocation|log|domain) not checked/.test(w));
+          if (!unchecked.length) continue;
+          r.valid = false;
+          r.label = null;
+          r.reasons.push("strict_unchecked");
+          r.details.push(`strict: ${unchecked.join("; ")}`);
+        }
+        report.valid = report.results.length > 0 && report.results.every((r) => r.valid);
+      }
       out(report, () => report.results.map((r) => verifyText(r, sub === "show")).join("\n\n"), flags);
       process.exitCode = report.valid ? 0 : 1;
       return;

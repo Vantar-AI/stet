@@ -2,7 +2,7 @@
 
 This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.18.0.
 
-Stet never calls an LLM. It is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
+The checks never call an LLM. Only `stet agent behave` (an optional behaviour test) sends prompts, to the agent or model endpoint you name. Stet is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
 
 ## Install
 
@@ -10,7 +10,7 @@ Node 20 or newer.
 
 ```bash
 npm i -g @stetdev/stet      # then the command is `stet`
-npx @stetdev/stet check     # or run it without installing
+npx @stetdev/stet@latest check     # or run it without installing (@latest: npx may reuse an old copy)
 ```
 
 **Output.** JSON when the output goes to a pipe or a file, or with `--json`. Text in a terminal.
@@ -45,7 +45,7 @@ stet init                       # creates .stet/ (config, signing key, agent rul
 stet renew                      # the work queue: what to re-check, and the exact next command
 ```
 
-`stet renew` returns tasks like this:
+`stet renew` returns `total`, `remaining` (tasks after the first `--max`, default 20) and tasks like this:
 
 ```json
 { "file": "pricing/pro-plan.md", "why": "no_cert", "risk": "low",
@@ -61,7 +61,17 @@ stet attest pricing/pro-plan.md --by agent:claude --result confirmed \
 
 Result: the file now has a certificate, valid for 90 days (`"status": "checked", "expires": "2027-03-14"`).
 
-High-risk facts (prices, policies, legal) need a person as well. Add `--risk high --owner person@example.com` to `attest`. The fact then waits as `pending_sign` until that person runs `stet sign <file> --by person:<email>`.
+High-risk facts (prices, policies, legal) need a person as well. `stet init` makes `pricing/**`, `policies/**` and `legal/**` high risk (`risk.high_paths` in `.stet/config.yml`); for other files add `--risk high --owner person@example.com` to `attest`. The fact then waits as `pending_sign` until that person signs with their own key:
+
+```bash
+stet person keygen --out ~/.stet-person                     # once per person, outside the fact folder
+stet person add person:anna@example.com --pub ~/.stet-person/person.pub.pem   # commit .stet/people.yml through a reviewed PR
+stet sign pricing/pro-plan.md --by person:anna@example.com --key ~/.stet-person/person.pem
+```
+
+Without `.stet/people.yml`, `stet sign` refuses (exit 2, `NEEDS_PEOPLE`): any name could be typed. `--unkeyed` signs anyway, and `stet check` then warns `UNKEYED_SIGN`.
+
+Conflicts: two valid facts with the same `subject` and different `value` are a `CONFLICT`. Set both on `attest` with `--subject office-hours --value "9-17"`; they are stored in the `stet:` block.
 
 Then:
 
@@ -78,7 +88,7 @@ Run `stet renew` on a schedule and `stet check --strict` in CI. Each finding fro
 Add this to the MCP config of Claude Code, Cursor or Codex:
 
 ```json
-{ "mcpServers": { "stet": { "command": "npx", "args": ["-y", "@stetdev/stet", "mcp", "--root", "/path/to/my-facts"] } } }
+{ "mcpServers": { "stet": { "command": "npx", "args": ["-y", "@stetdev/stet@latest", "mcp", "--root", "/path/to/my-facts"] } } }
 ```
 
 Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`, `stet_agent_verify`.
@@ -131,7 +141,7 @@ stet agent verify agent:acme.com/support-bot    # or a serial, a domain, a certi
 stet agent verify acme.com --receipts receipts.jsonl   # also check its receipts against the certificate
 ```
 
-Exit 0 only for a valid Stet Certified agent. It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. Agents use the MCP tool `stet_agent_verify`.
+Exit 0 only for a valid Stet Certified agent. It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. A step that cannot run (offline, or the domain does not answer) is a warning such as `revocation not checked`. Add `--strict` to make it fail (`strict_unchecked`, exit 1): use it where a decision depends on the result. Agents use the MCP tool `stet_agent_verify`.
 
 In a browser: [vantar.xyz/stet/verify](https://vantar.xyz/stet/verify) runs the same check on a pasted certificate. The certificate stays in your browser; the page only reads the public registry.
 

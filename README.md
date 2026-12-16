@@ -9,7 +9,7 @@ Stet puts a certificate on those facts. Every fact file carries a small certific
 > *stet* (Latin, "let it stand"): the proofreader's mark for "this is checked, keep it".
 
 ```bash
-npx @stetdev/stet check         # what in this folder cannot be trusted right now
+npx @stetdev/stet@latest check  # what in this folder cannot be trusted right now
 ```
 
 Install it once with `npm i -g @stetdev/stet` (Node 20+) and the command is `stet`. `bunx @stetdev/stet` works too.
@@ -31,7 +31,7 @@ warn  STALE_MARKER               onboarding/tools.md
 
 ## Built for agents first
 
-Stet never calls an LLM. It is a deterministic gate; your agent does the judgment.
+The checks never call an LLM. Stet is a deterministic gate; your agent does the judgment. (Only the optional behaviour test, `stet agent behave`, sends prompts, to the endpoint you name.)
 
 - **JSON by default when piped.** Stable exit codes: `0` ok, `1` findings, `2` bad input.
 - **Every finding carries the exact next command** (`fix`), so an agent can act without reading docs.
@@ -54,7 +54,7 @@ stet renew                                  # queue for your agent
 stet attest pricing/pro-plan.md --by agent:claude --result confirmed \
   --source https://acme.com/pricing --evidence "matches the live pricing page" --risk high --owner anna@acme.com
 #  → pending_sign: high risk needs a person
-stet sign pricing/pro-plan.md --by person:anna@acme.com
+stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/person.pem   # needs .stet/people.yml, see "Who signed it, really"
 stet search "pro plan price"                # verified mode: only valid facts
 stet receipts verify                        # signatures + hash chain intact
 ```
@@ -78,7 +78,7 @@ Templates: [`examples/workflows/stet-daily-report.yml`](examples/workflows/stet-
 Claude Code: show the state at every session start with a hook in `~/.claude/settings.json`:
 
 ```json
-{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "npx -y @stetdev/stet brief --root /path/to/brain" } ] } ] } }
+{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "npx -y @stetdev/stet@latest brief --root /path/to/brain" } ] } ] } }
 ```
 
 ## One view for people: `stet report`
@@ -108,7 +108,7 @@ jobs:
           strict: false        # true: facts without a certificate also fail
 ```
 
-Try it on the examples: `examples/brain` passes, `examples/broken` fails with an expired price, an unsigned refund policy and two conflicting support hours.
+Try it on the examples: `examples/brain` passes, `examples/broken` fails with an expired price, an unsigned refund policy and two conflicting support hours. Their dates were written for 2026-12-01: run `bun scripts/refresh-examples.ts` first to move them to today (do not commit that change).
 
 ## Facts between companies
 
@@ -232,7 +232,7 @@ Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet 
 
 ## Who signed it, really
 
-By default a person's signature is a name. For a team, a buyer or an auditor, bind it to a key:
+A person's signature is bound to a key. Since 0.19, `stet sign` refuses without `.stet/people.yml` (`NEEDS_PEOPLE`); `--unkeyed` signs with a typed name only, and `stet check` warns `UNKEYED_SIGN`.
 
 ```bash
 stet person keygen --out ~/.stet-person

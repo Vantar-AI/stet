@@ -73,6 +73,9 @@ export function factPath(root: string, rel: string): string | null {
   return abs;
 }
 
+/** Instruction files for coding agents (stet init --agents-file writes Stet's rules there). They are not facts. */
+const AGENT_FILES = new Set(["agents.md", "claude.md"]);
+
 export function scan(root: string): FactFile[] {
   const out: FactFile[] = [];
   const walk = (dir: string) => {
@@ -81,7 +84,7 @@ export function scan(root: string): FactFile[] {
       if (SKIP_DIRS.has(entry.name)) continue;
       const abs = join(dir, entry.name);
       if (entry.isDirectory()) walk(abs);
-      else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) out.push(readFact(root, abs));
+      else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md") && !AGENT_FILES.has(entry.name.toLowerCase())) out.push(readFact(root, abs));
     }
   };
   walk(root);

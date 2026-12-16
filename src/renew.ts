@@ -2,10 +2,11 @@
 import { daysBetween, today } from "./spec";
 import { factValidity } from "./validity";
 import type { FactFile } from "./scan";
+import { conflictedPaths } from "./check";
 
 export interface RenewTask {
   file: string;
-  why: "source_changed" | "no_cert" | "changed" | "expired" | "expiring" | "no_source" | "no_expiry" | "unconfirmed" | "needs_sign" | "bad_signer" | "policy_changed" | "risk_policy" | "no_hash";
+  why: "source_changed" | "no_cert" | "changed" | "expired" | "expiring" | "no_source" | "no_expiry" | "unconfirmed" | "needs_sign" | "bad_signer" | "policy_changed" | "risk_policy" | "no_hash" | "conflict";
   risk: "low" | "high";
   source?: string;
   owner?: string;
@@ -17,6 +18,7 @@ export function renewQueue(files: FactFile[], opts: { on?: string; expiringDays?
   const on = opts.on ?? today();
   const soon = opts.expiringDays ?? 7;
   const tasks: RenewTask[] = [];
+  const conflicted = conflictedPaths(files, on);
   for (const f of files) {
     const c = f.cert;
     if (c?.superseded_by) continue;
@@ -30,17 +32,18 @@ export function renewQueue(files: FactFile[], opts: { on?: string; expiringDays?
     const v = factValidity(f, on);
     let why: RenewTask["why"] | undefined;
     if (!v.valid) why = v.reason === "superseded" ? undefined : v.reason;
+    else if (conflicted.has(f.path)) why = "conflict";
     else if (c.expires && daysBetween(on, c.expires) <= soon) why = "expiring";
     if (!why) continue;
     const next =
-      why === "bad_signer"
+      why === "bad_signer" || why === "conflict"
         ? nextStep(f, why)
         : why === "needs_sign" && c.status === "pending_sign"
         ? `An agent already checked this. Ask ${c.owner ?? "the owner"} to confirm, then they run: stet sign ${f.path} --by person:<email>`
         : attest(c.source);
     tasks.push({ file: f.path, why, risk: c.risk, source: c.source, owner: c.owner, excerpt, next });
   }
-  const rank: Record<RenewTask["why"], number> = { source_changed: 0, changed: 0, expired: 0, policy_changed: 0, needs_sign: 1, bad_signer: 1, risk_policy: 1, no_hash: 1, unconfirmed: 2, no_source: 3, no_expiry: 4, expiring: 5, no_cert: 6 };
+  const rank: Record<RenewTask["why"], number> = { source_changed: 0, changed: 0, expired: 0, policy_changed: 0, needs_sign: 1, bad_signer: 1, risk_policy: 1, no_hash: 1, conflict: 1, unconfirmed: 2, no_source: 3, no_expiry: 4, expiring: 5, no_cert: 6 };
   tasks.sort((a, b) => (a.risk === b.risk ? 0 : a.risk === "high" ? -1 : 1) || rank[a.why] - rank[b.why] || a.file.localeCompare(b.file));
   return opts.max ? tasks.slice(0, opts.max) : tasks;
 }
