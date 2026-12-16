@@ -369,3 +369,16 @@ test("T-543/S-006: the bundle refuses small-order keys like the CLI", () => {
     expect({ h, node: verifyWith(pem, { m: 1 }, forged) }).toEqual({ h, node: false });
   }
 });
+
+test("parity: signed-mandate vectors (0.20) give the same CertCheck in Node and in the bundle", () => {
+  const MV = join(import.meta.dir, "vectors", "mandate-sig");
+  const t = (f: string) => readFileSync(join(MV, f), "utf8");
+  const opts: VerifyOptions = { roots: [t("root.pub.pem")], issuer: JSON.parse(t("issuer.json")), revoked: JSON.parse(t("revoked-list.json")), log: t("log.jsonl").split("\n").filter(Boolean), domainSerials: [JSON.parse(t("signed.json")).serial], on: ON };
+  for (const f of ["signed.json", "bad-mandate-sig.json"]) {
+    const c = JSON.parse(t(f)) as AgentCert;
+    const node = verifyCert(c, opts);
+    expect({ f, r: web.verifyCert(c, opts) }).toEqual({ f, r: node });
+  }
+  expect(verifyCert(JSON.parse(t("signed.json")), opts).mandate_signature).toBeDefined();
+  expect(stubCalls()).toEqual([]); // no node:* stub was called on the verify path
+});

@@ -961,6 +961,7 @@ function verifyText(r: CertCheck, long: boolean): string {
     const limits = (r.mandate.limits ?? []).map((l) => `${l.action} max ${l.max_per_action ?? "-"} ${l.currency} per action${l.max_per_day ? `, ${l.max_per_day} per day` : ""}`);
     lines.push(`  may: ${r.mandate.actions.join(", ")}${limits.length ? ` (${limits.join("; ")})` : ""}`);
   }
+  if (r.mandate_signature) lines.push(`  mandate signed by ${r.mandate_signature.signed_by} on ${r.mandate_signature.signed_at.slice(0, 10)} (key ${r.mandate_signature.key_sha256.slice(0, 16)}…)`);
   if (long && r.issuer) lines.push(`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => `  ${d}`));
   if (r.hardware) lines.push(`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
