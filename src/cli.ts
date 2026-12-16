@@ -29,6 +29,7 @@ import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
+import { mandateSigStatus, signMandate } from "./mandatesig";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
@@ -57,6 +58,9 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   sign <file> --by person:<email> --key <private.pem>|- [--note "..."] [--unkeyed]   A person confirms a high-risk fact
                                (needs .stet/people.yml with the person's key; --unkeyed signs a typed name only, check warns UNKEYED_SIGN)
   person keygen --out <dir>    A personal signing key, outside the fact folder
+  mandate sign <mandate.json> --by person:<email> --key <private.pem>|-   The responsible person signs the mandate (writes <mandate>.sig.json)
+  mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
+                               signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
   person list                  Who may sign, with key fingerprints
@@ -884,6 +888,22 @@ async function main() {
         writeFileSync(priv, k.privatePem, { mode: 0o600 });
         writeFileSync(pub, k.publicPem);
         return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem) }, () => `Wrote ${priv} (keep it private) and ${pub}\n  Give ${pub} to whoever verifies the receipts.`, flags);
+      }
+      case "mandate": {
+        const sub = pos[0];
+        const file = pos[1];
+        if ((sub !== "sign" && sub !== "verify") || !file) fail("BAD_ARGS", "usage: stet mandate sign <mandate.json> --by person:<email> --key <private.pem>|-  ·  stet mandate verify <mandate.json> [--pub <person.pub.pem>]", flags);
+        if (sub === "sign") {
+          const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
+          const keyArg = str(flags, "key") ?? fail("BAD_ARGS", "--key <private.pem> (or - for stdin) is required: a mandate signature is always keyed", flags);
+          const r = signMandate(root, file!, by!, loadPrivateKey(keyArg!));
+          return out({ ok: true, file: r.file, mandate_sha256: r.sig.mandate_sha256, signed_by: r.sig.signed_by }, () => `Signed ${file} as ${r.sig.signed_by}: wrote ${r.file} (mandate sha256 ${r.sig.mandate_sha256.slice(0, 16)}…)`, flags);
+        }
+        const pubFile = str(flags, "pub");
+        const st = mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
+        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : `✗ bad signature: ${st.why}`), flags);
+        process.exitCode = st.status === "signed" ? 0 : 1;
+        return;
       }
       case "person": {
         const sub = pos[0];

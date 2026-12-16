@@ -130,6 +130,17 @@ stet act record --action issue_refund --agent agent:example.com/support-bot \
 # a signed receipt; it counts toward max_per_day ("spent_today": "20.00" on the next check)
 ```
 
+**Sign the mandate** (since 0.20). `signed_by` alone is a name. The person it names signs the mandate with the key listed for them in `.stet/people.yml`:
+
+```bash
+stet mandate sign mandate.json --by person:owner@example.com --key ~/.stet-person/person.pem
+# writes mandate.json.sig.json; the mandate file itself does not change
+stet mandate verify mandate.json
+# ✓ signed by person:owner@example.com; exit 1 for "not signed" or "bad"
+```
+
+A mandate edited after signing, or signed with another key, makes `act check` deny (`mandate_bad_signature`, exit 3) and `stet gateway` refuse to start. To deny unsigned mandates too, set `mandate: { require_signature: true }` in `.stet/config.yml` (off by default) and run `stet pin`, or set `STET_REQUIRE_MANDATE_SIGNATURE=1` in the environment of the agent's runner. A hand edit of `people.yml` or of that flag after the pin makes every mandate check deny until a person runs `stet pin`.
+
 Kill switch: `stet act stop --reason "..."` makes every check deny (exit 3) until `stet act resume`.
 
 `act check` in a hook runs inside the agent, so a broken agent can skip it. To run the check outside the agent, put `stet gateway` in front of the real MCP server. Every tool call then gets the kill switch, the mandate check and a receipt signed with the gateway key. See [GATEWAY.md](GATEWAY.md).

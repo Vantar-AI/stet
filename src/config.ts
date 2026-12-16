@@ -12,6 +12,7 @@ export interface Config {
   receipts: { query: "hmac" | "plain" | "none"; seq?: boolean };
   publish: { people: "pseudonym" | "show" }; // person ids in stet.json: stable pseudonym (default) or as written
   risk: { high_paths: string[] }; // globs: facts here are always high risk (an edit to risk: low does not lower them)
+  mandate: { require_signature: boolean }; // since 0.20: stet act check and stet gateway deny a mandate without a valid signature
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -21,6 +22,7 @@ export const DEFAULT_CONFIG: Config = {
   receipts: { query: "hmac" },
   publish: { people: "pseudonym" },
   risk: { high_paths: [] },
+  mandate: { require_signature: false },
 };
 
 export const stetDir = (root: string) => join(root, ".stet");
@@ -35,6 +37,7 @@ export function loadConfig(root: string): Config {
     ttl_days: { ...DEFAULT_CONFIG.ttl_days, ...(raw.ttl_days ?? {}) },
     receipts: { ...DEFAULT_CONFIG.receipts, ...(raw.receipts ?? {}) },
     publish: { ...DEFAULT_CONFIG.publish, ...(raw.publish ?? {}) },
+    mandate: { require_signature: raw.mandate?.require_signature === true },
     risk: { high_paths: Array.isArray(raw.risk?.high_paths) ? raw.risk!.high_paths.filter((x): x is string => typeof x === "string") : [] },
   };
 }
@@ -59,6 +62,8 @@ publish:
   people: pseudonym # person ids in .well-known/stet.json: pseudonym (person:anon-…) or show; owner and note are only published with show
 risk:
   high_paths: ["pricing/**", "policies/**", "legal/**"]  # always high risk, whatever the file says: a person must sign
+mandate:
+  require_signature: false  # true: stet act check and stet gateway deny a mandate the responsible person did not sign (stet mandate sign)
 `,
     );
   }

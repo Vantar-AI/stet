@@ -8,7 +8,8 @@ import { join, resolve } from "node:path";
 import { randomUUID, type KeyObject } from "node:crypto";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
-import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandate, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
+import { mandateSigProblem } from "./mandatesig";
+import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateBytes, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
@@ -269,8 +270,12 @@ export class Gateway {
 
   private constructor(readonly o: GatewayOptions) {
     this.root = resolve(o.root);
-    const bytes = readFileSync(resolve(o.mandateFile));
-    this.mandate = loadMandate(o.mandateFile).doc;
+    // One read: the doc, the tool map, the hash and the signature check all use the same bytes (review M-003).
+    const { doc, bytes } = loadMandateBytes(o.mandateFile);
+    this.mandate = doc;
+    // Since 0.20: refuse to start on a mandate with a broken signature, or an unsigned one when signatures are required.
+    const sigProblem = mandateSigProblem(this.root, o.mandateFile, bytes);
+    if (sigProblem) throw new Error(`${sigProblem.why}: ${sigProblem.detail}`);
     this.mandateSha = sha(bytes);
     this.toolMap = parseToolMap((JSON.parse(bytes.toString("utf8")) as Record<string, unknown>).tool_map, o.mandateFile);
     // An allowed_args entry without a rule, for an action with arg_rules, would be denied on every call: say so at

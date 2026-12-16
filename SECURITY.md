@@ -9,7 +9,8 @@ Email malte@vantar.xyz with "stet security" in the subject, or open a private ad
 | Attack | Protection | Since |
 |---|---|---|
 | Change a fact's text, price or expiry after it was checked | `content_sha256`; with `people.yml`, the person's signature covers text and fields | 0.3 / 0.6 |
-| Pretend a person signed | `.stet/people.yml` + Ed25519 key per person (`bad_signer`) | 0.6 |
+| Pretend a person signed | `.stet/people.yml` + Ed25519 key per person (`bad_signer`); `stet sign` refuses without it (`NEEDS_PEOPLE`) | 0.6 / 0.19 |
+| Raise a mandate's limits after the responsible person approved it | `stet mandate sign`: signature by the person's listed key over the mandate's sha256; `act check` and `gateway` deny a broken one (`mandate_bad_signature`), and an unsigned one with `mandate.require_signature` (`mandate_unsigned`). People file and flag are covered by the policy pin; set `STET_REQUIRE_MANDATE_SIGNATURE=1` outside the folder so an agent that can write the folder cannot turn it off | 0.20 |
 | Delete or edit `people.yml`, or `risk.high_paths` | Policy pinned outside the folder or in `STET_POLICY_SHA256` (`policy_changed`) | 0.7 |
 | Lower a price fact to `risk: low` | Agents cannot (`RISK_DOWNGRADE`); `risk.high_paths` overrides the file (`risk_policy`); high risk needs `content_sha256` (`no_hash`) | 0.6.1 / 0.7 |
 | Read `.stet/keys/private.pem` or other files through MCP or the CLI | Only `.md` files inside the folder; no dot-folders; no symlinks out | 0.6.1 |

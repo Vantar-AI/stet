@@ -11,6 +11,7 @@ import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval,
 import { compareDecimal } from "./deal";
 import { keyFingerprint, sha } from "./keys";
 import { loadPeople } from "./people";
+import { mandateSigProblem } from "./mandatesig";
 import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
 import { today } from "./spec";
 
@@ -126,11 +127,22 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
 
 /** The local mandate: --mandate <file>, else STET_MANDATE when it is a local stet-mandate v1 file. */
 export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
+  const { doc, path } = loadMandateBytes(file);
+  return { doc, path };
+}
+
+/** The mandate parsed from one read of the file, with those bytes: check a signature against the same bytes you use. */
+export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string; bytes: Buffer } {
   const path = file ?? process.env.STET_MANDATE?.trim();
   if (!path) throw new Error("no mandate: pass --mandate <file> or set STET_MANDATE");
   const abs = resolve(path);
   if (!existsSync(abs)) throw new Error(`no such mandate file: ${path}`);
-  const d = JSON.parse(readFileSync(abs, "utf8")) as Record<string, unknown>;
+  const bytes = readFileSync(abs);
+  return { ...parseMandate(bytes, path), bytes };
+}
+
+function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: string } {
+  const d = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
   if (d.type !== "stet-mandate" || d.v !== 1 || !Array.isArray(d.actions)) throw new Error(`${path} is not a stet-mandate v1`);
   return {
     path,
@@ -201,7 +213,11 @@ export function spentToday(root: string, action: string, currency: string | unde
 }
 
 export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
-  const { doc, path } = loadMandate(mandateFile);
+  const { doc, path, bytes } = loadMandateBytes(mandateFile);
+  // Since 0.20: a mandate with a broken signature, or an unsigned one when the folder requires signatures, allows nothing.
+  // The signature is checked against the same bytes the decision uses (review M-003).
+  const sigProblem = mandateSigProblem(root, path, bytes);
+  if (sigProblem) return { decision: "deny", why: `${sigProblem.why}: ${sigProblem.detail}`, mandate: path };
   const spent = a.amount !== undefined ? spentToday(root, a.action, a.currency) : "0";
   return { ...decide(doc, a, today(), spent, withRequester), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
 }
