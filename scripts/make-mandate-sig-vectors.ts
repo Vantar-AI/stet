@@ -4,9 +4,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, issueIntoState, type AgentCert } from "../src/agentcert";
+import { buildRequest, issueIntoState, type AgentCert, type Check } from "../src/agentcert";
 import { delegate, statePaths } from "../src/issuer";
-import { generateEd25519, privateKeyFromPem, sealWith } from "../src/keys";
+import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith } from "../src/keys";
 import { signMandate } from "../src/mandatesig";
 import { addPerson } from "../src/people";
 import { writeReceipt } from "../src/receipts";
@@ -45,7 +45,9 @@ if (!req.mandate.signature) throw new Error("the request should carry the mandat
 
 const issuingKey = privateKeyFromPem(issuing.privatePem);
 delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "test-issuing-1", validFrom: "2026-01-01", validUntil: "2027-12-31", name: "TEST issuer, not Stet", ts: "2026-11-01T00:00:00.000Z" });
-const checks = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, on: "2026-11-30", by: "auditor:stet" }));
+const checks = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, on: "2026-11-30", by: "auditor:stet" }) as Check);
+// The issuer confirmed Jane's key out of band (responsible_person) and names it in mandate_signed.
+checks.find((c) => c.id === "mandate_signed")!.key_sha256 = keyFingerprint(jane.publicPem);
 const signed = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z" });
 
 // The issuer would refuse this request; the vector is sealed by hand so a verifier sees a correctly issued

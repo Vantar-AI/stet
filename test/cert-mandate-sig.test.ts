@@ -1,10 +1,11 @@
 // The certificate carries the mandate signature (plan-signed-mandate.md B2). Vectors: test/vectors/mandate-sig
 // (scripts/make-mandate-sig-vectors.ts, a TEST root).
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, mandateSignatureProblem, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, mandateSignatureProblem, parseChecks, renewIntoState, selfDeclare, verifyCert, type AgentCert, type AgentRequest, type Check } from "../src/agentcert";
+import { delegate } from "../src/issuer";
 import type { IssuerDoc, RevocationList } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith } from "../src/keys";
 import { signMandate } from "../src/mandatesig";
@@ -90,4 +91,56 @@ test("agent init carries the signature; a broken signature file stops the reques
   // The mandate edited after signing: agent init stops instead of sending a broken signature.
   writeFileSync(mandateFile, text("mandate.json").replace("250.00", "25000.00"));
   expect(() => buildRequest(op, input)).toThrow("does not hold");
+});
+
+/** An operator folder with a mandate signed by Jane, a test root and issuer state. */
+function signedSetup() {
+  const op = join(tmp, "op2");
+  mkdirSync(op);
+  const jane = generateEd25519();
+  const mandateFile = join(op, "mandate.json");
+  writeFileSync(mandateFile, text("mandate.json"));
+  writeReceipt(op, { kind: "read", agent: "agent:acme.example/support-bot", tool: "get", facts: [] });
+  addPerson(op, "person:jane@acme.example", jane.publicPem);
+  signMandate(op, mandateFile, "person:jane@acme.example", privateKeyFromPem(jane.privatePem));
+  const req = buildRequest(op, { id: "agent:acme.example/support-bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile, responsible: "person:jane@acme.example" });
+  const root = generateEd25519();
+  const issuing = generateEd25519();
+  const state = join(tmp, "issuer");
+  delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "t-1", validFrom: "2026-01-01", validUntil: "2027-12-31" });
+  const checks = (keySha?: string): Check[] => ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, ...(id === "mandate_signed" && keySha ? { key_sha256: keySha } : {}) }));
+  return { op, jane, req, state, priv: privateKeyFromPem(issuing.privatePem), checks };
+}
+
+test("F-001: the issuer refuses a signed mandate unless mandate_signed names the signer's key", () => {
+  const { jane, req, state, priv, checks } = signedSetup();
+  expect(() => issueIntoState(state, req, { level: "verified", checks: checks(), priv })).toThrow("add key_sha256");
+  // An operator's own key, signed "as Jane": the issuer confirmed Jane's real key, so the fingerprints differ.
+  expect(() => issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(generateEd25519().publicPem)), priv })).toThrow("add key_sha256");
+  const cert = issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv });
+  expect(cert.checks.find((c) => c.id === "mandate_signed")?.key_sha256).toBe(keyFingerprint(jane.publicPem));
+});
+
+test("F-004: renew also refuses a request whose mandate signature was changed", () => {
+  const { op, jane, req, state, priv, checks } = signedSetup();
+  const cert = issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv });
+  const { sig: _s, ...body } = JSON.parse(JSON.stringify(req)) as AgentRequest & { sig: string };
+  body.mandate.signature!.signed_at = "2020-01-01T00:00:00Z";
+  const forged = sealWith(folderPrivateKey(op), body) as AgentRequest;
+  expect(() => renewIntoState(state, cert.serial, forged, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv, reason: "scheduled" } as never)).toThrow("mandate signature does not verify");
+});
+
+test("F-002: an invalid certificate does not report mandate_signature", () => {
+  const c = vec("signed.json");
+  c.serial = "sac_2026_000777"; // breaks the issuer signature, the mandate signature still holds
+  const r = verify(c);
+  expect(r.valid).toBe(false);
+  expect(r.mandate_signature).toBeUndefined();
+});
+
+test("parseChecks reads key_sha256 and refuses a bad one; signed_by must be person:<email>", () => {
+  expect(parseChecks(`- id: mandate_signed\n  result: pass\n  key_sha256: ${"a".repeat(64)}\n`)[0]!.key_sha256).toBe("a".repeat(64));
+  expect(() => parseChecks("- id: mandate_signed\n  result: pass\n  key_sha256: xyz\n")).toThrow("64 hex");
+  const m = vec("signed.json").mandate;
+  expect(mandateSignatureProblem({ ...m, signed_by: "person:" })).toContain("person:<email>");
 });

@@ -4,6 +4,6 @@
   "mandate_sha256": "59390b8793fe3c3117f2203889ccb93056e39187a147ac16aace423d41ee95eb",
   "signed_by": "person:jane@acme.example",
   "signed_at": "2026-11-30T08:00:00Z",
-  "key_sha256": "35527cf155d509e21f5ed373368ddad2fae794c12ef82dddc4c610503cdb90d0",
-  "sig": "SAgXuYawJByA8CFKCLwDthRybAdclqF7JdcQra7mHINtlAMFzuOSto1GXQXKpDvfij2zGhWUgERGNkV/SsCbAQ=="
+  "key_sha256": "af0e17d817623471d561c1bd4a080ebfd986eb19926723f0025c61c063203347",
+  "sig": "9h8af3Kuo4ZQrBvaR3fKnO2q6FmmUr8NZrnklx4oh/Yq2FTqGddgR1+dE1doI6rZxsGmR4ZDrl445pjOfVDHAA=="
 }

@@ -185,7 +185,7 @@ export function mandateSigBody(m: Pick<MandatePart, "sha256" | "signed_by">, s: 
 export function mandateSignatureProblem(m: MandatePart): string | undefined {
   const s = m.signature;
   if (!s) return undefined;
-  if (typeof m.signed_by !== "string" || !m.signed_by.startsWith("person:")) return "a mandate signature needs mandate.signed_by person:<id>";
+  if (typeof m.signed_by !== "string" || !/^person:[^\s:@]+@[^\s@]+$/.test(m.signed_by)) return "a mandate signature needs mandate.signed_by person:<email>";
   try {
     if (publicKeyAlg(s.key) !== "ed25519") return "the mandate signature key must be Ed25519";
     return verifyWith(s.key, mandateSigBody(m, s), s.sig) ? undefined : "the mandate signature does not verify";
@@ -202,6 +202,8 @@ export interface Check {
   method?: string;
   evidence_sha256?: string;
   lines?: number;
+  /** Since 0.20, on mandate_signed: the fingerprint of the key the issuer confirmed belongs to mandate.signed_by. */
+  key_sha256?: string;
 }
 
 export interface AgentRequest {
@@ -483,6 +485,10 @@ export function parseChecks(text: string): Check[] {
       else if (v !== undefined) out[k] = String(v);
     }
     if (out.evidence_sha256 && !/^[0-9a-f]{64}$/.test(out.evidence_sha256)) throw new Error(`check ${x.id}: evidence_sha256 must be 64 hex characters`);
+    if (x.key_sha256 !== undefined) {
+      if (typeof x.key_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(x.key_sha256)) throw new Error(`check ${x.id}: key_sha256 must be 64 hex characters`);
+      out.key_sha256 = x.key_sha256;
+    }
     if (typeof x.lines === "number") out.lines = x.lines;
     return out;
   });
@@ -518,6 +524,13 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   requestKeyStorageCheck(req);
   requestMandateSigCheck(req);
   const checks = [...o.checks];
+  // Since 0.20 (review B2 F-001): a signature proves only that some key signed. The issuer must confirm that the key
+  // belongs to signed_by, by naming its fingerprint in the mandate_signed check.
+  if (req.mandate.signature) {
+    const fp = keyFingerprint(req.mandate.signature.key);
+    const ms = checks.find((c) => c.id === "mandate_signed");
+    if (!ms || ms.key_sha256 !== fp) throw new Error(`the mandate is signed: confirm that the key belongs to ${req.mandate.signed_by}, then add key_sha256: ${fp} to the mandate_signed check`);
+  }
   if (!checks.some((c) => c.id === "key_possession")) checks.push({ id: "key_possession", result: "pass", method: "request signed with agent.receipt_key" });
   const failed = checks.filter((c) => c.result !== "pass").map((c) => c.id);
   if (failed.length) throw new Error(`checks did not pass: ${failed.join(", ")}`);
@@ -1258,13 +1271,14 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const msp = mandateSignatureProblem(cert.mandate);
   if (msp) add("mandate_bad_signature", msp);
   else if (!cert.mandate.signature && cert.mandate.signed_by) warnings.push(`mandate not signed: signed_by ${cert.mandate.signed_by} is a name only (stet mandate sign, since 0.20)`);
+  // Reported only for a certificate that holds (review B2 F-002): a field on an invalid certificate is no proof.
   const mandate_signature = !msp && cert.mandate.signature && cert.mandate.signed_by ? { mandate_signature: { signed_by: cert.mandate.signed_by, signed_at: cert.mandate.signature.signed_at, key_sha256: keyFingerprint(cert.mandate.signature.key) } } : {};
 
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...mandate_signature, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -1320,6 +1334,6 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
   const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...mandate_signature, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
+  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
 }
 
