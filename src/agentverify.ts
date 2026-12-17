@@ -4,9 +4,9 @@ import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
 import { logHeadProblem, SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
-import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
+import { PATHS, readRegistryFile, type RegistryIndex, type WbaKeyDoc } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
-import { directoryHasKey } from "./wba";
+import { directoryHasKey, KEYID_RE } from "./wba";
 import { judgeEvidence, resolveEvidence } from "./evidence";
 import { today } from "./spec";
 
@@ -386,6 +386,28 @@ export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): 
     const p = unwrapPresentation(await getJson<unknown>(target));
     const cert = p.cert;
     results.push(await checkOne(cert, o, roots, { disclosures: p.disclosures, registry: o.registry ?? (target.includes("/v1/agents/") ? target.split("/v1/agents/")[0] : undefined) }));
+    return done();
+  }
+  // Since 0.22: wba:<keyid>, the Web Bot Auth keyid of a signed request (RFC 7638 thumbprint).
+  if (target.startsWith("wba:")) {
+    const keyid = target.slice(4);
+    if (!KEYID_RE.test(keyid)) throw new Error(`${target}: a Web Bot Auth keyid is 43 base64url characters`);
+    const registry = needRegistry(o);
+    const k = await registryJson<WbaKeyDoc>(registry, PATHS.wbaKey(keyid));
+    if (!k || k.type !== "stet-wba-key" || k.keyid !== keyid || typeof k.serial !== "string" || !SERIAL_RE.test(k.serial)) throw new Error(`no current Stet certificate for the Web Bot Auth key ${keyid} in the registry ${registry}`);
+    const doc = await registryJson<unknown>(registry, PATHS.agent(k.serial));
+    if (!doc) throw new Error(`${k.serial} is listed for the key ${keyid} but missing in the registry ${registry}`);
+    const cert = unwrap(doc);
+    const r = await checkOne(cert, o, roots, { registry });
+    // The registry's pointer is not trusted: the signed certificate itself must name this key (review: forged index).
+    if (cert?.agent?.web_bot_auth?.keyid !== keyid) {
+      if (!r.reasons.includes("wba_key_missing")) r.reasons.push("wba_key_missing");
+      r.details.push(`wba_key_missing: the registry lists ${k.serial} for the key ${keyid}, but that certificate names ${cert?.agent?.web_bot_auth?.keyid ?? "no Web Bot Auth key"}`);
+      r.valid = false;
+      r.status = "invalid";
+      r.label = null;
+    }
+    results.push(r);
     return done();
   }
   if (SERIAL_RE.test(target)) {

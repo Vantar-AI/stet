@@ -181,10 +181,11 @@ Certified agents (see AGENT-CERT.md):
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
-  agent verify <serial|agent-id|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline] [--strict]
+  agent verify <serial|agent-id|wba:<keyid>|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline] [--strict]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
              [--for-cert a.json,b.json]   (0.15) certificates of requesters named in on_behalf_of (RECEIPTS.md)
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
+                               wba:<keyid> (0.22): the Web Bot Auth keyid of a signed request; the certificate must name that key
   agent show <target>          Same check, longer human summary
 
 Evidence from testers (see EVIDENCE.md):
@@ -225,6 +226,7 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
   issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
+                               (0.22) a certificate with a Web Bot Auth key needs a passing wba_key_possession check
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir> [--next-update 24h]
                                [--rebuild-from-log]: only when the stored list has no valid signature and the log matches your own copy
   issuer refresh-status --key - --state <dir> [--next-update 24h]   Sign the revocation list again (new next_update).
@@ -2040,7 +2042,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
       if (pos[1] === "build") {
         const outDir = resolve(need("out"));
         const r = buildRegistry(state(), outDir, { url: str(flags, "url") });
-        return out({ ok: true, out: outDir, ...r }, () => `Built the registry in ${outDir}: ${r.agents} certificates, ${r.files.length} files`, flags);
+        return out({ ok: true, out: outDir, ...r }, () => `Built the registry in ${outDir}: ${r.agents} certificates, ${r.files.length} files${r.warnings.map((w) => `\n  warning: ${w}`).join("")}`, flags);
       }
       if (pos[1] === "verify") {
         const src = pos[2] ?? fail("BAD_ARGS", "missing <dir|url>", flags);
