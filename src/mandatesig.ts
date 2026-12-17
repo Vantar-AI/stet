@@ -120,3 +120,17 @@ export function mandateSigProblem(root: string, mandateFile: string, bytes?: Buf
   if (st.status === "unsigned" && required) return { why: "mandate_unsigned", detail: "mandate.require_signature is on in .stet/config.yml, and the mandate has no signature: the responsible person runs stet mandate sign" };
   return undefined;
 }
+
+/**
+ * For agent init (since 0.20, B2): the signature to put into the certificate request, or undefined when the mandate
+ * is not signed. Throws when a signature file exists but does not hold: a request must never carry a broken one.
+ */
+export function certMandateSignature(root: string, mandateFile: string, mandateSha: string): { signed_at: string; key: string; sig: string } | undefined {
+  const st = mandateSigStatus(root, mandateFile);
+  if (st.status === "unsigned") return undefined;
+  if (st.status === "bad") throw new Error(`the mandate signature (${mandateSigPath(mandateFile)}) does not hold: ${st.why}`);
+  const s = JSON.parse(readFileSync(mandateSigPath(mandateFile), "utf8")) as MandateSig;
+  if (s.mandate_sha256 !== mandateSha) throw new Error("the mandate changed while the request was built");
+  const key = loadPeople(root)!.get(s.signed_by.toLowerCase())!;
+  return { signed_at: s.signed_at, key: key.trim() + "\n", sig: s.sig };
+}

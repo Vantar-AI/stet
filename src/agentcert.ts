@@ -5,6 +5,7 @@ import { randomBytes, type KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
+import { certMandateSignature } from "./mandatesig";
 import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
@@ -161,6 +162,36 @@ export interface MandatePart {
   sha256: string;
   format: (typeof MANDATE_FORMATS)[number];
   signed_by?: string;
+  /**
+   * Since 0.20 (plan-signed-mandate.md B2): the responsible person's signature over the mandate (stet mandate sign),
+   * so a verifier anywhere can check that signed_by's key signed exactly this sha256. `key` is the person's Ed25519
+   * public key (SPKI PEM); the issuer's responsible_person check ties it to the person.
+   */
+  signature?: MandateSignature;
+}
+
+export interface MandateSignature {
+  signed_at: string; // ISO time, UTC
+  key: string; // Ed25519 SPKI PEM of signed_by
+  sig: string;
+}
+
+/** The body the person signed (the stet-mandate-sig file without sig), rebuilt from the certificate. */
+export function mandateSigBody(m: Pick<MandatePart, "sha256" | "signed_by">, s: Pick<MandateSignature, "signed_at" | "key">) {
+  return { v: 1, type: "stet-mandate-sig", mandate_sha256: m.sha256, signed_by: m.signed_by, signed_at: s.signed_at, key_sha256: keyFingerprint(s.key) };
+}
+
+/** Undefined when the mandate signature in a certificate or request holds; else why not. */
+export function mandateSignatureProblem(m: MandatePart): string | undefined {
+  const s = m.signature;
+  if (!s) return undefined;
+  if (typeof m.signed_by !== "string" || !/^person:[^\s:@]+@[^\s@]+$/.test(m.signed_by)) return "a mandate signature needs mandate.signed_by person:<email>";
+  try {
+    if (publicKeyAlg(s.key) !== "ed25519") return "the mandate signature key must be Ed25519";
+    return verifyWith(s.key, mandateSigBody(m, s), s.sig) ? undefined : "the mandate signature does not verify";
+  } catch (e) {
+    return `the mandate signature key cannot be read: ${(e as Error).message}`;
+  }
 }
 
 export interface Check {
@@ -171,6 +202,8 @@ export interface Check {
   method?: string;
   evidence_sha256?: string;
   lines?: number;
+  /** Since 0.20, on mandate_signed: the fingerprint of the key the issuer confirmed belongs to mandate.signed_by. */
+  key_sha256?: string;
 }
 
 export interface AgentRequest {
@@ -310,6 +343,9 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     gateway_key = createPublicKey(input.gatewayKey).export({ type: "spki", format: "pem" }).toString();
   }
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
+  // Since 0.20: a signed mandate (stet mandate sign) carries its signature into the request and the certificate.
+  const signature = certMandateSignature(root, input.mandateFile, mandate.sha256);
+  if (signature) mandate.signature = signature;
   const build = requestBuild(root, input.buildFile, mandate.sha256);
   const key_storage = folderKeyStorage(root, input.keyStorage);
   if (!key_storage && folderKeyKind(root) !== "file") input.warnings?.push(`the receipt key is a ${folderKeyKind(root)} hardware key: add --key-storage ${folderKeyKind(root)} to declare it in the certificate (needs verifiers 0.14 or later)`);
@@ -393,6 +429,26 @@ function certBody(req: AgentRequest) {
   return { agent: req.agent, operator: req.operator, mandate: req.mandate, facts: req.facts, receipts: req.receipts, links: req.links, evidence: req.evidence };
 }
 
+/**
+ * Since 0.20 (reviews F-001, G-001, G-003): the issuer confirmed the mandate signer's key when there is exactly one
+ * mandate_signed check, it passed, and its key_sha256 is the fingerprint of that key. Used by the issuer and the verifier.
+ */
+export function issuerConfirmedKey(checks: Check[] | undefined, key: string): boolean {
+  const ms = Array.isArray(checks) ? checks.filter((c) => c?.id === "mandate_signed") : [];
+  if (ms.length !== 1 || ms[0]!.result !== "pass") return false;
+  try {
+    return ms[0]!.key_sha256 === keyFingerprint(key);
+  } catch {
+    return false;
+  }
+}
+
+/** Since 0.20: the issuer refuses a request whose mandate signature does not verify. */
+function requestMandateSigCheck(req: AgentRequest): void {
+  const p = req.mandate ? mandateSignatureProblem(req.mandate) : undefined;
+  if (p) throw new Error(`request: ${p}`);
+}
+
 /** The issuer copies agent.key_storage only as declared: "attested" is reserved and refused (since 0.14). */
 function requestKeyStorageCheck(req: AgentRequest): void {
   const k = req.agent?.key_storage;
@@ -405,6 +461,7 @@ function requestKeyStorageCheck(req: AgentRequest): void {
 export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   requestKeyStorageCheck(req);
+  requestMandateSigCheck(req);
   const priv = folderPrivateKey(root);
   if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
   const issued = opts.issued ?? nowIso();
@@ -442,6 +499,10 @@ export function parseChecks(text: string): Check[] {
       else if (v !== undefined) out[k] = String(v);
     }
     if (out.evidence_sha256 && !/^[0-9a-f]{64}$/.test(out.evidence_sha256)) throw new Error(`check ${x.id}: evidence_sha256 must be 64 hex characters`);
+    if (x.key_sha256 !== undefined) {
+      if (typeof x.key_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(x.key_sha256)) throw new Error(`check ${x.id}: key_sha256 must be 64 hex characters`);
+      out.key_sha256 = x.key_sha256;
+    }
     if (typeof x.lines === "number") out.lines = x.lines;
     return out;
   });
@@ -475,7 +536,14 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (o.level !== "verified" && o.level !== "audited") throw new Error("--level must be verified or audited");
   if (!SERIAL_RE.test(o.serial)) throw new Error("bad serial");
   requestKeyStorageCheck(req);
+  requestMandateSigCheck(req);
   const checks = [...o.checks];
+  // Since 0.20 (review B2 F-001): a signature proves only that some key signed. The issuer must confirm that the key
+  // belongs to signed_by, by naming its fingerprint in the mandate_signed check.
+  if (req.mandate.signature) {
+    const fp = keyFingerprint(req.mandate.signature.key);
+    if (!issuerConfirmedKey(checks, req.mandate.signature.key)) throw new Error(`the mandate is signed: confirm that the key belongs to ${req.mandate.signed_by}, then add key_sha256: ${fp} to the (one) mandate_signed check`);
+  }
   if (!checks.some((c) => c.id === "key_possession")) checks.push({ id: "key_possession", result: "pass", method: "request signed with agent.receipt_key" });
   const failed = checks.filter((c) => c.result !== "pass").map((c) => c.id);
   if (failed.length) throw new Error(`checks did not pass: ${failed.join(", ")}`);
@@ -854,7 +922,8 @@ export type Reason =
   | "evidence_bad"
   | "evidence_expired"
   | "evidence_build_mismatch"
-  | "evidence_missing";
+  | "evidence_missing"
+  | "mandate_bad_signature"; // since 0.20: mandate.signature does not verify
 
 export interface CertCheck {
   valid: boolean; // true only for a Stet Certified certificate with no failed check
@@ -873,6 +942,9 @@ export interface CertCheck {
   warnings: string[];
   receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
+  // since 0.20: a mandate signature that verifies. key_confirmed: the issuer named this key in its mandate_signed check
+  // (always false for self-declared: the operator's word only).
+  mandate_signature?: { signed_by: string; signed_at: string; key_sha256: string; key_confirmed: boolean };
   retest_due?: boolean; // a minor build change since the certificate: run stet behave again and renew
   hardware?: HardwarePart; // since 0.13: the issuer verified platform attestation for the receipt key
   key_storage?: KeyStorage; // since 0.14: where the operator says the receipt key is kept (declared, not checked)
@@ -958,6 +1030,17 @@ export function certShapeProblems(c: unknown): string[] {
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
+  if (m?.signature !== undefined) {
+    const s = m.signature as unknown as Record<string, unknown>;
+    if (!s || typeof s !== "object" || Array.isArray(s)) p.push("mandate.signature must be an object");
+    else {
+      if (typeof s.signed_at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(s.signed_at)) p.push("mandate.signature.signed_at must be an ISO time in UTC (YYYY-MM-DDTHH:MM:SSZ)");
+      if (typeof s.key !== "string") p.push("mandate.signature.key must be a public key PEM");
+      if (typeof s.sig !== "string") p.push("mandate.signature.sig must be a string");
+      for (const k of Object.keys(s)) if (!["signed_at", "key", "sig"].includes(k)) p.push(`unknown field mandate.signature.${k}`);
+      if (typeof m.signed_by !== "string") p.push("mandate.signature needs mandate.signed_by");
+    }
+  }
   if (m?.summary && typeof m.summary === "object") {
     p.push(...approversShapeProblems((m.summary as MandateSummary).approvers));
     try {
@@ -974,6 +1057,12 @@ export function certShapeProblems(c: unknown): string[] {
     }
   }
   if (!Array.isArray(x.checks)) p.push("checks must be a list");
+  else
+    for (const c of x.checks as Record<string, unknown>[]) {
+      if (c?.key_sha256 === undefined) continue;
+      if (c.id !== "mandate_signed") p.push(`check ${String(c.id)}: key_sha256 only on mandate_signed`);
+      else if (typeof c.key_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(c.key_sha256)) p.push("check mandate_signed: key_sha256 must be 64 hex characters");
+    }
   p.push(...certEvidenceProblems(x.evidence));
   if (x.hardware !== undefined) {
     p.push(...hardwareShapeProblems(x.hardware));
@@ -1199,11 +1288,21 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     if (bc.retest_due) retest_due = true;
   } else if (cert.agent.build) warnings.push("build not checked: pass the agent's receipts (--receipts) to see if it still runs the certified build");
 
+  // Since 0.20: the responsible person's signature over the mandate, checked with the key the certificate carries.
+  const msp = mandateSignatureProblem(cert.mandate);
+  if (msp) add("mandate_bad_signature", msp);
+  else if (!cert.mandate.signature && cert.mandate.signed_by) warnings.push(`mandate not signed: signed_by ${cert.mandate.signed_by} is a name only (stet mandate sign, since 0.20)`);
+  // Reported only for a certificate that holds (review B2 F-002): a field on an invalid certificate is no proof.
+  const key_confirmed = cert.level !== "self_declared" && !!cert.mandate.signature && issuerConfirmedKey(cert.checks, cert.mandate.signature.key);
+  const mandate_signature = !msp && cert.mandate.signature && cert.mandate.signed_by ? { mandate_signature: { signed_by: cert.mandate.signed_by, signed_at: cert.mandate.signature.signed_at, key_sha256: keyFingerprint(cert.mandate.signature.key), key_confirmed } } : {};
+  // A certificate from an issuer before 0.20 (or another issuer) can carry a signature whose key nobody confirmed.
+  if (!msp && cert.mandate.signature && cert.level !== "self_declared" && !key_confirmed) warnings.push(`mandate key not confirmed: the mandate signature holds, but the issuer did not name its key for ${cert.mandate.signed_by} in the mandate_signed check`);
+
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -1259,6 +1358,6 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
   const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
+  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
 }
 

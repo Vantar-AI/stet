@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "type": "stet-issuer",
+  "name": "TEST issuer, not Stet",
+  "root": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEADm2n7Bt/8B0YW5BLOw+flH8K9mqPZmWitltl18zKJjY=\n-----END PUBLIC KEY-----\n",
+  "keys": [
+    {
+      "v": 1,
+      "type": "stet-key",
+      "key_id": "test-issuing-1",
+      "role": "issuing",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAmFSm6nv2xWkDp5xSKqnjbJpS4xaV+0Url8WGPBEHD3w=\n-----END PUBLIC KEY-----\n",
+      "not_before": "2026-01-01",
+      "not_after": "2027-12-31",
+      "root_sha256": "476953c23131fee51e1c748376a316200efb1f1fd01f74b60aba8c5acf699efc",
+      "sig": "sxX+TmbdCA/75BVNZHT+RuxxTFlcIoB+cW2fg4JluMv6OvJ4wQS/w8pSwPTXyB49ndtLF1uVuz1O940JNq72Dw=="
+    }
+  ],
+  "revoked_keys": []
+}
