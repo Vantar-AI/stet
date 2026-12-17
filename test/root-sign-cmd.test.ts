@@ -55,13 +55,15 @@ function setup() {
 test("parseSignCmd: words or a JSON array, never shell syntax", () => {
   expect(parseSignCmd("/usr/local/bin/stet-yubikey-sign --slot 9c")).toEqual(["/usr/local/bin/stet-yubikey-sign", "--slot", "9c"]);
   expect(parseSignCmd('["/path with space/helper","a b"]')).toEqual(["/path with space/helper", "a b"]);
+  // Review X-004: the program must be an absolute path (no PATH or cwd lookup).
+  for (const rel of ["helper", "./helper", "bin/helper", '["helper"]']) expect(() => parseSignCmd(rel)).toThrow(/absolute path/);
   for (const bad of ["helper | tee x", "helper; rm -rf /", "helper $(id)", "helper 'a b'", "helper > out", "", "  ", "[]", "[1]", "[\"a\"", '["a\\u0000"]']) expect(() => parseSignCmd(bad)).toThrow();
 });
 
 test("commandSigner refuses a root public key that is not Ed25519", () => {
   const { generateP256 } = require("../src/keys");
-  expect(() => commandSigner("helper", generateP256().publicPem)).toThrow(/Ed25519/);
-  expect(() => commandSigner("helper", "not a key")).toThrow();
+  expect(() => commandSigner("/bin/helper", generateP256().publicPem)).toThrow(/Ed25519/);
+  expect(() => commandSigner("/bin/helper", "not a key")).toThrow();
 });
 
 test("the root delegates, accredits, removes and revokes through the command; the log verifies", () => {
@@ -103,6 +105,8 @@ for (const [mode, key, why] of [
     const before = s.files();
     expect(() => s.del(commandSigner(s.cmd(mode, key), s.root.publicPem), "issuing-2", s.status.publicPem)).toThrow(why);
     expect(s.files()).toEqual(before);
+    // Review X-001: no temp file is left in the state folder.
+    expect(require("node:fs").readdirSync(s.state).filter((f: string) => f.includes(".tmp-"))).toEqual([]);
   });
 }
 
@@ -158,6 +162,13 @@ test("CLI: issuer delegate with --root-sign-cmd and --root-pub; both --root-key 
   const both = run([...base, "--root-sign-cmd", s.cmd(), "--root-pub", join(tmp, "root.pub.pem"), "--root-key", "-"], s.root.privatePem);
   expect(both.exitCode).not.toBe(0);
   expect(both.stdout.toString()).toContain("not both");
+  // Review X-005: a bare --root-sign-cmd, and --root-pub with --root-key, are refused with a clear message.
+  const bare = run([...base, "--root-pub", join(tmp, "root.pub.pem"), "--root-sign-cmd"]);
+  expect(bare.exitCode).not.toBe(0);
+  expect(bare.stdout.toString()).toContain("needs a command");
+  const pubWithKey = run([...base, "--root-key", "-", "--root-pub", join(tmp, "root.pub.pem")], s.root.privatePem);
+  expect(pubWithKey.exitCode).not.toBe(0);
+  expect(pubWithKey.stdout.toString()).toContain("--root-pub goes with --root-sign-cmd");
   const ok = run([...base, "--root-sign-cmd", s.cmd(), "--root-pub", join(tmp, "root.pub.pem")]);
   expect(ok.exitCode).toBe(0);
   expect(JSON.parse(ok.stdout.toString()).key_id).toBe("issuing-1");

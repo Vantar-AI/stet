@@ -1,6 +1,6 @@
 // The Stet issuer side: root and issuing keys, key documents, the issuance log and the revocation list.
 // SECURITY CODE (rope 1). Format: AGENT-CERT.md. The code is public; it is useless without the Stet keys.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { randomBytes, type KeyObject } from "node:crypto";
@@ -301,7 +301,16 @@ function rootChange(state: string, root: SigningKey, change: (issuer: IssuerDoc 
     const p = statePaths(state);
     const next = change(existsSync(p.issuer) ? loadIssuer(state) : undefined);
     if (!samePublicKey(next.root, publicPemOf(root))) throw new Error("this root key is not the root of the issuer.json in --state");
-    appendLog(state, root, "root", e, ts, () => writeJson(p.issuer, next));
+    // Review X-001: issuer.json goes to a temp file first and replaces the old one only after the log line is
+    // appended. A crash in between leaves a log line for a change that is not in issuer.json (harmless: the key is
+    // not trusted, the step can run again), never a key or revocation in issuer.json without its log line.
+    const tmp = `${p.issuer}.tmp-${randomBytes(6).toString("hex")}`;
+    try {
+      appendLog(state, root, "root", e, ts, () => writeJson(tmp, next));
+      renameSync(tmp, p.issuer);
+    } finally {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    }
   });
 }
 

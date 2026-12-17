@@ -8,6 +8,8 @@
 // - The command prints the Ed25519 signature as base64 (64 bytes) on stdout and exits 0. stderr goes to the terminal
 //   (PIN prompts). A helper that needs a PIN reads it from /dev/tty, not from stdin.
 // - Stet checks every signature against --root-pub before it writes anything (signBytes in keys.ts).
+// - The command inherits the environment (a cloud KMS helper needs its credentials). Use a helper you trust.
+// - On timeout Stet kills the command, not its children: a shell-script helper must `exec` the signing tool.
 import { spawnSync } from "node:child_process";
 import { keyFingerprint, publicKeyAlg, type Signer } from "./keys";
 
@@ -33,6 +35,8 @@ export function parseSignCmd(cmd: string): string[] {
   }
   const a = argv as string[];
   if (!a.length || !a[0]) throw new Error("--root-sign-cmd is empty");
+  // Review X-004: an absolute path, so PATH or the current folder cannot swap in another program.
+  if (!a[0].startsWith("/")) throw new Error("--root-sign-cmd must start with an absolute path to the signer program");
   return a;
 }
 

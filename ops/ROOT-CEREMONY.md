@@ -4,6 +4,7 @@ Status: not done. Owner: Malte. Decision: `~/Business/VantarGroup/Projects/Stet/
 
 ## Before the ceremony
 
+0. **No issuance during a root change.** The root signer holds the state lock while it waits for a touch.
 1. **Stet code: external signer.** Done in 0.20: `--root-sign-cmd <cmd> --root-pub <pem>` on `issuer delegate`,
    `issuer revoke-key` and `issuer tester add|remove` (AGENT-CERT.md, Where the root key lives). Still needed: a small
    helper script for the YubiKey that reads the bytes on stdin, signs with slot 9c and prints base64. Write and test it
@@ -20,7 +21,8 @@ Status: not done. Owner: Malte. Decision: `~/Business/VantarGroup/Projects/Stet/
 2. On YubiKey A and B: set a new PIN, PUK and management key. Store PUK and management key on paper in the safe.
 3. Generate an Ed25519 key in slot 9c on each device (on-device; it cannot be copied or exported).
    Export only the public keys: `root-a.pub.pem`, `root-b.pub.pem`. Note their sha256 (`stet` prints them).
-4. Move to the new root: see "Root move: open decision" below. Do not start the ceremony before Malte picks one.
+4. Move to the new root: option B, fresh start (Malte, 17.12.2026). Make a new state folder; delegate the new
+   issuing and status keys with root A. The old state and its log stay archived, not served.
 5. Release a Stet version that pins the new root(s) in `src/trust.ts`.
 6. Delegate the status key with root A (`--role status`, valid 1 year). Put the status private key on matproof-prod
    (mode 0600), install `ops/stet-status-refresh.sh` with runner.sh every 12 h, run `/opt/cron-jobs/kuma_sync.py`.
@@ -36,9 +38,9 @@ Status: not done. Owner: Malte. Decision: `~/Business/VantarGroup/Projects/Stet/
 - The status key leaks: root revokes it (`issuer revoke-key status-1 --reason key_compromise`), delegate a new one.
 - The issuing key leaks: root revokes it, re-issue all active certificates with a new issuing key, log the incident.
 
-## Root move: open decision
+## Root move: decided B (Malte, 17.12.2026)
 
-A root change is not built yet. Today `issuer.json` has one `root`, and every root-signed log line is checked against
+Decision: B, fresh start, while the registry has 0 certificates. A root change format is not built yet. Today `issuer.json` has one `root`, and every root-signed log line is checked against
 it. A new root in `issuer.json` would make the old root's log lines fail. Options:
 
 | Option | What | Effort | Effect |

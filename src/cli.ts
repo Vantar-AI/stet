@@ -1910,8 +1910,10 @@ async function issuerCommand(pos: string[], flags: Flags) {
   const state = () => resolve(need("state"));
   // The root signs with a file key (--root-key, the default) or through a device command (--root-sign-cmd, since 0.20).
   const rootSigner = async (): Promise<SigningKey> => {
+    if (flags["root-sign-cmd"] === true) fail("BAD_ARGS", "--root-sign-cmd needs a command", flags);
     const cmd = str(flags, "root-sign-cmd");
-    if (cmd !== undefined && str(flags, "root-key") !== undefined) fail("BAD_ARGS", "use --root-key or --root-sign-cmd, not both", flags);
+    if (cmd !== undefined && flags["root-key"] !== undefined) fail("BAD_ARGS", "use --root-key or --root-sign-cmd, not both", flags);
+    if (cmd === undefined && flags["root-pub"] !== undefined) fail("BAD_ARGS", "--root-pub goes with --root-sign-cmd; with --root-key the public key comes from the private key", flags);
     if (cmd === undefined) return loadPrivateKey(need("root-key"));
     const pubFile = need("root-pub");
     if (!existsSync(pubFile)) fail("NOT_FOUND", `no such file: ${pubFile}`, flags);
