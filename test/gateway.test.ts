@@ -382,6 +382,7 @@ test("status at decision time: shape rules; a self-declared certificate writes n
   expect(statusShapeProblem(a)).toBeUndefined();
   expect(statusAsOf({ ...(l as object), key_id: "k".repeat(201) } as never, "cache", "2026-12-17T03:40:00Z")).toBeUndefined();
   expect(statusAsOf(l, "cache", "not a time")).toBeUndefined();
+  expect(statusAsOf({ ...(l as object), updated: "+010000-01-01T00:00:00.000Z" } as never, "cache", "2026-12-17T03:40:00Z")).toBeUndefined();
   const act = (status: unknown, ts = "2026-12-17T04:00:00.000Z") => ({ v: 1, id: "r1", ts, kind: "act", agent: AGENT, tool: "t", facts: [], action: "answer", outcome: "ok", decision: "allow", prev: null, ...(status === undefined ? {} : { status }) }) as unknown as Receipt;
   expect(actProblemsAll(undefined, [act(good)])).toEqual([]);
   expect(actProblemsAll(undefined, [act(undefined)])).toEqual([]);

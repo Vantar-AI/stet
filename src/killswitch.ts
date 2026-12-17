@@ -169,7 +169,9 @@ export function statusAsOf(list: RevocationList | undefined, source: "registry" 
   if (!list || typeof list.key_id !== "string" || !list.key_id || list.key_id.length > 200 || typeof list.updated !== "string") return undefined;
   const iso = (v: string) => {
     const t = Date.parse(v);
-    return Number.isNaN(t) ? undefined : new Date(t).toISOString();
+    if (Number.isNaN(t)) return undefined;
+    const s = new Date(t).toISOString();
+    return /^\d{4}-/.test(s) ? s : undefined; // a year past 9999 ("+010000-…") is not ISO UTC (review R-001)
   };
   const fetched = iso(fetchedAt);
   const updated = iso(list.updated);
