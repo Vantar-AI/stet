@@ -322,6 +322,17 @@
         },
         "signed_by": {
           "type": "string"
+        },
+        "signature": {
+          "type": "object",
+          "description": "Since 0.20: the person's signature over the mandate (stet mandate sign). The issuer confirms the key with key_sha256 on the mandate_signed check.",
+          "required": ["signed_at", "key", "sig"],
+          "additionalProperties": false,
+          "properties": {
+            "signed_at": { "type": "string", "description": "ISO time" },
+            "key": { "type": "string", "description": "Ed25519 SPKI PEM of the signer" },
+            "sig": { "type": "string", "pattern": "^[A-Za-z0-9+/]{86}==$" }
+          }
         }
       }
     },
@@ -553,6 +564,10 @@
           },
           "lines": {
             "type": "integer"
+          },
+          "key_sha256": {
+            "$ref": "#/$defs/sha256",
+            "description": "Since 0.20, only on mandate_signed: the issuer checked that the mandate signature key belongs to signed_by."
           }
         }
       }

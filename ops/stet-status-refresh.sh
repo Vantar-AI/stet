@@ -33,12 +33,25 @@ reset_to_origin
 trap 'log "FAIL at line $LINENO"; reset_to_origin || true' ERR
 DEPLOY_ERR=$(mktemp)
 
-# refresh-status refuses when the log revokes a serial the list lacks (state out of sync).
-"$STET_CLI" issuer refresh-status --key "$STET_STATUS_KEY" --state state --next-update "$NEXT_UPDATE" >/dev/null
-"$STET_CLI" issuer registry build --state state --out dist --url https://stet.vantar.xyz >/dev/null
-"$STET_CLI" issuer registry verify dist >/dev/null
-echo "/  https://www.vantar.xyz/stet/verify  302" > dist/_redirects
+# Review R-003: push first, then deploy exactly the commit that is on origin. A push that loses the race against the
+# issuer starts again from the issuer's state (never a rebase of an older dist over a newer revoke).
+PUSHED=""
+for attempt in 1 2 3; do
+  [[ $attempt == 1 ]] || reset_to_origin
+  # refresh-status refuses when the log revokes a serial the list lacks (state out of sync).
+  "$STET_CLI" issuer refresh-status --key "$STET_STATUS_KEY" --state state --next-update "$NEXT_UPDATE" >/dev/null
+  "$STET_CLI" issuer registry build --state state --out dist --url https://stet.vantar.xyz >/dev/null
+  "$STET_CLI" issuer registry verify dist >/dev/null
+  echo "/  https://www.vantar.xyz/stet/verify  302" > dist/_redirects
+  git add state dist && git commit -qm "registry: status refresh ($(date -u +%FT%H))"
+  if git push -q origin "HEAD:$BRANCH"; then PUSHED=$(git rev-parse HEAD); break; fi
+  log "push lost against a newer issuer push, start again from it (attempt $attempt)"
+done
+[[ -n "$PUSHED" ]] || { log "FAIL: could not push after 3 tries"; false; }
 
+# Deploy only if origin still is our commit: else the issuer pushed after us and deploys its own newer state.
+git fetch -q origin "$BRANCH"
+if [[ "$(git rev-parse "origin/$BRANCH")" != "$PUSHED" ]]; then log "skip deploy: origin moved after our push (the issuer deploys)"; exit 0; fi
 npx --yes "$WRANGLER" deploy >/dev/null 2>"$DEPLOY_ERR" || { log "FAIL: wrangler deploy: $(tail -3 "$DEPLOY_ERR")"; false; }
 
 LOCAL_SIG=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("state/revoked.json")).sig)')
@@ -46,8 +59,4 @@ sleep 5
 LIVE_SIG=$(curl -fsS -m 20 -H 'Cache-Control: no-cache' "$URL" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{try{console.log(JSON.parse(s).sig)}catch{console.log("")}})')
 # CDN lag is not a failure of the list: warn, the next run checks again.
 [[ "$LOCAL_SIG" == "$LIVE_SIG" ]] || log "WARN: live list is not the new one yet (cache?)"
-
-git add state dist && git commit -qm "registry: status refresh ($(date -u +%FT%H))"
-# The issuer may push at the same time: rebase onto it and retry (the job only touches revoked.json and dist).
-for i in 1 2 3; do git push -q origin "HEAD:$BRANCH" && break; git pull -q --rebase origin "$BRANCH"; done
 log "ok: re-signed with the status key, next_update in $NEXT_UPDATE"

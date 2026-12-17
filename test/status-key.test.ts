@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { issueIntoState, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
-import { appendLog, delegate, logHeadProblem, readLogLines, refreshRevocations, revokeCert, revokeKey, statePaths, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "../src/issuer";
+import { appendLog, delegate, logHeadOf, logHeadProblem, readLogLines, refreshRevocations, revokeCert, revokeKey, signRevocations, statePaths, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem, sealWith } from "../src/keys";
 
 const VEC = join(import.meta.dir, "vectors", "agent-cert");
@@ -140,4 +140,47 @@ test("S-006: refresh refuses a list in the state that no delegated key signed", 
   list.entries.push({ serial: "sac_2026_000999", reason: "operator_request", revoked_at: "2026-12-02T09:00:00.000Z" });
   writeFileSync(p, JSON.stringify(list));
   expect(() => refreshRevocations(s.state, s.sp)).toThrow("not signed by a delegated key");
+});
+
+// Review R-002 (0.20 pre-release): the issuer's revoke must not sign whatever list or log the status server synced.
+test("revoke refuses a list that no delegated key signed and a log cut back behind the last list", () => {
+  const s = setup();
+  const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  const p = statePaths(s.state);
+  const good = readFileSync(p.revoked, "utf8");
+  const goodLog = readFileSync(p.log, "utf8");
+  // An edited list (entry dropped by hand): its signature breaks, revoke refuses.
+  const edited = { ...JSON.parse(good), entries: [] };
+  writeFileSync(p.revoked, JSON.stringify(edited));
+  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/not signed by a delegated key/);
+  // A log with the last line cut off: the chain still holds, but the list's log_head does not match.
+  writeFileSync(p.revoked, good);
+  writeFileSync(p.log, goodLog.split("\n").filter(Boolean).slice(0, -1).join("\n") + "\n");
+  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/does not match the last revocation list/);
+  expect(() => refreshRevocations(s.state, s.sp)).toThrow(/does not match the last revocation list/);
+  // With the real log back, revoke works.
+  writeFileSync(p.log, goodLog);
+  expect(revokeCert(s.state, s.ip, second.serial, "operator_request").entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
+});
+
+test("revoke puts back a log-revoked entry that a status-signed list left out", () => {
+  const s = setup();
+  const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  // A stolen status key signs a list without the entry, for the real log.
+  const dropped = signRevocations(s.sp, "status-1", [], "2026-12-02T09:00:00.000Z", 48, logHeadOf(s.log()));
+  writeFileSync(statePaths(s.state).revoked, JSON.stringify(dropped));
+  const list = revokeCert(s.state, s.ip, second.serial, "operator_request", "2026-12-02T10:00:00.000Z");
+  expect(list.entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
+  expect(list.entries.find((e) => e.serial === s.cert.serial)?.revoked_at).toBe("2026-12-02T08:00:00.000Z");
+});
+
+// Review R-004: a status key always writes log_head; a status-signed list without it is refused.
+test("a list signed by a status key without log_head does not verify; an issuing-key list without it still does", () => {
+  const s = setup();
+  const noHead = signRevocations(s.sp, "status-1", [], "2026-12-02T09:00:00.000Z", 48);
+  expect(verifyRevocations(noHead, s.issuer(), [s.issuer().root])).toEqual({ ok: false, why: "the revocation list is signed by status key status-1 but has no log_head" });
+  const issuingNoHead = signRevocations(s.ip, "issuing-1", [], "2026-12-02T09:00:00.000Z", 48);
+  expect(verifyRevocations(issuingNoHead, s.issuer(), [s.issuer().root]).ok).toBe(true);
 });
