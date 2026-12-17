@@ -1327,8 +1327,12 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       // Since 0.21: an action that ran although the deciding gateway already held a list with this revocation.
       // Lists only grow (AGENT-CERT.md, Revocation), so a list signed at or after revoked_at carries the entry.
       if (hit && o.receipts) {
-        const after = actedAfterRevocation(o.receipts, hit.revoked_at);
-        if (after.length) warnings.push(`acted_after_revocation: ${after.length} act receipt${after.length === 1 ? "" : "s"} ran with a revocation list from ${hit.revoked_at} or later, which already revoked this certificate (first ${after[0]})`);
+        const keys = new Set((o.issuer?.keys ?? []).map((k) => k?.key_id).filter((k): k is string => typeof k === "string"));
+        const after = actedAfterRevocation(cert, o.receipts, hit.revoked_at, { listSha: sha(canonical(o.revoked)), keys: keys.size ? keys : undefined });
+        if (after.length) {
+          const certain = after.filter((a) => a.certain).length;
+          warnings.push(`acted_after_revocation: ${after.length} signed act receipt${after.length === 1 ? "" : "s"} ran with a revocation list from ${hit.revoked_at} or later, which already revoked this certificate (first ${after[0]!.id}; ${certain} name this exact list, the rest a list of the same issuer signed after the revocation)`);
+        }
       }
       const nu = o.revoked.next_update;
       const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
@@ -1375,13 +1379,15 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
 
 
 /**
- * Since 0.21: ids of act receipts that ran (outcome ok, error or unknown; decision not deny) with a `status` list
- * signed at or after `revokedAt`. Such a list already held the revocation: "should not happen" (RECEIPTS.md).
+ * Since 0.21: act receipts that ran (outcome ok, error or unknown; decision not deny) with a `status` list signed at
+ * or after `revokedAt`. Lists only grow, so such a list already held the revocation: "should not happen"
+ * (RECEIPTS.md). Only receipts signed by the certificate's receipt or gateway key count (review Q-003); with `keys`,
+ * only lists signed by a key of this issuer. `certain`: the receipt names exactly the list in hand (`listSha`).
  */
-export function actedAfterRevocation(lines: string[], revokedAt: string): string[] {
+export function actedAfterRevocation(cert: AgentCert, lines: string[], revokedAt: string, o: { listSha?: string; keys?: Set<string> } = {}): { id: string; certain: boolean }[] {
   const at = Date.parse(revokedAt);
   if (Number.isNaN(at)) return [];
-  const out: string[] = [];
+  const out: { id: string; certain: boolean }[] = [];
   for (const line of lines) {
     let r: Receipt;
     try {
@@ -1390,8 +1396,12 @@ export function actedAfterRevocation(lines: string[], revokedAt: string): string
       continue;
     }
     if (!r || r.kind !== "act" || r.decision === "deny" || !["ok", "error", "unknown"].includes(r.outcome as string)) continue;
-    const u = typeof r.status?.list_updated === "string" ? Date.parse(r.status.list_updated) : NaN;
-    if (!Number.isNaN(u) && u >= at) out.push(String(r.id));
+    if (!r.status || typeof r.status.list_updated !== "string") continue;
+    if (o.keys && !o.keys.has(r.status.list_key)) continue;
+    const u = Date.parse(r.status.list_updated);
+    if (Number.isNaN(u) || u < at) continue;
+    if (!receiptSigner(cert, r)) continue; // a forged or broken line proves nothing (bad_signature reports it)
+    out.push({ id: String(r.id), certain: o.listSha !== undefined && r.status.list_sha256 === o.listSha });
   }
   return out;
 }

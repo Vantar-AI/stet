@@ -161,9 +161,20 @@ export interface StatusAsOf {
   list_sha256: string;
 }
 
+/**
+ * Times are written as ISO UTC with Z (toISOString), whatever form the list or the cache used, so a receipt is never
+ * lost to a bad status shape (review Q-002). A list whose key id or time cannot be written gives no status.
+ */
 export function statusAsOf(list: RevocationList | undefined, source: "registry" | "cache", fetchedAt: string): StatusAsOf | undefined {
-  if (!list || typeof list.key_id !== "string" || typeof list.updated !== "string") return undefined;
-  return { source, fetched_at: fetchedAt, list_key: list.key_id, list_updated: list.updated, list_sha256: sha(canonical(list)) };
+  if (!list || typeof list.key_id !== "string" || !list.key_id || list.key_id.length > 200 || typeof list.updated !== "string") return undefined;
+  const iso = (v: string) => {
+    const t = Date.parse(v);
+    return Number.isNaN(t) ? undefined : new Date(t).toISOString();
+  };
+  const fetched = iso(fetchedAt);
+  const updated = iso(list.updated);
+  if (!fetched || !updated) return undefined;
+  return { source, fetched_at: fetched, list_key: list.key_id, list_updated: updated, list_sha256: sha(canonical(list)) };
 }
 
 export interface CertStatus {

@@ -15,6 +15,7 @@ const validator = (n: string) => ajv.compile(JSON.parse(readFileSync(join(SCHEMA
 const cert = validator("agent-cert.v1.schema.json");
 const issuer = validator("issuer.v1.schema.json");
 const logEntry = validator("log-entry.v1.schema.json");
+const receipt = validator("receipt.v1.schema.json");
 const json = (p: string) => JSON.parse(readFileSync(p, "utf8"));
 const ok = (v: ReturnType<typeof validator>, doc: unknown, what: string) => {
   const r = v(doc);
@@ -50,4 +51,16 @@ test("the schema still rejects an unknown field in mandate.signature and a bad k
   const c = json(join(import.meta.dir, "vectors", "mandate-sig", "signed.json"));
   expect(cert({ ...c, mandate: { ...c.mandate, signature: { ...c.mandate.signature, extra: 1 } } })).toBe(false);
   expect(cert({ ...c, checks: c.checks.map((x: { id: string }) => (x.id === "mandate_signed" ? { ...x, key_sha256: "XYZ" } : x)) })).toBe(false);
+});
+
+// Review Q-001 (0.21): `status` is a top-level receipt member; the schema must accept it and keep refusing junk.
+test("a gateway act receipt with status passes the receipt schema; a bad status does not", () => {
+  const dir = join(import.meta.dir, "vectors", "receipts", "gateway");
+  const file = readdirSync(dir).find((f) => f.endsWith(".jsonl"))!;
+  const act = readFileSync(join(dir, file), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((r) => r.kind === "act");
+  ok(receipt, act, "gateway act receipt");
+  const status = { source: "registry", fetched_at: "2026-12-17T03:40:00.000Z", list_key: "stet-issuing-2026-1", list_updated: "2026-12-17T02:00:05.525Z", list_sha256: "a".repeat(64) };
+  ok(receipt, { ...act, status }, "act receipt with status");
+  expect(receipt({ ...act, status: { ...status, extra: 1 } })).toBe(false);
+  expect(receipt({ ...act, status: { ...status, source: "peer" } })).toBe(false);
 });

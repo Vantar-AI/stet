@@ -13,7 +13,7 @@ import { statusShapeProblem, actProblemsAll } from "../src/act";
 import { argsHash, looseMethod, mapTool, moneyArg, nameParts, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
-import { certStatus, stopAgent } from "../src/killswitch";
+import { certStatus, statusAsOf, stopAgent } from "../src/killswitch";
 import { readReceipts, verifyReceipts, writeReceipt, type Receipt } from "../src/receipts";
 import { buildRegistry } from "../src/registry";
 
@@ -346,13 +346,25 @@ test("status at decision time: receipts carry the list and this folder's fetch t
   expect(Date.parse(denied.status!.list_updated)).toBeGreaterThanOrEqual(Date.parse(revokedAt));
   // The gateway did its job: the only call that ran used the list from before the revocation.
   const lines = readFileSync(join(gw, ".stet", "receipts", `${ok.ts.slice(0, 10)}.jsonl`), "utf8").split("\n").filter(Boolean);
-  expect(actedAfterRevocation(lines, revokedAt)).toEqual([]);
-  // A receipt that says it ran with the newer list is the "should not happen" case.
+  expect(actedAfterRevocation(cert, lines, revokedAt)).toEqual([]);
+  // A forged line that claims the newer list proves nothing: its signature is broken, so it does not count (Q-003).
   const forged = lines.map((l) => JSON.parse(l)).map((r) => (r.id === ok.id ? { ...r, status: { ...r.status, list_updated: list.updated } } : r));
-  expect(actedAfterRevocation(forged.map((r) => JSON.stringify(r)), revokedAt)).toEqual([ok.id]);
+  expect(actedAfterRevocation(cert, forged.map((r) => JSON.stringify(r)), revokedAt)).toEqual([]);
   // The status is signed with the receipt: changing it breaks the gateway signature.
   const v = checkReceipts(cert, forged.map((r) => JSON.stringify(r)));
   expect(v.problems.some((p) => p.id === ok.id && p.problem === "bad_signature")).toBe(true);
+  // A correctly signed gateway receipt that ran with the newer list: the "should not happen" case, certain when it
+  // names the exact list in hand, and only for lists of this issuer's keys.
+  const other = mkdtempSync(join(tmpdir(), "stet-asof-"));
+  const ran = writeReceipt(other, { kind: "act", agent: AGENT, tool: "answer", facts: [], action: "answer", outcome: "ok", decision: "allow", checked_by: "gateway", status: { ...denied.status! } }, privateKeyFromPem(gkey.privatePem));
+  const line = [JSON.stringify(ran)];
+  const listSha = sha(canonical(list));
+  expect(actedAfterRevocation(cert, line, revokedAt, { listSha, keys: new Set(["t-issuing-1"]) })).toEqual([{ id: ran.id, certain: true }]);
+  expect(actedAfterRevocation(cert, line, revokedAt, { listSha: "b".repeat(64) })).toEqual([{ id: ran.id, certain: false }]);
+  expect(actedAfterRevocation(cert, line, revokedAt, { keys: new Set(["other-key"]) })).toEqual([]);
+  const r = verifyCert(cert, { roots: [root.publicPem], issuer: JSON.parse(readFileSync(join(reg, ".well-known", "stet-issuer.json"), "utf8")), revoked: list, receipts: line });
+  expect(r.warnings.some((w) => w.startsWith("acted_after_revocation: 1 signed act receipt") && w.includes("1 name this exact list"))).toBe(true);
+  rmSync(other, { recursive: true, force: true });
 }, 60_000);
 
 test("status at decision time: shape rules; a self-declared certificate writes no status; old receipts without it still pass", async () => {
@@ -363,6 +375,13 @@ test("status at decision time: shape rules; a self-declared certificate writes n
   expect(statusShapeProblem({ ...good, list_sha256: "xyz" })).toContain("sha256");
   expect(statusShapeProblem({ ...good, extra: 1 })).toContain("unknown members");
   expect(statusShapeProblem([good])).toContain("object");
+  // Review Q-002: times from the list or the cache are written as ISO UTC with Z; an unwritable list gives no status.
+  const l = { type: "stet-revocations", key_id: "k-1", updated: "2026-12-17T02:00:00+00:00", entries: [] } as never;
+  const a = statusAsOf(l, "cache", "2026-12-17T03:40:00+00:00")!;
+  expect(a).toMatchObject({ fetched_at: "2026-12-17T03:40:00.000Z", list_updated: "2026-12-17T02:00:00.000Z" });
+  expect(statusShapeProblem(a)).toBeUndefined();
+  expect(statusAsOf({ ...(l as object), key_id: "k".repeat(201) } as never, "cache", "2026-12-17T03:40:00Z")).toBeUndefined();
+  expect(statusAsOf(l, "cache", "not a time")).toBeUndefined();
   const act = (status: unknown, ts = "2026-12-17T04:00:00.000Z") => ({ v: 1, id: "r1", ts, kind: "act", agent: AGENT, tool: "t", facts: [], action: "answer", outcome: "ok", decision: "allow", prev: null, ...(status === undefined ? {} : { status }) }) as unknown as Receipt;
   expect(actProblemsAll(undefined, [act(good)])).toEqual([]);
   expect(actProblemsAll(undefined, [act(undefined)])).toEqual([]);
