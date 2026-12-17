@@ -109,6 +109,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "purpose",
   "quote",
   "reason",
+  "rebuild-from-log",
   "receipt-key",
   "receipts",
   "receipts-uri",
