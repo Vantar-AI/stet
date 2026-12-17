@@ -1,5 +1,6 @@
 // Static Stet registry: built offline from the issuer state, served as plain files (Cloudflare Pages or any host).
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { KEYID_RE } from "./wba";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AGENT_ID_RE, LEVEL_LABEL, listCerts, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { logHeadProblem, loadIssuer, loadRevocations, readLogLines, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationEntry, type RevocationList } from "./issuer";
@@ -22,6 +23,16 @@ export interface RegistryIndex {
   built_on: string;
   agents: Record<string, string>; // agent id -> current serial
   domains: Record<string, string[]>; // operator domain -> serials
+  wba?: Record<string, string>; // since 0.22: Web Bot Auth keyid -> serial of the current, active certificate
+}
+
+/** Since 0.22: `/v1/wba/k/<keyid>.json`, one lookup from a request's Web Bot Auth keyid to its certificate. */
+export interface WbaKeyDoc {
+  v: 1;
+  type: "stet-wba-key";
+  keyid: string;
+  serial: string;
+  agent: string;
 }
 
 export const PATHS = {
@@ -30,6 +41,7 @@ export const PATHS = {
   revoked: "v1/revoked.json",
   log: "v1/log.jsonl",
   agent: (serial: string) => `v1/agents/${serial}.json`,
+  wbaKey: (keyid: string) => `v1/wba/k/${keyid}.json`,
 };
 
 const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
@@ -128,6 +140,9 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     files.push(rel);
   };
   const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
+  // Since 0.22: the Web Bot Auth key files and cards list only current, active agents. A rebuild into the same
+  // folder must not leave the files of a revoked or expired agent online, so these two folders start empty.
+  for (const d of ["v1/wba/k", "v1/wba/cards"]) rmSync(join(out, d), { recursive: true, force: true });
   put(PATHS.issuer, json(issuer));
   if (revoked) put(PATHS.revoked, json(revoked));
   put(PATHS.log, existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
@@ -188,6 +203,22 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     };
     put(`v1/wba/cards/${cert.serial}.json`, json(card));
     cards.push(cardUrl);
+    // Since 0.22: keyid -> certificate, for a site that sees only the keyid of a signed request.
+    const keyid = cert.agent.web_bot_auth.keyid;
+    if (!KEYID_RE.test(keyid)) throw new Error(`refusing to publish ${cert.serial}: bad web_bot_auth keyid`);
+    index.wba ??= {};
+    if (index.wba[keyid] !== undefined) throw new Error(`refusing to publish: ${index.wba[keyid]} and ${cert.serial} are both current certificates for the Web Bot Auth key ${keyid}`);
+    index.wba[keyid] = cert.serial;
+    const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
+    put(PATHS.wbaKey(keyid), json(keyDoc));
+  }
+  // A key whose certificate is revoked, expired or superseded keeps its key file, pointing at that certificate, so
+  // a site learns "revoked" and not "no certificate" (the index `wba` lists only the active ones).
+  for (const cert of [...certs].reverse()) {
+    const keyid = cert.agent.web_bot_auth?.keyid;
+    if (!keyid || index.wba?.[keyid] !== undefined || !KEYID_RE.test(keyid) || existsSync(join(out, PATHS.wbaKey(keyid)))) continue;
+    const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
+    put(PATHS.wbaKey(keyid), json(keyDoc));
   }
   put("v1/wba/registry.txt", `# Web Bot Auth signature agent cards for Stet Certified Agents (current, not revoked).\n# Built ${on}. Each card links to its Stet certificate.\n${cards.join("\n")}${cards.length ? "\n" : ""}`);
   put(PATHS.index, json(index));
@@ -277,6 +308,18 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     const want = statusOf(doc.certificate, revoked, doc.status_on ?? on, superseded).status;
     if (doc.status !== want) problems.push(`${serial}: status says ${doc.status}, should be ${want} on ${doc.status_on}`);
     agents.push({ serial, status: statusOf(doc.certificate, revoked, on, superseded).status, valid: c.valid, reasons: c.reasons });
+  }
+  // Since 0.22: each keyid entry names an active, current certificate with that key, and its key file agrees.
+  for (const [keyid, serial] of Object.entries(index?.wba ?? {})) {
+    if (!KEYID_RE.test(keyid) || !SERIAL_RE.test(serial)) {
+      problems.push(`bad wba index entry: ${keyid} -> ${serial}`);
+      continue;
+    }
+    const doc = parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial));
+    if (doc?.certificate?.agent?.web_bot_auth?.keyid !== keyid) problems.push(`wba index: ${serial} does not carry the key ${keyid}`);
+    else if (statusOf(doc.certificate, revoked, on, superseded).status !== "active") problems.push(`wba index: ${serial} for key ${keyid} is not active`);
+    const k = parse<WbaKeyDoc>(await readRegistryFile(source, PATHS.wbaKey(keyid)), PATHS.wbaKey(keyid));
+    if (!k || k.type !== "stet-wba-key" || k.keyid !== keyid || k.serial !== serial) problems.push(`${PATHS.wbaKey(keyid)} does not match the index (${serial})`);
   }
   if (!revoked && serials.length) problems.push(`missing ${PATHS.revoked}`);
   return { ok: problems.length === 0, source, problems, warnings, agents };

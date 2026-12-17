@@ -262,6 +262,19 @@ stet agent init … --wba-key web.pub.pem                 # binds the keyid in t
 - `stet agent verify` (online) fetches the directory and fails with `wba_key_missing` when the key is not listed. The thumbprint is computed from the key, never taken from `kid`.
 - The registry also publishes a Signature Agent Card per current certificate with a key (`/v1/wba/cards/<serial>.json`, an OAuth Client ID Metadata Document as in draft -04: `client_id` = the card's own URL, `client_name`, `client_uri`, `jwks_uri`, `web_bot_auth` with `trigger: fetcher` and the declared purpose, and the extension `stet_certificate`) and the plain list of card URLs `/v1/wba/registry.txt` ([draft-meunier-webbotauth-registry](https://datatracker.ietf.org/doc/draft-meunier-webbotauth-registry/)). Revoked and expired agents are left out.
 
+### Lookup by keyid at the edge (since 0.22)
+
+A signed request carries only the `keyid`. One GET turns it into the certificate:
+
+```bash
+stet agent verify wba:kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k     # exit 0 only for a valid Stet Certified agent
+```
+
+- The registry publishes `/v1/wba/k/<keyid>.json` (`{"type":"stet-wba-key","keyid","serial","agent"}`) and `wba: {keyid: serial}` in `/v1/index.json`. The index lists only active, current certificates. A key whose certificate was revoked, expired or replaced keeps its key file, pointing at that certificate, so a site learns "revoked" and not "no certificate". Two active certificates for one key: the registry build stops.
+- The key file is a pointer, not trust. `verify wba:<keyid>` runs the full check on the certificate it names (signature, issuer, log, revocation, the operator's key directory) and fails with `wba_key_missing` when that certificate does not name this keyid.
+- `examples/edge-demo/edge.ts` is a fetch handler (Bun, Node or a Worker-style runtime) for the edge: it checks the HTTP signature with Cloudflare's reference library `web-bot-auth`, refuses a replayed nonce, looks the keyid up, removes any `Stet-*` header the client sent, and passes `Stet-Status`, `Stet-Agent`, `Stet-Operator`, `Stet-Certificate` and `Stet-Mandate` to the origin. A revoked, expired or stale certificate gets 403, a registry that cannot be read gets 403 (fail closed), a bad signature 401. A key without a Stet certificate is passed on as `Stet-Status: none`: the site decides. `bun examples/edge-demo/demo.ts` runs it end to end on localhost.
+- Limits: the edge reuses one registry answer for `maxAgeMs` (default 300 s, like `--status-max-age`), so a revocation reaches it within that time plus the registry's own publish time. The mandate says what the agent **may** do, not what this request does; whether a request stays inside it is for the origin or `stet gateway` (receipts). The registry lookup runs before the signature check (the key comes from the certificate's operator), so an unknown keyid costs one cached GET.
+
 ## Hidden fields (since 0.11)
 
 An operator may not want every site to see the full mandate or the responsible person. The issuer can sign salted hashes of some fields instead of the fields, in the style of SD-JWT (IETF). The operator keeps the values and reveals only what a site needs.
