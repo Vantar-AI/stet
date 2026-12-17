@@ -125,7 +125,7 @@ const HEADERS = `/*
 `;
 
 /** Build the static registry from the issuer state. Same state and same day give the same bytes. */
-export function buildRegistry(state: string, out: string, opts: { on?: string; url?: string } = {}): { files: string[]; agents: number } {
+export function buildRegistry(state: string, out: string, opts: { on?: string; url?: string } = {}): { files: string[]; agents: number; warnings: string[] } {
   const on = opts.on ?? today();
   const url = opts.url ?? process.env.STET_REGISTRY ?? "<registry-url>";
   const issuer = loadIssuer(state);
@@ -188,26 +188,33 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   // sits in `web_bot_auth`. Revoked or expired agents are left out. `stet_certificate` is an extension
   // member; card readers ignore unknown members.
   const cards: string[] = [];
-  for (const cert of certs) {
-    if (index.agents[cert.agent.id] !== cert.serial || !cert.agent.web_bot_auth) continue;
-    if (statusOf(cert, revoked, on, superseded).status !== "active") continue;
+  const warnings: string[] = [];
+  // Review E-004: a key that two active agents name is left out (no card, no key file), with a warning; the rest of
+  // the registry, the revocation list above all, still publishes.
+  const activeWba = certs.filter((c) => index.agents[c.agent.id] === c.serial && c.agent.web_bot_auth && statusOf(c, revoked, on, superseded).status === "active");
+  const owners = new Map<string, string[]>();
+  for (const c of activeWba) owners.set(c.agent.web_bot_auth!.keyid, [...(owners.get(c.agent.web_bot_auth!.keyid) ?? []), c.serial]);
+  const disputed = new Set([...owners].filter(([, s]) => s.length > 1).map(([k]) => k));
+  for (const k of disputed) warnings.push(`Web Bot Auth key ${k} is named by ${owners.get(k)!.join(" and ")}: left out of the keyid lookup and the cards`);
+  for (const cert of activeWba) {
+    const wba = cert.agent.web_bot_auth!;
+    if (disputed.has(wba.keyid)) continue;
     const cardUrl = `${url}/v1/wba/cards/${cert.serial}.json`;
     const card = {
       client_id: cardUrl,
       client_name: cert.agent.name ?? cert.agent.id,
       client_uri: `https://${cert.operator.domain}`,
-      jwks_uri: cert.agent.web_bot_auth.directory,
+      jwks_uri: wba.directory,
       // An agent acts for a person (fetcher), it does not crawl. `purpose` is the use of collected data.
       web_bot_auth: { trigger: "fetcher", ...(cert.agent.purpose ? { purpose: cert.agent.purpose.replace(/^declared: /, "") } : {}) },
-      stet_certificate: { serial: cert.serial, level: cert.level, operator: cert.operator.legal_name, expires: cert.expires, keyid: cert.agent.web_bot_auth.keyid, verify: `${url}/v1/agents/${cert.serial}.json` },
+      stet_certificate: { serial: cert.serial, level: cert.level, operator: cert.operator.legal_name, expires: cert.expires, keyid: wba.keyid, verify: `${url}/v1/agents/${cert.serial}.json` },
     };
     put(`v1/wba/cards/${cert.serial}.json`, json(card));
     cards.push(cardUrl);
     // Since 0.22: keyid -> certificate, for a site that sees only the keyid of a signed request.
-    const keyid = cert.agent.web_bot_auth.keyid;
+    const keyid = wba.keyid;
     if (!KEYID_RE.test(keyid)) throw new Error(`refusing to publish ${cert.serial}: bad web_bot_auth keyid`);
     index.wba ??= {};
-    if (index.wba[keyid] !== undefined) throw new Error(`refusing to publish: ${index.wba[keyid]} and ${cert.serial} are both current certificates for the Web Bot Auth key ${keyid}`);
     index.wba[keyid] = cert.serial;
     const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
     put(PATHS.wbaKey(keyid), json(keyDoc));
@@ -216,14 +223,14 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   // a site learns "revoked" and not "no certificate" (the index `wba` lists only the active ones).
   for (const cert of [...certs].reverse()) {
     const keyid = cert.agent.web_bot_auth?.keyid;
-    if (!keyid || index.wba?.[keyid] !== undefined || !KEYID_RE.test(keyid) || existsSync(join(out, PATHS.wbaKey(keyid)))) continue;
+    if (!keyid || index.wba?.[keyid] !== undefined || disputed.has(keyid) || !KEYID_RE.test(keyid) || existsSync(join(out, PATHS.wbaKey(keyid)))) continue;
     const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
     put(PATHS.wbaKey(keyid), json(keyDoc));
   }
   put("v1/wba/registry.txt", `# Web Bot Auth signature agent cards for Stet Certified Agents (current, not revoked).\n# Built ${on}. Each card links to its Stet certificate.\n${cards.join("\n")}${cards.length ? "\n" : ""}`);
   put(PATHS.index, json(index));
   put("_headers", HEADERS);
-  return { files, agents: certs.length };
+  return { files, agents: certs.length, warnings };
 }
 
 /** Read one registry file from a folder or a URL. Returns undefined when it does not exist (404). */
@@ -320,6 +327,17 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     else if (statusOf(doc.certificate, revoked, on, superseded).status !== "active") problems.push(`wba index: ${serial} for key ${keyid} is not active`);
     const k = parse<WbaKeyDoc>(await readRegistryFile(source, PATHS.wbaKey(keyid)), PATHS.wbaKey(keyid));
     if (!k || k.type !== "stet-wba-key" || k.keyid !== keyid || k.serial !== serial) problems.push(`${PATHS.wbaKey(keyid)} does not match the index (${serial})`);
+  }
+  // Every active current certificate with a Web Bot Auth key is in the keyid index, unless two agents claim the key.
+  const wbaActive = new Map<string, string[]>();
+  for (const serial of serials.filter((s) => SERIAL_RE.test(s))) {
+    const d = parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial));
+    const k = d?.certificate?.agent?.web_bot_auth?.keyid;
+    if (k && index?.agents?.[d!.certificate.agent.id] === serial && statusOf(d!.certificate, revoked, on, superseded).status === "active") wbaActive.set(k, [...(wbaActive.get(k) ?? []), serial]);
+  }
+  for (const [k, s] of wbaActive) {
+    if (s.length > 1) warnings.push(`Web Bot Auth key ${k} is named by ${s.join(" and ")}`);
+    else if (index?.wba?.[k] !== s[0]) problems.push(`wba index: active ${s[0]} with key ${k} is not listed`);
   }
   if (!revoked && serials.length) problems.push(`missing ${PATHS.revoked}`);
   return { ok: problems.length === 0, source, problems, warnings, agents };

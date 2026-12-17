@@ -2041,7 +2041,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
       if (pos[1] === "build") {
         const outDir = resolve(need("out"));
         const r = buildRegistry(state(), outDir, { url: str(flags, "url") });
-        return out({ ok: true, out: outDir, ...r }, () => `Built the registry in ${outDir}: ${r.agents} certificates, ${r.files.length} files`, flags);
+        return out({ ok: true, out: outDir, ...r }, () => `Built the registry in ${outDir}: ${r.agents} certificates, ${r.files.length} files${r.warnings.map((w) => `\n  warning: ${w}`).join("")}`, flags);
       }
       if (pos[1] === "verify") {
         const src = pos[2] ?? fail("BAD_ARGS", "missing <dir|url>", flags);

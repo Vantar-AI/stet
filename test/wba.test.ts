@@ -151,8 +151,18 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   expect(stale.valid).toBe(false);
   expect(stale.results[0]!.reasons).toContain("revoked");
 
-  // Two current, active certificates for one key: the registry refuses to build.
-  issue("agent:acme.example/twin-a", key.publicPem);
-  issue("agent:acme.example/twin-b", key.publicPem);
-  expect(() => buildRegistry(state, reg, { url: base })).toThrow(/both current certificates for the Web Bot Auth key/);
+  // Review E-004: one key, one agent. Issuance refuses a key another live agent names (a revoked one does not count).
+  const key2 = generateEd25519();
+  const twinA = issue("agent:acme.example/twin-a", key2.publicPem);
+  expect(() => issue("agent:acme.example/twin-b", key2.publicPem)).toThrow(/already bound to agent:acme.example\/twin-a/);
+  issue("agent:acme.example/again", key.publicPem); // the revoked refund bot's key may be bound again
+  // A state that has two anyway (made outside issueIntoState): the build leaves the key out and warns, and still publishes.
+  const certsDir = join(state, "certs");
+  const twinB = { ...twinA, serial: twinA.serial.replace(/\d+$/, (d) => String(Number(d) + 900).padStart(d.length, "0")), agent: { ...twinA.agent, id: "agent:acme.example/twin-b" } };
+  writeFileSync(join(certsDir, `${twinB.serial}.json`), JSON.stringify(twinB));
+  const built = buildRegistry(state, reg, { url: base });
+  const k2 = jwkThumbprint(jwkFromPem(key2.publicPem));
+  expect(built.warnings.join("\n")).toContain(`Web Bot Auth key ${k2} is named by`);
+  expect(existsSync(join(reg, "v1", "wba", "k", `${k2}.json`))).toBe(false);
+  expect(existsSync(join(reg, "v1", "revoked.json"))).toBe(true);
 });

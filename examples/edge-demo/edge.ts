@@ -11,6 +11,8 @@
 //   valid signature + valid certificate  -> origin, with Stet-Agent / Stet-Operator / Stet-Mandate / Stet-Status
 // The edge removes every incoming Stet-* header first, so a client can never send its own.
 // The mandate says what the agent MAY do. Whether THIS request stays inside it is for the origin (or stet gateway).
+// Stet-Status: valid vouches for the KEY that signed the request. Web Bot Auth signs only @authority by default, so
+// the method, path and body are not covered unless you pass requiredComponents (review E-006).
 import { verify } from "web-bot-auth";
 import { verifierFromJWK } from "web-bot-auth/crypto";
 import type { CertCheck, MandateSummary } from "../../src/agentcert";
@@ -22,6 +24,10 @@ export interface EdgeOptions {
   origin: (req: Request) => Promise<Response> | Response;
   directory?: (domain: string) => string; // where the operator's key directory is (default https://<domain>/.well-known/...)
   maxAgeMs?: number; // how long one registry answer is reused; default 300 s, the --status-max-age default
+  failMs?: number; // how long "registry not reachable" is reused; default 10 s (review E-003)
+  maxEntries?: number; // cache size limit, oldest entries go first; default 10 000 (review E-002)
+  signatureMaxAgeS?: number; // oldest accepted signature (created); default 300 s (review E-005)
+  requiredComponents?: string[]; // e.g. ["@authority", "@method", "@path"] to make the signature cover the request
   now?: () => number;
 }
 
@@ -33,7 +39,6 @@ interface Lookup {
   why?: string;
 }
 
-const STATUS_HEADERS = ["stet-status", "stet-agent", "stet-operator", "stet-certificate", "stet-mandate", "stet-reasons"];
 const ascii = (s: string) => s.replace(/[^\x20-\x7e]/g, "?").slice(0, 300);
 
 /** One line for the origin: `issue_refund<=50.00 USD; approval over 400.00 USD`. */
@@ -49,13 +54,23 @@ export function mandateLine(m: MandateSummary | undefined): string {
 
 export function stetEdge(o: EdgeOptions) {
   const maxAge = o.maxAgeMs ?? 300_000;
+  const failMs = Math.min(o.failMs ?? 10_000, maxAge);
+  const maxEntries = o.maxEntries ?? 10_000;
+  const sigMaxAge = o.signatureMaxAgeS ?? 300;
   const now = o.now ?? Date.now;
+  // Both maps are bounded: a Map keeps insertion order, so the first key is the oldest one.
   const cache = new Map<string, Lookup>();
-  const nonces = new Map<string, number>(); // nonce -> expiry (ms); a replayed request is refused
+  const nonces = new Map<string, number>(); // nonce -> time (ms) after which the signature is too old anyway
+  const bounded = <V>(m: Map<string, V>, k: string, v: V) => {
+    m.delete(k);
+    m.set(k, v);
+    while (m.size > maxEntries) m.delete(m.keys().next().value!);
+  };
+  let pruned = 0;
 
   async function lookup(keyid: string): Promise<Lookup> {
     const hit = cache.get(keyid);
-    if (hit && now() - hit.at < maxAge) return hit;
+    if (hit && now() - hit.at < (hit.kind === "unavailable" ? failMs : maxAge)) return hit;
     let l: Lookup;
     try {
       const report = await verifyTarget(`wba:${keyid}`, o.stet);
@@ -73,7 +88,7 @@ export function stetEdge(o: EdgeOptions) {
       const msg = (e as Error).message;
       l = /^no current Stet certificate/.test(msg) ? { at: now(), kind: "none" } : { at: now(), kind: "unavailable", why: msg };
     }
-    cache.set(keyid, l);
+    bounded(cache, keyid, l);
     return l;
   }
 
@@ -82,32 +97,43 @@ export function stetEdge(o: EdgeOptions) {
 
   return async function handle(req: Request): Promise<Response> {
     const clean = new Headers(req.headers);
-    for (const h of STATUS_HEADERS) clean.delete(h);
+    for (const h of [...clean.keys()]) if (h.toLowerCase().startsWith("stet-")) clean.delete(h); // review E-001
     const pass = (h: Record<string, string>) => {
       for (const [k, v] of Object.entries(h)) clean.set(k, ascii(v));
       return o.origin(new Request(req, { headers: clean }));
     };
     if (!req.headers.has("signature") && !req.headers.has("signature-input")) return pass({ "stet-status": "none" });
 
+    // Every key the resolver looked up (a request may carry several signatures, review E-007).
+    const looked: Lookup[] = [];
     let seen: Lookup | undefined;
+    const t = now();
+    if (t - pruned > 60_000) {
+      for (const [n, until] of nonces) if (until < t) nonces.delete(n);
+      pruned = t;
+    }
     try {
       await verify(req, {
+        maxAge: sigMaxAge,
+        now: new Date(t),
+        ...(o.requiredComponents ? { requiredComponents: o.requiredComponents as never } : {}),
         resolver: async (c) => {
           if (!KEYID_RE.test(c.keyid)) return undefined;
           seen = await lookup(c.keyid);
+          looked.push(seen);
           return seen.kind === "valid" ? verifierFromJWK(seen.jwk!) : undefined;
         },
-        validate: ({ nonce, expires }) => {
-          const t = now();
-          for (const [n, exp] of nonces) if (exp < t) nonces.delete(n);
+        validate: ({ nonce, created, expires }) => {
           if (!nonce || nonces.has(nonce)) return false;
-          nonces.set(nonce, expires.getTime());
+          bounded(nonces, nonce, Math.min(expires.getTime(), created.getTime() + sigMaxAge * 1000));
         },
       });
     } catch (e) {
-      if (seen?.kind === "none") return pass({ "stet-status": "none" });
-      if (seen?.kind === "invalid") return deny(403, `stet certificate not valid: ${seen.why}`, seen.check?.agent ? { "stet-agent": seen.check.agent } : {});
-      if (seen?.kind === "unavailable") return deny(403, `stet status not checked: ${seen.why}`);
+      const bad = looked.find((l) => l.kind === "invalid");
+      if (bad) return deny(403, `stet certificate not valid: ${bad.why}`, bad.check?.agent ? { "stet-agent": bad.check.agent } : {});
+      const down = looked.find((l) => l.kind === "unavailable");
+      if (down) return deny(403, `stet status not checked: ${down.why}`);
+      if (looked.length && looked.every((l) => l.kind === "none")) return pass({ "stet-status": "none" });
       return deny(401, `web bot auth signature not valid: ${(e as Error).message}`);
     }
     const c = seen!.check!;

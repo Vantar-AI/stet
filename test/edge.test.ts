@@ -94,9 +94,11 @@ test("edge: signed + certified passes with Stet headers; forged headers, replay,
   expect((await edge(replay)).status).toBe(401);
 
   // A client cannot send its own Stet headers: unsigned with a forged Stet-Agent reaches the origin as "none".
-  expect((await edge(new Request("https://shop.example/", { headers: { "stet-status": "valid", "stet-agent": "agent:bank.example/x" } }))).status).toBe(200);
+  expect((await edge(new Request("https://shop.example/", { headers: { "stet-status": "valid", "stet-agent": "agent:bank.example/x", "STET-LEVEL": "audited", "Stet-Verified": "yes" } }))).status).toBe(200);
   expect(seen.at(-1)!.get("stet-status")).toBe("none");
   expect(seen.at(-1)!.get("stet-agent")).toBeNull();
+  expect(seen.at(-1)!.get("stet-level")).toBeNull(); // review E-001: every Stet-* header, any case
+  expect(seen.at(-1)!.get("stet-verified")).toBeNull();
   // ... and not on a signed request either (the edge sets its own values).
   expect((await edge(await signed(web.privatePem, undefined, { "stet-mandate": "everything" }))).status).toBe(200);
   expect(seen.at(-1)!.get("stet-mandate")).toBe("issue_refund<=50.00 USD; approval over 40.00 USD");
@@ -129,7 +131,27 @@ test("edge: signed + certified passes with Stet headers; forged headers, replay,
   const unknown = await edge(await signed(k2.privatePem));
   expect(unknown.status).toBe(403);
   expect(unknown.headers.get("stet-reasons")).toContain("status not checked");
+  // Review E-003: a failure is reused for 10 s only, not for the whole cache time.
   down = false;
+  clock += 3_000;
+  expect((await edge(await signed(k2.privatePem))).status).toBe(403);
+  clock += 8_000;
+  expect((await edge(await signed(k2.privatePem))).status).toBe(200);
+  expect(seen.at(-1)!.get("stet-status")).toBe("none");
+});
+
+test("edge: the lookup cache is bounded (review E-002)", async () => {
+  let gets = 0;
+  const reg2 = Bun.serve({ port: 0, fetch: () => (gets++, new Response("not found", { status: 404 })) });
+  const edge = stetEdge({ stet: { registry: `http://localhost:${reg2.port}`, roots: { roots: [root.publicPem], source: "override" } }, maxEntries: 3, origin: () => new Response("ok") });
+  const keys = [0, 1, 2, 3].map(() => generateEd25519().privatePem);
+  for (const k of keys) expect((await edge(await signed(k))).status).toBe(200);
+  const before = gets;
+  await edge(await signed(keys[3]!)); // newest: still cached
+  expect(gets).toBe(before);
+  await edge(await signed(keys[0]!)); // oldest: pushed out, looked up again
+  expect(gets).toBeGreaterThan(before);
+  reg2.stop(true);
 });
 
 test("mandateLine: actions, per-action limits, approval threshold", () => {

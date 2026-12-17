@@ -640,6 +640,14 @@ function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOpt
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
   const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
+  // Since 0.22 (review E-004): one Web Bot Auth key belongs to one agent. A key that another agent's certificate
+  // (not revoked, not expired) already names is refused: the edge lookup by keyid must have one answer.
+  const wbaKeyid = req.agent.web_bot_auth?.keyid;
+  if (wbaKeyid) {
+    const revokedNow = new Set([...(loadRevocations(state)?.entries.map((e) => e.serial) ?? []), ...logEntries.filter((e) => e.event === "revoke").map((e) => e.serial)]);
+    const clash = listCerts(state).find((c) => c.agent.web_bot_auth?.keyid === wbaKeyid && c.agent.id !== req.agent.id && !revokedNow.has(c.serial) && c.expires >= issued.slice(0, 10));
+    if (clash) throw new Error(`the Web Bot Auth key ${wbaKeyid} is already bound to ${clash.agent.id} (${clash.serial}): one key, one agent`);
+  }
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
   const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
