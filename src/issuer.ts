@@ -640,11 +640,35 @@ function logChainProblem(lines: string[]): string | undefined {
  * chain valid, the log_head of the last list catches it).
  */
 function stateProblemBeforeSigning(state: string, old: RevocationList | undefined, issuer: IssuerDoc, lines: string[]): void {
-  if (old && !listSignedByDelegated(old, issuer)) throw new Error(`the revocation list in ${state} is not signed by a delegated key: restore it from the issuer`);
+  if (old && !listSignedByDelegated(old, issuer)) throw new Error(`the revocation list in ${state} is not signed by a delegated key: restore it from the issuer, or run stet issuer revoke there (it rebuilds the list from the log)`);
+  logProblemBeforeSigning(state, old, lines);
+}
+
+/** The log chain holds and the log is not behind the log_head of `old` (pass `old` only when it is trusted). */
+function logProblemBeforeSigning(state: string, old: RevocationList | undefined, lines: string[]): void {
   const chain = logChainProblem(lines);
   if (chain) throw new Error(`the log in ${state} is broken: ${chain}`);
   const head = logHeadProblem(old, lines);
   if (head) throw new Error(`the log in ${state} does not match the last revocation list (${head}): restore the log from the issuer`);
+}
+
+/**
+ * Review P-002: a `revoke` line that may go into the list. It must be signed by a key the root delegated as issuing
+ * (a retired key counts; a key revoked as compromised counts only for lines before its revoked_on day), name a
+ * serial whose certificate is in the state, and carry a known reason. Other lines are left out of the list.
+ */
+function trustedRevokeLine(state: string, issuer: IssuerDoc, e: LogEntry): RevocationEntry | undefined {
+  if (e?.event !== "revoke" || typeof e.serial !== "string" || !SERIAL_RE.test(e.serial) || typeof e.ts !== "string") return undefined;
+  if (!CERT_REVOKE_REASONS.includes(e.reason as CertRevokeReason)) return undefined;
+  if (!existsSync(join(statePaths(state).certs, `${e.serial}.json`))) return undefined;
+  const k = trustedKey(issuer, e.key_id, [issuer.root], { roles: ["issuing"] });
+  let key = k.ok ? k.key : undefined;
+  if (!key && k.key && k.key.role === "issuing") {
+    const rev = keyRevoked(issuer, e.key_id);
+    if (rev && (rev.reason !== "key_compromise" || e.ts.slice(0, 10) < rev.revoked_on)) key = k.key;
+  }
+  if (!key || !verifySealed(key.public_key, e)) return undefined;
+  return { serial: e.serial, reason: e.reason as CertRevokeReason, revoked_at: e.ts };
 }
 
 /** A list signed by a key the root delegated as issuing or status, unless that key was revoked as compromised. */
@@ -660,20 +684,23 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
   if (!CERT_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${CERT_REVOKE_REASONS.join(", ")}`);
   if (!SERIAL_RE.test(serial) || !existsSync(join(statePaths(state).certs, `${serial}.json`))) throw new Error(`no certificate ${serial} in ${state}`);
   const signer = signerFor(state, priv, ["issuing"]);
-  const old = loadRevocations(state);
+  const issuer = loadIssuer(state);
+  const stored = loadRevocations(state);
+  // Review P-001: after a key compromise the stored list may be signed by the revoked key. This is the issuer, so it
+  // does not get stuck: it drops that list and builds the entries again from the trusted revoke lines of its log.
+  const old = stored && listSignedByDelegated(stored, issuer) ? stored : undefined;
+  if (stored && !old) process.stderr.write(`warning: the revocation list in ${state} is not signed by a trusted key (key revoked or list edited): rebuilding it from the log\n`);
   if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
   const before = readLogLines(state);
-  stateProblemBeforeSigning(state, old, loadIssuer(state), before);
+  logProblemBeforeSigning(state, old, before);
+  // Review R-002, P-002: every trusted revoke line of the log goes into the list.
+  const fromLog = before.map((l) => trustedRevokeLine(state, issuer, JSON.parse(l) as LogEntry)).filter((x): x is RevocationEntry => !!x);
   // A crash after the log line and before the list (review S-005): the log revokes it already, so only the list is
   // signed again, with the reason and time of that line.
-  const logged = before.map((l) => JSON.parse(l) as LogEntry).find((e) => e.event === "revoke" && e.serial === serial);
-  const entry = logged ? { serial, reason: (logged.reason ?? reason) as CertRevokeReason, revoked_at: logged.ts } : { serial, reason, revoked_at: ts };
-  // Review R-002: every revoke line in the log goes into the list, so a list with a dropped entry (a bad sync from
-  // the status server) never gets signed by the issuing key without it.
+  const logged = fromLog.find((e) => e.serial === serial);
+  const entry = logged ?? { serial, reason, revoked_at: ts };
   const bySerial = new Map((old?.entries ?? []).map((e) => [e.serial, e]));
-  for (const e of before.map((l) => JSON.parse(l) as LogEntry)) {
-    if (e.event === "revoke" && e.serial && !bySerial.has(e.serial)) bySerial.set(e.serial, { serial: e.serial, reason: (e.reason ?? "operator_request") as CertRevokeReason, revoked_at: e.ts });
-  }
+  for (const e of fromLog) if (!bySerial.has(e.serial)) bySerial.set(e.serial, e);
   bySerial.set(serial, entry);
   const entries = [...bySerial.values()].sort((a, b) => a.serial.localeCompare(b.serial));
   // The log line first, so the list's log_head includes it (since 0.20).
@@ -693,6 +720,8 @@ export function refreshRevocations(state: string, priv: KeyObject, ts = nowIso()
   const old = loadRevocations(state);
   const lines = readLogLines(state);
   stateProblemBeforeSigning(state, old, loadIssuer(state), lines);
+  // Review P-004: a status-key list needs log_head, and an empty log has none.
+  if (signer.role === "status" && !lines.length) throw new Error(`the log in ${state} is empty: a status key cannot sign a list without a log head`);
   // Every revoke line must be in the list, else refuse to vouch for it.
   const listed = new Set((old?.entries ?? []).map((e) => e.serial));
   const missing = lines.map((l) => JSON.parse(l) as LogEntry).filter((e) => e.event === "revoke" && e.serial && !listed.has(e.serial)).map((e) => e.serial);

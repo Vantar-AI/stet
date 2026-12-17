@@ -90,14 +90,17 @@ export function badge(cert: AgentCert, status: AgentStatus): string {
 // /v1/* gives the cache rule, the file extension gives the Content-Type (.json, .txt), and the rules
 // below only add what differs. log.jsonl and revoked.json get no-cache (review R-005): a browser revalidates both on
 // every check, so it never holds a log older than the list's log_head (bad_revocation_list for up to 5 minutes).
+// "! Cache-Control" detaches the /v1/* value first (review P-005), so the header is only no-cache.
 const HEADERS = `/*
   Access-Control-Allow-Origin: *
 /v1/*
   Cache-Control: public, max-age=300
 /v1/log.jsonl
   Content-Type: application/jsonl
+  ! Cache-Control
   Cache-Control: no-cache
 /v1/revoked.json
+  ! Cache-Control
   Cache-Control: no-cache
 /v1/wba/registry.txt
   Content-Type: text/plain; charset=utf-8

@@ -143,25 +143,30 @@ test("S-006: refresh refuses a list in the state that no delegated key signed", 
 });
 
 // Review R-002 (0.20 pre-release): the issuer's revoke must not sign whatever list or log the status server synced.
-test("revoke refuses a list that no delegated key signed and a log cut back behind the last list", () => {
+test("an edited list is rebuilt from the log on revoke (refresh refuses it); a log cut back behind the last list is refused", () => {
   const s = setup();
   const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
+  const third = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T14:00:00.000Z" });
   revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
   const p = statePaths(s.state);
   const good = readFileSync(p.revoked, "utf8");
   const goodLog = readFileSync(p.log, "utf8");
-  // An edited list (entry dropped by hand): its signature breaks, revoke refuses.
-  const edited = { ...JSON.parse(good), entries: [] };
-  writeFileSync(p.revoked, JSON.stringify(edited));
-  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/not signed by a delegated key/);
+  // An edited list (entry dropped by hand): its signature breaks. The status server refuses to re-sign it; the
+  // issuer's revoke rebuilds the entries from the log (review P-001), so the dropped entry comes back.
+  writeFileSync(p.revoked, JSON.stringify({ ...JSON.parse(good), entries: [] }));
+  expect(() => refreshRevocations(s.state, s.sp)).toThrow(/not signed by a delegated key/);
+  expect(revokeCert(s.state, s.ip, third.serial, "operator_request").entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, third.serial].sort());
   // A log with the last line cut off: the chain still holds, but the list's log_head does not match.
-  writeFileSync(p.revoked, good);
-  writeFileSync(p.log, goodLog.split("\n").filter(Boolean).slice(0, -1).join("\n") + "\n");
+  const good2 = readFileSync(p.revoked, "utf8");
+  const goodLog2 = readFileSync(p.log, "utf8");
+  writeFileSync(p.log, goodLog2.split("\n").filter(Boolean).slice(0, -1).join("\n") + "\n");
   expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/does not match the last revocation list/);
   expect(() => refreshRevocations(s.state, s.sp)).toThrow(/does not match the last revocation list/);
   // With the real log back, revoke works.
-  writeFileSync(p.log, goodLog);
-  expect(revokeCert(s.state, s.ip, second.serial, "operator_request").entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
+  writeFileSync(p.log, goodLog2);
+  writeFileSync(p.revoked, good2);
+  expect(revokeCert(s.state, s.ip, second.serial, "operator_request").entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial, third.serial].sort());
+  void goodLog;
 });
 
 test("revoke puts back a log-revoked entry that a status-signed list left out", () => {
@@ -183,4 +188,44 @@ test("a list signed by a status key without log_head does not verify; an issuing
   expect(verifyRevocations(noHead, s.issuer(), [s.issuer().root])).toEqual({ ok: false, why: "the revocation list is signed by status key status-1 but has no log_head" });
   const issuingNoHead = signRevocations(s.ip, "issuing-1", [], "2026-12-02T09:00:00.000Z", 48);
   expect(verifyRevocations(issuingNoHead, s.issuer(), [s.issuer().root]).ok).toBe(true);
+});
+
+// Review P-001: after the status key is revoked as compromised, the issuer can still revoke (no dead end).
+test("after a status key compromise the issuer still revokes; the list signed by that key is rebuilt from the log", () => {
+  const s = setup();
+  const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
+  revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
+  // The thief signs a list without the entry; then the root revokes the status key as compromised.
+  writeFileSync(statePaths(s.state).revoked, JSON.stringify(signRevocations(s.sp, "status-1", [], "2026-12-02T09:00:00.000Z", 48, logHeadOf(s.log()))));
+  revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
+  const list = revokeCert(s.state, s.ip, second.serial, "mandate_breach", "2026-12-02T10:00:00.000Z");
+  expect(list.key_id).toBe("issuing-1");
+  expect(list.entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
+  expect(verifyRevocations(list, s.issuer(), [s.issuer().root]).ok).toBe(true);
+});
+
+// Review P-002: only trusted revoke lines go into the list.
+test("revoke leaves out log lines that are not a valid revoke by an issuing key", () => {
+  const s = setup();
+  const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
+  const third = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T14:00:00.000Z" });
+  // Chained but bad lines: signed by the status key; a serial with no certificate; an unknown reason; no signature.
+  appendLog(s.state, s.sp, "status-1", { event: "revoke", serial: s.cert.serial, reason: "operator_request" });
+  appendLog(s.state, s.ip, "issuing-1", { event: "revoke", serial: "sac_2026_999999", reason: "operator_request" });
+  appendLog(s.state, s.ip, "issuing-1", { event: "revoke", serial: second.serial, reason: "because" as never });
+  const p = statePaths(s.state);
+  const lines = readFileSync(p.log, "utf8").split("\n").filter(Boolean);
+  const last = JSON.parse(lines.at(-1)!);
+  const unsigned = { ...last, seq: lines.length, prev: require("node:crypto").createHash("sha256").update(lines.at(-1)!).digest("hex"), serial: second.serial, reason: "operator_request", sig: "A".repeat(86) + "==" };
+  writeFileSync(p.log, [...lines, JSON.stringify(unsigned)].join("\n") + "\n");
+  const list = revokeCert(s.state, s.ip, third.serial, "operator_request");
+  expect(list.entries.map((e) => e.serial)).toEqual([third.serial]);
+});
+
+// Review P-004: a status key does not sign a list for an empty log.
+test("refresh-status with a status key refuses an empty log", () => {
+  const s = setup();
+  writeFileSync(statePaths(s.state).log, "");
+  rmSync(statePaths(s.state).revoked, { force: true });
+  expect(() => refreshRevocations(s.state, s.sp)).toThrow(/log .* is empty/);
 });
