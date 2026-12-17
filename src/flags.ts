@@ -18,6 +18,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "attest-policy",
   "audit",
   "auditor",
+  "status", // issuer keygen --status (since 0.20)
   "autonomy",
   "bind-code",
   "binding",

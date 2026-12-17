@@ -99,13 +99,16 @@ A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `li
 ```
 Stet root (pinned in the verifier)
  └─ key document (role issuing or auditor, validity, signed by the root)
-     └─ certificate, revocation list, log lines (signed by that key)
+ │   └─ certificate, revocation list, log lines (signed by that key)
+ └─ key document (role status, since 0.20)
+     └─ revocation list only
 ```
 
 - The issuer document is served at `/.well-known/stet-issuer.json`: `name`, `root` (public key), `keys` (key documents), `revoked_keys` (key revocations). Each key document and key revocation is signed by the root and carries `root_sha256`, the sha256 of the root's SPKI DER bytes.
 - A verifier trusts only roots pinned in its code. `stet` pins the Stet root since 0.4.0 (`src/trust.ts`). For tests and demos, `STET_TEST=1 STET_TRUST_ROOTS=<file.pem>[,<file.pem>]` (paths to PEM files) replaces the pinned roots, and every result then carries a warning.
 - The root signs key documents only. It never signs certificates.
 - An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
+- A `status` key (since 0.20) may sign only the revocation list, so the job that re-signs it every few hours can run on a server without a key that can issue. A certificate or a log line signed by a status key is `untrusted_issuer` or a bad log line. One public key has one role: `stet issuer delegate` refuses a key that is delegated already. Verifiers before 0.20 do not know the role and reject a list signed by a status key (`bad_revocation_list`): a registry switches to a status key only after its users run 0.20.
 
 ### Issuer rule: never remove, only revoke
 
@@ -157,7 +160,7 @@ Online, a check fails closed (since 0.7): when the revocation list or the issuan
 
 ## Revocation
 
-`/v1/revoked.json` (type `stet-revocations`): `updated`, `next_update` (since 0.13), `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, and `sig` by an issuing key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour.
+`/v1/revoked.json` (type `stet-revocations`): `updated`, `next_update` (since 0.13), `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, `log_head` (since 0.20), and `sig` by an issuing key or (since 0.20) a status key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour.
 
 `next_update` (optional, since 0.13) is an ISO time, by default 24 hours after `updated` (`--next-update 24h` on `stet issuer revoke` and `stet issuer refresh-status`, 1 hour to 31 days). It is signed with the list. After it, the list is stale: a newer list with more revocations may exist. The issuer must re-sign the list with `stet issuer refresh-status` and publish the registry before `next_update`, also when nothing was revoked.
 
@@ -165,6 +168,10 @@ Online, a check fails closed (since 0.7): when the revocation list or the issuan
 - The kill switch (`stet act check --cert`, [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)) denies with `status_stale` when the time is later than `next_update` plus 5 minutes (clock skew). A list without `next_update` (registries before 0.13) counts as fresh only for `--status-max-age` seconds after `updated`.
 
 The window: someone who can replay an old registry snapshot (the list and log from before a revocation) can keep a revoked agent running until that old list's `next_update` plus 5 minutes, at most. This holds also for a fresh folder with no cache. A shorter `--next-update` makes the window shorter and makes the issuer re-sign more often. Verifiers before 0.13 ignore `next_update`.
+
+`log_head` (optional, since 0.20) is `{ count, sha256 }`: the number of log lines and the sha256 of the last raw line when the list was signed (`stet issuer revoke` and `refresh-status` write it; `refresh-status` refuses when the log revokes a serial the list lacks). A verifier with the log checks that the log has at least `count` lines and that line `count - 1` (0-based) has that hash, else `bad_revocation_list`. So a fresh list cannot be served with an older log, and the freshness of `next_update` covers the log too. Verifiers before 0.20 ignore it.
+
+What a stolen status key can do: sign a fresh-looking list without some entries, with an old `log_head`. A `revoke` line in any newer log the verifier sees still counts. Response: the root revokes the status key in `revoked_keys` and delegates a new one.
 
 Keys are revoked by the root in `revoked_keys`. Reasons: `key_compromise`, `license_end`, `retired`. Every certificate signed by a revoked key then fails with `untrusted_issuer`, so its active certificates must be re-issued with another key.
 

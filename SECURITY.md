@@ -30,5 +30,5 @@ Email malte@vantar.xyz with "stet security" in the subject, or open a private ad
 - **Prompt injection in fact text.** Valid facts are served as written. The gate checks certificates, not content.
 - **Rollback of a signed fact** to an older signed version that has not expired. Keep facts in git and review changes.
 - **Behaviour reports are self-attested** when the operator runs them. An auditor's own run or a pinned auditor key is needed for the `audited` level.
-- **Revocation freshness.** An attacker who serves an old log and an old revocation list together can hide a recent revocation from a verifier that uses that registry. Use the registry named in the certificate (a warning shows otherwise).
+- **Revocation freshness.** An attacker who serves an old log and an old revocation list together can hide a recent revocation from a verifier that uses that registry. Use the registry named in the certificate (a warning shows otherwise). Since 0.20 the list names the log head it was signed for, so the window is the list's `next_update` (48 h on the Stet registry once its status key runs), and the key that re-signs the list (role `status`) cannot issue certificates.
 - **DNS rebinding** between the address check and the request in `stet fetch` through MCP.

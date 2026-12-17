@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { AGENT_ID_RE, LEVEL_LABEL, listCerts, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
-import { loadIssuer, loadRevocations, readLogLines, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationEntry, type RevocationList } from "./issuer";
+import { logHeadProblem, loadIssuer, loadRevocations, readLogLines, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationEntry, type RevocationList } from "./issuer";
 import { today } from "./spec";
 
 export type AgentStatus = "active" | "revoked" | "superseded" | "expired" | "not_yet_valid";
@@ -241,6 +241,8 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   const log = (logText ?? "").split("\n").filter(Boolean);
   const l = verifyLog(log, issuer, opts.roots);
   for (const p of l.problems) problems.push(`log line ${p.seq}: ${p.problem}`);
+  const head = logHeadProblem(revoked, log);
+  if (head) problems.push(`revocation list: ${head}`);
   const index = parse<RegistryIndex>(await readRegistryFile(source, PATHS.index), PATHS.index);
   if (!index) problems.push(`missing ${PATHS.index}`);
   const serials = [...new Set(Object.values(index?.domains ?? {}).flat())].sort();

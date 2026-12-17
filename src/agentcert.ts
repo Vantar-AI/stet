@@ -22,6 +22,8 @@ import { hardwareShapeProblems, nonceSha256, nonceShapeProblems, verifyAttestati
 import { inferenceListProblems, inferenceShapeProblems, MAX_REQUEST_BYTES, providerDomain, verifyInference, type InferenceAttestation, type InferencePart, type InferencePolicy } from "./inference";
 import { certEvidenceProblems, checkIssueEvidence, evidenceDir, requestEvidence, type Accredited, type CertEvidence, type EvidenceResult, type IssueEvidence } from "./evidence";
 import {
+  CERT_ROLES,
+  logHeadProblem,
   loadIssuer,
   loadRevocations,
   appendLog,
@@ -1306,7 +1308,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
-  const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10) });
+  // Only issuing and auditor keys sign certificates; a status key (since 0.20) never does.
+  const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10), roles: CERT_ROLES });
   if (!key.ok) add("untrusted_issuer", key.why);
   const pub = key.ok ? key.key.public_key : key.key?.public_key;
   if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
@@ -1314,8 +1317,11 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
 
   if (o.revoked) {
     const r = verifyRevocations(o.revoked, o.issuer, o.roots);
+    const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
     if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
     else {
+      // A log_head mismatch is a problem of its own; the signed list's entries still count (review S-002).
+      if (head) add("bad_revocation_list", head);
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
       if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
       const nu = o.revoked.next_update;

@@ -8,8 +8,11 @@ import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, 
 import { today } from "./spec";
 
 export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
-export type KeyRole = "issuing" | "auditor";
-export const KEY_ROLES: KeyRole[] = ["issuing", "auditor"];
+// "status" (since 0.20, plan-status-key.md): may sign only the revocation list, never a certificate or a log line.
+export type KeyRole = "issuing" | "auditor" | "status";
+export const KEY_ROLES: KeyRole[] = ["issuing", "auditor", "status"];
+/** The roles whose signature makes a certificate or a log line. Never "status". */
+export const CERT_ROLES: KeyRole[] = ["issuing", "auditor"];
 export const KEY_REVOKE_REASONS = ["key_compromise", "license_end", "retired"] as const;
 export const CERT_REVOKE_REASONS = ["key_compromise", "mandate_breach", "operator_request", "non_payment", "misstatement"] as const;
 export type CertRevokeReason = (typeof CERT_REVOKE_REASONS)[number];
@@ -78,8 +81,10 @@ export interface RevocationList {
   type: "stet-revocations";
   updated: string;
   next_update?: string; // since 0.13: ISO time; after it the list is stale and must not be trusted for a kill switch
-  key_id: string; // issuing key (or "root") that signed the list
+  key_id: string; // issuing or (since 0.20) status key that signed the list
   entries: RevocationEntry[];
+  /** Since 0.20: the log when the list was signed (lines, sha256 of the last line). A verifier with the log checks it. */
+  log_head?: LogHead;
   sig: string;
 }
 
@@ -98,8 +103,31 @@ export function parseNextUpdate(v: string | undefined): number {
 export const nextUpdateAfter = (ts: string, hours = DEFAULT_NEXT_UPDATE_HOURS) => new Date(Date.parse(ts) + hours * 3_600_000).toISOString();
 
 /** A signed revocation list with `updated` and `next_update`. */
-export function signRevocations(priv: KeyObject, keyId: string, entries: RevocationEntry[], ts: string, hours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
-  return sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, next_update: nextUpdateAfter(ts, hours), key_id: keyId, entries });
+export function signRevocations(priv: KeyObject, keyId: string, entries: RevocationEntry[], ts: string, hours = DEFAULT_NEXT_UPDATE_HOURS, logHead?: LogHead): RevocationList {
+  return sealWith(priv, { v: 1 as const, type: "stet-revocations" as const, updated: ts, next_update: nextUpdateAfter(ts, hours), key_id: keyId, entries, ...(logHead ? { log_head: logHead } : {}) });
+}
+
+export interface LogHead {
+  count: number;
+  sha256: string;
+}
+
+/** The head of a log: number of lines and sha256 of the last raw line (the same hash as the next line's prev). */
+export function logHeadOf(lines: string[]): LogHead | undefined {
+  return lines.length ? { count: lines.length, sha256: sha(lines[lines.length - 1]!) } : undefined;
+}
+
+/**
+ * Since 0.20: a list with log_head must come with a log at least that long whose line `count` has that hash. Else the
+ * registry serves an older log than the list was signed for, and a newer revoke line may be missing.
+ */
+export function logHeadProblem(list: RevocationList | undefined, lines: string[] | undefined): string | undefined {
+  const h = list?.log_head;
+  if (h === undefined || !lines) return undefined;
+  if (typeof h !== "object" || !Number.isInteger(h.count) || h.count < 1 || typeof h.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(h.sha256)) return "the revocation list has a bad log_head";
+  if (lines.length < h.count) return `the log has ${lines.length} lines, the revocation list was signed for ${h.count}: the log is older than the list`;
+  if (sha(lines[h.count - 1]!) !== h.sha256) return `log line ${h.count - 1} is not the one the revocation list was signed for`;
+  return undefined;
 }
 
 export type LogEvent = "issue" | "renew" | "revoke" | "key" | "tester";
@@ -181,7 +209,7 @@ export function signedByTrusted(doc: { sig?: unknown }, keyId: string, issuer: I
 
 export function verifyRevocations(list: RevocationList | undefined, issuer: IssuerDoc | undefined, roots: string[]): { ok: boolean; why?: string } {
   if (!list || list.type !== "stet-revocations" || !Array.isArray(list.entries) || typeof list.key_id !== "string") return { ok: false, why: "not a stet revocation list" };
-  const why = signedByTrusted(list, list.key_id, issuer, roots, { roles: ["issuing"] });
+  const why = signedByTrusted(list, list.key_id, issuer, roots, { roles: ["issuing", "status"] });
   return why ? { ok: false, why } : { ok: true };
 }
 
@@ -208,7 +236,7 @@ export function verifyLog(lines: string[], issuer: IssuerDoc | undefined, roots:
     }
     if (e.seq !== i) problems.push({ seq: i, problem: "bad_seq" });
     if (e.prev !== (prev === null ? null : sha(prev))) problems.push({ seq: i, problem: "broken_chain" });
-    const why = typeof e.key_id === "string" ? signedByTrusted(e, e.key_id, issuer, roots, { on: typeof e.ts === "string" ? e.ts.slice(0, 10) : undefined, roles: ["issuing", "auditor"] }) : "no key_id";
+    const why = typeof e.key_id === "string" ? signedByTrusted(e, e.key_id, issuer, roots, { on: typeof e.ts === "string" ? e.ts.slice(0, 10) : undefined, roles: CERT_ROLES }) : "no key_id";
     if (why) problems.push({ seq: i, problem: `bad_signature: ${why}` });
     // Key and tester events are root decisions: an issuing or auditor key must not write them.
     else if ((e.event === "key" || e.event === "tester") && e.key_id !== "root") problems.push({ seq: i, problem: `bad_signature: a ${e.event} event must be signed by the root, not ${e.key_id}` });
@@ -436,7 +464,7 @@ export interface DelegateInput {
 /** The root signs a key document and adds it to the issuer document. Creates issuer.json on first use. */
 export function delegate(state: string, rootPriv: KeyObject, input: DelegateInput): KeyDoc {
   if (!KEY_ID_RE.test(input.keyId) || input.keyId === "root" || input.keyId === "self") throw new Error("--key-id must be lowercase letters, digits, '.', '_' or '-' (not 'root' or 'self')");
-  if (!KEY_ROLES.includes(input.role)) throw new Error("--role must be issuing or auditor");
+  if (!KEY_ROLES.includes(input.role)) throw new Error("--role must be issuing, auditor or status");
   const from = input.validFrom ?? today();
   if (!DATE_RE.test(from) || !DATE_RE.test(input.validUntil) || input.validUntil < from) throw new Error("--valid-from / --valid-until must be YYYY-MM-DD, until after from");
   if (input.role === "auditor" && !/^auditor:[a-z0-9][a-z0-9._-]*$/.test(input.auditor ?? "")) throw new Error("an auditor key needs --auditor auditor:<id>");
@@ -448,6 +476,8 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
   const issuer: IssuerDoc = existsSync(p.issuer) ? loadIssuer(state) : { v: 1, type: "stet-issuer", name: input.name ?? STET_ISSUER_NAME, root: rootPub, keys: [], revoked_keys: [] };
   if (!samePublicKey(issuer.root, rootPub)) throw new Error("this root key is not the root of the issuer.json in --state");
   if (issuer.keys.some((k) => k.key_id === input.keyId)) throw new Error(`key id ${input.keyId} exists already`);
+  // One key, one role (since 0.20): a status key that is also an issuing key would put a certificate key on the server.
+  if (issuer.keys.some((k) => samePublicKey(k.public_key, input.publicPem))) throw new Error("this public key is delegated already: use a new key for each role");
   if (samePublicKey(input.publicPem, rootPub)) throw new Error("never delegate the root key to itself: make a separate issuing key");
   const doc = sealWith(rootPriv, {
     v: 1 as const,
@@ -532,7 +562,7 @@ export function revokeKey(state: string, rootPriv: KeyObject, keyId: string, rea
 }
 
 /** The key document in issuer.json that belongs to this private key. It must be trusted under the state's own root today. */
-export function signerFor(state: string, priv: KeyObject, roles: KeyRole[] = ["issuing", "auditor"]): KeyDoc {
+export function signerFor(state: string, priv: KeyObject, roles: KeyRole[] = CERT_ROLES): KeyDoc {
   const issuer = loadIssuer(state);
   const pub = publicPemOf(priv);
   if (samePublicKey(pub, issuer.root)) throw new Error("this is the root key: sign certificates with an issuing key, never the root");
@@ -543,6 +573,31 @@ export function signerFor(state: string, priv: KeyObject, roles: KeyRole[] = ["i
   return k.key;
 }
 
+/** The log's sequence numbers and hash chain, without the line signatures. */
+function logChainProblem(lines: string[]): string | undefined {
+  let prev: string | null = null;
+  for (const [i, line] of lines.entries()) {
+    let e: LogEntry;
+    try {
+      e = JSON.parse(line) as LogEntry;
+    } catch {
+      return `line ${i} is not JSON`;
+    }
+    if (e.seq !== i) return `line ${i} has seq ${e.seq}`;
+    if (e.prev !== prev) return `line ${i} does not chain to line ${i - 1}`;
+    prev = sha(line);
+  }
+  return undefined;
+}
+
+/** A list signed by a key the root delegated as issuing or status, unless that key was revoked as compromised. */
+function listSignedByDelegated(list: RevocationList, issuer: IssuerDoc): boolean {
+  const k = trustedKey(issuer, list.key_id, [issuer.root], { roles: ["issuing", "status"] });
+  if (k.ok) return verifySealed(k.key.public_key, list);
+  const rev = keyRevoked(issuer, list.key_id);
+  return !!k.key && !!rev && rev.reason !== "key_compromise" && (k.key.role === "issuing" || k.key.role === "status") && verifySealed(k.key.public_key, list);
+}
+
 /** Revoke a certificate: add it to the signed revocation list and the log. */
 export function revokeCert(state: string, priv: KeyObject, serial: string, reason: CertRevokeReason, ts = nowIso(), nextUpdateHours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
   if (!CERT_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${CERT_REVOKE_REASONS.join(", ")}`);
@@ -550,10 +605,15 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
   const signer = signerFor(state, priv, ["issuing"]);
   const old = loadRevocations(state);
   if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
-  const entries = [...(old?.entries ?? []), { serial, reason, revoked_at: ts }].sort((a, b) => a.serial.localeCompare(b.serial));
-  const list = signRevocations(priv, signer.key_id, entries, ts, nextUpdateHours);
+  // A crash after the log line and before the list (review S-005): the log revokes it already, so only the list is
+  // signed again, with the reason and time of that line.
+  const logged = readLogLines(state).map((l) => JSON.parse(l) as LogEntry).find((e) => e.event === "revoke" && e.serial === serial);
+  const entry = logged ? { serial, reason: (logged.reason ?? reason) as CertRevokeReason, revoked_at: logged.ts } : { serial, reason, revoked_at: ts };
+  const entries = [...(old?.entries ?? []), entry].sort((a, b) => a.serial.localeCompare(b.serial));
+  // The log line first, so the list's log_head includes it (since 0.20).
+  if (!logged) appendLog(state, priv, signer.key_id, { event: "revoke", serial, reason }, ts);
+  const list = signRevocations(priv, signer.key_id, entries, ts, nextUpdateHours, logHeadOf(readLogLines(state)));
   writeJson(statePaths(state).revoked, list);
-  appendLog(state, priv, signer.key_id, { event: "revoke", serial, reason }, ts);
   return list;
 }
 
@@ -562,9 +622,22 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
  * the registry) before `next_update`, else every kill switch that uses this registry denies (status_stale).
  */
 export function refreshRevocations(state: string, priv: KeyObject, ts = nowIso(), nextUpdateHours = DEFAULT_NEXT_UPDATE_HOURS): RevocationList {
-  const signer = signerFor(state, priv, ["issuing"]);
+  // Since 0.20 a status key may do this: it re-signs the entries in the state folder, it never adds or drops one.
+  const signer = signerFor(state, priv, ["issuing", "status"]);
   const old = loadRevocations(state);
-  const list = signRevocations(priv, signer.key_id, old?.entries ?? [], ts, nextUpdateHours);
+  const issuer = loadIssuer(state);
+  // The list to re-sign must carry a signature by a delegated issuing or status key (review S-006). A key retired
+  // since then still counts; only a key revoked as compromised does not.
+  if (old && !listSignedByDelegated(old, issuer)) throw new Error(`the revocation list in ${state} is not signed by a delegated key: restore it from the issuer`);
+  const lines = readLogLines(state);
+  // The log chain must hold and every revoke line must be in the list, else refuse to vouch for it. Only the chain is
+  // checked here, not the line keys: a retired issuing key must not stop the refresh (review S-001).
+  const chain = logChainProblem(lines);
+  if (chain) throw new Error(`the log in ${state} is broken: ${chain}`);
+  const listed = new Set((old?.entries ?? []).map((e) => e.serial));
+  const missing = lines.map((l) => JSON.parse(l) as LogEntry).filter((e) => e.event === "revoke" && e.serial && !listed.has(e.serial)).map((e) => e.serial);
+  if (missing.length) throw new Error(`the log revokes ${missing.join(", ")} but the revocation list does not: run stet issuer revoke for it again on the issuer (it only re-signs the list) and sync the state`);
+  const list = signRevocations(priv, signer.key_id, old?.entries ?? [], ts, nextUpdateHours, logHeadOf(lines));
   writeJson(statePaths(state).revoked, list);
   return list;
 }

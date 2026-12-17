@@ -3,7 +3,7 @@ import { applyDisclosures, isPresentation } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
-import { SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
+import { logHeadProblem, SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey } from "./wba";
@@ -54,7 +54,9 @@ function requesterViews(files: string[] | undefined, roots: TrustRoots, docs: { 
   // A revocation list that is missing or does not verify is not available: a signed request then cannot be trusted
   // (requester_status_unknown, review N-3). Offline: pass --revoked <file> (and --log <file>) from the registry.
   const listCheck = docs.revoked ? verifyRevocations(docs.revoked, docs.issuer, roots.roots) : { ok: false, why: "no revocation list" };
-  const statusUnknown = listCheck.ok ? undefined : `the revocation list is not available (${listCheck.why ?? "invalid"}): pass --revoked <file> or a registry`;
+  // Since 0.20: a list whose log_head the served log does not reach is not current either (review S-002).
+  const head = listCheck.ok ? logHeadProblem(docs.revoked, docs.log) : undefined;
+  const statusUnknown = !listCheck.ok ? `the revocation list is not available (${listCheck.why ?? "invalid"}): pass --revoked <file> or a registry` : head ? `the revocation list does not match the log (${head})` : undefined;
   const logEntries = docs.log ? verifyLog(docs.log, docs.issuer, roots.roots) : undefined;
   for (const f of files) {
     let c: AgentCert;
