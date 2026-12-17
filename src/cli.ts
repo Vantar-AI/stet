@@ -26,7 +26,7 @@ import { X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
 import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
-import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha } from "./keys";
+import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha, type SigningKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
 import { mandateSigStatus, signMandate } from "./mandatesig";
@@ -233,6 +233,8 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer registry build --state <dir> --out <dir> [--url <registry url>]
   issuer registry verify <dir|url>
   --key - reads the private key from stdin, so it never touches disk.
+  In place of --root-key: --root-sign-cmd <cmd> --root-pub <pem> signs through a device (YubiKey, HSM, KMS).
+    Stet sends the bytes on stdin and wants one base64 Ed25519 signature on stdout; it checks it against --root-pub.
 
 Common: --root <dir> (default: cwd) · --json · --agent <id> (for receipts) · --no-receipt
         --mandate <id|uri|file> (or STET_MANDATE): the permission the agent acts under, recorded in receipts
@@ -1906,6 +1908,16 @@ async function issuerCommand(pos: string[], flags: Flags) {
   const sub = pos[0];
   const need = (k: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required`, flags);
   const state = () => resolve(need("state"));
+  // The root signs with a file key (--root-key, the default) or through a device command (--root-sign-cmd, since 0.20).
+  const rootSigner = async (): Promise<SigningKey> => {
+    const cmd = str(flags, "root-sign-cmd");
+    if (cmd !== undefined && str(flags, "root-key") !== undefined) fail("BAD_ARGS", "use --root-key or --root-sign-cmd, not both", flags);
+    if (cmd === undefined) return loadPrivateKey(need("root-key"));
+    const pubFile = need("root-pub");
+    if (!existsSync(pubFile)) fail("NOT_FOUND", `no such file: ${pubFile}`, flags);
+    const { commandSigner } = await import("./signcmd");
+    return commandSigner(cmd, readFileSync(pubFile, "utf8"));
+  };
   switch (sub) {
     case "keygen": {
       const role = (str(flags, "role") ?? (flags.root === true ? "root" : flags.issuing === true ? "issuing" : flags.auditor === true ? "auditor" : flags.status === true ? "status" : undefined)) as "root" | KeyRole | undefined;
@@ -1916,7 +1928,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
     case "delegate": {
       const pubFile = need("pub");
       if (!existsSync(pubFile)) fail("NOT_FOUND", `no such file: ${pubFile}`, flags);
-      const doc = delegate(state(), loadPrivateKey(need("root-key")), {
+      const doc = delegate(state(), await rootSigner(), {
         publicPem: readFileSync(pubFile, "utf8"),
         role: need("role") as KeyRole,
         keyId: need("key-id"),
@@ -2007,18 +2019,18 @@ async function issuerCommand(pos: string[], flags: Flags) {
       const domain = pos[2] ?? fail("BAD_ARGS", "missing <domain>", flags);
       if (pos[1] === "add") {
         const kinds = (str(flags, "kinds") ?? fail("BAD_ARGS", "--kinds redteam[,guardrail,…] is required", flags))!.split(",").map((x) => x.trim()).filter(Boolean);
-        const t = addTester(state(), loadPrivateKey(need("root-key")), { domain: domain!, kinds, notAfter: str(flags, "not-after") ?? addDays(today(), 365) });
+        const t = addTester(state(), await rootSigner(), { domain: domain!, kinds, notAfter: str(flags, "not-after") ?? addDays(today(), 365) });
         return out({ ok: true, domain: t.domain, kinds: t.kinds, not_after: t.not_after }, () => `Accredited ${t.domain} for ${t.kinds.join(", ")} until ${t.not_after}. Rebuild and publish the registry now.`, flags);
       }
       if (pos[1] === "remove") {
-        removeTester(state(), loadPrivateKey(need("root-key")), domain!);
+        removeTester(state(), await rootSigner(), domain!);
         return out({ ok: true, domain, removed: true }, () => `Removed ${domain} from the accredited testers. Rebuild and publish the registry now.`, flags);
       }
       return fail("BAD_ARGS", "issuer tester add|remove <domain> [--kinds redteam,…] [--not-after YYYY-MM-DD] --root-key - --state <dir>", flags);
     }
     case "revoke-key": {
       const keyId = pos[1] ?? fail("BAD_ARGS", "missing <key-id>", flags);
-      const rev = revokeKey(state(), loadPrivateKey(need("root-key")), keyId, need("reason") as KeyRevocation["reason"]);
+      const rev = revokeKey(state(), await rootSigner(), keyId, need("reason") as KeyRevocation["reason"]);
       return out({ ok: true, key_id: rev.key_id, revoked_on: rev.revoked_on }, () => `Revoked key ${rev.key_id}. Re-issue its active certificates with another key.`, flags);
     }
     case "registry": {

@@ -4,7 +4,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSyn
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { randomBytes, type KeyObject } from "node:crypto";
-import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed } from "./keys";
+import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { today } from "./spec";
 
 export const STET_ISSUER_NAME = "Vantar Group LLC (Stet)";
@@ -277,15 +277,31 @@ export function readLogLines(state: string): string[] {
 }
 
 /** Append one signed, hash-chained line to the issuance log. */
-export function appendLog(state: string, priv: KeyObject, keyId: string, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts = nowIso()): LogEntry {
+export function appendLog(state: string, priv: SigningKey, keyId: string, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts = nowIso(), beforeWrite?: () => void): LogEntry {
   // Under the state lock: two writers must not read the same last line and both append a line with the same seq.
   return withStateLock(state, () => {
     const lines = readLogLines(state);
     const last = lines[lines.length - 1];
+    // Sign first: an external signer can fail (timeout, wrong PIN). Then nothing is written.
     const entry = sealWith(priv, { v: 1 as const, seq: lines.length, ts, ...e, key_id: keyId, prev: last === undefined ? null : sha(last) });
     mkdirSync(state, { recursive: true });
+    beforeWrite?.();
     appendFileSync(statePaths(state).log, JSON.stringify(entry) + "\n");
     return entry;
+  });
+}
+
+/**
+ * A root change (since 0.20): `change` checks the issuer document and returns the new one (it must not write). Under
+ * the state lock: check, sign the log line, then write issuer.json and the line. A signature that fails (an external
+ * root signer: timeout, wrong PIN, no touch) leaves the state as it was.
+ */
+function rootChange(state: string, root: SigningKey, change: (issuer: IssuerDoc | undefined) => IssuerDoc, e: Omit<LogEntry, "v" | "seq" | "ts" | "prev" | "sig" | "key_id">, ts?: string): void {
+  withStateLock(state, () => {
+    const p = statePaths(state);
+    const next = change(existsSync(p.issuer) ? loadIssuer(state) : undefined);
+    if (!samePublicKey(next.root, publicPemOf(root))) throw new Error("this root key is not the root of the issuer.json in --state");
+    appendLog(state, root, "root", e, ts, () => writeJson(p.issuer, next));
   });
 }
 
@@ -462,7 +478,7 @@ export interface DelegateInput {
 }
 
 /** The root signs a key document and adds it to the issuer document. Creates issuer.json on first use. */
-export function delegate(state: string, rootPriv: KeyObject, input: DelegateInput): KeyDoc {
+export function delegate(state: string, rootPriv: SigningKey, input: DelegateInput): KeyDoc {
   if (!KEY_ID_RE.test(input.keyId) || input.keyId === "root" || input.keyId === "self") throw new Error("--key-id must be lowercase letters, digits, '.', '_' or '-' (not 'root' or 'self')");
   if (!KEY_ROLES.includes(input.role)) throw new Error("--role must be issuing, auditor or status");
   const from = input.validFrom ?? today();
@@ -471,14 +487,19 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
   keyFingerprint(input.publicPem); // throws on a bad key
   if (publicKeyAlg(input.publicPem) !== "ed25519") throw new Error("issuing and auditor keys must be Ed25519");
   const rootPub = publicPemOf(rootPriv);
-  const p = statePaths(state);
+  if (publicKeyAlg(rootPub) !== "ed25519") throw new Error("the root key must be Ed25519");
   mkdirSync(state, { recursive: true });
-  const issuer: IssuerDoc = existsSync(p.issuer) ? loadIssuer(state) : { v: 1, type: "stet-issuer", name: input.name ?? STET_ISSUER_NAME, root: rootPub, keys: [], revoked_keys: [] };
-  if (!samePublicKey(issuer.root, rootPub)) throw new Error("this root key is not the root of the issuer.json in --state");
-  if (issuer.keys.some((k) => k.key_id === input.keyId)) throw new Error(`key id ${input.keyId} exists already`);
-  // One key, one role (since 0.20): a status key that is also an issuing key would put a certificate key on the server.
-  if (issuer.keys.some((k) => samePublicKey(k.public_key, input.publicPem))) throw new Error("this public key is delegated already: use a new key for each role");
-  if (samePublicKey(input.publicPem, rootPub)) throw new Error("never delegate the root key to itself: make a separate issuing key");
+  // The checks run before the root signs (no PIN or touch for a request that fails) and again under the lock.
+  const check = (existing: IssuerDoc | undefined): IssuerDoc => {
+    const issuer: IssuerDoc = existing ?? { v: 1, type: "stet-issuer", name: input.name ?? STET_ISSUER_NAME, root: rootPub, keys: [], revoked_keys: [] };
+    if (!samePublicKey(issuer.root, rootPub)) throw new Error("this root key is not the root of the issuer.json in --state");
+    if (issuer.keys.some((k) => k.key_id === input.keyId)) throw new Error(`key id ${input.keyId} exists already`);
+    // One key, one role (since 0.20): a status key that is also an issuing key would put a certificate key on the server.
+    if (issuer.keys.some((k) => samePublicKey(k.public_key, input.publicPem))) throw new Error("this public key is delegated already: use a new key for each role");
+    if (samePublicKey(input.publicPem, rootPub)) throw new Error("never delegate the root key to itself: make a separate issuing key");
+    return issuer;
+  };
+  check(existsSync(statePaths(state).issuer) ? loadIssuer(state) : undefined);
   const doc = sealWith(rootPriv, {
     v: 1 as const,
     type: "stet-key" as const,
@@ -490,9 +511,10 @@ export function delegate(state: string, rootPriv: KeyObject, input: DelegateInpu
     auditor: input.role === "auditor" ? input.auditor : undefined,
     root_sha256: keyFingerprint(rootPub),
   });
-  issuer.keys.push(doc);
-  writeJson(p.issuer, issuer);
-  appendLog(state, rootPriv, "root", { event: "key", key_ref: input.keyId }, input.ts);
+  rootChange(state, rootPriv, (existing) => {
+    const issuer = check(existing);
+    return { ...issuer, keys: [...issuer.keys, doc] };
+  }, { event: "key", key_ref: input.keyId }, input.ts);
   return doc;
 }
 
@@ -524,40 +546,48 @@ const TESTER_DOMAIN_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\
 export const TESTER_KINDS = ["redteam", "guardrail", "sandbox", "monitoring", "other"];
 
 /** The root accredits a tester (or replaces its entry): signed entry in issuer.json and a `tester` log line. */
-export function addTester(state: string, rootPriv: KeyObject, input: { domain: string; kinds: string[]; notAfter: string; ts?: string }): TesterDoc {
+export function addTester(state: string, rootPriv: SigningKey, input: { domain: string; kinds: string[]; notAfter: string; ts?: string }): TesterDoc {
   if (!TESTER_DOMAIN_RE.test(input.domain)) throw new Error("the tester domain must be a lowercase DNS name like redteam.example");
   if (!input.kinds.length || input.kinds.some((k) => !TESTER_KINDS.includes(k))) throw new Error(`--kinds must be a list of ${TESTER_KINDS.join(", ")}`);
   if (!DATE_RE.test(input.notAfter)) throw new Error("--not-after must be YYYY-MM-DD");
   const issuer = loadIssuer(state);
   if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
   const doc = sealWith(rootPriv, { v: 1 as const, type: "stet-tester" as const, domain: input.domain, kinds: [...new Set(input.kinds)].sort(), not_after: input.notAfter, root_sha256: keyFingerprint(issuer.root) });
-  issuer.accredited_testers = [...(issuer.accredited_testers ?? []).filter((t) => t.domain !== input.domain), doc].sort((a, b) => (a.domain < b.domain ? -1 : 1));
-  writeJson(statePaths(state).issuer, issuer);
-  appendLog(state, rootPriv, "root", { event: "tester", key_ref: input.domain, tester_sha256: testerSha(doc), reason: `accredited: ${doc.kinds.join(",")} until ${doc.not_after}` }, input.ts);
+  rootChange(state, rootPriv, (cur) => {
+    if (!cur) throw new Error(`no issuer.json in ${state}`);
+    return { ...cur, accredited_testers: [...(cur.accredited_testers ?? []).filter((t) => t.domain !== input.domain), doc].sort((a, b) => (a.domain < b.domain ? -1 : 1)) };
+  }, { event: "tester", key_ref: input.domain, tester_sha256: testerSha(doc), reason: `accredited: ${doc.kinds.join(",")} until ${doc.not_after}` }, input.ts);
   return doc;
 }
 
 /** The root removes a tester: the entry leaves issuer.json and a `tester` log line with reason `removed` stays. */
-export function removeTester(state: string, rootPriv: KeyObject, domain: string, ts?: string): void {
-  const issuer = loadIssuer(state);
-  if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
-  if (!(issuer.accredited_testers ?? []).some((t) => t.domain === domain)) throw new Error(`${domain} is not an accredited tester`);
-  issuer.accredited_testers = (issuer.accredited_testers ?? []).filter((t) => t.domain !== domain);
-  writeJson(statePaths(state).issuer, issuer);
-  appendLog(state, rootPriv, "root", { event: "tester", key_ref: domain, reason: "removed" }, ts);
+export function removeTester(state: string, rootPriv: SigningKey, domain: string, ts?: string): void {
+  const check = (cur: IssuerDoc | undefined): IssuerDoc => {
+    if (!cur) throw new Error(`no issuer.json in ${state}: run stet issuer delegate first`);
+    if (!samePublicKey(cur.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
+    if (!(cur.accredited_testers ?? []).some((t) => t.domain === domain)) throw new Error(`${domain} is not an accredited tester`);
+    return { ...cur, accredited_testers: (cur.accredited_testers ?? []).filter((t) => t.domain !== domain) };
+  };
+  check(loadIssuer(state));
+  rootChange(state, rootPriv, check, { event: "tester", key_ref: domain, reason: "removed" }, ts);
 }
 
-/** The root revokes an issuing or auditor key (compromise, license end). */
-export function revokeKey(state: string, rootPriv: KeyObject, keyId: string, reason: KeyRevocation["reason"], ts?: string): KeyRevocation {
+/** The root revokes an issuing, auditor or status key (compromise, license end, retired). */
+export function revokeKey(state: string, rootPriv: SigningKey, keyId: string, reason: KeyRevocation["reason"], ts?: string): KeyRevocation {
   if (!KEY_REVOKE_REASONS.includes(reason)) throw new Error(`--reason must be one of ${KEY_REVOKE_REASONS.join(", ")}`);
-  const issuer = loadIssuer(state);
-  if (!samePublicKey(issuer.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
-  if (!issuer.keys.some((k) => k.key_id === keyId)) throw new Error(`unknown key ${keyId}`);
-  if (keyRevoked(issuer, keyId)) throw new Error(`key ${keyId} is revoked already`);
+  const check = (cur: IssuerDoc | undefined): IssuerDoc => {
+    if (!cur) throw new Error(`no issuer.json in ${state}: run stet issuer delegate first`);
+    if (!samePublicKey(cur.root, publicPemOf(rootPriv))) throw new Error("this root key is not the root of the issuer.json in --state");
+    if (!cur.keys.some((k) => k.key_id === keyId)) throw new Error(`unknown key ${keyId}`);
+    if (keyRevoked(cur, keyId)) throw new Error(`key ${keyId} is revoked already`);
+    return cur;
+  };
+  const issuer = check(loadIssuer(state));
   const rev = sealWith(rootPriv, { v: 1 as const, type: "stet-key-revocation" as const, key_id: keyId, revoked_on: today(), reason, root_sha256: keyFingerprint(issuer.root) });
-  issuer.revoked_keys = [...(issuer.revoked_keys ?? []), rev];
-  writeJson(statePaths(state).issuer, issuer);
-  appendLog(state, rootPriv, "root", { event: "key", key_ref: keyId, reason: `revoked: ${reason}` }, ts);
+  rootChange(state, rootPriv, (cur) => {
+    const c = check(cur);
+    return { ...c, revoked_keys: [...(c.revoked_keys ?? []), rev] };
+  }, { event: "key", key_ref: keyId, reason: `revoked: ${reason}` }, ts);
   return rev;
 }
 

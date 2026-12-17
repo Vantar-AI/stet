@@ -131,6 +131,8 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "role",
   "root",
   "root-key",
+  "root-pub",
+  "root-sign-cmd",
   "sample",
   "seed",
   "session-idle",
