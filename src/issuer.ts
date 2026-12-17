@@ -702,16 +702,25 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
   const signer = signerFor(state, priv, ["issuing"]);
   const issuer = loadIssuer(state);
   const stored = loadRevocations(state);
-  // Review P-001, N-001: a list signed by a key the root delegated stays, even when that key is now revoked as
-  // compromised (no dead end after a compromise): its entries are kept and its log_head is checked. A list whose
-  // signature does not verify is refused; only --rebuild-from-log drops it and builds the entries from the log.
+  // Review P-001, N-001, M-001: a list signed by a delegated key that is not revoked as compromised is trusted: its
+  // entries stay and its log_head is checked. A list with no valid signature, or signed by a key revoked as
+  // compromised (a thief could have signed it for a log cut back to match), is refused. With --rebuild-from-log
+  // (the operator compared the log with their own copy) the entries are built again from the log, plus the entries
+  // of a compromised-key list (extra revocations fail safe); its log_head is ignored.
   let old: RevocationList | undefined = stored;
-  if (stored && !listSignatureValid(stored, issuer)) {
-    if (!o.rebuildFromLog) throw new Error(`the revocation list in ${state} has no valid signature by a delegated key: restore it from your own copy, or check the log against your own copy and run again with --rebuild-from-log`);
-    process.stderr.write(`warning: dropping the revocation list in ${state} (no valid signature) and building it again from the log\n`);
-    old = undefined;
+  let keep: RevocationEntry[] = [];
+  if (stored) {
+    const sigOk = listSignatureValid(stored, issuer);
+    const compromised = sigOk && keyRevoked(issuer, stored.key_id)?.reason === "key_compromise";
+    if (!sigOk || compromised) {
+      const why = sigOk ? `is signed by ${stored.key_id}, which was revoked as compromised` : "has no valid signature by a delegated key";
+      if (!o.rebuildFromLog) throw new Error(`the revocation list in ${state} ${why}: restore it from your own copy, or check the log against your own copy and run again with --rebuild-from-log`);
+      process.stderr.write(`warning: the revocation list in ${state} ${why}: building it again from the log\n`);
+      keep = sigOk ? stored.entries.filter((e) => SERIAL_RE.test(e?.serial) && CERT_REVOKE_REASONS.includes(e.reason)) : [];
+      old = undefined;
+    }
   }
-  if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
+  if ([...keep, ...(old?.entries ?? [])].some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
   const before = readLogLines(state);
   logProblemBeforeSigning(state, old, before);
   // Review R-002, P-002: every trusted revoke line of the log goes into the list.
@@ -720,7 +729,7 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
   // signed again, with the reason and time of that line.
   const logged = fromLog.find((e) => e.serial === serial);
   const entry = logged ?? { serial, reason, revoked_at: ts };
-  const bySerial = new Map((old?.entries ?? []).map((e) => [e.serial, e]));
+  const bySerial = new Map([...keep, ...(old?.entries ?? [])].map((e) => [e.serial, e]));
   for (const e of fromLog) if (!bySerial.has(e.serial)) bySerial.set(e.serial, e);
   bySerial.set(serial, entry);
   const entries = [...bySerial.values()].sort((a, b) => a.serial.localeCompare(b.serial));

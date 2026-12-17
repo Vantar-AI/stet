@@ -200,7 +200,9 @@ test("after a status key compromise the issuer still revokes; the list signed by
   // The thief signs a list without the entry; then the root revokes the status key as compromised.
   writeFileSync(statePaths(s.state).revoked, JSON.stringify(signRevocations(s.sp, "status-1", [], "2026-12-02T09:00:00.000Z", 48, logHeadOf(s.log()))));
   revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
-  const list = revokeCert(s.state, s.ip, second.serial, "mandate_breach", "2026-12-02T10:00:00.000Z");
+  // Review M-001: refused without the flag; with it, the entries come from the log (and the thief's list).
+  expect(() => revokeCert(s.state, s.ip, second.serial, "mandate_breach")).toThrow(/revoked as compromised/);
+  const list = revokeCert(s.state, s.ip, second.serial, "mandate_breach", "2026-12-02T10:00:00.000Z", undefined, { rebuildFromLog: true });
   expect(list.key_id).toBe("issuing-1");
   expect(list.entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
   expect(verifyRevocations(list, s.issuer(), [s.issuer().root]).ok).toBe(true);
@@ -246,18 +248,18 @@ test("cut log + corrupted list: revoke refuses (no silent rebuild)", () => {
   expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/no valid signature/);
 });
 
-test("a list signed by a key now revoked as compromised is kept: its entries stay and its log_head is checked", () => {
+test("a list signed by a key now revoked as compromised is refused without --rebuild-from-log (review M-001)", () => {
   const s = setup();
   revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T08:00:00.000Z");
   const second = issueIntoState(s.state, req(), { level: "verified", checks: CHECKS, priv: s.ip, issued: "2026-12-01T13:00:00.000Z" });
-  refreshRevocations(s.state, s.sp, "2026-12-02T09:00:00.000Z", 48);
-  revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
+  // The thief cuts the revoke line off the log and signs an empty list whose log_head matches the cut log.
   const p = statePaths(s.state);
-  const good = readFileSync(p.log, "utf8");
-  // A log cut behind the status-signed list's head is still refused.
-  const lines = good.split("\n").filter(Boolean);
-  writeFileSync(p.log, lines.slice(0, -2).join("\n") + "\n");
-  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/does not match the last revocation list/);
-  writeFileSync(p.log, good);
-  expect(revokeCert(s.state, s.ip, second.serial, "operator_request").entries.map((e) => e.serial).sort()).toEqual([s.cert.serial, second.serial].sort());
+  const lines = readFileSync(p.log, "utf8").split("\n").filter(Boolean);
+  const cut = lines.slice(0, -1);
+  writeFileSync(p.log, cut.join("\n") + "\n");
+  writeFileSync(p.revoked, JSON.stringify(signRevocations(s.sp, "status-1", [], "2026-12-02T09:00:00.000Z", 48, logHeadOf(cut))));
+  revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
+  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request")).toThrow(/revoked as compromised/);
+  // With the flag (the operator checked the log against their own copy first) the revoke runs.
+  expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request", undefined, undefined, { rebuildFromLog: true })).not.toThrow();
 });
