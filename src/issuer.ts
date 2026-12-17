@@ -716,11 +716,12 @@ export function revokeCert(state: string, priv: KeyObject, serial: string, reaso
       const why = sigOk ? `is signed by ${stored.key_id}, which was revoked as compromised` : "has no valid signature by a delegated key";
       if (!o.rebuildFromLog) throw new Error(`the revocation list in ${state} ${why}: restore it from your own copy, or check the log against your own copy and run again with --rebuild-from-log`);
       process.stderr.write(`warning: the revocation list in ${state} ${why}: building it again from the log\n`);
-      keep = sigOk ? stored.entries.filter((e) => SERIAL_RE.test(e?.serial) && CERT_REVOKE_REASONS.includes(e.reason)) : [];
+      keep = sigOk ? stored.entries.filter((e) => SERIAL_RE.test(e?.serial) && CERT_REVOKE_REASONS.includes(e.reason) && typeof e.revoked_at === "string") : [];
       old = undefined;
     }
   }
-  if ([...keep, ...(old?.entries ?? [])].some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
+  // Review K-001: a serial only in a rebuilt compromised list is not "revoked already": the list is signed again.
+  if (old?.entries.some((e) => e.serial === serial)) throw new Error(`${serial} is revoked already`);
   const before = readLogLines(state);
   logProblemBeforeSigning(state, old, before);
   // Review R-002, P-002: every trusted revoke line of the log goes into the list.

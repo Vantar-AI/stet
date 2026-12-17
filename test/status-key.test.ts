@@ -263,3 +263,14 @@ test("a list signed by a key now revoked as compromised is refused without --reb
   // With the flag (the operator checked the log against their own copy first) the revoke runs.
   expect(() => revokeCert(s.state, s.ip, second.serial, "operator_request", undefined, undefined, { rebuildFromLog: true })).not.toThrow();
 });
+
+// Review K-001: the rebuild must not dead-end when the compromised list already holds the serial.
+test("rebuild works when the compromised list already lists the serial being revoked", () => {
+  const s = setup();
+  writeFileSync(statePaths(s.state).revoked, JSON.stringify(signRevocations(s.sp, "status-1", [{ serial: s.cert.serial, reason: "operator_request", revoked_at: "2026-12-02T09:00:00.000Z" }], "2026-12-02T09:00:00.000Z", 48, logHeadOf(s.log()))));
+  revokeKey(s.state, s.rootKey, "status-1", "key_compromise");
+  const list = revokeCert(s.state, s.ip, s.cert.serial, "operator_request", "2026-12-02T10:00:00.000Z", undefined, { rebuildFromLog: true });
+  expect(list.key_id).toBe("issuing-1");
+  expect(list.entries.map((e) => e.serial)).toEqual([s.cert.serial]);
+  expect(verifyLog(s.log(), s.issuer(), [s.issuer().root]).entries.some((e) => e.event === "revoke" && e.serial === s.cert.serial)).toBe(true);
+});
