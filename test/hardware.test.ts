@@ -495,12 +495,16 @@ test("F-3: P-256 keys are refused for issuer, root, auditor, person, tester and 
   expect(trustedKey(withP, "p-2", [root.publicPem]).ok).toBe(false);
   expect(trustedKey(withP, "e-1", [root.publicPem]).ok).toBe(true);
   // A P-256 root: its key documents never verify.
+  // Since 0.20 the issuer side refuses it before it signs; a hand-made document must still fail at the verifier.
   const proot = join(tmp, "iss-p");
-  delegate(proot, pk as never, { publicPem: generateEd25519().publicPem, role: "auditor", keyId: "a-1", validUntil: "2027-12-31", auditor: "auditor:x" });
-  expect(trustedKey(loadIssuer(proot), "a-1", [p.publicPem]).ok).toBe(false);
+  expect(() => delegate(proot, pk as never, { publicPem: generateEd25519().publicPem, role: "auditor", keyId: "a-1", validUntil: "2027-12-31", auditor: "auditor:x" })).toThrow(/root key must be Ed25519/);
+  const pFp = keyFingerprint(p.publicPem);
+  const aDoc = sealWith(pk as never, { v: 1 as const, type: "stet-key" as const, key_id: "a-1", role: "auditor" as const, public_key: generateEd25519().publicPem, not_before: "2026-01-01", not_after: "2027-12-31", auditor: "auditor:x", root_sha256: pFp });
+  const tDoc = sealWith(pk as never, { v: 1 as const, type: "stet-tester" as const, domain: "redteam.example", kinds: ["redteam"], not_after: "2027-12-31", root_sha256: pFp });
+  const pIssuer = { v: 1 as const, type: "stet-issuer" as const, name: "x", root: p.publicPem, keys: [aDoc], revoked_keys: [], accredited_testers: [tDoc] };
+  expect(trustedKey(pIssuer, "a-1", [p.publicPem]).ok).toBe(false);
   // Tester accreditation signed by a P-256 root does not count.
-  addTester(proot, pk as never, { domain: "redteam.example", kinds: ["redteam"], notAfter: "2027-12-31" });
-  expect(testerAccredited(loadIssuer(proot), [p.publicPem], "redteam.example", "redteam", "2026-12-10").ok).toBe(false);
+  expect(testerAccredited(pIssuer, [p.publicPem], "redteam.example", "redteam", "2026-12-10").ok).toBe(false);
   // People: a P-256 person key is refused when added and when loaded.
   const folder = folderWith(generateEd25519(), join(tmp, "people"));
   expect(() => addPerson(folder, "person:a@x.example", p.publicPem)).toThrow(/Ed25519/);

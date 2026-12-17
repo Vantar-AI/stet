@@ -11,6 +11,10 @@ Who holds which Stet key, where, and what happens when one is lost. Public keys 
 | Status | status (since 0.20) | matproof-prod, file mode 0600 | the revocation list only, every 12 h, `next_update` 48 h | 1 year | Root revokes it and delegates a new one; it cannot issue anything |
 | Auditor | auditor | each licensed auditor | their clients' certificates | 1 year | Root revokes it (also at license end) |
 
+Hardware is optional. Any issuer may keep its root key in a file (`--root-key`) or in a device (`--root-sign-cmd`,
+AGENT-CERT.md, Where the root key lives). Vantar uses two YubiKeys for its own root because the registry root is the
+top of the trust chain.
+
 Rules:
 
 - The root never touches a server or CI. It signs only key documents, key revocations, the tester list and root rotations.

@@ -110,6 +110,21 @@ Stet root (pinned in the verifier)
 - An `auditor` key carries `auditor: auditor:<id>`. Its certificates must name the same `auditor.id`.
 - A `status` key (since 0.20) may sign only the revocation list, so the job that re-signs it every few hours can run on a server without a key that can issue. A certificate or a log line signed by a status key is `untrusted_issuer` or a bad log line. One public key has one role: `stet issuer delegate` refuses a key that is delegated already. Verifiers before 0.20 do not know the role and reject a list signed by a status key (`bad_revocation_list`): a registry switches to a status key only after its users run 0.20.
 
+### Where the root key lives (since 0.20)
+
+The root key can be a file or a device. Both give the same signatures and the same files; a verifier cannot see the difference.
+
+- File key (default): `--root-key <file>` or `--root-key -` (stdin, for example from a password manager).
+- Device (optional, for example a YubiKey, an HSM or a cloud KMS): `--root-sign-cmd <cmd> --root-pub <pem>` on `issuer delegate`, `issuer revoke-key` and `issuer tester add|remove`. The two flags together replace `--root-key`; both at once is an error.
+- `<cmd>` is plain words (`/usr/local/bin/my-signer --slot 9c`) or a JSON array of strings (`["/path with space/signer","9c"]`). Stet runs it without a shell; shell characters in the word form are refused.
+- Protocol: Stet writes the exact bytes to sign to the command's stdin. They are the canonical JSON of the key document, tester entry, key revocation or log line, so a helper can show them before the person touches the key. The environment has `STET_SIGN_KEY_SHA256` (fingerprint of `--root-pub`). The command prints one base64 Ed25519 signature (64 bytes) on stdout and exits 0. stderr goes to the terminal; a helper that asks for a PIN reads it from `/dev/tty`. The timeout is 60 seconds per signature.
+- `<cmd>` must start with an absolute path. The command inherits the environment (a cloud KMS helper needs its credentials), so use a helper you trust. On timeout Stet kills the command, not its children: a shell-script helper must `exec` the signing tool.
+- Stet checks every signature against `--root-pub` before it writes. One root change needs two signatures: the document, then its log line. Stet writes `issuer.json` and the log line only after both pass, so a timeout, a wrong PIN, a broken helper or a signature by another key leaves the state as it was. Checks that can fail (unknown key, duplicate key id, another root) run before the first signature.
+- Write order: the new `issuer.json` goes to a temp file, the log line is appended, then the temp file replaces `issuer.json`. A crash between the two leaves a log line for a change that is not in `issuer.json` (the key is not trusted; run the step again), never a key or revocation without its log line.
+- If the second signature fails, the device (or a KMS audit log) has seen a root-signed key document or key revocation that was never published. It counts only inside a served `issuer.json`, so it has no effect.
+- The log line is signed under the state lock. While the device waits for a PIN or a touch, `issuer issue`, `renew` or `revoke` on the same state wait up to 15 seconds and then fail with "locked". Do not issue during a root change.
+- Hardware is not required and gives no other level today. A hardware claim for issuer keys that verifiers can check is planned (plan-external-signer.md, Part 2).
+
 ### Issuer rule: never remove, only revoke
 
 Never remove a key document or a key revocation from the issuer document. To stop a key, revoke it (`stet issuer revoke-key`). Kill-switch caches (`.stet/cache/status.json`, [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)) remember every key and key revocation they have seen. An issuer document without one of them looks like a rollback, and every `stet act check --cert` with such a cache denies with `status_rollback` until the cache is cleared.
