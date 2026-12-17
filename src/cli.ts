@@ -226,6 +226,7 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
              [--hide f1,f2 --disclosures-out <file>]   Hide fields behind salted hashes; the operator gets the disclosures
   issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
+                               (0.22) a certificate with a Web Bot Auth key needs a passing wba_key_possession check
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir> [--next-update 24h]
                                [--rebuild-from-log]: only when the stored list has no valid signature and the log matches your own copy
   issuer refresh-status --key - --state <dir> [--next-update 24h]   Sign the revocation list again (new next_update).
