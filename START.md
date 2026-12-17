@@ -1,6 +1,6 @@
 # Start here
 
-This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.19.0.
+This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.20.0.
 
 The checks never call an LLM. Only `stet agent behave` (an optional behaviour test) sends prompts, to the agent or model endpoint you name. Stet is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
 
@@ -78,7 +78,7 @@ Then:
 ```bash
 stet check                      # what cannot be trusted right now; exit 1 on errors
 stet search "pro plan price"    # only valid facts; withheld ones are listed with the reason
-stet receipts verify            # every read and attest left a signed receipt: {"ok": true, "count": 2}
+stet receipts verify            # every attest, sign and read left a signed receipt: {"ok": true, "count": 3}
 ```
 
 Run `stet renew` on a schedule and `stet check --strict` in CI. Each finding from `stet check` carries the command that fixes it (`fix`).
@@ -133,7 +133,9 @@ stet act record --action issue_refund --agent agent:example.com/support-bot \
 **Sign the mandate** (since 0.20). `signed_by` alone is a name. The person it names signs the mandate with the key listed for them in `.stet/people.yml`:
 
 ```bash
-stet mandate sign mandate.json --by person:owner@example.com --key ~/.stet-person/person.pem
+stet person keygen --out ~/.stet-owner             # the owner's own key, once
+stet person add person:owner@example.com --pub ~/.stet-owner/person.pub.pem
+stet mandate sign mandate.json --by person:owner@example.com --key ~/.stet-owner/person.pem
 # writes mandate.json.sig.json; the mandate file itself does not change
 stet mandate verify mandate.json
 # ✓ signed by person:owner@example.com; exit 1 for "not signed" or "bad"
