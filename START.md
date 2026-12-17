@@ -1,6 +1,6 @@
 # Start here
 
-This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.20.0.
+This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.21.0.
 
 The checks never call an LLM. Only `stet agent behave` (an optional behaviour test) sends prompts, to the agent or model endpoint you name. Stet is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
 
