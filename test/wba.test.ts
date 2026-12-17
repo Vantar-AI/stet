@@ -66,7 +66,7 @@ test("an agent certificate binds the Web Bot Auth key; verify checks the operato
   const req = buildRequest(op, { ...input, wbaKey: web.publicPem });
   const keyid = jwkThumbprint(jwkFromPem(web.publicPem));
   expect(req.agent.web_bot_auth).toEqual({ keyid, directory: "https://acme.example/.well-known/http-message-signatures-directory" });
-  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain", "wba_key_possession"].map((id) => ({ id, result: "pass" as const }));
   const cert = issueIntoState(state, req, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base });
   buildRegistry(state, reg, { url: base });
   mkdirSync(join(reg, "domains", "acme.example"), { recursive: true });
@@ -107,7 +107,7 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.example/refund-bot", actions: ["issue_refund"], limits: [{ action: "issue_refund", max_per_action: "50.00", currency: "USD" }], signed_by: "person:jane@acme.example" }));
   const key = generateEd25519();
   const keyid = jwkThumbprint(jwkFromPem(key.publicPem));
-  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain", "wba_key_possession"].map((id) => ({ id, result: "pass" as const }));
   const issue = (id: string, wbaKey?: string) => issueIntoState(state, buildRequest(op, { id, name: id, operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, ...(wbaKey ? { wbaKey } : {}) }), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base });
   const cert = issue("agent:acme.example/refund-bot", key.publicPem);
   const plain = issue("agent:acme.example/other-bot");
@@ -156,6 +156,14 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   const twinA = issue("agent:acme.example/twin-a", key2.publicPem);
   expect(() => issue("agent:acme.example/twin-b", key2.publicPem)).toThrow(/already bound to agent:acme.example\/twin-a/);
   issue("agent:acme.example/again", key.publicPem); // the revoked refund bot's key may be bound again
+  // Review R-002: renew runs the same check (a material change may swap the key).
+  const twinC = issue("agent:acme.example/twin-c", generateEd25519().publicPem);
+  const { renewIntoState } = await import("../src/agentcert");
+  const swap = buildRequest(op, { id: "agent:acme.example/twin-c", name: "agent:acme.example/twin-c", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, wbaKey: key2.publicPem });
+  expect(() => renewIntoState(state, twinC.serial, swap, { reason: "scheduled", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base })).toThrow(/already bound to agent:acme.example\/twin-a/);
+  // Review E-004: a certificate that binds a Web Bot Auth key needs the issuer's wba_key_possession check.
+  const noPossession = CHECKS.filter((c) => c.id !== "wba_key_possession");
+  expect(() => issueIntoState(state, buildRequest(op, { id: "agent:acme.example/np", name: "np", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, wbaKey: generateEd25519().publicPem }), { level: "verified", checks: noPossession, priv: privateKeyFromPem(issuing.privatePem), registry: base })).toThrow(/wba_key_possession/);
   // A state that has two anyway (made outside issueIntoState): the build leaves the key out and warns, and still publishes.
   const certsDir = join(state, "certs");
   const twinB = { ...twinA, serial: twinA.serial.replace(/\d+$/, (d) => String(Number(d) + 900).padStart(d.length, "0")), agent: { ...twinA.agent, id: "agent:acme.example/twin-b" } };

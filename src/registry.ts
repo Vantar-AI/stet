@@ -293,8 +293,10 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   for (const s of logged) if (s && !serials.includes(s)) problems.push(`${s} is in the log but not in the index`);
   const agents: RegistryCheck["agents"] = [];
   const certKey = new Map<string, string>();
+  const docs = new Map<string, RegistryAgentDoc | undefined>(); // read once, used by every loop below (review R-004)
   for (const serial of serials) {
     const d = SERIAL_RE.test(serial) ? parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial)) : undefined;
+    docs.set(serial, d);
     if (d?.certificate?.issuer?.key_id) certKey.set(serial, d.certificate.issuer.key_id);
   }
   const superseded = supersededSerials(l.entries, issuer, (s) => certKey.get(s));
@@ -331,12 +333,15 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   // Every active current certificate with a Web Bot Auth key is in the keyid index, unless two agents claim the key.
   const wbaActive = new Map<string, string[]>();
   for (const serial of serials.filter((s) => SERIAL_RE.test(s))) {
-    const d = parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial));
+    const d = docs.get(serial);
     const k = d?.certificate?.agent?.web_bot_auth?.keyid;
     if (k && index?.agents?.[d!.certificate.agent.id] === serial && statusOf(d!.certificate, revoked, on, superseded).status === "active") wbaActive.set(k, [...(wbaActive.get(k) ?? []), serial]);
   }
   for (const [k, s] of wbaActive) {
-    if (s.length > 1) warnings.push(`Web Bot Auth key ${k} is named by ${s.join(" and ")}`);
+    if (s.length > 1) {
+      warnings.push(`Web Bot Auth key ${k} is named by ${s.join(" and ")}`);
+      if (index?.wba?.[k] !== undefined) problems.push(`wba index: key ${k} is listed, but ${s.join(" and ")} both name it`);
+    }
     else if (index?.wba?.[k] !== s[0]) problems.push(`wba index: active ${s[0]} with key ${k} is not listed`);
   }
   if (!revoked && serials.length) problems.push(`missing ${PATHS.revoked}`);

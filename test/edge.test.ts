@@ -59,7 +59,7 @@ test("edge: signed + certified passes with Stet headers; forged headers, replay,
   delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "t-issuing-1", validUntil: "2027-12-31" });
   const mandate = join(tmp, "mandate.json");
   writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.example/refund-bot", actions: ["issue_refund"], limits: [{ action: "issue_refund", max_per_action: "50.00", currency: "USD" }], human_approval_over: "40.00 USD", signed_by: "person:jane@acme.example" }));
-  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain", "wba_key_possession"].map((id) => ({ id, result: "pass" as const }));
   const cert = issueIntoState(state, buildRequest(op, { id: "agent:acme.example/refund-bot", name: "Refund bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, wbaKey: web.publicPem }), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base });
   buildRegistry(state, reg, { url: base });
   mkdirSync(join(reg, "domains", "acme.example"), { recursive: true });
@@ -114,6 +114,15 @@ test("edge: signed + certified passes with Stet headers; forged headers, replay,
   // A Web Bot Auth agent without a Stet certificate: passed on as "none" (the site decides).
   expect((await edge(await signed(generateEd25519().privatePem))).status).toBe(200);
   expect(seen.at(-1)!.get("stet-status")).toBe("none");
+
+  // Review R-001: a full nonce list refuses new signed requests (503); it never drops a live nonce, so no replay.
+  const small = stetEdge({ stet: { registry: base, roots: { roots: [root.publicPem], source: "override" }, on: "2026-12-10", wellKnown: (d) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d) => `${base}/domains/${d}/wba.json` }, directory: (d) => `${base}/domains/${d}/wba.json`, maxNonces: 2, now: () => clock, origin: () => new Response("ok") });
+  const first = await signed(web.privatePem);
+  const again = new Request(first.url, { headers: first.headers });
+  expect((await small(first)).status).toBe(200);
+  expect((await small(await signed(web.privatePem))).status).toBe(200);
+  expect((await small(await signed(web.privatePem))).status).toBe(503);
+  expect((await small(again)).status).toBe(401);
 
   // Revoked: within the cache time the old answer stands; after it, 403.
   revokeCert(state, privateKeyFromPem(issuing.privatePem), cert.serial, "operator_request");

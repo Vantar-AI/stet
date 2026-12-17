@@ -551,6 +551,9 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (failed.length) throw new Error(`checks did not pass: ${failed.join(", ")}`);
   const missing = REQUIRED_CHECKS[o.level].filter((id) => !checks.some((c) => c.id === id));
   if (missing.length) throw new Error(`missing checks for ${o.level}: ${missing.join(", ")}`);
+  // Since 0.22 (review E-004): the request proves the receipt key only. A bound Web Bot Auth key needs the issuer's
+  // own check that the operator holds it (one request signed with that key), recorded so it cannot be skipped.
+  if (req.agent.web_bot_auth && !checks.some((c) => c.id === "wba_key_possession")) throw new Error("the certificate binds a Web Bot Auth key: add a passing wba_key_possession check (the operator sent one request signed with that key)");
   if (!samePublicKey(publicPemOf(o.priv), o.keyDoc.public_key)) throw new Error("the private key does not match the key document");
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
@@ -625,6 +628,18 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
   return withStateLock(state, () => issueIntoStateLocked(state, req, o));
 }
 
+/**
+ * Since 0.22 (review E-004, R-002): one Web Bot Auth key belongs to one agent. A key that another agent's certificate
+ * (not revoked, not expired; a replaced one too, until it expires) already names is refused, on issue and on renew.
+ */
+function wbaKeyClash(state: string, req: AgentRequest, logEntries: LogEntry[], issued: string): void {
+  const keyid = req.agent.web_bot_auth?.keyid;
+  if (!keyid) return;
+  const revokedNow = new Set([...(loadRevocations(state)?.entries.map((e) => e.serial) ?? []), ...logEntries.filter((e) => e.event === "revoke").map((e) => e.serial)]);
+  const clash = listCerts(state).find((c) => c.agent.web_bot_auth?.keyid === keyid && c.agent.id !== req.agent.id && !revokedNow.has(c.serial) && c.expires >= issued.slice(0, 10));
+  if (clash) throw new Error(`the Web Bot Auth key ${keyid} is already bound to ${clash.agent.id} (${clash.serial}, until ${clash.expires} unless revoked): one key, one agent`);
+}
+
 function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial"> & { serial?: string }): AgentCert {
   const keyDoc = signerFor(state, o.priv);
   const issuer = loadIssuer(state);
@@ -640,14 +655,7 @@ function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOpt
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
   const logEntries = logCheck.entries;
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
-  // Since 0.22 (review E-004): one Web Bot Auth key belongs to one agent. A key that another agent's certificate
-  // (not revoked, not expired) already names is refused: the edge lookup by keyid must have one answer.
-  const wbaKeyid = req.agent.web_bot_auth?.keyid;
-  if (wbaKeyid) {
-    const revokedNow = new Set([...(loadRevocations(state)?.entries.map((e) => e.serial) ?? []), ...logEntries.filter((e) => e.event === "revoke").map((e) => e.serial)]);
-    const clash = listCerts(state).find((c) => c.agent.web_bot_auth?.keyid === wbaKeyid && c.agent.id !== req.agent.id && !revokedNow.has(c.serial) && c.expires >= issued.slice(0, 10));
-    if (clash) throw new Error(`the Web Bot Auth key ${wbaKeyid} is already bound to ${clash.agent.id} (${clash.serial}): one key, one agent`);
-  }
+  wbaKeyClash(state, req, logEntries, issued);
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
   const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
@@ -855,6 +863,7 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
   if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
   const level = o.level ?? old.level;
   const issued = o.issued ?? nowIso();
+  wbaKeyClash(state, req, logCheck.entries, issued);
   const day = issued.slice(0, 10);
   // Anything but the build that differs from the old certificate makes the change material (review G-003):
   // a new mandate, operator detail, facts key or agent field must pass all checks again.

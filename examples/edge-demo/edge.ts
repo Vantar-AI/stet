@@ -25,7 +25,8 @@ export interface EdgeOptions {
   directory?: (domain: string) => string; // where the operator's key directory is (default https://<domain>/.well-known/...)
   maxAgeMs?: number; // how long one registry answer is reused; default 300 s, the --status-max-age default
   failMs?: number; // how long "registry not reachable" is reused; default 10 s (review E-003)
-  maxEntries?: number; // cache size limit, oldest entries go first; default 10 000 (review E-002)
+  maxEntries?: number; // lookup cache size limit, oldest entries go first; default 10 000 (review E-002)
+  maxNonces?: number; // nonces still inside their window; when full, new signed requests get 503 (review R-001); default 100 000
   signatureMaxAgeS?: number; // oldest accepted signature (created); default 300 s (review E-005)
   requiredComponents?: string[]; // e.g. ["@authority", "@method", "@path"] to make the signature cover the request
   now?: () => number;
@@ -57,10 +58,13 @@ export function stetEdge(o: EdgeOptions) {
   const failMs = Math.min(o.failMs ?? 10_000, maxAge);
   const maxEntries = o.maxEntries ?? 10_000;
   const sigMaxAge = o.signatureMaxAgeS ?? 300;
+  const maxNonces = o.maxNonces ?? 100_000;
   const now = o.now ?? Date.now;
   // Both maps are bounded: a Map keeps insertion order, so the first key is the oldest one.
   const cache = new Map<string, Lookup>();
-  const nonces = new Map<string, number>(); // nonce -> time (ms) after which the signature is too old anyway
+  // nonce -> time (ms) after which the signature is too old anyway. A nonce is never dropped before that time,
+  // or its request could be replayed (review R-001): when the list is full, the edge refuses new signed requests.
+  const nonces = new Map<string, number>();
   const bounded = <V>(m: Map<string, V>, k: string, v: V) => {
     m.delete(k);
     m.set(k, v);
@@ -107,11 +111,13 @@ export function stetEdge(o: EdgeOptions) {
     // Every key the resolver looked up (a request may carry several signatures, review E-007).
     const looked: Lookup[] = [];
     let seen: Lookup | undefined;
+    let full = false;
     const t = now();
-    if (t - pruned > 60_000) {
+    const prune = () => {
       for (const [n, until] of nonces) if (until < t) nonces.delete(n);
       pruned = t;
-    }
+    };
+    if (t - pruned > 60_000) prune();
     try {
       await verify(req, {
         maxAge: sigMaxAge,
@@ -125,10 +131,16 @@ export function stetEdge(o: EdgeOptions) {
         },
         validate: ({ nonce, created, expires }) => {
           if (!nonce || nonces.has(nonce)) return false;
-          bounded(nonces, nonce, Math.min(expires.getTime(), created.getTime() + sigMaxAge * 1000));
+          if (nonces.size >= maxNonces) prune();
+          if (nonces.size >= maxNonces) {
+            full = true;
+            return false;
+          }
+          nonces.set(nonce, Math.min(expires.getTime(), created.getTime() + sigMaxAge * 1000));
         },
       });
     } catch (e) {
+      if (full) return new Response("busy\n", { status: 503, headers: { "retry-after": "5", "stet-status": "busy" } });
       const bad = looked.find((l) => l.kind === "invalid");
       if (bad) return deny(403, `stet certificate not valid: ${bad.why}`, bad.check?.agent ? { "stet-agent": bad.check.agent } : {});
       const down = looked.find((l) => l.kind === "unavailable");
