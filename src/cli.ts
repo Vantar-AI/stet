@@ -226,6 +226,7 @@ Issuer (Vantar Group LLC and licensed auditors; useless without a Stet key):
   issuer renew <old-serial> <request.json> --reason build_change|scheduled --checks checks.yml --key - --state <dir> [--level ..]
                                New certificate that replaces the old one (minor build change: same expiry, needs behavior_retest)
   issuer revoke <serial> --reason key_compromise|mandate_breach|operator_request|non_payment|misstatement --key - --state <dir> [--next-update 24h]
+                               [--rebuild-from-log]: only when the stored list has no valid signature and the log matches your own copy
   issuer refresh-status --key - --state <dir> [--next-update 24h]   Sign the revocation list again (new next_update).
                                The key may be an issuing key or a status key (since 0.20: it can sign only this list)
                                Run it and publish the registry before next_update, else kill switches deny (status_stale)
@@ -2008,7 +2009,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
     }
     case "revoke": {
       const serial = pos[1] ?? fail("BAD_ARGS", "missing <serial>", flags);
-      const list = revokeCert(state(), loadPrivateKey(need("key")), serial, need("reason") as CertRevokeReason, undefined, parseNextUpdate(str(flags, "next-update")));
+      const list = revokeCert(state(), loadPrivateKey(need("key")), serial, need("reason") as CertRevokeReason, undefined, parseNextUpdate(str(flags, "next-update")), { rebuildFromLog: flags["rebuild-from-log"] === true });
       return out({ ok: true, serial, revoked: list.entries.length }, () => `Revoked ${serial}. Rebuild and publish the registry now.`, flags);
     }
     case "refresh-status": {

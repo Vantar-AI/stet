@@ -1,0 +1,53 @@
+// Review R-001 (0.20 pre-release): the shipped JSON schemas must accept every artefact the code writes, not only
+// list the same field names. Full JSON Schema 2020-12 validation of the vectors with ajv.
+import { expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import Ajv2020 from "ajv/dist/2020";
+import { delegate } from "../src/issuer";
+import { generateEd25519, privateKeyFromPem } from "../src/keys";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+
+const SCHEMA = join(import.meta.dir, "..", "schema");
+const ajv = new Ajv2020({ strict: false, allErrors: true });
+const validator = (n: string) => ajv.compile(JSON.parse(readFileSync(join(SCHEMA, n), "utf8")));
+const cert = validator("agent-cert.v1.schema.json");
+const issuer = validator("issuer.v1.schema.json");
+const logEntry = validator("log-entry.v1.schema.json");
+const json = (p: string) => JSON.parse(readFileSync(p, "utf8"));
+const ok = (v: ReturnType<typeof validator>, doc: unknown, what: string) => {
+  const r = v(doc);
+  if (!r) throw new Error(`${what}: ${ajv.errorsText(v.errors)}`);
+  expect(r).toBe(true);
+};
+
+test("certificate vectors with a mandate signature and key_sha256 pass the certificate schema", () => {
+  const dir = join(import.meta.dir, "vectors", "mandate-sig");
+  for (const f of ["signed.json", "bad-mandate-sig.json"]) ok(cert, json(join(dir, f)), f);
+  ok(issuer, json(join(dir, "issuer.json")), "mandate-sig/issuer.json");
+  for (const l of readFileSync(join(dir, "log.jsonl"), "utf8").split("\n").filter(Boolean)) ok(logEntry, JSON.parse(l), "mandate-sig log line");
+});
+
+test("the main certificate vectors pass the certificate schema", () => {
+  const dir = join(import.meta.dir, "vectors", "agent-cert");
+  ok(cert, json(join(dir, "valid.json")), "agent-cert/valid.json");
+});
+
+test("an issuer document with a status key passes the issuer schema", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "stet-schema-"));
+  try {
+    const root = privateKeyFromPem(generateEd25519().privatePem);
+    delegate(tmp, root, { publicPem: generateEd25519().publicPem, role: "issuing", keyId: "issuing-1", validUntil: "2099-12-31" });
+    delegate(tmp, root, { publicPem: generateEd25519().publicPem, role: "status", keyId: "status-1", validUntil: "2099-12-31" });
+    ok(issuer, json(join(tmp, "issuer.json")), "issuer with status key");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("the schema still rejects an unknown field in mandate.signature and a bad key_sha256", () => {
+  const c = json(join(import.meta.dir, "vectors", "mandate-sig", "signed.json"));
+  expect(cert({ ...c, mandate: { ...c.mandate, signature: { ...c.mandate.signature, extra: 1 } } })).toBe(false);
+  expect(cert({ ...c, checks: c.checks.map((x: { id: string }) => (x.id === "mandate_signed" ? { ...x, key_sha256: "XYZ" } : x)) })).toBe(false);
+});
