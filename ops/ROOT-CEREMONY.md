@@ -31,6 +31,16 @@ Status: not done. Owner: Malte. Decision: `~/Business/VantarGroup/Projects/Stet/
 8. After the release is live: delete the old root from 1Password, shred its paper backup. YubiKey B goes to the safe.
 9. Write the record (step 1 plus all fingerprints, no private data) into `KEY-MANAGEMENT.md` and merge it.
 
+## Keeping the two YubiKeys (Malte, 17.12.2026)
+
+- A and B are two separate root keys, both pinned. Never keep them in the same place: A with Malte, B in a safe in
+  another location (bank box or family in Germany).
+- A lost key does not leak the root: it needs the PIN, and PIV locks after 3 wrong tries.
+- Once a year: sign a test with each key (`stet issuer` dry run in a scratch state) to prove both still work.
+- PIN, PUK and management key: on paper in the safe with B, never in 1Password next to the issuing key.
+- Losing both: no new delegation or key revocation is possible. The issuing key works until it expires (1 year);
+  recovery is a new root and a release every user must install.
+
 ## If something goes wrong
 
 - A YubiKey is lost: the other one still signs. Revoke-key is not needed for a root; rotate the lost root out in the
