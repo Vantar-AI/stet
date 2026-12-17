@@ -62,6 +62,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `args_rules_sha256` | with `args_checked` | (0.15) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
+| `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -307,6 +308,30 @@ Limits:
 - A revocation takes up to `--status-max-age` seconds to stop the agent.
 - Someone who can replay an old registry snapshot keeps a revoked agent running until the old list's `next_update` plus 5 minutes, at most (24 hours by default), also with no cache.
 - `fetched_at` in the cache is not signed. Someone who can write to `.stet/` can keep an old cache in use until its list's `next_update`, or delete the STOP file. They cannot remove a revocation from a list or log the cache has seen. The kill switch stops an agent that runs its hooks. It does not stop someone who can change the hooks or the folder.
+
+## Status at decision time (since 0.21)
+
+A gateway receipt names the revocation list the kill switch used for that call:
+
+```json
+"status": {
+  "source": "registry",
+  "fetched_at": "2026-12-17T03:40:00.000Z",
+  "list_key": "stet-issuing-2026-1",
+  "list_updated": "2026-12-17T02:00:05.525Z",
+  "list_sha256": "<sha256 of the canonical list>"
+}
+```
+
+- `source`: `registry` (read for this call) or `cache` (`.stet/cache/status.json`, within `--status-max-age`).
+- `fetched_at`: when THIS gateway folder fetched the list. It is the gateway's own time, not a time the list's issuer wrote, so the issuer cannot move it later. Each gateway folder has its own cache and its own time: for an auditor, the time that counts is the one of the folder that decided.
+- `list_key`, `list_updated`: the list's signing key and signed time. `list_sha256`: which list exactly, so an auditor with the issuer's lists can see which entries the gateway had.
+- The member is signed with the receipt. A self-declared certificate (no registry) gives no `status`. Receipts before 0.21 have none and still verify.
+- A bad shape (unknown member, a time that is not ISO UTC, `fetched_at` after `ts`) is `bad_act`.
+
+A revocation acts from the time the deciding gateway fetched a list that carries it, never from `revoked_at` alone (a date the issuer writes). With `status`, an auditor can place each call: before the revocation, in the window between the revocation and the gateway's fetch of a list with it, or after. After should not happen: `stet agent verify --receipts` with a list that revokes the certificate warns `acted_after_revocation` for each call that ran (outcome `ok`, `error` or `unknown`, decision not `deny`) with a list signed at or after the entry's `revoked_at`. Stet lists only grow, so such a list carried the entry.
+
+Limits: the times are the gateway's claim, signed with the gateway key. Someone who holds that key can write any `status`. `stet act record` (outside the gateway) writes no `status` yet.
 
 ## Signature
 

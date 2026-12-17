@@ -1324,6 +1324,12 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       if (head) add("bad_revocation_list", head);
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
       if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
+      // Since 0.21: an action that ran although the deciding gateway already held a list with this revocation.
+      // Lists only grow (AGENT-CERT.md, Revocation), so a list signed at or after revoked_at carries the entry.
+      if (hit && o.receipts) {
+        const after = actedAfterRevocation(o.receipts, hit.revoked_at);
+        if (after.length) warnings.push(`acted_after_revocation: ${after.length} act receipt${after.length === 1 ? "" : "s"} ran with a revocation list from ${hit.revoked_at} or later, which already revoked this certificate (first ${after[0]})`);
+      }
       const nu = o.revoked.next_update;
       const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
       if (typeof nu === "string" && nowMs > Date.parse(nu)) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
@@ -1367,3 +1373,25 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
 }
 
+
+/**
+ * Since 0.21: ids of act receipts that ran (outcome ok, error or unknown; decision not deny) with a `status` list
+ * signed at or after `revokedAt`. Such a list already held the revocation: "should not happen" (RECEIPTS.md).
+ */
+export function actedAfterRevocation(lines: string[], revokedAt: string): string[] {
+  const at = Date.parse(revokedAt);
+  if (Number.isNaN(at)) return [];
+  const out: string[] = [];
+  for (const line of lines) {
+    let r: Receipt;
+    try {
+      r = JSON.parse(line) as Receipt;
+    } catch {
+      continue;
+    }
+    if (!r || r.kind !== "act" || r.decision === "deny" || !["ok", "error", "unknown"].includes(r.outcome as string)) continue;
+    const u = typeof r.status?.list_updated === "string" ? Date.parse(r.status.list_updated) : NaN;
+    if (!Number.isNaN(u) && u >= at) out.push(String(r.id));
+  }
+  return out;
+}

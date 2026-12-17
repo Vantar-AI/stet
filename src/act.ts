@@ -257,6 +257,24 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   // since 0.15 (RECEIPTS.md, On behalf of another agent): the agent the call was made for, and its signed request.
   onBehalfOf?: string;
   onBehalfRequest?: unknown;
+  // since 0.21 (RECEIPTS.md, Status at decision time): the revocation list the decision used (from certStatus)
+  statusAsOf?: Receipt["status"];
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Since 0.21: the shape of an act receipt's `status`. A string says what is wrong; undefined means it is fine. */
+export function statusShapeProblem(s: unknown): string | undefined {
+  const x = s as Record<string, unknown> | null;
+  const iso = (v: unknown) => typeof v === "string" && ISO_UTC.test(v) && !Number.isNaN(Date.parse(v));
+  if (!x || typeof x !== "object" || Array.isArray(x)) return "status must be an object";
+  const extra = Object.keys(x).filter((k) => !["source", "fetched_at", "list_key", "list_updated", "list_sha256"].includes(k));
+  if (extra.length) return `status has unknown members: ${extra.join(", ")}`;
+  if (x.source !== "registry" && x.source !== "cache") return "status.source must be registry or cache";
+  if (!iso(x.fetched_at) || !iso(x.list_updated)) return "status.fetched_at and status.list_updated must be ISO times in UTC";
+  if (typeof x.list_key !== "string" || !x.list_key || x.list_key.length > 200) return "status.list_key must be a key id";
+  if (typeof x.list_sha256 !== "string" || !SHA256_HEX.test(x.list_sha256)) return "status.list_sha256 must be sha256 hex";
+  return undefined;
 }
 
 /** The argument rules result for a recorded call: from the caller, else from the mandate's rules on the raw args. */
@@ -372,6 +390,10 @@ export class ApprovalNotCounted extends Error {
 }
 
 export function recordAction(root: string, i: RecordInput): Receipt {
+  if (i.statusAsOf !== undefined) {
+    const bad = statusShapeProblem(i.statusAsOf);
+    if (bad) throw new Error(bad);
+  }
   if (!i.action) throw new Error("--action is required");
   if (!OUTCOMES.includes(i.outcome)) throw new Error(`--outcome must be one of ${OUTCOMES.join(", ")}`);
   if (!DECISIONS.includes(i.decision)) throw new Error(`--decision must be one of ${DECISIONS.join(", ")}`);
@@ -444,6 +466,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     ...(i.onBehalfOf !== undefined ? { on_behalf_of: i.onBehalfOf } : {}),
     ...(request ? { on_behalf_request: request } : {}),
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
+    ...(i.statusAsOf !== undefined ? { status: i.statusAsOf } : {}),
   }, i.signer);
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
   if (requestIssues.length) throw new RequestNotKept(receipt, requestIssues);
@@ -581,6 +604,12 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     const hasArgs = r.args_checked !== undefined || r.args_rules_sha256 !== undefined;
     const argsShapeOk = !hasArgs || (Array.isArray(r.args_checked) && r.args_checked.every((x) => typeof x === "string") && typeof r.args_rules_sha256 === "string" && /^[0-9a-f]{64}$/.test(r.args_rules_sha256));
     if (!argsShapeOk) add("bad_act", "args_checked (a list of argument names) and args_rules_sha256 (sha256 hex) go together");
+    // Since 0.21: the revocation list the decision used. Its times are the gateway's claim, signed with the receipt.
+    if (r.status !== undefined) {
+      const bad = statusShapeProblem(r.status);
+      if (bad) add("bad_act", bad);
+      else if (Date.parse(r.status.fetched_at) > t) add("bad_act", "status.fetched_at is after ts");
+    }
     // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
     let approved = false;
     if (r.approval !== undefined) {

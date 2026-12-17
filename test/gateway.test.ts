@@ -7,8 +7,9 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
+import { actedAfterRevocation, buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
+import { statusShapeProblem, actProblemsAll } from "../src/act";
 import { argsHash, looseMethod, mapTool, moneyArg, nameParts, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
@@ -306,6 +307,71 @@ test("kill switch: a revoked certificate denies; a certificate without this gate
   expect((await certStatus(gw, selfCert(false), { ...o, gatewayKey: gkey.publicPem })).why).toContain("names no gateway key");
   expect((await certStatus(gw, selfCert(true), { ...o, gatewayKey: generateEd25519().publicPem })).why).toContain("another gateway key");
   expect((await certStatus(gw, selfCert(true), { ...o, gatewayKey: gkey.publicPem })).ok).toBe(true);
+}, 60_000);
+
+// Since 0.21 (RECEIPTS.md, Status at decision time): each gateway receipt names the revocation list it decided with.
+test("status at decision time: receipts carry the list and this folder's fetch time; the deny after revoke names the newer list", async () => {
+  const state = join(tmp, "state-asof");
+  const reg = join(tmp, "registry-asof");
+  const root = generateEd25519();
+  const issuing = generateEd25519();
+  delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "t-issuing-1", validUntil: "2027-12-31" });
+  const req = buildRequest(agentDir, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: join(tmp, "mandate.json"), gatewayKey: gkey.publicPem });
+  const checks = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const cert = issueIntoState(state, req, { level: "verified", checks, priv: privateKeyFromPem(issuing.privatePem), registry: "https://registry.test" });
+  buildRegistry(state, reg, { url: "https://registry.test" });
+  const listHash = () => sha(canonical(JSON.parse(readFileSync(join(reg, "v1", "revoked.json"), "utf8"))));
+  const before = listHash();
+  writeFileSync(join(tmp, "issued.json"), JSON.stringify(cert));
+  writeFileSync(join(tmp, "root.pem"), root.publicPem);
+  const env = { STET_TRUST_ROOTS: join(tmp, "root.pem") };
+  const c = await start(["--registry", reg, "--status-max-age", "0"], env, join(tmp, "issued.json"));
+  const t0 = Date.now();
+  await c.callTool({ name: "answer", arguments: { question: "x" } });
+  const ok = lastReceipt();
+  expect(ok.outcome).toBe("ok");
+  expect(ok.status).toMatchObject({ source: "registry", list_key: "t-issuing-1", list_sha256: before });
+  expect(Date.parse(ok.status!.fetched_at)).toBeGreaterThanOrEqual(t0 - 1000);
+  expect(Date.parse(ok.status!.fetched_at)).toBeLessThanOrEqual(Date.parse(ok.ts));
+  expect(statusShapeProblem(ok.status)).toBeUndefined();
+  revokeCert(state, privateKeyFromPem(issuing.privatePem), cert.serial, "operator_request");
+  buildRegistry(state, reg, { url: "https://registry.test" });
+  await c.callTool({ name: "answer", arguments: { question: "x" } });
+  const denied = lastReceipt();
+  expect(denied).toMatchObject({ outcome: "blocked", decision: "deny" });
+  expect(denied.status!.list_sha256).toBe(listHash());
+  expect(denied.status!.list_sha256).not.toBe(before);
+  const list = JSON.parse(readFileSync(join(reg, "v1", "revoked.json"), "utf8"));
+  const revokedAt = list.entries[0].revoked_at as string;
+  expect(Date.parse(denied.status!.list_updated)).toBeGreaterThanOrEqual(Date.parse(revokedAt));
+  // The gateway did its job: the only call that ran used the list from before the revocation.
+  const lines = readFileSync(join(gw, ".stet", "receipts", `${ok.ts.slice(0, 10)}.jsonl`), "utf8").split("\n").filter(Boolean);
+  expect(actedAfterRevocation(lines, revokedAt)).toEqual([]);
+  // A receipt that says it ran with the newer list is the "should not happen" case.
+  const forged = lines.map((l) => JSON.parse(l)).map((r) => (r.id === ok.id ? { ...r, status: { ...r.status, list_updated: list.updated } } : r));
+  expect(actedAfterRevocation(forged.map((r) => JSON.stringify(r)), revokedAt)).toEqual([ok.id]);
+  // The status is signed with the receipt: changing it breaks the gateway signature.
+  const v = checkReceipts(cert, forged.map((r) => JSON.stringify(r)));
+  expect(v.problems.some((p) => p.id === ok.id && p.problem === "bad_signature")).toBe(true);
+}, 60_000);
+
+test("status at decision time: shape rules; a self-declared certificate writes no status; old receipts without it still pass", async () => {
+  const good = { source: "cache", fetched_at: "2026-12-17T03:40:00.000Z", list_key: "k-1", list_updated: "2026-12-17T02:00:00.000Z", list_sha256: "a".repeat(64) };
+  expect(statusShapeProblem(good)).toBeUndefined();
+  expect(statusShapeProblem({ ...good, source: "peer" })).toContain("source");
+  expect(statusShapeProblem({ ...good, fetched_at: "yesterday" })).toContain("ISO");
+  expect(statusShapeProblem({ ...good, list_sha256: "xyz" })).toContain("sha256");
+  expect(statusShapeProblem({ ...good, extra: 1 })).toContain("unknown members");
+  expect(statusShapeProblem([good])).toContain("object");
+  const act = (status: unknown, ts = "2026-12-17T04:00:00.000Z") => ({ v: 1, id: "r1", ts, kind: "act", agent: AGENT, tool: "t", facts: [], action: "answer", outcome: "ok", decision: "allow", prev: null, ...(status === undefined ? {} : { status }) }) as unknown as Receipt;
+  expect(actProblemsAll(undefined, [act(good)])).toEqual([]);
+  expect(actProblemsAll(undefined, [act(undefined)])).toEqual([]);
+  expect(actProblemsAll(undefined, [act({ ...good, list_key: "" })]).map((p) => p.problem)).toEqual(["bad_act"]);
+  expect(actProblemsAll(undefined, [act(good, "2026-12-17T03:00:00.000Z")])[0]?.detail).toContain("after ts");
+  const c = await start();
+  await c.callTool({ name: "answer", arguments: { question: "x" } });
+  expect(lastReceipt().outcome).toBe("ok");
+  expect(lastReceipt().status).toBeUndefined();
 }, 60_000);
 
 test("upstream error: the result goes to the client unchanged, the receipt says error", async () => {

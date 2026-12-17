@@ -6,7 +6,7 @@ import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcer
 import { stetDir } from "./config";
 import { isPresentation } from "./disclose";
 import { SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
-import { samePublicKey, sha } from "./keys";
+import { canonical, samePublicKey, sha } from "./keys";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
@@ -149,6 +149,23 @@ export interface CertStatusOptions {
   peer?: string;
 }
 
+/**
+ * Since 0.21 (RECEIPTS.md, Status at decision time): which revocation list a decision used, and when THIS folder
+ * fetched it. fetched_at is the one time the list's issuer does not control; the gateway signs it with the receipt.
+ */
+export interface StatusAsOf {
+  source: "registry" | "cache";
+  fetched_at: string;
+  list_key: string;
+  list_updated: string;
+  list_sha256: string;
+}
+
+export function statusAsOf(list: RevocationList | undefined, source: "registry" | "cache", fetchedAt: string): StatusAsOf | undefined {
+  if (!list || typeof list.key_id !== "string" || typeof list.updated !== "string") return undefined;
+  return { source, fetched_at: fetchedAt, list_key: list.key_id, list_updated: list.updated, list_sha256: sha(canonical(list)) };
+}
+
 export interface CertStatus {
   ok: boolean;
   why: string;
@@ -159,6 +176,7 @@ export interface CertStatus {
   reasons: string[];
   source: "self_declared" | "cache" | "registry" | "none";
   age_s?: number;
+  status_as_of?: StatusAsOf; // since 0.21: the revocation list this decision used and when this folder fetched it
   warnings: string[];
   cert?: AgentCert; // only with `peer`: the requester's certificate (its mandate summary and receipt key)
 }
@@ -236,9 +254,11 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     return undefined;
   };
   const base = () => ({ serial: cert?.serial, level: cert?.level, agent: cert?.agent?.id, mandate_sha256: typeof cert?.mandate?.sha256 === "string" ? cert.mandate.sha256 : undefined });
-  const decide = (docs: StatusDocs, source: CertStatus["source"], age_s?: number): CertStatus => {
+  const decide = (docs: StatusDocs, source: CertStatus["source"], age_s?: number, fetchedAt?: string): CertStatus => {
+    const asOf = (source === "registry" || source === "cache") && fetchedAt ? statusAsOf(docs.revoked, source, fetchedAt) : undefined;
+    const at = asOf ? { status_as_of: asOf } : {};
     const wrong = ownKey();
-    if (wrong) return deny(wrong, { ...base(), source, age_s });
+    if (wrong) return deny(wrong, { ...base(), source, age_s, ...at });
     const r = verifyCert(cert!, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, receipts, on: o.on ?? today(), now });
     warnings.push(...r.warnings.filter((w) => w !== "domain not checked"));
     const stop: string[] = r.reasons.filter((x) => !WARN_ONLY.includes(x));
@@ -250,9 +270,9 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     if (stop.length) {
       const details = r.details.filter((d) => stop.some((s) => d.startsWith(`${s}:`)));
       if (stale) details.push(`status_stale: ${stale}`);
-      return deny(`certificate ${cert!.serial ?? "?"}: ${stop.join(", ")}${details.length ? ` (${details.join("; ")})` : ""}`, { ...base(), reasons: stop, source, age_s });
+      return deny(`certificate ${cert!.serial ?? "?"}: ${stop.join(", ")}${details.length ? ` (${details.join("; ")})` : ""}`, { ...base(), reasons: stop, source, age_s, ...at });
     }
-    return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, warnings, ...(o.peer !== undefined ? { cert } : {}) };
+    return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, ...at, warnings, ...(o.peer !== undefined ? { cert } : {}) };
   };
 
   if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", base()) : decide({}, "self_declared");
@@ -274,7 +294,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
       const wrong = cert ? bound(cert) : undefined;
       if (wrong) return deny(wrong, { source: "cache" });
     }
-    if (cert) return decide(cached!, "cache", Math.round(fresh));
+    if (cert) return decide(cached!, "cache", Math.round(fresh), cached!.fetched_at);
     if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`);
   } else if (o.offline) {
     return deny(cached && cached.registry === registry ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${cachePath}`);
@@ -317,6 +337,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   }
   const merged = mergeWithCache(docs as Required<StatusDocs>, cached?.registry === registry ? cached : undefined, roots.roots);
   if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}`, { ...base(), reasons: ["status_rollback"] });
-  writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: now.toISOString(), ...merged.docs, certs });
-  return decide(merged.docs, "registry", 0);
+  const fetchedAt = now.toISOString();
+  writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: fetchedAt, ...merged.docs, certs });
+  return decide(merged.docs, "registry", 0, fetchedAt);
 }
