@@ -188,6 +188,19 @@
       "pattern": "^[0-9a-f]{64}$",
       "description": "Since 0.15, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
     },
+    "status": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "fetched_at", "list_key", "list_updated", "list_sha256"],
+      "properties": {
+        "source": { "type": "string", "enum": ["registry", "cache"] },
+        "fetched_at": { "type": "string", "format": "date-time" },
+        "list_key": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "list_updated": { "type": "string", "format": "date-time" },
+        "list_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "description": "Since 0.21, kind act: the revocation list the decision used and when this gateway folder fetched it (RECEIPTS.md, Status at decision time). Signed with the receipt; the times are the gateway's own."
+    },
     "checked_by": {
       "type": "string",
       "enum": ["gateway"],

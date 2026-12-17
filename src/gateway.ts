@@ -13,7 +13,7 @@ import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateB
 import { AGENT_ID_RE } from "./agentcert";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, stopped, type CertStatusOptions } from "./killswitch";
+import { certStatus, stopped, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
@@ -363,7 +363,7 @@ export class Gateway {
     const alone = mapped.ok && mapped.amount !== undefined;
     return this.lock.run(alone, async () => {
       const started_at = new Date().toISOString();
-      const base = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
+      const base: Omit<ReceiptBase, "amount" | "currency"> = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
       const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
         this.receipt({ ...base, ...money, outcome: "blocked", decision });
@@ -374,6 +374,7 @@ export class Gateway {
       const stop = stopped(this.root);
       if (stop) return block("deny", "stopped", stop);
       const s = await this.status();
+      if (s.status_as_of) base.status = s.status_as_of; // since 0.21: every receipt after this point names the list
       if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
       if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return block("deny", "mandate_changed", "--mandate is not the certificate's mandate (sha256 differs)");
@@ -549,6 +550,7 @@ export class Gateway {
         mandate: { ref: this.o.mandateFile, sha256: this.mandateSha },
         onBehalfOf: r.on_behalf_of,
         onBehalfRequest: r.on_behalf_request,
+        statusAsOf: r.status,
       });
     } catch (e) {
       // The call happened (or was blocked): never hide a receipt problem.
@@ -568,6 +570,7 @@ interface ReceiptBase {
   started_at: string;
   args_checked?: string[]; // since 0.15: from decide
   args_rules_sha256?: string;
+  status?: StatusAsOf; // since 0.21: the revocation list the decision used
 }
 
 function toolError(id: string | number, reason: GatewayReason, decision: Decision, why: string, extra: Record<string, unknown>): Response {
