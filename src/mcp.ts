@@ -177,12 +177,15 @@ export async function startMcp(rootIn: string) {
         offline: z.boolean().optional(),
         issuer_file: z.string().optional().describe("local stet-issuer.json, for offline checks"),
         strict: z.boolean().optional().describe("true: fail (strict_unchecked) when revocation, log or domain could not be checked. Use it when a decision depends on the result."),
+        receipts_file: z.string().optional().describe("local receipts file (jsonl) of this agent, checked against the certificate"),
+        act: z.string().optional().describe("with receipts_file: 'all' or one act receipt id. Adds acts: per past action, authorization (what supported it before it ran) and applicability (was it still in force then). Never changes valid."),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async ({ target, registry, offline, issuer_file, strict }) => {
+    async ({ target, registry, offline, issuer_file, strict, receipts_file, act }) => {
       try {
-        const report = await verifyTarget(target, { registry, offline, issuerFile: issuer_file });
+        if (act !== undefined && !receipts_file) throw new Error("act needs receipts_file");
+        const report = await verifyTarget(target, { registry, offline, issuerFile: issuer_file, receiptsFile: receipts_file, act });
         return json(strict ? applyStrict(report) : report);
       } catch (e) {
         return { isError: true, content: [{ type: "text" as const, text: (e as Error).message }] };

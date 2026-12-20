@@ -181,7 +181,7 @@ Certified agents (see AGENT-CERT.md):
   agent wba --pub <public.pem> [--domain d]   Web Bot Auth key directory (JWKS) and keyid; add --wba-key <public.pem> to agent init to bind it
   agent self-declare [--days N] [--hide f1,f2]   A self-declared certificate signed with your own key (free; never shows the Stet mark)
   agent present --reveal f1,f2 [--cert f] [--disclosures f] [--out f]   Show a site only the hidden fields it needs (AGENT-CERT.md, Hidden fields)
-  agent verify <serial|agent-id|wba:<keyid>|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl] [--offline] [--strict]
+  agent verify <serial|agent-id|wba:<keyid>|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl [--act <receipt-id|all>]] [--offline] [--strict]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
              [--for-cert a.json,b.json]   (0.15) certificates of requesters named in on_behalf_of (RECEIPTS.md)
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
@@ -976,6 +976,14 @@ function verifyText(r: CertCheck, long: boolean): string {
   if (r.retest_due) lines.push("  retest due: prompts or code changed since the certificate (run stet behave, then renew)");
   for (const e of r.evidence ?? []) lines.push(`  evidence: ${e.kind} ${e.label}: ${e.status}${e.summary ? ` (${e.summary.pass}/${e.summary.tests} pass, ${e.summary.fail} fail)` : ""}`);
   if (r.receipts) lines.push(`  receipts: ${r.receipts.ok ? `${r.receipts.count} ok` : r.receipts.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}`);
+  for (const a of r.acts ?? []) {
+    const mark = (x: string) => (x === "pass" ? "✓" : x === "fail" ? "✗" : "?");
+    lines.push(`  act ${a.act} at ${a.at}${a.action ? ` ${a.action}` : ""}${a.amount ? ` ${a.amount} ${a.currency ?? ""}`.trimEnd() : ""}`);
+    for (const [name, b] of [["authorization", a.authorization], ["applicability", a.applicability]] as const) {
+      lines.push(`    ${mark(b.result)} ${name}: ${b.result}`);
+      for (const c of b.checks) if (c.result !== "pass" || long) lines.push(`      ${mark(c.result)} ${c.id}${c.detail ? `: ${c.detail}` : ""}`);
+    }
+  }
   lines.push(...r.warnings.map((w) => `  warning: ${w}`));
   return lines.join("\n");
 }
@@ -1886,6 +1894,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
     case "show": {
       const target = pos[1];
       if (!target) fail("BAD_ARGS", "missing <serial|agent-id|domain|url|file>", flags);
+      if (flags.act !== undefined && (typeof flags.act !== "string" || !str(flags, "receipts"))) fail("BAD_ARGS", "--act <receipt-id|all> needs a value and --receipts <file>", flags);
       const report = await verifyTarget(target!, {
         registry: str(flags, "registry"),
         offline: flags.offline === true,
@@ -1896,6 +1905,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         evidenceDir: str(flags, "evidence") ? resolve(str(flags, "evidence")!) : undefined,
         evidenceKeysFiles: list(flags, "evidence-keys"),
         forCerts: list(flags, "for-cert"),
+        act: str(flags, "act"),
       });
       if (flags.strict === true) applyStrict(report);
       out(report, () => report.results.map((r) => verifyText(r, sub === "show")).join("\n\n"), flags);

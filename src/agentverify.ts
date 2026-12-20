@@ -28,6 +28,7 @@ export interface AgentVerifyOptions {
   revokedFile?: string;
   logFile?: string;
   receiptsFile?: string;
+  act?: string; // since 0.23: "all" or one act receipt id (needs receiptsFile): authorization and applicability per action
   on?: string;
   roots?: TrustRoots;
   wellKnown?: (domain: string) => string; // tests: where to find a domain's stet-agent.json
@@ -259,7 +260,7 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
       }
       requesters = requesterViews(o.forCerts, roots, docs, warnings);
     }
-    const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate, requesters });
+    const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate, requesters, act: o.act });
     r.warnings.push(...warnings);
     return r;
   }
@@ -302,7 +303,7 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
     else if (untrusted(verifyCert(cert, base))) warnings.push("domain not checked: the certificate itself is not trusted");
     else ds = await domainSerials(cert.operator.domain, o, warnings);
   }
-  const r = verifyCert(cert, { ...base, domainSerials: ds });
+  const r = verifyCert(cert, { ...base, domainSerials: ds, act: o.act });
   ctx.issuer = issuer;
   if (log) {
     const l = verifyLog(log, issuer, roots.roots);

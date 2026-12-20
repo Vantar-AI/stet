@@ -47,6 +47,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "file",
   "for",
   "for-cert",
+  "act",
   "for-request",
   "format",
   "from",
