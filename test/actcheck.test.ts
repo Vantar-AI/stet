@@ -225,6 +225,19 @@ test("A-010, A-012: the day is the UTC day; blocked or denied calls are marked r
   expect(checkAct(cert(), receipt({ outcome: "blocked", decision: "deny" }), ctx())).toMatchObject({ ran: false, outcome: "blocked" });
 });
 
+test("round 2: status without list hash, a refused started_at, a revocation time that is not valid; list-only and log-only runs", () => {
+  const st = { source: "registry", fetched_at: "2026-12-14T09:12:00.000Z", list_key: "k", list_updated: "2026-12-13T00:00:00.000Z" };
+  expect(item(checkAct(cert(), receipt({ status: st as never }), ctx()).applicability, "status_known_at_act").result).toBe("unknown");
+  const old = checkAct(cert(), receipt({ started_at: "2026-11-14T09:12:03.000Z" }), ctx({ problems: [{ id: "r1", problem: "bad_act", detail: "started_at is more than 24 h before ts" }] }));
+  expect(old.applicability.checks.every((c) => c.result === "unknown")).toBe(true);
+  expect(item(old.authorization, "action_in_scope").result).toBe("fail");
+  const nan = ctx({ revoked: { entries: [{ serial: "sac_2026_000001", reason: "operator_request", revoked_at: "soon" }] } as unknown as RevocationList, logEntries: [issueLine(), { event: "revoke", serial: "sac_2026_000001", reason: "operator_request", ts: "2026-12-20T00:00:00.000Z" } as unknown as LogEntry] });
+  expect(item(checkAct(cert(), receipt(), nan).applicability, "not_revoked_at_act").result).toBe("fail");
+  // Only one of list and log given (the other not given at all): a no-hit pass is allowed.
+  expect(item(checkAct(cert(), receipt(), ctx({ logEntries: undefined, logGiven: false })).applicability, "not_revoked_at_act").result).toBe("pass");
+  expect(item(checkAct(cert(), receipt(), ctx({ revoked: undefined, revokedGiven: false })).applicability, "not_revoked_at_act").result).toBe("pass");
+});
+
 // ---------- end to end: issued certificate, signed receipts, revocation after the action ----------
 
 let tmp: string;

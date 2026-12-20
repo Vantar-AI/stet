@@ -105,7 +105,9 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   const signer = c.signerOf(r);
   const integrity = mine.filter((p) => INTEGRITY.has(p.problem));
   // The time and every other field are the signer's claim; a broken or unsigned receipt proves nothing.
-  const untrusted = !signer ? "the receipt is not signed by receipt_key or gateway_key" : integrity.length ? `the receipt has ${integrity.map((p) => p.problem).join(", ")}` : badTime ? "the receipt has no valid time" : undefined;
+  // A started_at the receipts check refused (not UTC, after ts, over 24 h before ts, out of order) is no time (R-002).
+  const badStart = mine.find((p) => p.problem === "bad_act" && typeof p.detail === "string" && p.detail.includes("started_at"));
+  const untrusted = !signer ? "the receipt is not signed by receipt_key or gateway_key" : integrity.length ? `the receipt has ${integrity.map((p) => p.problem).join(", ")}` : badTime ? "the receipt has no valid time" : badStart ? `the action time is not trusted: ${badStart.detail}` : undefined;
   const ran = (r.outcome === "ok" || r.outcome === "error" || r.outcome === "unknown") && r.decision !== "deny";
 
   // ---------- authorization ----------
@@ -157,8 +159,10 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   if (logHit) hits.push({ at: logHit.ts, reason: (logHit as { reason?: string }).reason });
   const listStale = !!c.revoked && typeof c.revoked.next_update === "string" && !le(c.nowMs, ms(c.revoked.next_update));
   const gap = c.revokedGiven && !c.revoked ? "the revocation list did not verify" : c.logGiven && !c.logEntries ? "the log did not verify" : c.revokedHeadProblem ? "the revocation list does not fit the log (log_head)" : listStale ? "the revocation list is stale: a newer revocation may be missing" : !c.revoked && !c.logEntries ? "revocation not checked" : undefined;
-  if (hits.length) {
-    const first = hits.reduce((a, b) => (le(ms(b.at), ms(a.at)) || Number.isNaN(ms(a.at)) ? b : a));
+  const badHit = hits.find((h) => Number.isNaN(ms(h.at)));
+  if (badHit) app.push({ id: "not_revoked_at_act", result: "fail", detail: `revoked at a time that is not valid (${String(badHit.at)})` });
+  else if (hits.length) {
+    const first = hits.reduce((a, b) => (ms(b.at) < ms(a.at) ? b : a));
     // A compromised key, or a reason we do not know, may have leaked before the revocation was written.
     const unsure = hits.find((x) => !KNOWN_SAFE_REASONS.has(x.reason as string));
     if (!(ms(first.at) > t)) app.push({ id: "not_revoked_at_act", result: "fail", detail: `revoked at ${first.at}${first.reason ? ` (${first.reason})` : ""}, action at ${atStr}` });
@@ -192,6 +196,7 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
 
   const st = r.status as { fetched_at?: unknown; list_updated?: unknown; list_sha256?: unknown } | undefined;
   if (!st || typeof st !== "object") app.push({ id: "status_known_at_act", result: "unknown", detail: "the receipt does not name the revocation list the gateway used (receipts before 0.21, or no kill switch)" });
+  else if (typeof st.list_sha256 !== "string") app.push({ id: "status_known_at_act", result: "unknown", detail: "the receipt's status has no list hash: it does not name the list" });
   else if (!le(ms(st.list_updated), t + SKEW_MS) || !le(ms(st.fetched_at), t + SKEW_MS)) app.push({ id: "status_known_at_act", result: "unknown", detail: `the list times (updated ${String(st.list_updated)}, fetched ${String(st.fetched_at)}) are not valid or are after the action at ${atStr}` });
   else {
     const inHand = c.revoked && typeof st.list_sha256 === "string" && c.revokedListSha === st.list_sha256 ? c.revoked : undefined;
