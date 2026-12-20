@@ -13,6 +13,7 @@ import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
 import { hideFields } from "./disclose";
 import { actProblemsAll, type RequesterView } from "./act";
+import { checkAct, pickActs, type ActCheck } from "./actcheck";
 import { parseOnBehalf, type ActionMode, type OnBehalfMode } from "./onbehalf";
 import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
 import { parseArgRules } from "./argrules";
@@ -971,6 +972,7 @@ export interface CertCheck {
   inference?: InferencePart[]; // since 0.15: the issuer verified attested inference at these providers
   inference_attested?: string[]; // since 0.15: valid, and these providers' entries end in a pinned root (shown in the label)
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
+  acts?: ActCheck[]; // since 0.23: with VerifyOptions.act, two questions per past action; never changes valid
 }
 
 export interface VerifyOptions {
@@ -986,6 +988,7 @@ export interface VerifyOptions {
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
   requesters?: Map<string, RequesterView>; // since 0.15: certificates of agents that receipts name in on_behalf_of
+  act?: string; // since 0.23: "all" or one act receipt id: add `acts` (authorization and applicability per action)
 }
 
 /** Checks a minor renewal never carries forward: each was true for the old build only. */
@@ -1287,8 +1290,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
 
   let receipts: CertCheck["receipts"];
   let retest_due = false;
+  const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
   if (o.receipts) {
-    const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
     receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
@@ -1317,11 +1320,35 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // A certificate from an issuer before 0.20 (or another issuer) can carry a signature whose key nobody confirmed.
   if (!msp && cert.mandate.signature && cert.level !== "self_declared" && !key_confirmed) warnings.push(`mandate key not confirmed: the mandate signature holds, but the issuer did not name its key for ${cert.mandate.signed_by} in the mandate_signed check`);
 
+
+  // Since 0.23: two questions per past action (AGENT-CERT.md, One action). Never changes valid.
+  const actsOf = (): { acts?: ActCheck[] } => {
+    if (!o.act) return {};
+    if (!o.receipts) throw new Error("--act needs --receipts");
+    const bySig = new Map<Receipt, Signer>();
+    const signerOf = (r: Receipt) => {
+      if (!bySig.has(r)) bySig.set(r, receiptSigner(cert, r));
+      return bySig.get(r);
+    };
+    const ctx = {
+      reasons,
+      revoked: revokedOk,
+      revokedListSha: revokedOk ? sha(canonical(revokedOk)) : undefined,
+      logEntries: logOk,
+      logGiven: !!o.log,
+      revokedGiven: !!o.revoked,
+      problems: receipts?.problems ?? [],
+      signerOf,
+      certSha256: certSha(cert),
+      trustedRenew: (e: LogEntry) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial),
+    };
+    return { acts: pickActs(o.receipts, o.act).map((r) => checkAct(cert, r, ctx)) };
+  };
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}) };
+    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...actsOf() };
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -1332,11 +1359,14 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
   if (key.ok && key.key.role === "auditor" && cert.auditor.id !== key.key.auditor) add("untrusted_issuer", `key ${key.key.key_id} belongs to ${key.key.auditor}, not ${cert.auditor.id}`);
 
+  let revokedOk: RevocationList | undefined;
+  let logOk: LogEntry[] | undefined;
   if (o.revoked) {
     const r = verifyRevocations(o.revoked, o.issuer, o.roots);
     const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
     if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
     else {
+      revokedOk = o.revoked;
       // A log_head mismatch is a problem of its own; the signed list's entries still count (review S-002).
       if (head) add("bad_revocation_list", head);
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
@@ -1361,6 +1391,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     const l = verifyLog(o.log, o.issuer, o.roots);
     if (!l.ok) add("not_in_log", `log is invalid: ${l.problems.slice(0, 3).map((p) => `line ${p.seq} ${p.problem}`).join("; ")}`);
     else {
+      logOk = l.entries;
       const h = certSha(cert);
       if (!l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h)) add("not_in_log", `no issue entry for ${cert.serial} with this certificate hash`);
       // The log is append-only and signed line by line: a revoke entry there counts even when an
@@ -1391,7 +1422,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
   const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}) };
+  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}), ...actsOf() };
 }
 
 

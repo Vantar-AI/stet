@@ -173,6 +173,38 @@ Online, a check fails closed (since 0.7): when the revocation list or the issuan
 
 `STET_TRUST_ROOTS` replaces the pinned roots only in test mode (`STET_TEST=1`, or under `bun test`). Otherwise `stet` refuses to start the check. The same holds for `STET_TODAY`.
 
+### One action: authorization and applicability (since 0.23)
+
+`valid` answers one question: does the certificate hold **on a day** (by default today). An auditor of a past action asks two other questions, and they must stay apart:
+
+1. **Authorization**: what mandate, scope and conditions supported the action, and what evidence was there before it ran?
+2. **Applicability**: was that authority still in force when the action ran (validity dates, revocation, renewal, approval expiry, the mandate the agent used, how fresh the gateway's revocation list was)?
+
+`stet agent verify <cert> --receipts <dir> --act <receipt-id | all>` adds `acts`: one entry for each `act` receipt (`all`) or for the one named, with two blocks. Each check is `pass`, `fail` or `unknown`. A block is `fail` when one check fails, else `unknown` when one check is unknown, else `pass`. The time of the action `t` is the receipt's `started_at`, else its `ts`. Nothing in `acts` changes `valid`, `reasons` or the exit code.
+
+`authorization` uses only facts fixed before `t`:
+
+| Check | pass | fail | unknown |
+|---|---|---|---|
+| `issuer` | the certificate signature and issuer key hold (no `bad_format`, `bad_signature`, `untrusted_issuer`, `self_declared`) | one of those reasons | none |
+| `in_log_before_act` | the log has the `issue` or `renew` line for this serial and hash with `ts` ≤ `t` | the line is later than `t`, or missing in a valid log | no log, or the log is invalid |
+| `mandate_signed` | `mandate.signature` verifies and `signed_at` ≤ `t` | the signature does not verify, or `signed_at` > `t` | the mandate is not signed |
+| `receipt_signed` | the receipt is signed by `agent.receipt_key` or `agent.gateway_key` | not signed by either | none |
+| `action_in_scope` | the receipts check found no `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, `approval_bad` or `mandate_hidden` for this receipt | one of them | none |
+
+`applicability` checks the state at `t`:
+
+| Check | pass | fail | unknown |
+|---|---|---|---|
+| `within_validity` | `not_before` ≤ day of `t` ≤ `expires` | outside | none |
+| `not_revoked_at_act` | no revocation in the list or the log, or the revocation is later than `t` | revoked at or before `t` | revoked later than `t` for `key_compromise` (the key may have leaked before), or neither list nor log was checked |
+| `not_superseded_at_act` | no trusted `renew` of this serial, or it is more than 24 h after `t` (rollout, as in [Build fingerprint](#build-fingerprint-since-012)) | renewed 24 h or more before `t` | no log, or the log is invalid |
+| `mandate_matches_receipt` | the receipt's `mandate_sha256` equals `mandate.sha256` | it differs | the receipt names no mandate hash |
+| `approval_valid_at_act` | no approval needed, or the receipt's `approval` has `approved_at` ≤ `t` ≤ `expires_at` | outside | none |
+| `status_known_at_act` | the receipt names the revocation list the gateway used (`status`, since 0.21), and that list was not past its `next_update` at `t` (checked when it is the list in hand) | the list in hand is that list and was stale at `t` | the receipt has no `status` |
+
+Two different times: `not_revoked_at_act` uses the list and log the verifier holds **now** (what was true at `t`). `status_known_at_act` uses the list the gateway held **then** (what the gateway could know at `t`). A later revocation for `key_compromise` never makes an earlier action look clean: it is `unknown`.
+
 ## Revocation
 
 `/v1/revoked.json` (type `stet-revocations`): `updated`, `next_update` (since 0.13), `key_id`, sorted `entries` of `{ serial, reason, revoked_at }`, `log_head` (since 0.20), and `sig` by an issuing key or (since 0.20) a status key. Reasons: `key_compromise`, `mandate_breach`, `operator_request`, `non_payment`, `misstatement`. Caches must not keep it longer than one hour. The registry serves `log.jsonl` and `revoked.json` with `Cache-Control: no-cache` (since 0.20), so a browser never pairs a new list with an older log.

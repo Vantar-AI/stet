@@ -152,6 +152,7 @@ Kill switch: `stet act stop --reason "..."` makes every check deny (exit 3) unti
 ```bash
 stet agent verify agent:acme.com/support-bot    # or a serial, a domain, a certificate URL or a file
 stet agent verify acme.com --receipts receipts.jsonl   # also check its receipts against the certificate
+stet agent verify acme.com --receipts receipts.jsonl --act all   # per past action: authorization, and was it still in force then
 ```
 
 Exit 0 only for a valid Stet Certified agent. It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. A step that cannot run (offline, or the domain does not answer) is a warning such as `revocation not checked`. Add `--strict` to make it fail (`strict_unchecked`, exit 1): use it where a decision depends on the result. Agents use the MCP tool `stet_agent_verify`.
