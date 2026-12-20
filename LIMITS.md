@@ -37,7 +37,7 @@ If you find a limit that is not on this page, report it ([SECURITY.md](SECURITY.
 
 - Revocation is only as fresh as the revocation list. A list past its `next_update` gives the warning `status_stale`.
 - The log has no signed head yet. Someone who serves an old issuer document with an older log prefix can show an accreditation the root has since removed. Reading the newest `revoked.json` and log narrows this.
-- `--act` (since 0.23) splits a past action into authorization and applicability. Applicability is only as good as the list and log you hold now and the list the gateway named then: a receipt without `status` gives `unknown`, and a later `key_compromise` revocation gives `unknown`, never `pass`. It does not prove the action itself was right, only that the authority for it held.
+- `--act` (since 0.23) splits a past action into authorization and applicability. Applicability is only as good as the list and log you hold now and the list the gateway named then: a receipt without `status` gives `unknown`, and a later `key_compromise` revocation gives `unknown`, never `pass`. The action time is the signer's claim: with only the agent's receipt key (no gateway key), a stolen key can sign a back-dated receipt that a check before the revocation cannot tell apart. It does not prove the action itself was right, only that the authority for it held.
 
 ## Tester evidence
 

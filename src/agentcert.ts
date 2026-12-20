@@ -1267,7 +1267,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const shape = certShapeProblems(cert);
   if (shape.length) {
     shape.forEach((s) => add("bad_format", s));
-    return { valid: false, status: "invalid", label: null, reasons, details, warnings };
+    if (o.act) warnings.push("acts not checked: the certificate format is invalid");
+    return { valid: false, status: "invalid", label: null, reasons, details, warnings, ...(o.act ? { acts: [] } : {}) };
   }
   const base = {
     serial: cert.serial,
@@ -1322,6 +1323,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
 
 
   // Since 0.23: two questions per past action (AGENT-CERT.md, One action). Never changes valid.
+  // Set below by the revocation and log steps (declared here: the self-declared return calls actsOf first).
+  let revokedOk: RevocationList | undefined;
+  let revokedHeadProblem = false;
+  let logOk: LogEntry[] | undefined;
   const actsOf = (): { acts?: ActCheck[] } => {
     if (!o.act) return {};
     if (!o.receipts) throw new Error("--act needs --receipts");
@@ -1334,6 +1339,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       reasons,
       revoked: revokedOk,
       revokedListSha: revokedOk ? sha(canonical(revokedOk)) : undefined,
+      revokedHeadProblem,
+      nowMs: o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now(),
       logEntries: logOk,
       logGiven: !!o.log,
       revokedGiven: !!o.revoked,
@@ -1359,8 +1366,6 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
   if (key.ok && key.key.role === "auditor" && cert.auditor.id !== key.key.auditor) add("untrusted_issuer", `key ${key.key.key_id} belongs to ${key.key.auditor}, not ${cert.auditor.id}`);
 
-  let revokedOk: RevocationList | undefined;
-  let logOk: LogEntry[] | undefined;
   if (o.revoked) {
     const r = verifyRevocations(o.revoked, o.issuer, o.roots);
     const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
@@ -1368,7 +1373,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     else {
       revokedOk = o.revoked;
       // A log_head mismatch is a problem of its own; the signed list's entries still count (review S-002).
-      if (head) add("bad_revocation_list", head);
+      if (head) {
+        add("bad_revocation_list", head);
+        revokedHeadProblem = true;
+      }
       const hit = o.revoked.entries.find((e) => e.serial === cert.serial);
       if (hit) add("revoked", `${hit.reason} at ${hit.revoked_at}`);
       // Since 0.21: an action that ran although the deciding gateway already held a list with this revocation.

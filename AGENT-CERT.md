@@ -187,21 +187,23 @@ Online, a check fails closed (since 0.7): when the revocation list or the issuan
 | Check | pass | fail | unknown |
 |---|---|---|---|
 | `issuer` | the certificate signature and issuer key hold (no `bad_format`, `bad_signature`, `untrusted_issuer`, `self_declared`) | one of those reasons | none |
-| `in_log_before_act` | the log has the `issue` or `renew` line for this serial and hash with `ts` ≤ `t` | the line is later than `t`, or missing in a valid log | no log, or the log is invalid |
-| `mandate_signed` | `mandate.signature` verifies and `signed_at` ≤ `t` | the signature does not verify, or `signed_at` > `t` | the mandate is not signed |
-| `receipt_signed` | the receipt is signed by `agent.receipt_key` or `agent.gateway_key` | not signed by either | none |
-| `action_in_scope` | the receipts check found no `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, `approval_bad` or `mandate_hidden` for this receipt | one of them | none |
+| `in_log_before_act` | the log has the `issue` or `renew` line for this serial and hash with `ts` ≤ `t` | the line is later than `t` or has no valid time, or it is missing in a valid log | no log, the log is invalid, or `t` is not valid |
+| `mandate_signed` | `mandate.signature` verifies and `signed_at` ≤ `t` | the signature does not verify, or `signed_at` > `t` | the mandate is not signed, or `t` is not valid |
+| `receipt_signed` | the receipt is signed by `agent.receipt_key` or `agent.gateway_key` and the receipts check found no signature, chain or order problem for it (`bad_signature`, `broken_chain`, `bad_seq`, `seq_missing`, `truncated`, `ts_backwards`) | not signed, or one of those problems | none |
+| `action_in_scope` | the receipts check found no other problem for this receipt, and no `mandate_hidden` for the certificate | any other problem (for example `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, `approval_bad`, `approval_reused`, `args_rules_mismatch`, `not_via_gateway` at `audited`), except `mandate_mismatch` (see below) | none |
 
-`applicability` checks the state at `t`:
+`applicability` checks the state at `t`. When the receipt is not signed by a certificate key, has a signature, chain or order problem, or has no valid time, every `applicability` check is `unknown`: the time and every other field are the signer's claim. A receipt signed by `agent.receipt_key` (not the gateway) is checked, and `receipt_signed` says that its times are the agent's own claim.
 
 | Check | pass | fail | unknown |
 |---|---|---|---|
-| `within_validity` | `not_before` ≤ day of `t` ≤ `expires` | outside | none |
-| `not_revoked_at_act` | no revocation in the list or the log, or the revocation is later than `t` | revoked at or before `t` | revoked later than `t` for `key_compromise` (the key may have leaked before), or neither list nor log was checked |
-| `not_superseded_at_act` | no trusted `renew` of this serial, or it is more than 24 h after `t` (rollout, as in [Build fingerprint](#build-fingerprint-since-012)) | renewed 24 h or more before `t` | no log, or the log is invalid |
+| `within_validity` | `not_before` ≤ UTC day of `t` ≤ `expires` | outside | none |
+| `not_revoked_at_act` | no revocation in the list or the log, or the earliest revocation is later than `t` for a known reason other than `key_compromise`; and the list and log that were given both verified, the list fits the log (`log_head`) and is not past `next_update` | revoked at or before `t` (or at a time that is not valid) | revoked later than `t` for `key_compromise` or an unknown reason (the key may have leaked before); or a given list or log did not verify, the list does not fit the log, the list is stale, or neither was checked |
+| `not_superseded_at_act` | no trusted `renew` of this serial, or it is less than 24 h before `t` or after `t` (rollout, as in [Build fingerprint](#build-fingerprint-since-012)) | renewed 24 h or more before `t` | no log, the log is invalid, or the `renew` line has no valid time |
 | `mandate_matches_receipt` | the receipt's `mandate_sha256` equals `mandate.sha256` | it differs | the receipt names no mandate hash |
-| `approval_valid_at_act` | no approval needed, or the receipt's `approval` has `approved_at` ≤ `t` ≤ `expires_at` | outside | none |
-| `status_known_at_act` | the receipt names the revocation list the gateway used (`status`, since 0.21), and that list was not past its `next_update` at `t` (checked when it is the list in hand) | the list in hand is that list and was stale at `t` | the receipt has no `status` |
+| `approval_valid_at_act` | no approval needed (decision not `ask`), or the receipt's `approval` has `approved_at` ≤ `t` ≤ `expires_at` | outside, or the receipts check found `approval_bad`, `approval_reused` or `unapproved` for it | an `ask` with no signed approval (only an `approved_by` name, or nothing) |
+| `status_known_at_act` | the receipt names the revocation list the gateway used (`status`, since 0.21), its `list_updated` and `fetched_at` are valid times not later than `t` plus 5 minutes, and that list was not past its `next_update` plus 5 minutes at `t` (checked only when it is the list in hand) | the list in hand is that list and was stale at `t` | the receipt has no `status`, its times are not valid or are after `t`, or the list in hand has a `next_update` that is not a time |
+
+Each entry also has `ran`: `false` when the call was blocked or denied (it never ran). Both blocks still say what held at that time. A malformed receipt gives `unknown` items and never stops the check of the others. With a certificate in a bad format, `acts` is empty and a warning says so.
 
 Two different times: `not_revoked_at_act` uses the list and log the verifier holds **now** (what was true at `t`). `status_known_at_act` uses the list the gateway held **then** (what the gateway could know at `t`). A later revocation for `key_compromise` never makes an earlier action look clean: it is `unknown`.
 

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkAct, pickActs, type ActContext } from "../src/actcheck";
-import { buildRequest, issueIntoState, verifyCert, type AgentCert } from "../src/agentcert";
+import { buildRequest, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
 import { delegate, revokeCert, type LogEntry, type RevocationList } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha } from "../src/keys";
 import { writeReceipt, type Receipt } from "../src/receipts";
@@ -40,10 +40,11 @@ const ctx = (over: Partial<ActContext> = {}): ActContext => ({
   signerOf: () => "gateway",
   certSha256: "c".repeat(64),
   trustedRenew: () => true,
+  nowMs: Date.parse("2026-12-14T10:00:00.000Z"),
   ...over,
 });
 
-const item = (b: { checks: { id: string; result: string }[] }, id: string) => b.checks.find((c) => c.id === id)!;
+const item = (b: { checks: { id: string; result: string; detail?: string }[] }, id: string) => b.checks.find((c) => c.id === id)!;
 
 test("clean action: both blocks pass; time is started_at", () => {
   const a = checkAct(cert(), receipt(), ctx());
@@ -139,6 +140,91 @@ test("pickActs: all act receipts, or one by id; an unknown id is an error", () =
   expect(() => pickActs(lines, "r2")).toThrow("no act receipt with id r2");
 });
 
+// ---------- review fixes (A-001..A-014) ----------
+
+test("A-004: an unsigned receipt, or one with a chain or order problem, gives no applicability result but unknown", () => {
+  const unsigned = checkAct(cert(), receipt(), ctx({ signerOf: () => undefined }));
+  expect(unsigned.applicability.checks.every((c) => c.result === "unknown")).toBe(true);
+  expect(item(unsigned.authorization, "receipt_signed").result).toBe("fail");
+  for (const problem of ["ts_backwards", "broken_chain", "bad_seq", "bad_signature"]) {
+    const a = checkAct(cert(), receipt(), ctx({ problems: [{ id: "r1", problem }] }));
+    expect(a.applicability.result).toBe("unknown");
+    expect(item(a.authorization, "receipt_signed").result).toBe("fail");
+  }
+  const noTime = checkAct(cert(), receipt({ ts: "yesterday", started_at: undefined }), ctx());
+  expect(noTime.applicability.checks.every((c) => c.result === "unknown")).toBe(true);
+  expect(item(noTime.authorization, "in_log_before_act").result).toBe("unknown");
+  expect(item(noTime.authorization, "mandate_signed").result).toBe("unknown");
+  // Signed by the agent's own key only: still checked, but the detail says the time is its claim.
+  expect(item(checkAct(cert(), receipt(), ctx({ signerOf: () => "agent" })).authorization, "receipt_signed").detail).toContain("own claim");
+});
+
+test("A-002, A-003: hidden mandate fields and every other receipt problem fail action_in_scope", () => {
+  const hidden = checkAct(cert(), receipt(), ctx({ problems: [{ id: "certificate", problem: "mandate_hidden", detail: "1 hidden field" }] }));
+  expect(item(hidden.authorization, "action_in_scope").result).toBe("fail");
+  for (const problem of ["approval_reused", "args_unchecked", "args_rules_mismatch", "not_via_gateway"]) {
+    expect(item(checkAct(cert(), receipt(), ctx({ problems: [{ id: "r1", problem }] })).authorization, "action_in_scope").result).toBe("fail");
+  }
+  // mandate_mismatch belongs to applicability (mandate_matches_receipt), not to scope.
+  expect(item(checkAct(cert(), receipt(), ctx({ problems: [{ id: "r1", problem: "mandate_mismatch" }] })).authorization, "action_in_scope").result).toBe("pass");
+});
+
+test("A-005: no revocation hit is pass only with a list and log that verified, fit, and are fresh", () => {
+  const nr = (o: Partial<ActContext>) => item(checkAct(cert(), receipt(), ctx(o)).applicability, "not_revoked_at_act");
+  expect(nr({}).result).toBe("pass");
+  expect(nr({ logEntries: undefined }).result).toBe("unknown"); // log given, did not verify
+  expect(nr({ revoked: undefined }).result).toBe("unknown"); // list given, did not verify
+  expect(nr({ revokedHeadProblem: true }).result).toBe("unknown");
+  expect(nr({ revoked: { entries: [], next_update: "2026-12-14T00:00:00.000Z" } as unknown as RevocationList }).detail).toContain("stale");
+  // A later revocation with a stale list: the time is known, the picture may not be complete.
+  const later = { entries: [{ serial: "sac_2026_000001", reason: "operator_request", revoked_at: "2026-12-20T00:00:00.000Z" }], next_update: "2026-12-14T00:00:00.000Z" } as unknown as RevocationList;
+  expect(nr({ revoked: later }).result).toBe("unknown");
+  // Unknown reasons are not treated as safe.
+  const odd = { entries: [{ serial: "sac_2026_000001", reason: "something_new", revoked_at: "2026-12-20T00:00:00.000Z" }] } as unknown as RevocationList;
+  expect(nr({ revoked: odd }).result).toBe("unknown");
+});
+
+test("A-006: malformed fields in a signed receipt never throw", () => {
+  const weird = [
+    receipt({ status: { list_updated: "2026-12-13T00:00:00.000Z" } as never }),
+    receipt({ mandate_sha256: 42 as never }),
+    receipt({ args_checked: "amount" as never }),
+    receipt({ approval: "yes" as never }),
+    receipt({ id: undefined as never }),
+  ];
+  for (const r of weird) expect(() => checkAct(cert(), r, ctx())).not.toThrow();
+  expect(item(checkAct(cert(), weird[1]!, ctx()).applicability, "mandate_matches_receipt").result).toBe("fail");
+  // A missing fetched_at is not a valid status: unknown.
+  expect(item(checkAct(cert(), weird[0]!, ctx()).applicability, "status_known_at_act").result).toBe("unknown");
+});
+
+test("A-007, A-009: unreadable times fail closed; status times after the action are unknown; 5 min skew", () => {
+  expect(item(checkAct(cert(), receipt(), ctx({ logEntries: [issueLine("not a time")] })).authorization, "in_log_before_act").result).toBe("fail");
+  const nanRenew = ctx({ logEntries: [issueLine(), { event: "renew", serial: "sac_2026_000002", renews: "sac_2026_000001", ts: "x" } as unknown as LogEntry] });
+  expect(item(checkAct(cert(), receipt(), nanRenew).applicability, "not_superseded_at_act").result).toBe("unknown");
+  const st = { source: "registry", fetched_at: "2026-12-14T09:12:00.000Z", list_key: "k", list_updated: "2026-12-15T00:00:00.000Z", list_sha256: "d".repeat(64) } as const;
+  expect(item(checkAct(cert(), receipt({ status: st }), ctx()).applicability, "status_known_at_act").result).toBe("unknown");
+  // next_update 4 minutes before the action: inside the kill switch skew, not stale.
+  const list = { entries: [], next_update: "2026-12-14T09:08:03.000Z" } as unknown as RevocationList;
+  const ok = { ...st, list_updated: "2026-12-13T00:00:00.000Z" };
+  expect(item(checkAct(cert(), receipt({ status: ok }), ctx({ revoked: list, revokedListSha: "d".repeat(64) })).applicability, "status_known_at_act").result).toBe("pass");
+});
+
+test("A-008: an ask with only a name, or with an approval problem, is not pass", () => {
+  expect(item(checkAct(cert(), receipt({ decision: "ask", approved_by: "person:jane@acme.com" }), ctx()).applicability, "approval_valid_at_act").result).toBe("unknown");
+  expect(item(checkAct(cert(), receipt({ decision: "ask" }), ctx()).applicability, "approval_valid_at_act").result).toBe("unknown");
+  const ap = receipt({ decision: "ask", approval: { approver: "person:jane@acme.com", approved_at: "2026-12-14T09:10:00.000Z", expires_at: "2026-12-14T09:20:00.000Z" } as never });
+  expect(item(checkAct(cert(), ap, ctx({ problems: [{ id: "r1", problem: "approval_bad" }] })).applicability, "approval_valid_at_act").result).toBe("fail");
+});
+
+test("A-010, A-012: the day is the UTC day; blocked or denied calls are marked ran: false", () => {
+  // 23:30 at -05:00 is the next day in UTC: 2026-12-02, inside a certificate valid from 2026-12-02.
+  const late = checkAct(cert({ not_before: "2026-12-02" }), receipt({ started_at: undefined, ts: "2026-12-01T23:30:00-05:00" }), ctx());
+  expect(item(late.applicability, "within_validity").result).toBe("pass");
+  expect(checkAct(cert(), receipt(), ctx()).ran).toBe(true);
+  expect(checkAct(cert(), receipt({ outcome: "blocked", decision: "deny" }), ctx())).toMatchObject({ ran: false, outcome: "blocked" });
+});
+
 // ---------- end to end: issued certificate, signed receipts, revocation after the action ----------
 
 let tmp: string;
@@ -193,6 +279,19 @@ test("verifyCert --act: revoked after the action is invalid today and applicable
   const f = verifyCert(c, { ...base, receipts: forged, act: r1.id }).acts![0]!;
   expect(f.authorization.checks.find((x) => x.id === "receipt_signed")!.result).toBe("fail");
   expect(() => verifyCert(c, { ...base, receipts: undefined, act: "all" })).toThrow("--act needs --receipts");
+  // A-001: a self-declared certificate with --act does not crash; revocation is not checked for it.
+  const sd = selfDeclare(agentDir, req);
+  const sdFolder = join(tmp, "sdfolder");
+  mkdirSync(sdFolder);
+  const sdr = writeReceipt(sdFolder, { kind: "act", agent: AGENT, tool: "answer", facts: [], action: "answer", outcome: "ok", decision: "allow", checked_by: "gateway", mandate_sha256: sd.mandate.sha256 }, privateKeyFromPem(gkey.privatePem));
+  const sdc = verifyCert(sd, { roots: [root.publicPem], receipts: [JSON.stringify(sdr)], act: "all" });
+  expect(sdc.status).toBe("self_declared");
+  expect(sdc.acts![0]!.authorization.checks.find((x) => x.id === "issuer")).toMatchObject({ result: "fail", detail: "self_declared" });
+  expect(sdc.acts![0]!.applicability.checks.find((x) => x.id === "not_revoked_at_act")!.result).toBe("unknown");
+  // A-013: a certificate with a bad format gives acts: [] and a warning.
+  const broken = verifyCert({ ...c, serial: 5 } as unknown as AgentCert, { ...base, act: "all" });
+  expect(broken.acts).toEqual([]);
+  expect(broken.warnings).toContain("acts not checked: the certificate format is invalid");
   expect(sha(canonical(revoked))).toHaveLength(64);
 
   // CLI: text and JSON, offline with files; --act without --receipts is BAD_ARGS.
