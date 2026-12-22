@@ -331,13 +331,15 @@ test("an approval in the right form for ANOTHER call, amount or time is approval
   // The review's case: a real-looking approval for a coffee, another agent, expired 11 months before, made-up signature.
   const coffee = { ...makeApproval(priv, { agent: "agent:acme.example/some-other-agent", action: "coffee.order", amount: "3.50", currency: "USD", by: CFO }, new Date("2026-01-20T10:00:00.000Z")), sig: "made-up" };
   const cases: [string, Record<string, unknown>, string[]][] = [
-    ["another agent, action, amount, and expired", { approval: coffee }, ["agent: the approval is for another agent", "action: the approval is for coffee.order", "amount: the approval is for 3.50 USD", "expired"]],
+    ["another agent, action, amount, and expired", { approval: coffee }, ["agent: the approval is for another agent", "action: the approval is for another action", "amount: the approval is for 3.50 USD", "expired"]],
     ["another amount", { approval: makeApproval(priv, { ...forWire, amount: "9.00" }, at) }, ["amount: the approval is for 9.00 USD, the call is 990000.00 USD"]],
     ["no amount in the approval", { approval: makeApproval(priv, { agent: BOT, action: "wire.send", by: CFO }, at) }, ["amount:"]],
     ["expired the day before", { approval: makeApproval(priv, forWire, new Date("2026-12-19T10:00:00.000Z")) }, ["expired"]],
     ["made after the call", { approval: makeApproval(priv, forWire, new Date("2026-12-20T11:00:00.000Z")) }, ["later than the call"]],
     ["other arguments", { args_sha256: "aa".repeat(32), approval: makeApproval(priv, { ...forWire, argsSha256: "bb".repeat(32) }, at) }, ["args_sha256"]],
     ["a call for a requester, approval for none", { on_behalf_of: "mary@example.com", approval: makeApproval(priv, forWire, at) }, ["on_behalf_of: the approval is for another requester"]],
+    ["an extra field whose name is an e-mail", { approval: { ...makeApproval(priv, forWire, at), "jane.doe@customer.example": 1 } }, ["unknown field in the approval"]],
+    ["an action text that is an e-mail", { approval: makeApproval(priv, { ...forWire, action: "pay bob@customer.example" }, at) }, ["action: the approval is for another action"]],
     ["valid at ts, but the call started before the approval", { started_at: "2026-12-20T09:00:00.000Z", approval: makeApproval(priv, forWire, at) }, ["later than the call"]],
   ];
   const lines: string[] = [];
@@ -354,14 +356,16 @@ test("an approval in the right form for ANOTHER call, amount or time is approval
       expect((e.unmapped.stet.approval_problems as string[]).some((p) => p.includes(part))).toBe(true);
     }
   }
-  for (const e of [ev[8]!, ev[9]!]) {
+  for (const e of [ev[10]!, ev[11]!]) {
     expect(e).toMatchObject({ action_id: 1, disposition: "Approval attached, not verified by this export", severity_id: 2 });
     expect(e.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false });
     expect("approval_problems" in e.unmapped.stet).toBe(false);
   }
   // The reasons never carry an id that is not agent:…
   const text = x.lines.join("\n");
-  for (const raw of ["mary@", "CFO@", "cfo@"]) expect(text).not.toContain(raw);
+  for (const raw of ["mary@", "CFO@", "cfo@", "customer.example", "coffee"]) expect(text).not.toContain(raw); // R-001: nothing the approval's writer chose
+  // Every reason is one of a fixed set of texts, or holds only values that passed a form check (amount, currency, times).
+  for (const e of ev) for (const p of (e.unmapped.stet.approval_problems as string[] | undefined) ?? []) expect(p).toMatch(/^(unknown field in the approval|agent: the approval is for another agent|action: the approval is for another action|on_behalf_of: the approval is for another requester|amount: the approval is for (no amount|[0-9.]+ [A-Z]{3}), the call is (no amount|[0-9.]+ [A-Z]{3})|args_sha256: the approval is for other arguments|expired: the approval was valid until [0-9TZ:.-]+, the call is at [0-9TZ:.-]+|the approval \([0-9TZ:.-]+\) is later than the call \([0-9TZ:.-]+\))$/);
 });
 
 test("vector on-behalf: the requester is in unmapped, the signed request is not copied", () => {

@@ -713,7 +713,7 @@ The command output counts these receipts (`unmappable`). Look at each one: whoev
 | `decision`, `reason_code`, `mandate_decision`, `outcome` | `act` only, see above |
 | `action`, `amount`, `currency`, `args_sha256`, `result_sha256`, `started_at`, `checked_by`, `args_checked`, `args_rules_sha256` | `act` only, from the receipt. `checked_by` is `gateway` or `agent` |
 | `approved_by`, `approval_verified`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approver or an approval. The approval itself is not copied |
-| `approval_problems` | `approval_malformed` only: the reasons, as a list of texts. The agent and requester reasons are fixed texts without ids |
+| `approval_problems` | `approval_malformed` only: the reasons, as a list of texts. Each reason is a fixed text, or holds only amounts, currency codes and times that passed a form check: no field name, action or id from the approval is copied |
 | `on_behalf_of`, `on_behalf_signed` | `act` for another agent: its id, and if the receipt holds its signed request. The request is not copied |
 | `query_hmac` | `read` by `search`: the keyed hash of the search text |
 | `query_withheld` | `true` when the receipt has a `query` that is not a keyed hash |

@@ -36,10 +36,30 @@ export type DecisionLabel = "allowed" | "denied" | "asked" | "approved" | "appro
  */
 export type ApprovalState = "none" | "name_only" | "well_formed" | "malformed";
 
+/** Reasons of `approvalProblems` that hold only values that passed a form check (amounts, currency codes, ISO times). */
+const SAFE_REASON = /^(amount: the approval is for (no amount|[0-9.]{1,40} [A-Z]{3}), the call is (no amount|[0-9.]{1,40} [A-Z]{3})|expired: the approval was valid until [0-9TZ:.-]{1,40}, the call is at [0-9TZ:.+-]{1,40}|the approval \([0-9TZ:.-]{1,40}\) is later than the call \([0-9TZ:.+-]{1,40}\))$/;
+/** Fixed texts for reasons that would carry a text of the approval's or the receipt's writer (a field name, an action, an id). */
+const FIXED_REASON: [string, string][] = [
+  ["unknown field", "unknown field in the approval"],
+  ["agent:", "agent: the approval is for another agent"],
+  ["action:", "action: the approval is for another action"],
+  ["amount:", "amount: the approval is for another amount or currency"],
+  ["on_behalf_of:", "on_behalf_of: the approval is for another requester"],
+  ["expired:", "expired: the approval was not valid any more at the time of the call"],
+  ["the approval (", "the approval is later than the call"],
+];
+/** The texts of `approvalProblems` that are fixed in src/approval.ts (no value of a writer in them). */
+const PLAIN_REASON = /^(not a JSON object|not a stet-approval v1|missing [a-z_0-9]{1,20}|approver must be person:<email>|nonce must be 32 hex characters|key_sha256 must be a sha256 hex digest|amount must be a decimal string|currency must be an ISO 4217 code|amount and currency go together|args_sha256 must be a sha256 hex digest|on_behalf_of must be agent:<domain>\/<name>|(approved_at|expires_at) must be an ISO time in UTC|expires_at must be after approved_at|an approval may live at most 24 h|args_sha256: the approval is for other arguments|the call has no valid time)$/;
+/** One reason for the event: an allowlist. A text this export does not know becomes a fixed text, never a copy. */
+function safeReason(p: string): string {
+  if (SAFE_REASON.test(p) || PLAIN_REASON.test(p)) return p;
+  return FIXED_REASON.find(([start]) => p.startsWith(start))?.[1] ?? "the approval does not pass the check";
+}
+
 /**
  * The approval state of an act receipt, and for `malformed` the reasons. The check is `approvalProblems` without an
- * approver list (form, binding to the call, time; no signature). A reason never carries an id of the receipt that
- * is not exported as written elsewhere: the agent and requester reasons are fixed texts.
+ * approver list (form, binding to the call, time; no signature). A reason never carries a text that the writer of
+ * the approval or of the receipt chose (a field name, an action, an id): see `safeReason`.
  */
 export function approvalCheck(r: Record<string, unknown>): { state: ApprovalState; problems: string[] } {
   if (typeof r.approved_by !== "string" || r.approved_by === "") return { state: "none", problems: [] };
@@ -48,7 +68,7 @@ export function approvalCheck(r: Record<string, unknown>): { state: ApprovalStat
   // The time of the call, as the audit does: started_at when it is a usable time, else ts.
   const at = strictIsoMs(r.started_at) !== undefined ? (r.started_at as string) : String(r.ts);
   const raw = approvalProblems(r.approval, { agent: String(r.agent), action: String(r.action), amount: t(r.amount), currency: t(r.currency), args_sha256: t(r.args_sha256), on_behalf_of: t(r.on_behalf_of), at }, undefined);
-  const problems = raw.slice(0, 12).map((p) => (p.startsWith("agent:") ? "agent: the approval is for another agent" : p.startsWith("on_behalf_of:") ? "on_behalf_of: the approval is for another requester" : p.slice(0, 200)));
+  const problems = [...new Set(raw.map(safeReason))].slice(0, 12);
   if (!raw.length && String((r.approval as { approver: unknown }).approver).toLowerCase() !== r.approved_by.toLowerCase()) problems.push("approver: the approval is not by the receipt's approved_by");
   return { state: problems.length ? "malformed" : "well_formed", problems };
 }
