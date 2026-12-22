@@ -149,8 +149,10 @@ test("K-R02: unsigned keys and key revocations in one registry answer are not re
   cpSync(before, s.reg, { recursive: true });
   const rolled = await certStatus(s.op, s.certFile, o);
   expect(rolled.reasons).toEqual(["status_rollback"]);
-  expect(rolled.why).toContain(cacheDir(s.op));
-  expect(rolled.why).toContain("delete");
+  // How to recover is for the operator (log, stderr), not for the agent that reads the deny text.
+  expect(rolled.why).not.toContain("delete");
+  expect((rolled as { operator_hint?: string }).operator_hint).toContain(cacheDir(s.op));
+  expect((rolled as { operator_hint?: string }).operator_hint).toContain("delete");
 });
 
 // ---------- K-R03 ----------
@@ -247,8 +249,7 @@ test("K-R04: a cache file that is there but cannot be used denies (status_unchec
   const broken: [string, string][] = [
     ["cut short", good.slice(0, good.length / 2)],
     ["empty", ""],
-    ["another version", JSON.stringify({ ...g, v: 2 })],
-    ["no issuer document", JSON.stringify(noIssuer)],
+    ["a newer version", JSON.stringify({ ...g, v: 2 })],
     ["an array", "[]"],
   ];
   for (const [name, text] of broken) {
@@ -256,6 +257,8 @@ test("K-R04: a cache file that is there but cannot be used denies (status_unchec
     const r = await certStatus(s.op, s.certFile, o);
     expect([name, r.ok, r.reasons]).toEqual([name, false, ["status_unchecked"]]);
     expect(r.why).toContain(cp);
+    expect(r.why).not.toContain("delete");
+    expect((r as { operator_hint?: string }).operator_hint).toContain("delete");
     expect([name, readFileSync(cp, "utf8")]).toEqual([name, text]); // never replaced by the rolled-back files
     // A check against another registry does not take the file over either.
     const other = await certStatus(s.op, s.certFile, { ...o, registry: before });
@@ -269,6 +272,7 @@ test("K-R04: a cache file that is there but cannot be used denies (status_unchec
     expect([r.ok, r.reasons]).toEqual([false, ["status_unchecked"]]);
     chmodSync(cp, 0o644);
   }
+  expect(JSON.stringify(noIssuer)).not.toContain("stet-issuer");
   // The intact cache still finds the rollback.
   writeFileSync(cp, good);
   expect((await certStatus(s.op, s.certFile, o)).reasons).toContain("revoked");
@@ -576,4 +580,192 @@ test("K7 (review): --status-max-age on the command line: what warns, what is cap
   expect(run("2678400").err).not.toContain("capped");
   expect(run("2678401").err).toContain("capped at 2678400");
   for (const v of ["1000000000", "-1", "1e3", "0x10", " 5", "soon"]) expect([v, run(v).code]).toEqual([v, 2]);
+});
+
+// ---------- review round 2: S-001 to S-006 ----------
+
+test("S-001: a fresh cache of a second registry does not decide alone: the other cache files of the same issuer are compared", async () => {
+  const s = registrySetup();
+  const o = { roots: s.roots }; // the default --status-max-age: the mirror's cache stays fresh
+  const mirror = join(tmp, "mirror");
+  expect((await certStatus(s.op, s.certFile, { ...o, registry: s.reg })).ok).toBe(true);
+  cpSync(s.reg, mirror, { recursive: true });
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: mirror })).toMatchObject({ ok: true, source: "registry" }); // before the revocation
+  s.revoke();
+  expect((await certStatus(s.op, s.certFile, { ...o, registry: s.reg, maxAge: 0 })).reasons).toContain("revoked");
+  const again = await certStatus(s.op, s.certFile, { ...o, registry: mirror }); // inside the cache age: no network
+  expect(again.source).toBe("cache");
+  expect(again.ok).toBe(false);
+  expect(again.reasons).toContain("revoked");
+});
+
+test("S-002: only the cache files Stet writes are read; an empty 0.23 cache is replaced; a newer version denies", async () => {
+  const s = registrySetup();
+  const o = { registry: s.reg, roots: s.roots, maxAge: 0 };
+  expect((await certStatus(s.op, s.certFile, o)).ok).toBe(true);
+  const dir = cacheDir(s.op);
+  const good = readFileSync(statusCachePath(s.op), "utf8");
+  // Stray files that are not Stet's: no effect.
+  writeFileSync(join(dir, "status copy.json"), "{}");
+  writeFileSync(join(dir, "status-notes.json"), "[]");
+  writeFileSync(join(dir, "status-old.json"), "");
+  writeFileSync(join(dir, "statusfoo.json"), "hello");
+  writeFileSync(join(dir, "status.json.bak"), "junk");
+  writeFileSync(join(dir, "status-0123456789abcdef.json.tmp"), "{half");
+  mkdirSync(join(dir, "status-dir.json"));
+  writeFileSync(join(dir, "status-v2.json"), JSON.stringify({ ...JSON.parse(good), v: 2 }));
+  expect(await certStatus(s.op, s.certFile, o)).toMatchObject({ ok: true });
+  // A file with a name Stet writes: a 0.23 cache of a registry that answered with error JSON has no issuer root.
+  // That is empty memory: no deny.
+  const sibling = join(dir, "status-0123456789abcdef.json");
+  const empty023 = { v: 1, type: "stet-status-cache", registry: "https://other.example", fetched_at: iso(-3600_000), issuer: { error: "rate limited" }, revoked: { error: "rate limited" }, log: ['{"error":"rate limited"}'] };
+  writeFileSync(sibling, JSON.stringify(empty023));
+  expect(await certStatus(s.op, s.certFile, o)).toMatchObject({ ok: true });
+  // The same in status.json itself (an upgrade from 0.23): it is replaced by the next good answer.
+  writeFileSync(statusCachePath(s.op), JSON.stringify({ ...empty023, registry: s.reg }));
+  expect(await certStatus(s.op, s.certFile, o)).toMatchObject({ ok: true, source: "registry" });
+  expect(JSON.parse(readFileSync(statusCachePath(s.op), "utf8")).issuer.type).toBe("stet-issuer");
+  const { issuer: _i, ...noIssuer } = JSON.parse(good);
+  writeFileSync(statusCachePath(s.op), JSON.stringify(noIssuer));
+  expect(await certStatus(s.op, s.certFile, o)).toMatchObject({ ok: true, source: "registry" });
+  // Still a deny, with these exact names: not JSON, unreadable, and a cache of a newer Stet (never replaced).
+  for (const [name, text] of [["cut short", "{half"], ["empty", ""], ["a newer version", JSON.stringify({ ...JSON.parse(good), v: 2 })]] as const) {
+    writeFileSync(sibling, text);
+    const r = await certStatus(s.op, s.certFile, o);
+    expect([name, r.ok, r.reasons]).toEqual([name, false, ["status_unchecked"]]);
+    expect(r.why).toContain(sibling);
+    expect(readFileSync(sibling, "utf8")).toBe(text);
+  }
+  expect((await certStatus(s.op, s.certFile, o)).why).toContain("newer");
+  rmSync(sibling);
+  // The CLI: the hint is on stderr, not in the JSON a hook hands to the agent.
+  writeFileSync(statusCachePath(s.op), "{half");
+  writeFileSync(join(tmp, "root.pem"), s.rootPem);
+  const r = cli(["act", "check", "--action", "answer", "--mandate", join(tmp, "mandate.json"), "--cert", s.certFile, "--registry", s.reg], s.op, { STET_TRUST_ROOTS: join(tmp, "root.pem") });
+  expect(r.code).toBe(3);
+  expect(r.err).toContain("delete");
+  expect(r.out).not.toContain("delete");
+  expect(r.out).not.toContain("operator_hint");
+});
+
+test("S-003: two issuer states under one root (own key, own log) are not a rollback of each other", async () => {
+  const s = registrySetup();
+  // A second state signed by the same root: staging, or a licensee. Its own issuing key and its own log.
+  const st2 = join(tmp, "state2");
+  const reg2 = join(tmp, "registry2");
+  const k2 = generateEd25519();
+  delegate(st2, s.rootKey, { publicPem: k2.publicPem, role: "issuing", keyId: "t-issuing-2", validUntil: "2027-12-31" });
+  const req = buildRequest(s.op, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: join(tmp, "mandate.json") });
+  const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
+  const c2 = issueIntoState(st2, req, { level: "verified", checks: CHECKS, priv: privateKeyFromPem(k2.privatePem), registry: "https://registry2.test" });
+  buildRegistry(st2, reg2, { url: "https://registry2.test" });
+  writeFileSync(join(tmp, "cert2.json"), JSON.stringify(c2));
+  const a = { registry: s.reg, roots: s.roots, maxAge: 0 };
+  const b = { registry: reg2, roots: s.roots, maxAge: 0 };
+  for (let i = 0; i < 2; i++) {
+    expect(await certStatus(s.op, s.certFile, a)).toMatchObject({ ok: true });
+    expect(await certStatus(s.op, join(tmp, "cert2.json"), b)).toMatchObject({ ok: true });
+  }
+  // The other order, in a fresh folder.
+  clearCache(s.op);
+  expect(await certStatus(s.op, join(tmp, "cert2.json"), b)).toMatchObject({ ok: true });
+  expect(await certStatus(s.op, s.certFile, a)).toMatchObject({ ok: true });
+  // A rollback of one state is still found.
+  const before = join(tmp, "before");
+  cpSync(s.reg, before, { recursive: true });
+  s.revoke();
+  expect((await certStatus(s.op, s.certFile, a)).reasons).toContain("revoked");
+  expect((await certStatus(s.op, s.certFile, { ...a, registry: before })).reasons).toContain("revoked");
+  expect(await certStatus(s.op, join(tmp, "cert2.json"), b)).toMatchObject({ ok: true });
+});
+
+test("S-004: stet act resume never reports success while the agent stays stopped", () => {
+  // .stet/agent is a symlink to nothing: there is no STOP file to remove, and the agent stays stopped.
+  mkdirSync(join(tmp, ".stet"), { recursive: true });
+  symlinkSync(join(tmp, "nowhere"), join(tmp, ".stet", "agent"));
+  expect(KS.stopState?.(tmp, undefined)).toMatchObject({ code: "stop_unreadable" });
+  expect(() => resumeAgent(tmp)).toThrow("still stopped");
+  const r = cli(["act", "resume"], tmp);
+  expect(r.code).not.toBe(0);
+  expect(r.out).not.toContain('"stopped": false');
+  // The deny text does not send the operator to a command that cannot work.
+  expect(stopped(tmp, undefined)).toContain("stet act resume cannot remove this");
+  expect(stopped(tmp, undefined)).not.toContain("run stet act resume");
+  const d = join(tmp, "d");
+  mkdirSync(join(d, ".stet", "agent", "STOP"), { recursive: true });
+  expect(stopped(d, undefined)).toContain("by hand");
+  expect(stopped(d, undefined)).not.toContain("run stet act resume");
+  // Where resume works, the text still says so.
+  const l = join(tmp, "l");
+  mkdirSync(join(l, ".stet", "agent"), { recursive: true });
+  symlinkSync(join(tmp, "nowhere"), stopPath(l));
+  expect(stopped(l, undefined)).toContain("stet act resume");
+  expect(resumeAgent(l)).toMatchObject({ was_stopped: true });
+  expect(stopped(l, undefined)).toBeUndefined();
+});
+
+test("S-005: one failed status read does not block the other methods; a certificate for another agent or a changed mandate does", async () => {
+  const t = await realGateway();
+  type St = { ok: boolean; reasons: string[]; why: string; operator_hint?: string };
+  const g = t.g as unknown as { status: () => Promise<St>; certBlock?: string };
+  const real = g.status.bind(t.g);
+  const failing: St = { ok: false, reasons: ["status_unchecked"], why: "status unknown: fetch failed" };
+  expect((await t.call(1)).result?.isError).toBeFalsy();
+  // 1. The registry fails for one read. The tool call is denied (fail closed), the next read is good: no block.
+  let fails = 1;
+  g.status = async () => (fails-- > 0 ? failing : real());
+  expect((await t.call(2)).result!.content[0]!.text).toContain("Blocked by stet gateway (cert_invalid)");
+  await settle();
+  expect(g.certBlock).toBeUndefined();
+  expect((await t.call(3, "resources/read", {})).result).toBeDefined();
+  // 2. Two reads in a row fail: blocked, until a read is good again.
+  fails = 2;
+  expect((await t.call(4)).result?.isError).toBe(true);
+  await settle();
+  expect(g.certBlock).toContain("cert_invalid");
+  expect((await t.call(5, "resources/read", {})).error?.message).toContain("Blocked by stet gateway (cert_invalid)");
+  expect((await t.call(6)).result?.isError).toBeFalsy(); // a good status lifts the block
+  expect((await t.call(7, "resources/read", {})).result).toBeDefined();
+  // 3. A revocation is no outage: it blocks at once (no retry).
+  g.status = async () => ({ ok: false, reasons: ["revoked"], why: "certificate: revoked" });
+  expect((await t.call(8)).result?.isError).toBe(true);
+  expect((await t.call(9, "resources/read", {})).error?.message).toContain("cert_invalid");
+  g.status = real;
+  expect((await t.call(10)).result?.isError).toBeFalsy();
+  // 4. The mandate file changed after the start: tools/call says mandate_changed, and the other methods stop too.
+  writeFileSync(join(tmp, "mandate.json"), JSON.stringify({ v: 1, type: "stet-mandate", agent: AGENT, actions: ["answer", "more"], signed_by: "person:jane@acme.com" }));
+  expect((await t.call(11)).result!.content[0]!.text).toContain("Blocked by stet gateway (mandate_changed)");
+  expect((await t.call(12, "resources/read", {})).error?.message).toContain("Blocked by stet gateway (mandate_changed)");
+  // 5. A gateway that acts for another agent than the certificate's: blocked from the start.
+  writeFileSync(join(tmp, "mandate.json"), JSON.stringify({ v: 1, type: "stet-mandate", agent: AGENT, actions: ["answer"], signed_by: "person:jane@acme.com" }));
+  const w = wires();
+  const g2 = await Gateway.open({ root: t.s.op, mandateFile: join(tmp, "mandate.json"), cert: t.s.certFile, agent: "agent:acme.com/other", status: { registry: t.s.reg, roots: t.s.roots, maxAge: 0 }, log: () => {} });
+  await new ProxySession(g2, w.tDown as never, w.tUp as never).start();
+  w.fromClient({ id: 1, method: "resources/read", params: {} });
+  expect(w.up).toEqual([]);
+  expect((w.down[0]!.error as { message: string }).message).toContain("the certificate is for");
+});
+
+test("S-005: the gateway puts the recovery hint in its log, not in the tool error", async () => {
+  const t = await realGateway();
+  writeFileSync(statusCachePath(t.s.op), "{half");
+  const r = await t.call(1);
+  const text = r.result!.content[0]!.text;
+  expect(text).toContain("Blocked by stet gateway (cert_invalid)");
+  expect(text).not.toContain("delete");
+  expect(t.logged.join("\n")).toContain("delete");
+});
+
+test("S-006: a batch array from the client is never forwarded, stopped or not", async () => {
+  const root = join(tmp, "gw");
+  mkdirSync(root);
+  const w = wires();
+  const g = { root, o: {}, log: () => {}, listed: () => true } as unknown as Gateway;
+  await new ProxySession(g, w.tDown as never, w.tUp as never).start();
+  const batch = [{ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "answer", arguments: {} } }, { jsonrpc: "2.0", id: 10, method: "resources/read", params: {} }];
+  w.tDown.onmessage!(batch);
+  w.tDown.onmessage!([]);
+  expect(w.up).toEqual([]);
+  w.fromClient({ id: 11, method: "ping" }); // the session still works
+  expect(w.up.map((m) => m.id)).toEqual([11]);
 });

@@ -13,7 +13,7 @@ import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateB
 import { AGENT_ID_RE } from "./agentcert";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, stopped, stopState, type CertStatusOptions, type StatusAsOf } from "./killswitch";
+import { certStatus, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
@@ -314,10 +314,10 @@ export class Gateway {
     // `stet receipts verify` in this folder then accepts the gateway's lines too.
     if (g.gatewayPub) writeFileSync(join(stetDir(g.root), "keys", "gateway.pub.pem"), g.gatewayPub);
     const s = await g.status();
-    g.certBlock = s.ok ? undefined : s.why;
     const agent = o.agent ?? s.agent ?? (AGENT_ID_RE.test(o.cert) ? o.cert : undefined);
     if (!agent || !AGENT_ID_RE.test(agent)) throw new Error("cannot tell the agent id from the certificate: pass --agent agent:<domain>/<name>");
     g.agent = agent;
+    g.settle(s, false);
     if (!s.ok) g.log(`warning: every call will be denied until this is fixed: ${s.why}`);
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
     if (g.mandate.human_approval_over !== undefined && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
@@ -326,12 +326,39 @@ export class Gateway {
   }
 
   /**
-   * Why the last certificate status was not good, or undefined. Set by every tools/call and at start; while it is
-   * set, a session forwards only what a stopped gateway forwards (ProxySession).
+   * Why the last certificate check was not good, as "(reason): why", or undefined. Set by every tools/call, at
+   * start and by recheck(); while it is set, a session forwards only what a stopped gateway forwards (ProxySession).
    */
   certBlock?: string;
   private rechecking = false;
   private lastRecheck = 0;
+
+  /** What blocks, in the order of call(): the status, a certificate for another agent, another or a changed mandate. */
+  private blockOf(s: CertStatus): string | undefined {
+    if (!s.ok) return `(cert_invalid): ${s.why}`;
+    if (s.agent !== undefined && this.agent && s.agent !== this.agent) return `(cert_invalid): the certificate is for ${s.agent}, this gateway acts for ${this.agent}`;
+    if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return "(mandate_changed): --mandate is not the certificate's mandate (sha256 differs)";
+    let now = "";
+    try {
+      now = sha(readFileSync(resolve(this.o.mandateFile)));
+    } catch {}
+    return now !== this.mandateSha ? "(mandate_changed): the mandate file changed since the gateway started: restart the gateway" : undefined;
+  }
+
+  /**
+   * Take a status as the gateway's state. One read that only failed (status_unchecked: the registry did not answer)
+   * after a good one does not block the other methods at once: it is read once more, and that answer decides.
+   * The tools/call that saw the failed read is denied either way.
+   */
+  private settle(s: CertStatus, retry = true): void {
+    if (s.operator_hint) this.log(`for the operator: ${s.operator_hint}`);
+    const transient = !s.ok && s.reasons.length === 1 && s.reasons[0] === "status_unchecked";
+    if (retry && transient && this.certBlock === undefined) {
+      void this.status().then((again) => this.settle(again, false));
+      return;
+    }
+    this.certBlock = this.blockOf(s);
+  }
 
   /** Read the certificate status again, in the background and at most every 5 s (the status cache makes it cheap). */
   recheck(): void {
@@ -339,7 +366,7 @@ export class Gateway {
     this.rechecking = true;
     this.lastRecheck = Date.now();
     void this.status()
-      .then((s) => void (this.certBlock = s.ok ? undefined : s.why))
+      .then((s) => this.settle(s))
       .finally(() => void (this.rechecking = false));
   }
 
@@ -393,7 +420,7 @@ export class Gateway {
       const stop = stopState(this.root);
       if (stop) return block("deny", "stopped", stop.why, { code: stop.code });
       const s = await this.status();
-      this.certBlock = s.ok ? undefined : s.why;
+      this.settle(s);
       if (s.status_as_of) base.status = s.status_as_of; // since 0.21: every receipt after this point names the list
       if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
@@ -705,12 +732,13 @@ export class ProxySession {
     // Not stopped: the last certificate status decides (it is read again in the background, so a revocation is
     // seen without a tools/call, and a registry that is back lifts the block).
     if (!stop) this.g.recheck?.();
-    const why = stop ? `(stopped): ${stop}` : this.g.certBlock ? `(cert_invalid): ${this.g.certBlock}` : undefined;
+    const why = stop ? `(stopped): ${stop}` : this.g.certBlock;
     if (why) this.g.log(`DENY ${method === undefined ? "a response nobody asked for" : JSON.stringify(method.slice(0, 80))} ${why}`);
     return why;
   }
 
   private fromDown(m: Record<string, unknown>) {
+    if (Array.isArray(m)) return; // a batch: MCP has none since 2025-06-18, and its members would pass unchecked
     const method = typeof m.method === "string" ? m.method : undefined;
     // Never let anything that may read as tools/call reach the server unchecked (review F-7).
     if (method !== undefined && looseMethod(method) === "tools/call" && !(isRequest(m) && method === "tools/call")) {
@@ -730,10 +758,10 @@ export class ProxySession {
       if (typeof m.id === "string" && m.id.startsWith("stet-gw-")) this.forwarded.add(m.id);
     }
     if (isNotification(m) && this.stoppedFor(method)) return; // a notification has no answer: dropped
-    // Not a request and not a notification: an answer to a request the server sent (sampling, elicitation, ping),
-    // or something else (a batch array). While stopped only an answer the server waits for passes, once.
+    // Not a request and not a notification: an answer to a request the server sent (sampling, elicitation, ping).
+    // While stopped only an answer the server waits for passes, once.
     if (method === undefined) {
-      const id = Array.isArray(m) ? undefined : (m.id as Id | undefined);
+      const id = m.id as Id | undefined;
       const asked = id !== undefined && this.serverOpen.delete(id);
       if (!asked && this.stoppedFor(undefined)) return;
     }

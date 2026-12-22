@@ -1340,6 +1340,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         } catch (e) {
           return halt(`status check failed: ${(e as Error).message}`); // fail closed, also in observe mode
         }
+        // How to recover is for the operator: stderr, never the JSON that a hook may hand to the agent.
+        if (cert.operator_hint) process.stderr.write(`stet: ${cert.operator_hint}\n`);
+        delete cert.operator_hint;
         if (!cert.ok) return halt(cert.why, { cert });
       }
       // The call's arguments (--args-file f|-, or --args '<json>'): read once, for the mandate's arg_rules and the approval.

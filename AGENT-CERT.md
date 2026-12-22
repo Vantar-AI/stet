@@ -129,7 +129,9 @@ The root key can be a file or a device. Both give the same signatures and the sa
 
 Never remove a key document or a key revocation from the issuer document. To stop a key, revoke it (`stet issuer revoke-key`). Kill-switch caches (`.stet/cache/status.json`, [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)) remember every key and key revocation they have seen. An issuer document without one of them looks like a rollback, and every `stet act check --cert` with such a cache denies with `status_rollback` until the cache is cleared.
 
-Recovery after a key or key revocation was removed by mistake: put it back in the issuer document and publish the registry. If that is not possible, first check the served issuer document by hand (root, keys, revocations as you expect them), then delete `.stet/cache/status.json` on each agent host. The next check reads the registry again.
+Recovery after a key or key revocation was removed by mistake: put it back in the issuer document and publish the registry. If that is not possible, first check the served issuer document by hand (root, keys, revocations as you expect them), then delete `.stet/cache/status.json` (and any `status-<16 hex>.json` of the same issuer) on each agent host. The next check reads the registry again.
+
+One root, more than one issuer state (since 0.24): a root may sign the issuing keys of separate states, for example production and staging, each with its own keys, revocation list and log. A verifier compares what it has seen across registry addresses only when the logs start with the same line (log line 0). Two states under one root are therefore not a rollback of each other. A mirror of one state has the same line 0 and is compared. For one registry address the comparison does not depend on line 0.
 
 ## Accredited testers
 
