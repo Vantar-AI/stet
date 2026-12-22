@@ -82,7 +82,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
                                Each act receipt as an audit-record-contract/1 record (docs/audit-record-mapping.md)
   receipts verify --format audit-record <records.jsonl> [--manifest m.json] [--strict] [--file f.jsonl --key public.pem [--principal id]]
                                §2.6 hashes + chain, record shape; --file: each record matches its signed receipt
-  receipts export --format ocsf [--file f.jsonl --key public.pem] [--gateway-key pem] [--out events.jsonl] [--after <log_head_sha256|log_count> | --since <ISO time>]
+  receipts export --format ocsf [--file f.jsonl --key public.pem] [--gateway-key pem] [--out events.jsonl] [--after <log_head_sha256> | --since <ISO time>]
                                Each receipt as one OCSF event line for a SIEM (RECEIPTS.md, Receipts in your SIEM); a file, not a live feed.
                                --after: the head the last run printed. Exit 2: nothing written, alert on it
   receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
@@ -321,10 +321,13 @@ function isInside(p: string, dir: string): boolean {
 
 /**
  * Where `stet receipts export` may write (--out). Refused: a symbolic link, a directory, the input file (--file), and
- * any place inside a receipt log or a key folder (.stet/receipts, .stet/keys, of --root or of any other folder): a file
- * there would replace the signed log or a key, or join the log as a new day file.
+ * any place inside .stet/receipts, .stet/keys, .stet/agent or .stet/cache (of --root or of any other folder): a file
+ * there would replace the signed log, a key or the agent's files, or join the log as a new day file. Elsewhere inside
+ * a .stet folder a new file is fine, and an existing file only when it is an earlier export of the same format
+ * (`own`: its file names, directly in .stet), so config.yml, people.yml or AGENT_RULES.md are never replaced.
  */
-function exportTarget(root: string, target: string, flags: Flags, input?: string): string {
+const AR_FILES = ["audit-records.jsonl", "audit-records.manifest.json"];
+function exportTarget(root: string, target: string, flags: Flags, input: string | undefined, own: string[]): string {
   const refuse = (why: string): never => fail("BAD_ARGS", `--out ${target}: ${why}. Nothing written`, flags);
   let st: ReturnType<typeof lstatSync> | undefined;
   try {
@@ -333,9 +336,11 @@ function exportTarget(root: string, target: string, flags: Flags, input?: string
   if (st?.isSymbolicLink()) refuse("is a symbolic link");
   if (st && !st.isFile()) refuse("is not a regular file");
   const real = realPath(target);
-  for (const d of ["receipts", "keys"]) {
+  for (const d of ["receipts", "keys", "agent", "cache"]) {
     if (isInside(target, join(stetDir(root), d)) || real.includes(`${sep}.stet${sep}${d}${sep}`)) refuse(`is inside .stet/${d}`);
   }
+  const inStet = isInside(target, stetDir(root)) || real.includes(`${sep}.stet${sep}`);
+  if (st && inStet && !(basename(dirname(real)) === ".stet" && own.includes(basename(real)))) refuse(`is an existing file inside .stet that is not an earlier export of this format (${own.join(", ")}). Use a new file name or a place outside .stet`);
   if (input !== undefined && real === realPath(input)) refuse("is the receipt file given with --file");
   return target;
 }
@@ -756,8 +761,8 @@ async function main() {
           }
           if (!x.records.length) fail("NOT_FOUND", `no act receipts to export (${lines.length} receipts, none of kind act)`, flags);
           if (flags.out === true) fail("BAD_ARGS", "--out needs a value", flags);
-          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "audit-records.jsonl")), flags, file);
-          const manifestFile = exportTarget(root, target.replace(/\.jsonl$/, "") + ".manifest.json", flags, file);
+          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "audit-records.jsonl")), flags, file, AR_FILES);
+          const manifestFile = exportTarget(root, target.replace(/\.jsonl$/, "") + ".manifest.json", flags, file, AR_FILES);
           writeExport(target, (w) => x.lines.forEach((l) => w(l + "\n")));
           writeExport(manifestFile, (w) => w(JSON.stringify(AR.manifestFor(), null, 2) + "\n"));
           const head = x.records[x.records.length - 1]!.event_hash;
@@ -782,18 +787,28 @@ async function main() {
           const afterArg = str(flags, "after");
           if (since !== undefined && afterArg !== undefined) fail("BAD_ARGS", "--since or --after, not both", flags);
           const sinceMs = since === undefined ? undefined : (O.parseSince(since) ?? fail("BAD_ARGS", "--since must be a UTC day or an ISO time with seconds and Z or an offset, like 2026-12-01 or 2026-12-01T10:00:00Z", flags));
-          const after = afterArg === undefined ? undefined : (O.parseAfter(afterArg) ?? fail("BAD_ARGS", "--after must be the log_head_sha256 of the last run (64 hex) or its log_count (a number)", flags));
+          const after = afterArg === undefined ? undefined : (O.parseAfter(afterArg) ?? fail("BAD_ARGS", "--after must be the log_head_sha256 that the last run printed (64 hex characters)", flags));
           if (file && str(flags, "out") === undefined) fail("BAD_ARGS", "--file needs --out <events.jsonl>: the default place is inside the folder that wrote the receipts", flags);
-          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "ocsf-events.jsonl")), flags, file);
+          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "ocsf-events.jsonl")), flags, file, ["ocsf-events.jsonl"]);
           // From here a failed run must not leave an earlier export in place: a forwarder could not tell it from a fresh one.
           const failRun = (code: string, message: string): never => {
             let moved = "";
-            try {
-              if (existsSync(target)) {
-                renameSync(target, `${target}.stale`);
-                moved = ` The earlier ${target} is now ${target}.stale.`;
+            if (existsSync(target)) {
+              const stale = `${target}.stale`;
+              const had = existsSync(stale);
+              try {
+                renameSync(target, stale);
+                moved = ` The earlier ${target} is now ${stale}${had ? " (it replaced an older .stale file)" : ""}.`;
+              } catch (e) {
+                // No earlier export may stay at --out after a failed run: a forwarder would take it for a fresh one.
+                try {
+                  unlinkSync(target);
+                  moved = ` The earlier ${target} could not be renamed to ${stale} (${(e as NodeJS.ErrnoException).code ?? "error"}), so it was removed.`;
+                } catch (e2) {
+                  moved = ` WARNING: the earlier ${target} could not be renamed to ${stale} or removed (${(e2 as NodeJS.ErrnoException).code ?? "error"}): it is still there and it is NOT from this run.`;
+                }
               }
-            } catch {}
+            }
             return fail(code, message + moved, flags);
           };
           if (!file) {
@@ -823,9 +838,9 @@ async function main() {
             return failRun("BAD_ARGS", m + (m.includes("bad_signature") && !gwFile ? ". If stet gateway signs receipts here, pass --gateway-key <gateway.pub.pem> (a key in the folder is not used)" : ""));
           }
           return out(
-            { ok: true, file: target, count: x.count, receipts: x.total, skipped: x.skipped, unmappable: x.unmappable, ts_backwards: x.ts_backwards, since: sinceMs === undefined ? undefined : new Date(sinceMs).toISOString(), after, ocsf_version: O.OCSF_VERSION, by_class: x.by_class, people, key_source: keyFile ? "flag" : "folder", head_checked: headChecked, log_count: x.log_count, log_head_sha256: x.log_head_sha256 },
+            { ok: true, file: target, count: x.count, receipts: x.total, skipped: x.skipped, unmappable: x.unmappable, ts_backwards: x.ts_backwards, ts_future: x.ts_future, since: sinceMs === undefined ? undefined : new Date(sinceMs).toISOString(), after, ocsf_version: O.OCSF_VERSION, by_class: x.by_class, people, key_source: keyFile ? "flag" : "folder", head_checked: headChecked, log_count: x.log_count, log_head_sha256: x.log_head_sha256 },
             () =>
-              `Wrote ${x.count} OCSF ${O.OCSF_VERSION} events (${x.total} receipts verified${x.skipped ? `, ${x.skipped} left out by --${after === undefined ? "since" : "after"}` : ""}) to ${target}${x.unmappable ? `\n  ${x.unmappable} receipts could not be mapped: Base Events with severity High (unmapped.stet.unmappable)` : ""}${x.ts_backwards ? `\n  ${x.ts_backwards} receipts are out of time order (unmapped.stet.ts_backwards)` : ""}\n  person ids: ${people}\n  log: ${x.log_count} receipts, head ${x.log_head_sha256}\n  Next run: stet receipts export --format ocsf --after ${x.log_head_sha256} --out <new file>\n  An export of the signed log, not a live feed. Check an event later: unmapped.stet.receipt_sha256 is the sha256 of its receipt line.`,
+              `Wrote ${x.count} OCSF ${O.OCSF_VERSION} events (${x.total} receipts verified${x.skipped ? `, ${x.skipped} left out by --${after === undefined ? "since" : "after"}` : ""}) to ${target}${x.unmappable ? `\n  ${x.unmappable} receipts could not be mapped in full: severity High (unmapped.stet.unmappable)` : ""}${x.ts_backwards ? `\n  ${x.ts_backwards} receipts are out of time order (unmapped.stet.ts_backwards)` : ""}${x.ts_future ? `\n  ${x.ts_future} receipts have a time in the future (unmapped.stet.ts_future)` : ""}\n  person ids: ${people}\n  log: ${x.log_count} receipts, head ${x.log_head_sha256}\n  Next run: stet receipts export --format ocsf --after ${x.log_head_sha256} --out <new file>\n  An export of the signed log, not a live feed. Check an event later: unmapped.stet.receipt_sha256 is the sha256 of its receipt line.`,
             flags,
           );
         }

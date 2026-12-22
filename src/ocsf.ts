@@ -5,6 +5,7 @@
 // by `unmapped.stet.receipt_sha256`. Nothing here signs, and nothing here changes how receipts are verified.
 // Every attribute outside `unmapped` is an attribute of the pinned OCSF version; all Stet fields are in `unmapped.stet`.
 import { createHash } from "node:crypto";
+import { approvalShapeProblems } from "./approval";
 import { canonical, keyFingerprint, sha, verifyWith } from "./keys";
 import { verifyLines, type Receipt, type VerifyResult } from "./receipts";
 
@@ -24,20 +25,30 @@ export const typeUid = (classUid: number, activityId: number) => classUid * 100 
 
 export class OcsfExportError extends Error {}
 
-export type DecisionLabel = "allowed" | "denied" | "asked" | "approved" | "approved_name_only";
+export type DecisionLabel = "allowed" | "denied" | "asked" | "approved" | "approval_malformed" | "approved_name_only";
 /**
- * What the receipt says about an approval. `signed`: `approved_by` and a `stet-approval` object (the writer of the
- * receipt found that the approval counts). `name_only`: `approved_by` alone, a typed name. `none`: no `approved_by`
- * (an approval object without it did not count, RECEIPTS.md, Signed approvals).
+ * What the receipt says about an approval. `well_formed`: `approved_by` and an `approval` that has the form of a
+ * `stet-approval` and names the same approver. Its signature is NOT checked here (that needs the mandate's approvers).
+ * `malformed`: `approved_by` and an `approval` that has not that form, or names another approver. `name_only`:
+ * `approved_by` alone, a typed name. `none`: no `approved_by` (an approval object without it did not count,
+ * RECEIPTS.md, Signed approvals).
  */
-export type ApprovalState = "none" | "name_only" | "signed";
+export type ApprovalState = "none" | "name_only" | "well_formed" | "malformed";
+
+/** The approval state of an act receipt, from its `approved_by` and `approval` fields. */
+export function approvalState(r: { approved_by?: unknown; approval?: unknown }): ApprovalState {
+  if (typeof r.approved_by !== "string" || r.approved_by === "") return "none";
+  if (r.approval === undefined) return "name_only";
+  if (approvalShapeProblems(r.approval).length) return "malformed";
+  return String((r.approval as { approver: unknown }).approver).toLowerCase() === r.approved_by.toLowerCase() ? "well_formed" : "malformed";
+}
 
 /** What one act receipt maps to. The table in RECEIPTS.md is written from this function, row for row. */
 export interface ActMapping {
   decision: DecisionLabel;
   status_id: 0 | 1 | 2;
   action_id: 1 | 2 | 3;
-  disposition_id: 1 | 2 | 8 | 15 | 99;
+  disposition_id: 1 | 2 | 15 | 99; // never 8 (Approved): this export verifies no approval
   disposition: string;
   permission_result_id: 1 | 2 | 99;
   permission_result: string;
@@ -78,7 +89,8 @@ export function mapAct(decision: string, outcome: string, approval: ApprovalStat
   }
   // ask: a person had to approve
   if (!ran) return blocked("asked", 2, "a person had to approve");
-  if (approval === "signed") return { ...base, ...perm, decision: "approved", action_id: 1, disposition_id: 8, disposition: "Approved", severity_id: byOutcome, status_detail: `the receipt holds a signed approval (not checked by this export); ${st.detail}` };
+  if (approval === "well_formed") return { ...base, ...perm, decision: "approved", action_id: 1, disposition_id: 99, disposition: "Approval attached, not verified by this export", severity_id: outcome === "unknown" ? 3 : 2, status_detail: `the receipt holds an approval in the right form; its signature is not verified by this export; ${st.detail}` };
+  if (approval === "malformed") return { ...base, ...perm, decision: "approval_malformed", action_id: 3, disposition_id: 99, disposition: "Approval object not valid", severity_id: 4, status_detail: `the receipt names an approver, but its approval is not a valid stet-approval for that approver; ${ranWords}` };
   if (approval === "name_only") return { ...base, ...perm, decision: "approved_name_only", action_id: 3, disposition_id: 99, disposition: "Approver named, no signed approval", severity_id: 3, status_detail: `the receipt names an approver but holds no signed approval; ${ranWords}` };
   return { ...base, ...perm, decision: "asked", action_id: 3, disposition_id: 15, disposition: "Detected", severity_id: 4, status_detail: `a person had to approve and the receipt names no approver, but ${ranWords}` };
 }
@@ -91,10 +103,12 @@ export interface OcsfOptions {
   keySource?: "flag" | "folder";
   /** The log's end was compared with the head kept outside the folder (only possible in the folder that wrote it). Default: false. */
   headChecked?: boolean;
-  /** Only receipts after this place in the log become events: a line's sha256 (64 hex), or a number of lines. The whole log is still verified. */
-  after?: string | number;
-  /** Only receipts with `ts` at or after this time (epoch ms) become events, plus every receipt that is out of time order. The whole log is still verified. */
+  /** Only receipts after this place in the log become events: the sha256 of a line (64 hex). The whole log is still verified. */
+  after?: string;
+  /** Only receipts with `ts` at or after this time (epoch ms) become events, plus every receipt with a `ts` before the `ts` of an earlier line. Not for a feed: see `after`. The whole log is still verified. */
   sinceMs?: number;
+  /** The time of the run (epoch ms), to find a `ts` in the future. Default: the clock. */
+  nowMs?: number;
   /** What happens to an id that is not `agent:…` (a person). Default: `person:redacted`. */
   person?: (id: string) => string;
   /** metadata.product.version */
@@ -137,12 +151,17 @@ export function parseSince(s: string): number | undefined {
   return strictIsoMs(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00Z` : s);
 }
 
-/** `--after`: the sha256 of a receipt line (64 lowercase hex) or a number of lines (0 or more). */
-export function parseAfter(s: string): string | number | undefined {
-  if (HEX64.test(s)) return s;
-  if (/^(0|[1-9]\d{0,14})$/.test(s)) return Number(s);
-  return undefined;
+/** `--after`: the sha256 of a receipt line (64 lowercase hex). A number of lines is not a place: a rewritten log has the same count. */
+export function parseAfter(s: string): string | undefined {
+  return HEX64.test(s) ? s : undefined;
 }
+
+/** A `ts` later than the run time plus this is "in the future": it does not move the time-order mark. */
+export const FUTURE_SKEW_MS = 5 * 60_000;
+/** Free text of a signer, cut for the event. */
+const asText = (v: unknown) => (v === undefined ? undefined : (typeof v === "string" ? v : (JSON.stringify(v) ?? String(v))).slice(0, 256));
+/** In an API Activity event, where the receipt has no agent or no action. */
+export const UNKNOWN = "unknown";
 
 /** The last part of a mandate reference (a path or a URL), without query or fragment: never the folders or the host path before it. */
 export function mandateName(ref: string): string {
@@ -173,10 +192,12 @@ export interface OcsfSummary {
   /** Receipts in the log (all verified), and those left out by `after` or `sinceMs`. */
   total: number;
   skipped: number;
-  /** Receipts that verified but could not be mapped (Base Event, severity High, `unmapped.stet.unmappable`). */
+  /** Receipts that verified but could not be mapped in full (severity High, `unmapped.stet.unmappable`). */
   unmappable: number;
   /** Receipts with a `ts` before the `ts` of an earlier line. */
   ts_backwards: number;
+  /** Receipts with a `ts` more than 5 minutes after the run time. */
+  ts_future: number;
   by_class: { class_uid: number; count: number }[];
   /** For the next run: `--after <log_head_sha256>`. */
   log_count: number;
@@ -196,10 +217,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
   const total = receiptLines.length;
   const head = total ? shas[total - 1]! : null;
   let start = 0;
-  if (typeof opts.after === "number") {
-    if (opts.after > total) throw new OcsfExportError(`--after ${opts.after}: the log has only ${total} receipts (was it cut?): nothing exported`);
-    start = opts.after;
-  } else if (typeof opts.after === "string") {
+  if (opts.after !== undefined) {
     const i = shas.lastIndexOf(opts.after);
     if (i < 0) throw new OcsfExportError(`--after ${opts.after}: no line of the log has this sha256 (was the log cut or replaced?): nothing exported`);
     start = i + 1;
@@ -213,7 +231,9 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
 
   const seen = new Set<string>();
   const classes = new Map<number, number>();
-  let maxTs: number | undefined; // the latest valid ts of the lines before
+  const futureFrom = (opts.nowMs ?? Date.now()) + FUTURE_SKEW_MS;
+  let maxTs: number | undefined; // the latest valid ts of the lines before, without a ts in the future
+  let future = 0;
   let count = 0;
   let skipped = 0;
   let unmappableCount = 0;
@@ -237,25 +257,31 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
     const kind = String(r.kind);
     const ms = strictIsoMs(r.ts);
     const tsBackwards = ms !== undefined && maxTs !== undefined && ms < maxTs;
+    // One ts far in the future must not mark every later, honest receipt as out of order.
+    const tsFuture = ms !== undefined && ms > futureFrom;
     const idOk = typeof r.id === "string" && r.id !== "";
     const agent = who(r.agent);
 
-    // A receipt that verified but cannot be mapped still becomes an event (a Base Event, High), so one odd line
-    // never stops the feed for the rest of an append-only log.
+    // A receipt that verified but cannot be mapped in full still becomes an event (High), so one odd line never
+    // stops the feed for the rest of an append-only log. An act receipt keeps its class, action and disposition as
+    // long as decision and outcome can be mapped; everything else is a Base Event.
+    const act: ActMapping | undefined = kind === "act" ? mapAct(String(r.decision), String(r.outcome), approvalState(r)) : undefined;
+    const dupId = idOk && seen.has(r.id);
     let why: string | undefined;
-    let act: ActMapping | undefined;
     if (!idOk) why = "the receipt has no id (a non-empty text)";
-    else if (seen.has(r.id)) why = "the receipt id was used by an earlier line";
+    else if (dupId) why = "the receipt id was used by an earlier line";
     else if (ms === undefined) why = "ts is not an ISO time with seconds and Z or an offset";
     else if (agent === undefined) why = "the receipt has no agent";
     else if (kind === "act") {
-      const approval: ApprovalState = typeof r.approved_by === "string" && r.approved_by !== "" ? (isObj(r.approval) ? "signed" : "name_only") : "none";
-      act = mapAct(String(r.decision), String(r.outcome), approval);
       if (!act) why = "decision or outcome is not one this export knows";
       else if (typeof r.action !== "string" || !r.action) why = "the act receipt has no action";
       else if ((r.amount !== undefined && typeof r.amount !== "string") || (r.currency !== undefined && typeof r.currency !== "string")) why = "amount or currency is not text";
     }
     if (idOk) seen.add(r.id);
+    // metadata.uid must be unique and a text: the line's hash where the id cannot serve.
+    const uid = idOk && !dupId ? r.id : `sha256:${receiptSha}`;
+    // Signer-written text: only a strict ISO time leaves as metadata.original_time.
+    const originalTime = ms !== undefined ? (r.ts as string) : undefined;
 
     const signerFp = byReceiptKey ? receiptFp : gatewayFp!;
     const stet: Record<string, unknown> = {
@@ -275,6 +301,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
       build_sha256: str(r.build_sha256),
       build_error: str(r.build_error),
       ts_backwards: tsBackwards ? true : undefined,
+      ts_future: tsFuture ? true : undefined,
       verification: {
         signature_ok: true,
         chain_ok: true,
@@ -290,6 +317,9 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
     if (why !== undefined) {
       unmappableCount++;
       stet.unmappable = why;
+    }
+    if (why !== undefined && !act) {
+      if (kind === "act") Object.assign(stet, { mandate_decision: asText(r.decision), outcome: asText(r.outcome), action: asText(r.action) });
       ev = {
         activity_id: 99,
         activity_name: "Unmappable receipt",
@@ -306,22 +336,23 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         status_id: 0,
         status: "Unknown",
         message: `stet receipt that this export cannot map: ${why}`,
-        // metadata.uid must be unique: the line's hash where the id cannot serve.
-        metadata: clean({ version: OCSF_VERSION, product, uid: idOk && why !== "the receipt id was used by an earlier line" ? r.id : `sha256:${receiptSha}`, event_code: kind, original_time: str(r.ts) }),
+        metadata: clean({ version: OCSF_VERSION, product, uid, event_code: kind, original_time: originalTime }),
       };
     } else {
       const k = own(KIND, kind) ?? { class_uid: CLASS_BASE_EVENT, activity_id: 99, activity_name: kind };
       const isApi = k.class_uid === CLASS_API_ACTIVITY;
-      const isAgent = agent!.startsWith("agent:");
+      // Only an act receipt that cannot be mapped in full comes here without an agent or an action.
+      const actor = agent ?? UNKNOWN;
+      const isAgent = actor.startsWith("agent:");
       if (act) {
-        const approved = act.decision === "approved" || act.decision === "approved_name_only";
+        const approved = act.decision === "approved" || act.decision === "approval_malformed" || act.decision === "approved_name_only";
         Object.assign(stet, {
           decision: act.decision,
           // The receipt format has no reason code for an act decision (RECEIPTS.md, Receipts in your SIEM): always null.
           reason_code: null,
           mandate_decision: r.decision,
           outcome: r.outcome,
-          action: r.action,
+          action: asText(r.action),
           amount: str(r.amount),
           currency: str(r.currency),
           args_sha256: str(r.args_sha256),
@@ -349,9 +380,9 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         stet.facts = (Array.isArray(r.facts) ? r.facts : []).filter(isObj).map((f) => clean({ file: str(f.file), sha256: str(f.sha256), valid: typeof f.valid === "boolean" ? f.valid : undefined, reason: str(f.reason), expires: str(f.expires), checked_by: who(f.checked_by) }));
       }
       const known = own(KIND, kind) !== undefined;
-      const operation = kind === "act" ? (r.action as string) : (str(r.tool) ?? kind);
-      // A receipt out of time order is at least Medium: it may be back-dated.
-      const severity_id = Math.max(act?.severity_id ?? SEVERITY.informational, tsBackwards ? SEVERITY.medium : 0);
+      const operation = (kind === "act" ? str(r.action) || str(r.tool) || UNKNOWN : str(r.tool)) ?? kind;
+      // A receipt out of time order, or with a ts in the future, is at least Medium: its time may be false.
+      const severity_id = Math.max(act?.severity_id ?? SEVERITY.informational, tsBackwards || tsFuture ? SEVERITY.medium : 0, why !== undefined ? SEVERITY.high : 0);
       const profiles: string[] = [];
       if (isApi && isAgent) profiles.push("ai_operation");
       if (act) profiles.push("security_control");
@@ -365,21 +396,22 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         class_name: className,
         type_uid: typeUid(k.class_uid, k.activity_id),
         type_name: `${className}: ${ACTIVITY_CAPTION[k.activity_id]}`,
-        time: ms!,
+        // A required attribute: without a usable ts, the latest time of the lines before (0 when there is none).
+        time: ms ?? maxTs ?? 0,
         severity_id,
         severity: SEVERITY_CAPTION[severity_id],
         // A kind this export does not know says nothing about an outcome.
         status_id: act ? act.status_id : known ? 1 : 0,
         status: act ? STATUS[String(r.outcome)]!.caption : known ? "Success" : "Unknown",
         status_code: act ? r.outcome : undefined,
-        status_detail: act ? act.status_detail : undefined,
-        message: act ? `stet act ${operation}: ${act.decision}, ${String(r.outcome)}` : `stet ${kind} ${operation}`,
+        status_detail: act ? act.status_detail + (why !== undefined ? `; this export cannot map the receipt in full: ${why}` : "") : undefined,
+        message: act ? `stet act ${operation}: ${act.decision}, ${String(r.outcome)}${why !== undefined ? ` (not mapped in full: ${why})` : ""}` : `stet ${kind} ${operation}`,
         metadata: clean({
           version: OCSF_VERSION,
           product,
-          uid: r.id,
+          uid,
           event_code: kind,
-          original_time: r.ts,
+          original_time: originalTime,
           sequence: typeof r.seq === "number" && Number.isSafeInteger(r.seq) ? r.seq : undefined,
           profiles: profiles.length ? profiles : undefined,
         }),
@@ -387,11 +419,11 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
       if (isApi) {
         // The actor is the agent (a client application) or a person. A receipt holds no network address: src_endpoint,
         // which API Activity requires, carries the same id and no host data.
-        ev.actor = isAgent ? { application: { uid: agent } } : { user: { uid: agent, type_id: 1, type: "User" } };
+        ev.actor = isAgent || agent === undefined ? { application: { uid: actor } } : { user: { uid: actor, type_id: 1, type: "User" } };
         ev.api = { operation };
-        ev.src_endpoint = { uid: agent };
+        ev.src_endpoint = { uid: actor };
         if (isAgent) {
-          ev.ai_agent = { uid: agent };
+          ev.ai_agent = { uid: actor };
           const tool = str(r.tool);
           if (tool) ev.ai_capability = clean({ name: tool, type_id: 1, type: "Tool", source_id: r.checked_by === "gateway" ? 1 : undefined, source: r.checked_by === "gateway" ? "MCP" : undefined });
         }
@@ -405,12 +437,14 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         if (isAgent) ev.ai_status = { permission_result_id: act.permission_result_id, permission_result: act.permission_result };
       }
     }
-    if (ms !== undefined && (maxTs === undefined || ms > maxTs)) maxTs = ms;
+    if (ms !== undefined && !tsFuture && (maxTs === undefined || ms > maxTs)) maxTs = ms;
     if (tsBackwards) backwards++;
+    if (tsFuture) future++;
     ev.unmapped = { stet: clean(stet) };
     const event = clean(ev) as OcsfEvent;
-    // --after is a place in the log. --since is the signer's own clock: a receipt that is out of time order, or
-    // has no usable ts, is always exported, else a back-dated line would never reach the SIEM.
+    // --after is a place in the log: the flag for a feed. --since is the signer's own clock and is not for a feed.
+    // It still exports a receipt without a usable ts, and one with a ts before the ts of an earlier line. It does
+    // NOT find a back-dated receipt after a quiet time (ts later than every line before it, but before --since).
     const out = index >= start && (opts.sinceMs === undefined || ms === undefined || tsBackwards || ms >= opts.sinceMs);
     if (!out) {
       skipped++;
@@ -421,7 +455,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
     emit(eventLine(event), event);
   }
   if (problems.length) throw new OcsfExportError(`the receipt log does not verify (${problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`);
-  return { count, total, skipped, unmappable: unmappableCount, ts_backwards: backwards, by_class: [...classes].map(([class_uid, n]) => ({ class_uid, count: n })), log_count: total, log_head_sha256: head };
+  return { count, total, skipped, unmappable: unmappableCount, ts_backwards: backwards, ts_future: future, by_class: [...classes].map(([class_uid, n]) => ({ class_uid, count: n })), log_count: total, log_head_sha256: head };
 }
 
 export interface OcsfExportResult extends OcsfSummary {

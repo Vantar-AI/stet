@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { recordAction } from "../src/act";
 import { makeApproval } from "../src/approval";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sha, signWith } from "../src/keys";
-import { CLASS_API_ACTIVITY, CLASS_BASE_EVENT, eventLine, exportOcsf, mandateName, mapAct, OCSF_VERSION, OcsfExportError, parseAfter, parseSince, REDACTED_PERSON, streamOcsf, strictIsoMs, typeUid, type OcsfEvent } from "../src/ocsf";
+import { approvalState, CLASS_API_ACTIVITY, CLASS_BASE_EVENT, eventLine, exportOcsf, mandateName, mapAct, OCSF_VERSION, OcsfExportError, parseAfter, parseSince, REDACTED_PERSON, streamOcsf, strictIsoMs, typeUid, type OcsfEvent } from "../src/ocsf";
 import { pseudonym } from "../src/privacy";
 import { publicKeyPem, readReceipts, writeReceipt } from "../src/receipts";
 
@@ -65,15 +65,23 @@ function shape(e: OcsfEvent): OcsfEvent {
     expect(e.time).toBe(Date.parse(get(e, "metadata.original_time") as string));
     expect(get(e, "metadata.uid")).toBe(s.receipt_id as string);
   } else {
-    expect(e).toMatchObject({ class_uid: 0, severity_id: 4, status_id: 0 });
+    // In any class: High. Only an act receipt with a usable decision and outcome keeps its class (N-002).
+    expect(e.severity_id).toBe(4);
+    if (e.class_uid === CLASS_BASE_EVENT) expect(e.status_id).toBe(0);
+    else expect(s.kind).toBe("act");
   }
+  // Signer-written text never leaves as metadata.original_time unless it is a strict ISO time (N-002).
+  if (get(e, "metadata.original_time") !== undefined) expect(strictIsoMs(get(e, "metadata.original_time"))).toBe(e.time);
+  // The export verifies no approval, so no event says Approved (N-001).
+  expect(e.disposition_id).not.toBe(8);
+  expect(e.disposition).not.toBe("Approved");
   if (e.class_uid === CLASS_API_ACTIVITY) {
     expect(e.category_uid).toBe(6);
     expect([2, 3, 99]).toContain(e.activity_id);
     // Required by API Activity: actor (at least one of its members), api.operation, src_endpoint (at least one member).
     expect(typeof get(e, "api.operation") === "string" && get(e, "api.operation") !== "").toBe(true);
-    expect(get(e, "actor.application.uid") ?? get(e, "actor.user.uid")).toBe(s.agent as string);
-    expect(get(e, "src_endpoint.uid")).toBe(s.agent as string);
+    expect(get(e, "actor.application.uid") ?? get(e, "actor.user.uid")).toBe((s.agent as string | undefined) ?? "unknown");
+    expect(get(e, "src_endpoint.uid")).toBe((s.agent as string | undefined) ?? "unknown");
     expect(e.type_name).toBe(`API Activity: ${{ 2: "Read", 3: "Update", 99: "Other" }[e.activity_id as 2 | 3 | 99]}`);
   } else {
     expect(e.class_uid).toBe(CLASS_BASE_EVENT);
@@ -87,8 +95,8 @@ function shape(e: OcsfEvent): OcsfEvent {
   expect("prev" in s && "mandate" in s && "mandate_sha256" in s).toBe(true);
   expect(s.verification).toMatchObject({ signature_ok: true, chain_ok: true });
   for (const k of ["head_checked", "key_source", "key_sha256", "log_count", "log_head_sha256"]) expect(k in (s.verification as object)).toBe(true);
-  if (s.kind === "act" && s.unmappable === undefined) {
-    expect(["allowed", "denied", "asked", "approved", "approved_name_only"]).toContain(s.decision as string);
+  if (s.kind === "act" && e.class_uid === CLASS_API_ACTIVITY) {
+    expect(["allowed", "denied", "asked", "approved", "approval_malformed", "approved_name_only"]).toContain(s.decision as string);
     expect(s.reason_code).toBeNull();
     expect(profiles).toContain("security_control");
     expect([1, 2, 3]).toContain(e.action_id as number);
@@ -180,7 +188,7 @@ test("vector p256: receipts signed with a P-256 key export; a high-S or changed 
 
 test("vector deal: a deal receipt is a Base Event with the deal hash in unmapped (F-013)", () => {
   const lines = vecLines("deal/chain.jsonl");
-  const x = exportOcsf(lines, { publicPem: read("deal/public.pem") });
+  const x = exportOcsf(lines, { publicPem: read("deal/public.pem"), nowMs: Date.parse("2027-01-01T00:00:00Z") }); // the vector's times, seen from a later run
   expect(x.by_class).toEqual([{ class_uid: 0, count: 3 }]);
   const ev = x.events.map(shape);
   expect(ev[0]).toMatchObject({ class_uid: 0, class_name: "Base Event", category_uid: 0, activity_id: 99, activity_name: "Deal", type_uid: 99, type_name: "Base Event: Other", severity_id: 1, status_id: 1, message: "stet deal deal_offer" });
@@ -241,15 +249,16 @@ test("vector args: a denied call gets a higher severity than an allowed one, and
   expect(denied.severity_id).toBeGreaterThan(ok.severity_id);
 });
 
-test("vector approval: ask with a signed approval is Approved, marked as not verified by the export, without the approver's e-mail (F-001)", () => {
+test("vector approval: ask with a well-formed approval is 'attached, not verified', never Approved, without the approver's e-mail (F-001, N-001)", () => {
   const lines = vecLines("approval/act-approval.jsonl");
   const x = exportOcsf(lines, { publicPem: read("approval/public.pem") });
   const e = shape(x.events[0]!);
-  expect(e).toMatchObject({ type_uid: 600399, severity_id: 1, status_id: 1, action_id: 1, disposition_id: 8, disposition: "Approved", api: { operation: "issue_refund" }, ai_status: { permission_result_id: 99, permission_result: "ask" } });
+  expect(e).toMatchObject({ type_uid: 600399, severity_id: 2, severity: "Low", status_id: 1, action_id: 1, action: "Allowed", disposition_id: 99, disposition: "Approval attached, not verified by this export", api: { operation: "issue_refund" }, ai_status: { permission_result_id: 99, permission_result: "ask" } });
   const approval = JSON.parse(lines[0]!).approval;
   expect(e.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false, mandate_decision: "ask", amount: "150.00", currency: "USD", approved_by: REDACTED_PERSON, approval_signer: REDACTED_PERSON, approval_key_sha256: approval.key_sha256 });
   expect(e.unmapped.stet.approval_sha256).toMatch(/^[0-9a-f]{64}$/);
-  expect(e.status_detail).toContain("not checked by this export");
+  expect(e.status_detail).toContain("not verified by this export");
+  expect(approvalState(JSON.parse(lines[0]!))).toBe("well_formed");
   expect(x.lines[0]).not.toContain("anna@acme.example");
   expect(x.lines[0]).not.toContain(approval.sig);
   // `show` (config publish.people: show) keeps the id as written.
@@ -261,20 +270,53 @@ test("a typed approver name without a signed approval is not Approved (F-001)", 
   const k = generateEd25519();
   const ask = { action: "issue_refund", amount: "9000.00", currency: "USD", decision: "ask", outcome: "ok" };
   const lines = forge([], k.privatePem, { ...ask, approved_by: "person:x" }); // name only
-  forge(lines, k.privatePem, { ...ask, approved_by: "person:x", approval: { type: "stet-approval", approver: "person:x", key_sha256: "ab".repeat(32), sig: "zz" } }); // with an approval object
   forge(lines, k.privatePem, { ...ask, approval: { type: "stet-approval", approver: "person:x" } }); // an approval that did not count: no approved_by
   forge(lines, k.privatePem, ask); // nothing
   const ev = exportOcsf(lines, { publicPem: k.publicPem }).events.map(shape);
   expect(ev[0]).toMatchObject({ action_id: 3, action: "Observed", disposition_id: 99, disposition: "Approver named, no signed approval", severity_id: 3, status_id: 1 });
   expect(ev[0]!.unmapped.stet).toMatchObject({ decision: "approved_name_only", approval_verified: false });
-  expect(ev[1]).toMatchObject({ action_id: 1, disposition_id: 8, severity_id: 1 });
-  expect(ev[1]!.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false });
-  for (const e of [ev[2]!, ev[3]!]) {
+  for (const e of [ev[1]!, ev[2]!]) {
     expect(e).toMatchObject({ action_id: 3, disposition_id: 15, disposition: "Detected", severity_id: 4 });
     expect(e.unmapped.stet.decision).toBe("asked");
     expect("approval_verified" in e.unmapped.stet).toBe(false);
   }
-  expect(ev[0]!.severity_id).toBeGreaterThan(ev[1]!.severity_id);
+});
+
+test("an approval object that is not a valid stet-approval for the named approver is never Approved or Informational (N-001)", () => {
+  const k = generateEd25519();
+  const jane = generateEd25519();
+  const ask = { action: "wire.send", amount: "990000.00", currency: "USD", decision: "ask", outcome: "ok" };
+  const good = makeApproval(privateKeyFromPem(jane.privatePem), { agent: "agent:acme.example/bot", action: "wire.send", amount: "990000.00", currency: "USD", by: "person:jane@acme.example" });
+  expect(approvalState({ approved_by: "person:jane@acme.example", approval: good })).toBe("well_formed");
+  const bad: [string, unknown, unknown][] = [
+    ["an empty object", "CISO", {}],
+    ["a few fields", "person:x", { type: "stet-approval", approver: "person:x", key_sha256: "ab".repeat(32), sig: "zz" }],
+    ["not an object", "person:x", "yes"],
+    ["null", "person:x", null],
+    ["a list", "person:x", [good]],
+    ["a real approval by another person than approved_by", "person:cfo@acme.example", good],
+    ["an extra field", "person:jane@acme.example", { ...good, note: "x" }],
+    ["no signature", "person:jane@acme.example", { ...good, sig: undefined }],
+  ];
+  const lines: string[] = [];
+  for (const [, by, approval] of bad) forge(lines, k.privatePem, { ...ask, approved_by: by, approval });
+  forge(lines, k.privatePem, { ...ask, approved_by: "person:Jane@Acme.example", approval: good }); // the same approver in another case
+  forge(lines, k.privatePem, { ...ask, outcome: "unknown", approved_by: "person:jane@acme.example", approval: good });
+  forge(lines, k.privatePem, { ...ask, outcome: "blocked", approved_by: "CISO", approval: {} });
+  const x = exportOcsf(lines, { publicPem: k.publicPem });
+  const ev = x.events.map(shape);
+  for (const [i, [name]] of bad.entries()) {
+    expect([name, ev[i]!.action_id, ev[i]!.disposition_id, ev[i]!.disposition, ev[i]!.severity_id, ev[i]!.unmapped.stet.decision, ev[i]!.unmapped.stet.approval_verified]).toEqual([name, 3, 99, "Approval object not valid", 4, "approval_malformed", false]);
+    expect("unmappable" in ev[i]!.unmapped.stet).toBe(false);
+  }
+  // A well-formed approval: allowed to pass, but Low, not Informational, and it says what was not checked.
+  expect(ev[8]).toMatchObject({ action_id: 1, disposition_id: 99, disposition: "Approval attached, not verified by this export", severity_id: 2 });
+  expect(ev[8]!.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false });
+  expect(ev[9]).toMatchObject({ action_id: 1, disposition_id: 99, severity_id: 3, status_id: 0 });
+  // Blocked: the call did not run, whatever the approval says.
+  expect(ev[10]).toMatchObject({ action_id: 2, disposition_id: 2, severity_id: 2 });
+  expect(x.lines.join("\n")).not.toContain('"disposition_id":8');
+  expect(x.lines.join("\n")).not.toContain("jane@");
 });
 
 test("vector on-behalf: the requester is in unmapped, the signed request is not copied", () => {
@@ -295,7 +337,7 @@ test("a tampered receipt and a broken chain export nothing", () => {
   expect(() => exportOcsf(vecLines("valid.jsonl"), { publicPem: generateEd25519().publicPem })).toThrow("does not verify");
   // --since and --after do not shorten the check: a bad line before the place still stops the export.
   expect(() => exportOcsf(vecLines("tampered.jsonl"), { publicPem: pub, sinceMs: Date.parse("2030-01-01T00:00:00Z") })).toThrow("does not verify");
-  expect(() => exportOcsf(vecLines("tampered.jsonl"), { publicPem: pub, after: 2 })).toThrow("bad_signature");
+  expect(() => exportOcsf(vecLines("tampered.jsonl"), { publicPem: pub, after: sha(vecLines("tampered.jsonl")[1]!) })).toThrow("bad_signature");
   const lines = vecLines("valid.jsonl");
   expect(() => exportOcsf([lines[0]!, lines[2]!], { publicPem: pub })).toThrow("broken_chain");
   expect(() => exportOcsf([...lines, "{"], { publicPem: pub })).toThrow("bad_json");
@@ -362,17 +404,48 @@ test("--since: a back-dated receipt is still exported, flagged and at least Medi
   expect(all.lines[2]).toBe(x.lines[1]!);
 });
 
-test("--after: a place in the log, by line hash or by count; a log that lost that place exports nothing (F-003)", () => {
+test("--since is not for a feed: a back-dated receipt after a quiet time is left out; --after exports it (N-003)", () => {
+  const k = generateEd25519();
+  const lines = forge([], k.privatePem, { ...ACT, ts: "2026-12-01T10:00:00.000Z" });
+  const before = exportOcsf(lines, { publicPem: k.publicPem });
+  // Written on the 20th, dated the 10th: later than every line before it, so not "backwards", and before --since.
+  forge(lines, k.privatePem, { action: "wire.send", decision: "deny", outcome: "ok", ts: "2026-12-10T09:00:00.000Z" });
+  const since = exportOcsf(lines, { publicPem: k.publicPem, sinceMs: Date.parse("2026-12-19T00:00:00Z") });
+  expect(since).toMatchObject({ count: 0, skipped: 2, ts_backwards: 0 });
+  const after = exportOcsf(lines, { publicPem: k.publicPem, after: before.log_head_sha256! });
+  expect(after.events.map((e) => [e.unmapped.stet.action, e.severity_id])).toEqual([["wire.send", 4]]);
+});
+
+test("a ts in the future is flagged and does not mark the later, honest receipts as out of order (N-004)", () => {
+  const k = generateEd25519();
+  const now = Date.parse("2026-12-20T12:00:00.000Z");
+  const lines = forge([], k.privatePem, { ...ACT, ts: "2026-12-20T10:00:00.000Z" });
+  forge(lines, k.privatePem, { ...ACT, ts: "2099-01-01T00:00:00.000Z" }); // far in the future
+  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T11:00:00.000Z" });
+  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T12:04:59.000Z" }); // inside the 5 minutes
+  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T12:05:00.001Z" }); // just outside
+  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T12:04:00.000Z" }); // before the line two above: really backwards
+  const x = exportOcsf(lines, { publicPem: k.publicPem, nowMs: now });
+  expect(x).toMatchObject({ ts_future: 2, ts_backwards: 1 });
+  expect(x.events.map(shape).map((e) => [e.unmapped.stet.ts_future, e.unmapped.stet.ts_backwards, e.severity_id])).toEqual([
+    [undefined, undefined, 1],
+    [true, undefined, 3],
+    [undefined, undefined, 1],
+    [undefined, undefined, 1],
+    [true, undefined, 3],
+    [undefined, true, 3],
+  ]);
+  expect(x.events[1]).toMatchObject({ severity: "Medium", time: Date.parse("2099-01-01T00:00:00Z") });
+});
+
+test("--after: a place in the log, by line hash only; a log that lost that place or was rewritten exports nothing (F-003, N-005)", () => {
   const lines = vecLines("seq/valid.jsonl");
   const pub = read("seq/public.pem");
-  const seqs = (after: string | number) => exportOcsf(lines, { publicPem: pub, after }).events.map((e) => e.unmapped.stet.seq);
+  const seqs = (after: string) => exportOcsf(lines, { publicPem: pub, after }).events.map((e) => e.unmapped.stet.seq);
   expect(seqs(sha(lines[1]!))).toEqual([2, 3]);
-  expect(seqs(2)).toEqual([2, 3]);
-  expect(seqs(0)).toEqual([undefined, 1, 2, 3]);
-  expect(seqs(4)).toEqual([]);
+  expect(seqs(sha(lines[0]!))).toEqual([1, 2, 3]);
   expect(seqs(sha(lines[3]!))).toEqual([]);
-  expect(exportOcsf(lines, { publicPem: pub, after: 3 })).toMatchObject({ count: 1, skipped: 3, log_count: 4, log_head_sha256: sha(lines[3]!) });
-  expect(() => exportOcsf(lines, { publicPem: pub, after: 5 })).toThrow("only 4 receipts");
+  expect(exportOcsf(lines, { publicPem: pub, after: sha(lines[2]!) })).toMatchObject({ count: 1, skipped: 3, log_count: 4, log_head_sha256: sha(lines[3]!) });
   expect(() => exportOcsf(lines, { publicPem: pub, after: "0".repeat(64) })).toThrow("no line of the log has this sha256");
   // The loop: each run starts at the head the run before printed; a back-dated line cannot hide from it.
   const k = generateEd25519();
@@ -381,9 +454,13 @@ test("--after: a place in the log, by line hash or by count; a log that lost tha
   forge(log, k.privatePem, { ...ACT, action: "wire.send", decision: "deny", ts: "2001-01-01T00:00:00.000Z" });
   const second = exportOcsf(log, { publicPem: k.publicPem, after: first.log_head_sha256! });
   expect(second.events.map((e) => [e.unmapped.stet.action, e.severity_id, e.unmapped.stet.ts_backwards])).toEqual([["wire.send", 4, true]]);
+  // A rewritten log with the same number of lines: a count would not see it, the hash does (N-005).
+  const again = forge([], k.privatePem, { ...ACT, action: "other" });
+  forge(again, k.privatePem, ACT);
+  expect(again.length).toBe(log.length);
+  expect(() => exportOcsf(again, { publicPem: k.publicPem, after: first.log_head_sha256! })).toThrow("no line of the log has this sha256");
   expect(parseAfter(sha("x"))).toBe(sha("x"));
-  expect(parseAfter("12")).toBe(12);
-  for (const bad of ["", "-1", "1.5", "abc", "0x10", "ABCDEF".repeat(11).slice(0, 64), "01"]) expect(parseAfter(bad)).toBeUndefined();
+  for (const bad of ["", "0", "12", "-1", "1.5", "abc", "0x10", "ABCDEF".repeat(11).slice(0, 64), "01"]) expect(parseAfter(bad)).toBeUndefined();
 });
 
 test("times: strict ISO with Z or an offset only, and dates that exist (F-003, F-012)", () => {
@@ -396,98 +473,135 @@ test("times: strict ISO with Z or an offset only, and dates that exist (F-003, F
   expect(strictIsoMs("2024-02-29T12:00:00Z")).toBe(Date.parse("2024-02-29T12:00:00Z"));
 });
 
-test("mapping table: decision, outcome and approval to status, action, disposition and severity (F-001, F-002)", () => {
-  const row = (d: string, o: string, a: "none" | "name_only" | "signed" = "none") => {
+test("mapping table: decision, outcome and approval to status, action, disposition and severity (F-001, F-002, N-001)", () => {
+  type A = "none" | "name_only" | "well_formed" | "malformed";
+  const row = (d: string, o: string, a: A = "none") => {
     const m = mapAct(d, o, a)!;
     return [m.decision, m.status_id, m.action_id, m.disposition_id, m.permission_result_id, m.severity_id];
   };
   // The rows of RECEIPTS.md, Decision, status and severity of an act receipt, in the same order.
-  expect(row("allow", "ok")).toEqual(["allowed", 1, 1, 1, 1, 1]);
-  expect(row("allow", "error")).toEqual(["allowed", 2, 1, 1, 1, 2]);
-  expect(row("allow", "unknown")).toEqual(["allowed", 0, 1, 1, 1, 3]);
-  expect(row("allow", "blocked")).toEqual(["allowed", 2, 2, 2, 1, 2]); // did not run: Blocked, not Allowed
-  expect(row("ask", "ok", "signed")).toEqual(["approved", 1, 1, 8, 99, 1]);
-  expect(row("ask", "error", "signed")).toEqual(["approved", 2, 1, 8, 99, 2]);
-  expect(row("ask", "unknown", "signed")).toEqual(["approved", 0, 1, 8, 99, 3]);
-  expect(row("ask", "ok", "name_only")).toEqual(["approved_name_only", 1, 3, 99, 99, 3]);
-  expect(row("ask", "error", "name_only")).toEqual(["approved_name_only", 2, 3, 99, 99, 3]);
-  expect(row("ask", "unknown", "name_only")).toEqual(["approved_name_only", 0, 3, 99, 99, 3]);
-  expect(row("ask", "ok")).toEqual(["asked", 1, 3, 15, 99, 4]); // ran without an approver
-  expect(row("ask", "error")).toEqual(["asked", 2, 3, 15, 99, 4]);
-  expect(row("ask", "unknown")).toEqual(["asked", 0, 3, 15, 99, 4]);
-  for (const a of ["none", "name_only", "signed"] as const) expect(row("ask", "blocked", a)).toEqual(["asked", 2, 2, 2, 99, 2]);
-  expect(row("deny", "blocked")).toEqual(["denied", 2, 2, 2, 2, 3]);
-  expect(row("deny", "ok")).toEqual(["denied", 1, 3, 15, 2, 4]); // denied, but it ran: Observed, not Denied
-  expect(row("deny", "error")).toEqual(["denied", 2, 3, 15, 2, 4]);
-  expect(row("deny", "unknown")).toEqual(["denied", 0, 3, 15, 2, 4]);
+  expect(row("allow", "ok")).toEqual(["allowed", 1, 1, 1, 1, 1]); // 1
+  expect(row("allow", "error")).toEqual(["allowed", 2, 1, 1, 1, 2]); // 2
+  expect(row("allow", "unknown")).toEqual(["allowed", 0, 1, 1, 1, 3]); // 3
+  expect(row("allow", "blocked")).toEqual(["allowed", 2, 2, 2, 1, 2]); // 4: did not run: Blocked, not Allowed
+  expect(row("ask", "ok", "well_formed")).toEqual(["approved", 1, 1, 99, 99, 2]); // 5
+  expect(row("ask", "error", "well_formed")).toEqual(["approved", 2, 1, 99, 99, 2]); // 6
+  expect(row("ask", "unknown", "well_formed")).toEqual(["approved", 0, 1, 99, 99, 3]); // 7
+  expect(row("ask", "ok", "malformed")).toEqual(["approval_malformed", 1, 3, 99, 99, 4]); // 8
+  expect(row("ask", "error", "malformed")).toEqual(["approval_malformed", 2, 3, 99, 99, 4]); // 9
+  expect(row("ask", "unknown", "malformed")).toEqual(["approval_malformed", 0, 3, 99, 99, 4]); // 10
+  expect(row("ask", "ok", "name_only")).toEqual(["approved_name_only", 1, 3, 99, 99, 3]); // 11
+  expect(row("ask", "error", "name_only")).toEqual(["approved_name_only", 2, 3, 99, 99, 3]); // 12
+  expect(row("ask", "unknown", "name_only")).toEqual(["approved_name_only", 0, 3, 99, 99, 3]); // 13
+  expect(row("ask", "ok")).toEqual(["asked", 1, 3, 15, 99, 4]); // 14: ran without an approver
+  expect(row("ask", "error")).toEqual(["asked", 2, 3, 15, 99, 4]); // 15
+  expect(row("ask", "unknown")).toEqual(["asked", 0, 3, 15, 99, 4]); // 16
+  for (const a of ["none", "name_only", "well_formed", "malformed"] as const) expect(row("ask", "blocked", a)).toEqual(["asked", 2, 2, 2, 99, 2]); // 17
+  expect(row("deny", "blocked")).toEqual(["denied", 2, 2, 2, 2, 3]); // 18
+  expect(row("deny", "ok")).toEqual(["denied", 1, 3, 15, 2, 4]); // 19: denied, but it ran: Observed, not Denied
+  expect(row("deny", "error")).toEqual(["denied", 2, 3, 15, 2, 4]); // 20
+  expect(row("deny", "unknown")).toEqual(["denied", 0, 3, 15, 2, 4]); // 21
+  expect(mapAct("ask", "ok", "well_formed")!.disposition).toBe("Approval attached, not verified by this export");
+  expect(mapAct("ask", "ok", "malformed")!.disposition).toBe("Approval object not valid");
+  expect(mapAct("ask", "ok", "name_only")!.disposition).toBe("Approver named, no signed approval");
   // An unknown outcome is worded as "may have run", never as "ran".
   expect(mapAct("deny", "unknown", "none")!.status_detail).toContain("may have run");
   expect(mapAct("deny", "unknown", "none")!.status_detail).not.toContain("call ran");
   expect(mapAct("ask", "unknown", "none")!.status_detail).toContain("may have run");
   expect(mapAct("deny", "ok", "none")!.status_detail).toContain("the call ran");
-  // action_id 2 (Denied) only where the call did not run, in every combination.
-  for (const d of ["allow", "ask", "deny"]) for (const o of ["ok", "error", "unknown", "blocked"]) for (const a of ["none", "name_only", "signed"] as const) expect(mapAct(d, o, a)!.action_id === 2).toBe(o === "blocked");
+  for (const d of ["allow", "ask", "deny"]) for (const o of ["ok", "error", "unknown", "blocked"]) for (const a of ["none", "name_only", "well_formed", "malformed"] as const) {
+    const m = mapAct(d, o, a)!;
+    // action_id 2 (Denied) only where the call did not run, in every combination.
+    expect(m.action_id === 2).toBe(o === "blocked");
+    // Disposition 8 (Approved) never: the export verifies no approval (N-001).
+    expect([1, 2, 15, 99]).toContain(m.disposition_id);
+    expect(m.disposition).not.toBe("Approved");
+    // An ask that ran is never Informational.
+    if (d === "ask" && o !== "blocked") expect(m.severity_id).toBeGreaterThanOrEqual(2);
+  }
   expect(mapAct("deny", "blocked", "none")!.severity_id).toBeGreaterThan(mapAct("allow", "ok", "none")!.severity_id);
   expect(mapAct("allow", "nope", "none")).toBeUndefined();
   expect(mapAct("maybe", "ok", "none")).toBeUndefined();
   expect(mapAct("constructor", "toString", "none")).toBeUndefined();
 });
 
-test("a receipt that verifies but cannot be mapped is a Base Event with severity High, and the export goes on (F-010, F-014)", () => {
+test("a receipt that verifies but cannot be mapped in full is High, and the export goes on; an act receipt keeps its class and decision (F-010, F-014, N-002)", () => {
   const k = generateEd25519();
   const lines = forge([], k.privatePem, { ...ACT, id: "first" });
-  forge(lines, k.privatePem, { ...ACT, id: undefined }); // no id
-  forge(lines, k.privatePem, { ...ACT, id: "" });
-  forge(lines, k.privatePem, { ...ACT, id: 7 });
-  forge(lines, k.privatePem, { ...ACT, id: "first" }); // a repeated id
-  forge(lines, k.privatePem, { ...ACT, ts: "not a time" });
-  forge(lines, k.privatePem, { ...ACT, ts: "1" }); // would read as the year 2001
-  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T10:00:00" }); // no zone: local time is a guess
-  forge(lines, k.privatePem, { ...ACT, outcome: "exploded" });
-  forge(lines, k.privatePem, { ...ACT, decision: undefined });
-  forge(lines, k.privatePem, { ...ACT, action: undefined });
-  forge(lines, k.privatePem, { ...ACT, amount: 990000, currency: "USD" }); // a number, not text
-  forge(lines, k.privatePem, { kind: "read", agent: undefined });
-  forge(lines, k.privatePem, { kind: "read", agent: "" });
-  forge(lines, k.privatePem, { ...ACT, id: "last" });
+  forge(lines, k.privatePem, { ...ACT, id: undefined }); // 1: no id
+  forge(lines, k.privatePem, { ...ACT, id: "" }); // 2
+  forge(lines, k.privatePem, { ...ACT, id: 7 }); // 3
+  forge(lines, k.privatePem, { ...ACT, id: "first" }); // 4: a repeated id
+  forge(lines, k.privatePem, { ...ACT, ts: "not a time <script>" }); // 5
+  forge(lines, k.privatePem, { ...ACT, ts: "1" }); // 6: would read as the year 2001
+  forge(lines, k.privatePem, { ...ACT, ts: "2026-12-20T10:00:00" }); // 7: no zone: local time is a guess
+  forge(lines, k.privatePem, { ...ACT, outcome: "exploded" }); // 8
+  forge(lines, k.privatePem, { ...ACT, decision: undefined, action: { a: 1 } }); // 9
+  forge(lines, k.privatePem, { ...ACT, action: undefined }); // 10
+  forge(lines, k.privatePem, { action: "wire.send", decision: "deny", outcome: "ok", amount: 990000, currency: "USD" }); // 11: a number, not text (the N-002 case)
+  forge(lines, k.privatePem, { kind: "read", agent: undefined }); // 12
+  forge(lines, k.privatePem, { kind: "read", agent: "" }); // 13
+  forge(lines, k.privatePem, { ...ACT, decision: "deny", outcome: "blocked", agent: undefined }); // 14: an act receipt without an agent
+  forge(lines, k.privatePem, { ...ACT, id: "last" }); // 15
   const x = exportOcsf(lines, { publicPem: k.publicPem });
-  expect(x).toMatchObject({ count: 15, total: 15, unmappable: 13 });
+  expect(x).toMatchObject({ count: 16, total: 16, unmappable: 14 });
   const ev = x.events.map(shape);
-  expect(ev.map((e) => e.unmapped.stet.unmappable)).toEqual([
-    undefined,
-    "the receipt has no id (a non-empty text)",
-    "the receipt has no id (a non-empty text)",
-    "the receipt has no id (a non-empty text)",
-    "the receipt id was used by an earlier line",
-    "ts is not an ISO time with seconds and Z or an offset",
-    "ts is not an ISO time with seconds and Z or an offset",
-    "ts is not an ISO time with seconds and Z or an offset",
-    "decision or outcome is not one this export knows",
-    "decision or outcome is not one this export knows",
-    "the act receipt has no action",
-    "amount or currency is not text",
-    "the receipt has no agent",
-    "the receipt has no agent",
-    undefined,
+  expect(ev.map((e) => [e.class_uid, e.unmapped.stet.unmappable])).toEqual([
+    [6003, undefined],
+    [6003, "the receipt has no id (a non-empty text)"],
+    [6003, "the receipt has no id (a non-empty text)"],
+    [6003, "the receipt has no id (a non-empty text)"],
+    [6003, "the receipt id was used by an earlier line"],
+    [6003, "ts is not an ISO time with seconds and Z or an offset"],
+    [6003, "ts is not an ISO time with seconds and Z or an offset"],
+    [6003, "ts is not an ISO time with seconds and Z or an offset"],
+    [0, "decision or outcome is not one this export knows"],
+    [0, "decision or outcome is not one this export knows"],
+    [6003, "the act receipt has no action"],
+    [6003, "amount or currency is not text"],
+    [0, "the receipt has no agent"],
+    [0, "the receipt has no agent"],
+    [6003, "the receipt has no agent"],
+    [6003, undefined],
   ]);
+  // Every one is High, in its class.
+  for (const e of ev) if (e.unmapped.stet.unmappable !== undefined) expect(e).toMatchObject({ severity_id: 4, severity: "High" });
   // metadata.uid is never "undefined" and never repeated.
   const uids = ev.map((e) => (e.metadata as { uid: string }).uid);
-  expect(new Set(uids).size).toBe(15);
+  expect(new Set(uids).size).toBe(16);
   expect(uids[1]).toBe(`sha256:${sha(lines[1]!)}`);
   expect(uids[4]).toBe(`sha256:${sha(lines[4]!)}`);
   expect(x.lines.join("\n")).not.toContain('"undefined"');
-  expect(ev[1]).toMatchObject({ class_uid: 0, type_uid: 99, severity_id: 4, severity: "High", status_id: 0, activity_name: "Unmappable receipt" });
-  expect(ev[1]!.unmapped.stet).toMatchObject({ kind: "act", receipt_sha256: sha(lines[1]!), prev: sha(lines[0]!), verification: { signature_ok: true, chain_ok: true } });
+  // N-002: an act receipt with a usable decision and outcome stays API Activity with its action and disposition.
+  expect(ev[1]).toMatchObject({ class_uid: 6003, type_uid: 600399, status_id: 1, action_id: 1, disposition_id: 1, api: { operation: "pay" } });
+  expect(ev[1]!.unmapped.stet).toMatchObject({ kind: "act", decision: "allowed", mandate_decision: "allow", outcome: "ok", action: "pay", receipt_sha256: sha(lines[1]!), prev: sha(lines[0]!), verification: { signature_ok: true, chain_ok: true } });
   expect("receipt_id" in ev[1]!.unmapped.stet).toBe(false);
-  // No usable ts: the time of the latest line before, and the original text is kept.
+  expect(ev[11]).toMatchObject({ class_uid: 6003, action_id: 3, action: "Observed", disposition_id: 15, disposition: "Detected", status_id: 1, severity_id: 4, api: { operation: "wire.send" }, ai_status: { permission_result_id: 2 } });
+  expect(ev[11]!.unmapped.stet).toMatchObject({ decision: "denied", mandate_decision: "deny", outcome: "ok", action: "wire.send", currency: "USD" });
+  expect(String(ev[11]!.status_detail)).toContain("amount or currency is not text");
+  // The amount that was a number is not exported as if it were fine.
+  expect("amount" in ev[11]!.unmapped.stet).toBe(false);
+  // No action: the tool name stands in as the operation. No agent: "unknown", and no AI profile.
+  expect(ev[10]).toMatchObject({ api: { operation: "t" }, action_id: 1 });
+  expect("action" in ev[10]!.unmapped.stet).toBe(false);
+  expect(ev[14]).toMatchObject({ class_uid: 6003, action_id: 2, disposition_id: 2, actor: { application: { uid: "unknown" } }, src_endpoint: { uid: "unknown" }, metadata: { profiles: ["security_control"] } });
+  expect("ai_agent" in ev[14]! || "agent" in ev[14]!.unmapped.stet).toBe(false);
+  // Decision or outcome not usable: a Base Event, with the receipt's own words as text.
+  expect(ev[8]).toMatchObject({ class_uid: 0, type_uid: 99, status_id: 0, activity_name: "Unmappable receipt" });
+  expect(ev[8]!.unmapped.stet).toMatchObject({ mandate_decision: "allow", outcome: "exploded", action: "pay" });
+  expect(ev[9]!.unmapped.stet).toMatchObject({ outcome: "ok", action: '{"a":1}' });
+  expect("mandate_decision" in ev[9]!.unmapped.stet || "decision" in ev[9]!.unmapped.stet || "action_id" in ev[9]!).toBe(false);
+  expect("outcome" in ev[12]!.unmapped.stet).toBe(false); // a read receipt has none
+  // No usable ts: the time of the latest line before, and the signer's text does not leave (N-002).
   expect(ev[5]!.time).toBe(Date.parse(JSON.parse(lines[4]!).ts));
-  expect((ev[5]!.metadata as { original_time: string }).original_time).toBe("not a time");
+  for (const i of [5, 6, 7]) expect("original_time" in (ev[i]!.metadata as object)).toBe(false);
+  expect(x.lines.join("\n")).not.toContain("<script>");
+  expect((ev[1]!.metadata as { original_time: string }).original_time).toBe(JSON.parse(lines[1]!).ts);
   // Such a line is never hidden by --since.
   const since = exportOcsf(lines, { publicPem: k.publicPem, sinceMs: Date.parse("2030-01-01T00:00:00Z") });
   expect(since.events.map((e) => e.unmapped.stet.unmappable)).toEqual(Array(3).fill("ts is not an ISO time with seconds and Z or an offset"));
-  // The amount that was a number is not exported as if it were fine, and the last, good line is still there.
-  expect("amount" in ev[11]!.unmapped.stet).toBe(false);
-  expect(ev[14]).toMatchObject({ type_uid: 600399, severity_id: 1 });
+  // The last, good line is still there.
+  expect(ev[15]).toMatchObject({ type_uid: 600399, severity_id: 1 });
 });
 
 test("privacy: an actor id that is not agent:… never leaves as written, and a mandate path or URL does not either (F-007)", () => {
@@ -592,7 +706,7 @@ test("each receipt kind: read, attest, sign, deal (Base Event) and act", () => {
     ["sign", 6003, 3, 600303, 1],
     ["deal", 0, 99, 99, 1],
     ["act", 6003, 99, 600399, 1],
-    ["act", 6003, 99, 600399, 1],
+    ["act", 6003, 99, 600399, 2],
     ["act", 6003, 99, 600399, 3],
     ["act", 6003, 99, 600399, 3],
     ["act", 6003, 99, 600399, 4],
@@ -614,7 +728,7 @@ test("each receipt kind: read, attest, sign, deal (Base Event) and act", () => {
   expect(ev[4]!.unmapped.stet).toMatchObject({ kind: "deal", agent: AGENT, tool: "deal_offer", deal_sha256: "cd".repeat(32) });
   // act: the mandate is the policy, by hash and file name, never by path; denied but ran is High and Observed.
   const mandateSha = sha(readFileSync(join(tmp, "mandate.json")));
-  expect(ev[6]).toMatchObject({ disposition_id: 8, policy: { uid: mandateSha, name: "mandate.json", type: "stet-mandate" } });
+  expect(ev[6]).toMatchObject({ disposition_id: 99, disposition: "Approval attached, not verified by this export", policy: { uid: mandateSha, name: "mandate.json", type: "stet-mandate" } });
   expect("policy" in ev[0]!).toBe(false); // policy belongs to the security_control profile: act events only
   expect(ev[6]!.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false, mandate: "mandate.json", mandate_sha256: mandateSha });
   expect(ev[9]).toMatchObject({ severity: "High", status_id: 1, action_id: 3, action: "Observed", disposition_id: 15, disposition: "Detected" });
@@ -643,7 +757,7 @@ test("CLI: export in the folder, the --after loop, --since, --out, and the folde
   const e = run(["receipts", "export", "--format", "ocsf"]);
   expect(e.exitCode).toBe(0);
   const target = join(tmp, ".stet", "ocsf-events.jsonl");
-  expect(json(e)).toMatchObject({ ok: true, count: 10, receipts: 10, skipped: 0, unmappable: 0, ts_backwards: 0, ocsf_version: "1.10.0", people: "pseudonym (this folder's key)", key_source: "folder", head_checked: true, log_count: 10, log_head_sha256: sha(lines[9]!) });
+  expect(json(e)).toMatchObject({ ok: true, count: 10, receipts: 10, skipped: 0, unmappable: 0, ts_backwards: 0, ts_future: 0, ocsf_version: "1.10.0", people: "pseudonym (this folder's key)", key_source: "folder", head_checked: true, log_count: 10, log_head_sha256: sha(lines[9]!) });
   expect(json(e).file.endsWith(join(".stet", "ocsf-events.jsonl"))).toBe(true);
   const text = readFileSync(target, "utf8");
   expect(text.endsWith("\n")).toBe(true);
@@ -666,9 +780,8 @@ test("CLI: export in the folder, the --after loop, --since, --out, and the folde
   const next = run(["receipts", "export", "--format", "ocsf", "--after", json(e).log_head_sha256, "--out", out]);
   expect(json(next)).toMatchObject({ count: 1, skipped: 10, log_count: 11 });
   expect(eventsOf(out).map((x) => x.unmapped.stet.prev)).toEqual([sha(lines[9]!)]);
-  expect(json(run(["receipts", "export", "--format", "ocsf", "--after", "10", "--out", out]))).toMatchObject({ count: 1, after: 10 });
   // A place the log does not have: exit 2.
-  for (const bad of ["12", "0".repeat(64)]) {
+  for (const bad of ["0".repeat(64)]) {
     const b = run(["receipts", "export", "--format", "ocsf", "--after", bad, "--out", join(tmp, "siem", "x.jsonl")]);
     expect(b.exitCode).toBe(2);
     expect(json(b).error.message).toContain("nothing exported");
@@ -680,7 +793,7 @@ test("CLI: export in the folder, the --after loop, --since, --out, and the folde
   const n = [...lines, readReceipts(tmp).at(-1)!.line].filter((l) => Date.parse(JSON.parse(l).ts) >= Date.parse(since)).length;
   expect(json(s)).toMatchObject({ ok: true, count: n, receipts: 11, skipped: 11 - n, since: new Date(since).toISOString() });
   expect(eventsOf(out)).toHaveLength(n);
-  for (const bad of [["--since", "yesterday"], ["--since"], ["--since", "2026-02-30"], ["--since", "2026-12-01T24:00:00Z"], ["--after", "abc"], ["--after"], ["--since", "2026-12-01", "--after", "1"]]) {
+  for (const bad of [["--since", "yesterday"], ["--since"], ["--since", "2026-02-30"], ["--since", "2026-12-01T24:00:00Z"], ["--after", "abc"], ["--after", "10"], ["--after"], ["--since", "2026-12-01", "--after", "1"]]) {
     const b = run(["receipts", "export", "--format", "ocsf", ...bad]);
     expect(b.exitCode).toBe(2);
     expect(json(b).error.code).toBe("BAD_ARGS");
@@ -876,6 +989,97 @@ test("CLI: an export never writes into .stet, and pseudonyms come only from a ke
   expect(json(hw)).toMatchObject({ people: "redacted" });
   expect(stetTree()).toEqual(hwTree);
   expect(existsSync(join(keys, "hmac.key"))).toBe(false);
+});
+
+test("CLI: --out inside .stet never replaces a file that is not an earlier export of the same format, and never goes into .stet/agent or .stet/cache (N-006)", () => {
+  makeLog();
+  const st = join(tmp, ".stet");
+  const files: Record<string, string> = { "config.yml": "publish:\n  people: pseudonym\n", "people.yml": "people: []\n", "AGENT_RULES.md": "# rules\n", "notes.jsonl": "mine\n" };
+  for (const [f, text] of Object.entries(files)) writeFileSync(join(st, f), text);
+  mkdirSync(join(st, "agent"), { recursive: true });
+  mkdirSync(join(st, "cache"), { recursive: true });
+  mkdirSync(join(st, "sub"), { recursive: true });
+  writeFileSync(join(st, "agent", "certificate.json"), "{}");
+  writeFileSync(join(st, "sub", "ocsf-events.jsonl"), "not ours\n");
+  const before = stetTree();
+  const cases: [string, string][] = [
+    [join(st, "config.yml"), "existing file inside .stet"],
+    [join(st, "people.yml"), "existing file inside .stet"],
+    [join(st, "AGENT_RULES.md"), "existing file inside .stet"],
+    [join(st, "notes.jsonl"), "existing file inside .stet"],
+    [join(st, "sub", "ocsf-events.jsonl"), "existing file inside .stet"], // the name alone is not enough: not directly in .stet
+    [join(st, "agent", "certificate.json"), "inside .stet/agent"],
+    [join(st, "agent", "new.jsonl"), "inside .stet/agent"],
+    [join(st, "cache", "new.jsonl"), "inside .stet/cache"],
+  ];
+  for (const format of ["ocsf", "audit-record"]) {
+    for (const [target, part] of cases) {
+      const r = run(["receipts", "export", "--format", format, "--out", target]);
+      expect([target, format, r.exitCode]).toEqual([target, format, 2]);
+      expect(json(r).error.message).toContain(part);
+      expect(json(r).error.message).toContain("Nothing written");
+    }
+  }
+  // audit-record: the manifest beside --out is checked too (x.jsonl -> x.manifest.json).
+  writeFileSync(join(st, "x.manifest.json"), "keep\n");
+  const m = run(["receipts", "export", "--format", "audit-record", "--out", join(st, "x.jsonl")]);
+  expect(m.exitCode).toBe(2);
+  expect(json(m).error.message).toContain("x.manifest.json");
+  expect(existsSync(join(st, "x.jsonl"))).toBe(false);
+  rmSync(join(st, "x.manifest.json"));
+  expect(stetTree()).toEqual(before);
+  for (const [f, text] of Object.entries(files)) expect(readFileSync(join(st, f), "utf8")).toBe(text);
+  // The default places work, and a second run replaces the first: an earlier export of the same format.
+  for (const format of ["ocsf", "audit-record"]) for (const _ of [1, 2]) expect([format, run(["receipts", "export", "--format", format]).exitCode]).toEqual([format, 0]);
+  expect(readdirSync(st).filter((f) => /^(ocsf-events|audit-records)/.test(f)).sort()).toEqual(["audit-records.jsonl", "audit-records.manifest.json", "ocsf-events.jsonl"]);
+  // ... but not an export of the other format.
+  const cross = run(["receipts", "export", "--format", "ocsf", "--out", join(st, "audit-records.jsonl")]);
+  expect(cross.exitCode).toBe(2);
+  expect(json(cross).error.message).toContain("not an earlier export of this format");
+  const cross2 = run(["receipts", "export", "--format", "audit-record", "--out", join(st, "ocsf-events.jsonl")]);
+  expect(cross2.exitCode).toBe(2);
+  // A new file elsewhere inside .stet is fine.
+  expect(run(["receipts", "export", "--format", "ocsf", "--out", join(st, "siem", "run-1.jsonl")]).exitCode).toBe(0);
+  expect(run(["receipts", "verify"]).exitCode).toBe(0);
+});
+
+test("CLI: when the earlier export cannot be renamed to .stale it is removed, and the message says what happened (N-007)", () => {
+  makeLog();
+  const out = join(tmp, "events.jsonl");
+  const f = logFile();
+  const orig = readFileSync(f, "utf8");
+  const broken = orig.replace('"amount":"150.00"', '"amount":"15.00"');
+  const good = () => {
+    writeFileSync(f, orig);
+    expect(run(["receipts", "export", "--format", "ocsf", "--out", out]).exitCode).toBe(0);
+    writeFileSync(f, broken);
+  };
+  // 1. No .stale yet: renamed, said.
+  good();
+  let r = run(["receipts", "export", "--format", "ocsf", "--out", out]);
+  expect(r.exitCode).toBe(2);
+  expect(json(r).error.message).toContain(`is now ${out}.stale.`);
+  expect(json(r).error.message).not.toContain("replaced an older");
+  // 2. A .stale from before: replaced, and the message says so.
+  writeFileSync(`${out}.stale`, "older\n");
+  good();
+  r = run(["receipts", "export", "--format", "ocsf", "--out", out]);
+  expect(r.exitCode).toBe(2);
+  expect(json(r).error.message).toContain("it replaced an older .stale file");
+  expect(readFileSync(`${out}.stale`, "utf8")).not.toBe("older\n");
+  expect(existsSync(out)).toBe(false);
+  // 3. <out>.stale is a directory with a file in it: the rename fails. The earlier export must not stay.
+  rmSync(`${out}.stale`);
+  mkdirSync(`${out}.stale`);
+  writeFileSync(join(`${out}.stale`, "x"), "x");
+  good();
+  r = run(["receipts", "export", "--format", "ocsf", "--out", out]);
+  expect(r.exitCode).toBe(2);
+  expect(json(r).error.message).toContain("nothing exported");
+  expect(json(r).error.message).toContain(`could not be renamed to ${out}.stale`);
+  expect(json(r).error.message).toContain("so it was removed");
+  expect(existsSync(out)).toBe(false);
+  expect(readdirSync(`${out}.stale`)).toEqual(["x"]);
 });
 
 test("CLI: --since and --after are refused everywhere else, and a flag without its value fails (F-012)", () => {

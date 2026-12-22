@@ -562,7 +562,7 @@ Status: draft. For security operations teams that keep their logs in Splunk, Mic
 
 ```bash
 stet receipts export --format ocsf [--file receipts.jsonl --key public.pem] [--gateway-key gateway.pub.pem] \
-  [--out events.jsonl] [--after <log_head_sha256 | log_count> | --since 2026-12-01T00:00:00Z]
+  [--out events.jsonl] [--after <log_head_sha256> | --since 2026-12-01T00:00:00Z]
 ```
 
 Export writes one JSON object per line (NDJSON), one event per receipt, in log order, to `--out` (default `.stet/ocsf-events.jsonl`; with `--file`, `--out` is required). Each event follows the [Open Cybersecurity Schema Framework](https://schema.ocsf.io), version **1.10.0** (`metadata.version`). Every attribute outside `unmapped` is an attribute of that version. All Stet fields are in `unmapped.stet`.
@@ -602,9 +602,11 @@ Each run prints `log_count` and `log_head_sha256`. Pass the head of the last run
 stet receipts export --format ocsf --out /var/lib/stet/siem/$(date -u +%Y%m%dT%H%M%SZ).jsonl --after <log_head_sha256 of the last run>
 ```
 
-- `--after <sha256>` exports the receipts after the line with that hash. `--after <count>` exports the receipts after the first `count` lines. This is a place in the log, so no receipt is exported twice and none is left out, whatever its time says.
-- If the log no longer has that line, or has fewer lines than the count, the run fails with exit 2: the log was cut or replaced.
-- `--since <time>` filters on the receipt's `ts`. That is the clock of whoever wrote the receipt, so it is for a look at a period, not for a feed. It takes a UTC day (`2026-12-01`) or an ISO time with seconds and `Z` or an offset. A receipt whose `ts` is before the `ts` of an earlier line (a slow clock, or a back-dated receipt) is **always** exported, with `unmapped.stet.ts_backwards: true` and at least severity Medium. A repeated `--since` run exports such a receipt each time: remove duplicates on `metadata.uid`.
+- `--after <sha256>` exports the receipts after the line with that hash. This is a place in the log, so no receipt is exported twice and none is left out, whatever its time says. **Use `--after` for a feed.**
+- If the log no longer has that line, the run fails with exit 2: the log was cut, replaced or rewritten. A number of lines is not accepted as a place: a rewritten log can have the same count.
+- `--since <time>` filters on the receipt's `ts`. That is the clock of whoever wrote the receipt. **`--since` is not for a feed.** It is for a look at a period. It takes a UTC day (`2026-12-01`) or an ISO time with seconds and `Z` or an offset.
+- `--since` can leave out a back-dated receipt. A receipt whose `ts` is before the `ts` of an earlier line is still exported, with `unmapped.stet.ts_backwards: true` and at least severity Medium. But after a quiet time, a receipt can carry a `ts` that is later than every line before it and still before `--since`: that receipt is not exported and not flagged. A repeated `--since` run exports a `ts_backwards` receipt each time: remove duplicates on `metadata.uid`.
+- A receipt whose `ts` is more than 5 minutes after the time of the run has `unmapped.stet.ts_future: true` and at least severity Medium. It does not count for `ts_backwards`, so one false future time does not flag every later receipt. The flag depends on when the export runs.
 - `--after` and `--since` together are refused. Both flags are refused on every other command.
 
 ### Classes
@@ -618,7 +620,7 @@ stet receipts export --format ocsf --out /var/lib/stet/siem/$(date -u +%Y%m%dT%H
 | any other kind | Base Event 0 | 99 Other, `activity_name` is the kind | 99 | Stet does not know the kind. `status_id` is 0 Unknown |
 | a receipt that cannot be mapped | Base Event 0 | 99 Other, `activity_name` "Unmappable receipt" | 99 | See [Receipts that cannot be mapped](#receipts-that-cannot-be-mapped) |
 
-`type_uid` is `class_uid * 100 + activity_id`. `time` is the receipt's `ts` in milliseconds since 1970 (`metadata.original_time` keeps the text). `metadata.uid` is the receipt id, `metadata.event_code` the kind, `metadata.sequence` the receipt's `seq` when it has one, `metadata.product` is Stet with its version.
+`type_uid` is `class_uid * 100 + activity_id`. `time` is the receipt's `ts` in milliseconds since 1970. `metadata.original_time` keeps the text, only when it is a strict ISO time: any other `ts` is free text of the signer and is not exported. `metadata.uid` is the receipt id, `metadata.event_code` the kind, `metadata.sequence` the receipt's `seq` when it has one, `metadata.product` is Stet with its version.
 
 For API Activity events:
 
@@ -634,41 +636,57 @@ We do not use the `record_integrity` profile: its attestation is a signature ove
 
 `unmapped.stet.decision` is one word made from the receipt's `decision`, `outcome`, `approved_by` and `approval`. `mandate_decision` and `outcome` keep the receipt's own words. `status_code` is the `outcome`. "Ran" below means outcome `ok`, `error` or `unknown`.
 
+A "well-formed approval" is an `approval` object that has every field of a `stet-approval` in the right form ([Signed approvals](#signed-approvals)) and whose `approver` is the receipt's `approved_by` (letter case does not count). The export does **not** verify its signature.
+
 | # | Receipt `decision` | `outcome` | `unmapped.stet.decision` | `status_id` | `action_id` | `disposition_id` | `ai_status.permission_result_id` | `severity_id` |
 |---|---|---|---|---|---|---|---|---|
 | 1 | `allow` | `ok` | `allowed` | 1 Success | 1 Allowed | 1 Allowed | 1 Allowed | 1 Informational |
 | 2 | `allow` | `error` | `allowed` | 2 Failure | 1 Allowed | 1 Allowed | 1 Allowed | 2 Low |
 | 3 | `allow` | `unknown` | `allowed` | 0 Unknown | 1 Allowed | 1 Allowed | 1 Allowed | 3 Medium |
 | 4 | `allow` | `blocked` | `allowed` | 2 Failure | 2 Denied | 2 Blocked | 1 Allowed | 2 Low |
-| 5 | `ask`, with `approved_by` and a signed `approval` | `ok` | `approved` | 1 Success | 1 Allowed | 8 Approved | 99 Other, `ask` | 1 Informational |
-| 6 | same | `error` | `approved` | 2 Failure | 1 Allowed | 8 Approved | 99 Other, `ask` | 2 Low |
-| 7 | same | `unknown` | `approved` | 0 Unknown | 1 Allowed | 8 Approved | 99 Other, `ask` | 3 Medium |
-| 8 | `ask`, with `approved_by`, no `approval` | `ok` | `approved_name_only` | 1 Success | 3 Observed | 99 Other, "Approver named, no signed approval" | 99 Other, `ask` | 3 Medium |
-| 9 | same | `error` | `approved_name_only` | 2 Failure | 3 Observed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
-| 10 | same | `unknown` | `approved_name_only` | 0 Unknown | 3 Observed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
-| 11 | `ask`, no `approved_by` | `ok` | `asked` | 1 Success | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
-| 12 | same | `error` | `asked` | 2 Failure | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
-| 13 | same | `unknown` | `asked` | 0 Unknown | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
-| 14 | `ask`, with or without an approver | `blocked` | `asked` | 2 Failure | 2 Denied | 2 Blocked | 99 Other, `ask` | 2 Low |
-| 15 | `deny` | `blocked` | `denied` | 2 Failure | 2 Denied | 2 Blocked | 2 Denied | 3 Medium |
-| 16 | `deny` | `ok` | `denied` | 1 Success | 3 Observed | 15 Detected | 2 Denied | 4 High |
-| 17 | `deny` | `error` | `denied` | 2 Failure | 3 Observed | 15 Detected | 2 Denied | 4 High |
-| 18 | `deny` | `unknown` | `denied` | 0 Unknown | 3 Observed | 15 Detected | 2 Denied | 4 High |
+| 5 | `ask`, with `approved_by` and a well-formed `approval` | `ok` | `approved` | 1 Success | 1 Allowed | 99 Other, "Approval attached, not verified by this export" | 99 Other, `ask` | 2 Low |
+| 6 | same | `error` | `approved` | 2 Failure | 1 Allowed | 99 Other, same text | 99 Other, `ask` | 2 Low |
+| 7 | same | `unknown` | `approved` | 0 Unknown | 1 Allowed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
+| 8 | `ask`, with `approved_by` and an `approval` that is not well-formed | `ok` | `approval_malformed` | 1 Success | 3 Observed | 99 Other, "Approval object not valid" | 99 Other, `ask` | 4 High |
+| 9 | same | `error` | `approval_malformed` | 2 Failure | 3 Observed | 99 Other, same text | 99 Other, `ask` | 4 High |
+| 10 | same | `unknown` | `approval_malformed` | 0 Unknown | 3 Observed | 99 Other, same text | 99 Other, `ask` | 4 High |
+| 11 | `ask`, with `approved_by`, no `approval` | `ok` | `approved_name_only` | 1 Success | 3 Observed | 99 Other, "Approver named, no signed approval" | 99 Other, `ask` | 3 Medium |
+| 12 | same | `error` | `approved_name_only` | 2 Failure | 3 Observed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
+| 13 | same | `unknown` | `approved_name_only` | 0 Unknown | 3 Observed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
+| 14 | `ask`, no `approved_by` | `ok` | `asked` | 1 Success | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
+| 15 | same | `error` | `asked` | 2 Failure | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
+| 16 | same | `unknown` | `asked` | 0 Unknown | 3 Observed | 15 Detected | 99 Other, `ask` | 4 High |
+| 17 | `ask`, with or without an approver or approval | `blocked` | `asked` | 2 Failure | 2 Denied | 2 Blocked | 99 Other, `ask` | 2 Low |
+| 18 | `deny` | `blocked` | `denied` | 2 Failure | 2 Denied | 2 Blocked | 2 Denied | 3 Medium |
+| 19 | `deny` | `ok` | `denied` | 1 Success | 3 Observed | 15 Detected | 2 Denied | 4 High |
+| 20 | `deny` | `error` | `denied` | 2 Failure | 3 Observed | 15 Detected | 2 Denied | 4 High |
+| 21 | `deny` | `unknown` | `denied` | 0 Unknown | 3 Observed | 15 Detected | 2 Denied | 4 High |
 
+- **`action_id` 2 Denied means the call was stopped. It does not mean the mandate said deny** (row 4: the mandate allowed the call and it still did not run). For the mandate's answer, use `ai_status.permission_result_id` or `unmapped.stet.mandate_decision`.
 - `action_id` 2 Denied is only for a call that did not run (`blocked`). A call that ran, or may have run, against the decision is 3 Observed with disposition 15 Detected ("a policy violation was detected without further action"): Stet recorded it and did not stop it. `stet gateway --observe` also writes such receipts.
 - `blocked` is `status_id` 2 Failure because the call did not run. `unknown` is 0 Unknown: the call was sent and may have run. `status_detail` says "may have run", never "ran", for `unknown`.
-- A call that the mandate denied is Medium, above every allowed call that ran without a problem. Rows 11 to 13 and 16 to 18 are High.
-- **Approvals.** `approved` (rows 5 to 7) means the receipt holds `approved_by` and a `stet-approval` object. `approved_name_only` (rows 8 to 10) means only a typed name: `stet report --audit` counts it as `name_only`, not as valid, and so the event is not "Approved". An `approval` object without `approved_by` did not count when the receipt was written: rows 11 to 13.
-- `unmapped.stet.approval_verified` is `false` on rows 5 to 10. The export does not check the approval's signature, its expiry or the mandate's approvers. `stet report --audit --cert` and `stet agent verify --receipts` do ([AUDITORS.md](AUDITORS.md)). Treat `approved` as the receipt writer's statement.
+- A call that the mandate denied is Medium, above every allowed call that ran without a problem. Rows 8 to 10, 14 to 16 and 19 to 21 are High.
+- **Approvals. No event says disposition 8 Approved.** The export does not verify an approval: that needs the mandate's approvers and their keys, and the export reads only the log. `unmapped.stet.approval_verified` is `false` on rows 5 to 13. `stet report --audit --cert` and `stet agent verify --receipts` verify approvals ([AUDITORS.md](AUDITORS.md)).
+  - `approved` (rows 5 to 7): the receipt holds `approved_by` and a well-formed approval for that approver. The signature is not verified, so the event is Low, not Informational. Treat `approved` as the receipt writer's statement.
+  - `approval_malformed` (rows 8 to 10): the receipt names an approver and holds an `approval` that is not a `stet-approval` in the right form (an empty object, missing fields, a wrong type) or that names another approver. The call ran: High.
+  - `approved_name_only` (rows 11 to 13): only a typed name. `stet report --audit` counts it as `name_only`, not as valid. **Where your mandate requires approvers, alert on `unmapped.stet.decision` = `approved_name_only`** (and on `approval_malformed`).
+  - An `approval` object without `approved_by` did not count when the receipt was written: rows 14 to 16.
 - `unmapped.stet.reason_code` is always `null` today. An `act` receipt holds the decision, not why: the reason code of `stet gateway` (for example `mandate_deny`) goes to the caller in the tool error and is not in the signed receipt. A reason code in the SIEM needs a new receipt field first.
-- A receipt with `ts_backwards` is at least Medium in every row.
+- A receipt with `ts_backwards` or `ts_future` is at least Medium in every row. A receipt with `unmappable` is High in every row.
 - `read`, `attest`, `sign` and `deal` receipts have no decision: `status_id` 1, `severity_id` 1, and no `action_id` or `disposition_id`. A fact that was not valid shows in `unmapped.stet.facts` (`valid: false`, `reason`).
 
 ### Receipts that cannot be mapped
 
-A receipt can verify and still have a form the export cannot map: no `id` (or an id that is not text, or one an earlier line used), a `ts` that is not an ISO time with seconds and `Z` or an offset, no `agent`, or an `act` receipt with an unknown `decision` or `outcome`, without an `action`, or with an `amount` or `currency` that is not text.
+A receipt can verify and still have a form the export cannot map in full: no `id` (or an id that is not text, or one an earlier line used), a `ts` that is not an ISO time with seconds and `Z` or an offset, no `agent`, or an `act` receipt with an unknown `decision` or `outcome`, without an `action`, or with an `amount` or `currency` that is not text.
 
-The log is append-only, so such a line stays for ever. The export does not stop on it. It writes a Base Event with `severity_id` 4 High, `status_id` 0 and `unmapped.stet.unmappable` (the reason), and goes on. `metadata.uid` is the receipt id, or `sha256:<receipt_sha256>` when the id cannot serve. Without a usable `ts`, `time` is the time of the latest receipt before it (0 when there is none), and `--since` never leaves the event out. The command output counts these receipts (`unmappable`). Look at each one: whoever holds the receipt key wrote it.
+The log is append-only, so such a line stays for ever. The export does not stop on it. It writes an event with `severity_id` 4 High and `unmapped.stet.unmappable` (the reason), and goes on. **Alert on `unmapped.stet.unmappable` in any class.**
+
+- An `act` receipt whose `decision` and `outcome` can be mapped stays an API Activity event (6003) with its `action_id`, `disposition_id` and `unmapped.stet.decision` from the table above, so a denied call that ran is still seen as one. Where the receipt has no action, `api.operation` is the tool name, or `unknown`. Where it has no agent, `actor.application.uid` and `src_endpoint.uid` are `unknown`. An `amount` that is not text is left out.
+- Every other such receipt is a Base Event with `status_id` 0. For an `act` receipt, `unmapped.stet.mandate_decision`, `outcome` and `action` then hold what the receipt says, as text (at most 256 characters).
+- `metadata.uid` is the receipt id, or `sha256:<receipt_sha256>` when the id cannot serve.
+- Without a usable `ts`, `time` is the time of the latest receipt before it (0 when there is none), `metadata.original_time` is left out, and `--since` never leaves the event out.
+
+The command output counts these receipts (`unmappable`). Look at each one: whoever holds the receipt key wrote it.
 
 ### `unmapped.stet`
 
@@ -682,8 +700,9 @@ The log is append-only, so such a line stays for ever. The export does not stop 
 | `mandate`, `mandate_ref_sha256`, `mandate_sha256` | The last part of the receipt's mandate reference (a file name, or the last part of a URL), the sha256 of the whole reference, and the receipt's hash of the mandate file. `mandate` and `mandate_sha256` are `null` when the receipt has none |
 | `build_sha256`, `build_error` | The agent build, when the receipt has it |
 | `verification` | See [Verification](#verification) |
-| `ts_backwards` | `true` when the receipt's `ts` is before the `ts` of an earlier line |
-| `unmappable` | Why the receipt could not be mapped |
+| `ts_backwards` | `true` when the receipt's `ts` is before the `ts` of an earlier line (a `ts` in the future does not count as an earlier line) |
+| `ts_future` | `true` when the receipt's `ts` is more than 5 minutes after the time of the run |
+| `unmappable` | Why the receipt could not be mapped in full |
 | `decision`, `reason_code`, `mandate_decision`, `outcome` | `act` only, see above |
 | `action`, `amount`, `currency`, `args_sha256`, `result_sha256`, `started_at`, `checked_by`, `args_checked`, `args_rules_sha256` | `act` only, from the receipt. `checked_by` is `gateway` or `agent` |
 | `approved_by`, `approval_verified`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approver or an approval. The approval itself is not copied |
@@ -697,21 +716,21 @@ The log is append-only, so such a line stays for ever. The export does not stop 
 
 - A receipt holds hashes of arguments and results, not the data. The export adds no data.
 - Search text never leaves in clear. `query` is exported only as the keyed hash (`hmac-sha256:…`, see [Search text](#search-text)). With `receipts.query: plain`, and for `get` (a file) and `fetch` (a URL), the event has `query_withheld: true` and no text. The file of each fact is still in `facts`.
-- The mandate reference can be a local path or a URL with a token. Only its last part and hashes are exported, never the path.
+- The mandate reference can be a local path or a URL with a token. Only its last part (the mandate file name) and hashes are exported, never the path. `mandate_ref_sha256` is a plain sha256 without a key or salt: someone who can guess the path or URL can confirm the guess.
 - Ids: an id that starts with `agent:` is exported as written. Every other id (`person:<email>`, a bare name or e-mail, any other spelling) is treated as a person: the actor of `stet sign`, `approved_by`, the approval's signer, `checked_by` of a fact, `on_behalf_of`. What happens to it follows `publish.people` in `.stet/config.yml` of `--root`, and the command output says which (`people`):
   - `pseudonym (this folder's key)`: a `person:` id becomes the keyed pseudonym `person:anon-…` of the folder in `--root`, the same as in that folder's `stet.json`. An id without `person:` becomes `person:redacted`. The key is the one of `--root`: an auditor who runs the export inside their own Stet folder gets pseudonyms of their own key, not of the folder that wrote the receipts.
   - `redacted`: every such id is `person:redacted`. This is the case where `--root` has no key for pseudonyms.
   - `show` (`publish.people: show`): the ids as written.
 - The export never writes into `.stet` besides its own output file: it makes no key, no `public.pem` and no `hmac.key`. Where the pseudonym key is not there already, ids are redacted.
-- Agent ids, tool and action names and fact file names are exported as written. Check that they hold no personal data.
+- Agent ids, tool and action names, fact file names and the mandate file name are exported as written. Check that they hold no personal data (a mandate file named after a person, for example).
 
 ### Ship the file
 
 Stet writes the file; your forwarder sends it.
 
 - The file is written under a temporary name in the same directory and then renamed, so a reader sees the old file or the whole new one. It has mode 0600: run the forwarder as the same user, or change the mode.
-- `--out` is refused when it is a symbolic link, the `--file` input, or a place inside `.stet/receipts` or `.stet/keys`. The same holds for `--format audit-record`.
-- When a run fails because the log does not verify, has no receipts or lost the `--after` place, and an earlier file is at `--out`, that file is renamed to `<out>.stale`, so a forwarder does not take an old export for a fresh one. A wrong argument leaves the earlier file alone.
+- `--out` is refused when it is a symbolic link, the `--file` input, or a place inside `.stet/receipts`, `.stet/keys`, `.stet/agent` or `.stet/cache`. Elsewhere inside a `.stet` folder, `--out` can be a new file, but not an existing one, so `config.yml`, `people.yml` or `AGENT_RULES.md` are never replaced. The one exception is an earlier export of the same format under its default name directly in `.stet` (`ocsf-events.jsonl`; for audit records `audit-records.jsonl` and `audit-records.manifest.json`). The same holds for `--format audit-record`. For a scheduled run, write outside `.stet`.
+- When a run fails because the log does not verify, has no receipts or lost the `--after` place, and an earlier file is at `--out`, that file is renamed to `<out>.stale`, so a forwarder does not take an old export for a fresh one. The error text says so, and says when an older `.stale` file was replaced. When the rename is not possible (for example `<out>.stale` is a directory), the earlier file is removed, and the error text says that. A wrong argument leaves the earlier file alone.
 - Write a new file for each run (see [Scheduled runs](#scheduled-runs---after-not---since)). One event is one line: line breaks and the characters U+0080 to U+009F, U+2028 and U+2029 inside a value are written as `\u` escapes.
 
 We did not test the three setups below. They are the vendors' documented ways to read a JSON lines file.
@@ -738,7 +757,7 @@ filebeat.inputs:
 
 ### Limits
 
-- We sent one event for each row of the table above, one for each class, and the events of the test vectors (`read`, `act`, `deal`) to the OCSF 1.10.0 validator at schema.ocsf.io: no errors. Base Events get one warning: the validator finds `type_name` "Base Event: Other" suspicious, and it is the caption the schema gives for `type_uid` 99. `attest` and `sign` have no test vector; they were checked with made-up receipts. A SIEM that reads an older OCSF version may ignore the `ai_operation` attributes. We tested no SIEM.
+- We sent one event for each of the 21 rows of the table above, one for each class, the unmappable cases, and the events of the test vectors (`read`, `act`, `deal`) to the OCSF 1.10.0 validator at schema.ocsf.io: no errors. Base Events get one warning: the validator finds `type_name` "Base Event: Other" suspicious, and it is the caption the schema gives for `type_uid` 99. `attest` and `sign` have no test vector; they were checked with made-up receipts. A SIEM that reads an older OCSF version may ignore the `ai_operation` attributes. We tested no SIEM.
 - Whoever holds the receipt key can write any receipt, also one with a wrong time or a false outcome. The export shows what the log says.
 - With `--file`, a copy that lost its last lines exports without an error (`head_checked: false`). Compare `log_count` and `log_head_sha256` with the run before, or use `--after`: it fails when the log lost the place.
 - A call that went around the agent's hooks or the gateway has no receipt, so it has no event.
