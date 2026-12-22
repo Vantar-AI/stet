@@ -555,7 +555,11 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     const cr = i.cert?.receipts;
     const section = frameworkSection(i.framework, report, {
       // Lines that do not verify with the key the certificate names, or name another mandate: the certificate is not this log's.
-      ...(cr ? { certReceipts: { ok: cr.ok, count: cr.count, not_bound: cr.problems.filter((p) => p.problem === "bad_signature" || p.problem === "mandate_mismatch").length } } : {}),
+      ...(cr ? { certReceipts: { ok: cr.ok, count: cr.count, not_bound: cr.problems.filter((p) => p.problem === "bad_signature" || p.problem === "mandate_mismatch").length, gateway: cr.checked_by?.gateway ?? 0, problems: [...new Set(cr.problems.map((p) => p.problem))] } } : {}),
+      // Over the whole log, whatever the dates: every line must name the certificate's agent for the certificate to be this log's.
+      lines: i.lines.length,
+      agentLines: typeof i.cert?.agent === "string" && i.cert.agent ? parsed.filter((p) => p.r.agent === i.cert!.agent).length : 0,
+      ...(renewedOn ? { renewedOn } : {}),
       mandateSignature: certOk ? i.cert!.mandate_signature : undefined,
       argRuleActions: rules.length,
       askRuleActions: rules.filter(asksPerson).length,

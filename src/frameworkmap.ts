@@ -182,7 +182,11 @@ export function frameworkById(id: string): Framework {
 export interface FrameworkFacts {
   // The certificate's own receipt check (stet agent verify with this log): how many lines it read, and how many do
   // not verify with the key the certificate names or name another mandate. Absent: no certificate checked.
-  certReceipts?: { ok: boolean; count: number; not_bound: number };
+  // `gateway`: receipts the check found signed by the gateway key THE CERTIFICATE names. `problems`: distinct names.
+  certReceipts?: { ok: boolean; count: number; not_bound: number; gateway: number; problems: string[] };
+  lines: number; // lines in the whole log
+  agentLines: number; // of those, lines that parse and name the certificate's agent (0 without a certificate)
+  renewedOn?: string; // the day a newer certificate replaced this one, when the check names it
   mandateSignature?: CertCheck["mandate_signature"];
   argRuleActions: number; // actions with argument rules in the certificate's mandate
   askRuleActions: number; // of those, actions with a rule that makes the call wait for a person (on_fail ask)
@@ -215,12 +219,23 @@ export interface FrameworkSection {
 const n = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 const age = (s: number) => (s < 120 ? `${Math.round(s)} seconds` : s < 7200 ? `${Math.round(s / 60)} minutes` : s < 172800 ? `${Math.round(s / 3600)} hours` : `${Math.round(s / 86400)} days`);
 
+/** Certificate reasons that leave its signature, issuer, log entry, domain and build intact. Any other reason: nothing in the file is used. */
+const AUTHENTIC_WITH = ["self_declared", "bad_receipts", "not_yet_valid", "expired", "revoked", "superseded"];
+
 /**
  * The framework section of an audit report: each requirement with the evidence this period holds. Read-only, pure.
- * The rule: `in_folder` is true ONLY from material that verified.
- *   - Log evidence: the whole log's signatures and chain hold, and the receipt's own signature verifies.
- *   - Certificate evidence (the certificate, its mandate, its revocation status): the certificate has no failed
- *     check of its own, and it is tied to this log (every line verifies with the key it names, at least one line).
+ * The rule: `in_folder` is true ONLY from material that verified, and each term is a positive check.
+ *   - Log evidence: the whole log's signatures and chain hold, and the receipt's own signature verifies with the
+ *     folder's receipt key (or the gateway key given to the report). Such a receipt is the signer's own statement.
+ *   - The certificate is used only when every reason of its check is on a short allow-list (so an unknown or new
+ *     reason fails closed), and it is tied to this log: at least one line, EVERY line of the whole log names the
+ *     certificate's agent, and the certificate's receipt check lists no line that fails its key or mandate hash.
+ *   - Mandate evidence needs a certificate with no failed check of its own (a renewed certificate only when every
+ *     call of the period is dated up to the renewal day).
+ *   - Revocation evidence needs a list that was read, verified and is not stale. The check gives no field that says
+ *     "verified": it is read from the reasons (allow-list above, so bad_revocation_list fails) and from the absence
+ *     of the "revocation not checked" warning, which the check writes whenever it had no list.
+ *   - Gateway evidence needs the count the certificate check itself made with the gateway key the certificate names.
  *   - An approval counts only when it was checked and is valid. A stop file is never evidence (nobody signs it).
  * Everything else is context, said in plain words. Text in `evidence` can hold operator-written names (the
  * renderers clean them).
@@ -228,30 +243,39 @@ const age = (s: number) => (s < 120 ? `${Math.round(s)} seconds` : s < 7200 ? `$
 export function frameworkSection(id: string, r: Omit<AuditReport, "framework">, facts: FrameworkFacts): FrameworkSection {
   const f = frameworkById(id);
   const cert = r.certificate && r.certificate.checked ? r.certificate : undefined;
-  const logOk = r.integrity.signatures_and_chain;
-  const signed = r.acts.filter((x) => x.signed_by !== "none");
+  const logOk = r.integrity.signatures_and_chain === true;
+  const signed = r.acts.filter((x) => x.signed_by === "agent" || x.signed_by === "gateway");
   const acts = logOk ? signed.length : 0;
   const byGateway = logOk ? signed.filter((x) => x.signed_by === "gateway").length : 0;
-  const blocked = logOk ? signed.filter((x) => x.outcome === "blocked" || x.decision === "deny").length : 0;
+  const isBlocked = (x: (typeof signed)[number]) => x.outcome === "blocked" || x.decision === "deny";
+  const blocked = logOk ? signed.filter(isBlocked).length : 0;
+  const blockedByGateway = logOk ? signed.filter((x) => isBlocked(x) && x.signed_by === "gateway").length : 0;
   const deniedRan = logOk ? signed.filter((x) => x.decision === "deny" && x.outcome !== "blocked").length : 0;
   const asks = logOk ? signed.filter((x) => x.decision === "ask").length : 0;
 
-  // ----- the certificate: does it hold, and is it this log's certificate? -----
-  const selfDeclared = cert?.level === "self_declared";
-  // Its own signature and issuer hold (a file someone edited fails here): only then is anything it says a fact.
-  const certHolds = !!cert && !cert.reasons.some((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
-  // No failed check of its own: the report lists each one as a certificate problem (expired, revoked, build_changed,
-  // not_in_log, …). Receipt problems (bad_receipts) and the self-declared level are not among them.
-  const certFailed = r.problems.filter((p) => p.scope === "certificate" && p.id === "certificate").map((p) => p.problem.replace(/^certificate_/, ""));
+  // ----- the certificate: is the file authentic, is it this log's certificate, does it hold for the period? -----
+  const reasons: string[] = cert?.reasons ?? [];
+  const selfDeclared = !!cert && cert.level === "self_declared" && reasons.includes("self_declared");
+  const authentic = !!cert && reasons.every((x) => AUTHENTIC_WITH.includes(x));
   const cr = facts.certReceipts;
-  const otherAgent = r.problems.some((p) => p.problem === "agent_mismatch");
-  const tied = !!cert && certHolds && logOk && !!cr && cr.count > 0 && cr.not_bound === 0 && !otherAgent;
-  const certGood = tied && certFailed.length === 0;
+  const sameAgent = facts.lines > 0 && facts.agentLines === facts.lines;
+  const tied = authentic && logOk && !!cr && cr.count > 0 && cr.not_bound === 0 && sameAgent;
+  // A renewed certificate covers the calls up to its renewal day: it holds only when every call of the period is that old.
+  const renewed = reasons.includes("superseded");
+  const renewalCovers = renewed && facts.renewedOn !== undefined && r.acts.every((x) => x.ts.slice(0, 10) <= facts.renewedOn!);
+  const failed = reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared" && !(x === "superseded" && renewalCovers));
+  const certGood = tied && failed.length === 0;
+  const stetCert = certGood && !selfDeclared && cert!.level !== undefined;
   const mandate = certGood ? cert!.mandate : undefined;
-  const revoked = tied && cert!.reasons.includes("revoked");
+  // Revocation: an expired or revoked certificate still has a status worth showing; any other failed check stops it.
   const stale = cert?.warnings.find((w) => w.startsWith("status_stale"));
-  const listChecked = tied && !selfDeclared && !cert!.warnings.some((w) => w.startsWith("revocation not checked"));
-  const validApprovals = certGood && logOk ? signed.filter((x) => x.decision === "ask" && x.approval === "valid").length : 0;
+  const listRead = !!cert && !cert.warnings.some((w) => w.startsWith("revocation not checked"));
+  const listOk = tied && !selfDeclared && failed.every((x) => x === "expired" || x === "revoked") && listRead && stale === undefined;
+  const revoked = listOk && reasons.includes("revoked");
+  // The gateway key the certificate names: the certificate check counted the receipts that key signed (whole log).
+  const certGateway = stetCert ? cr!.gateway : 0;
+  const gatewayProven = byGateway > 0 && certGateway > 0;
+  const validApprovals = stetCert && r.approvals_checked === true ? signed.filter((x) => x.decision === "ask" && x.approval === "valid").length : 0;
   const approvalObjects = r.acts.filter((x) => x.approval !== undefined).length - validApprovals;
   const nameOnly = r.approvals.reduce((s, p) => s + p.name_only, 0);
   const onBehalf = r.on_behalf.reduce((s, q) => s + q.calls, 0);
@@ -261,36 +285,43 @@ export function frameworkSection(id: string, r: Omit<AuditReport, "framework">, 
   const certName = cert ? `certificate ${cert.serial ?? "(no serial)"} for ${cert.agent ?? "(no agent)"}${cert.operator ? `, operator ${cert.operator}` : ""}` : "";
   const notTied = !cert
     ? undefined
-    : !certHolds
-      ? `the certificate file does not hold (${cert.reasons.join(", ")}): nothing in it is used`
+    : !authentic
+      ? `the certificate has a failed check (${reasons.filter((x) => !AUTHENTIC_WITH.includes(x)).join(", ")}): nothing in it is used`
       : !logOk
         ? "the log does not verify, so the certificate is not tied to this log: nothing in it is used"
-        : !cr || cr.count === 0
+        : !cr || cr.count === 0 || facts.lines === 0
           ? "the certificate is not tied to this log: the log has no receipts to check it against"
-          : cr.not_bound > 0 || otherAgent
-            ? `the certificate is not tied to this log: ${cr.not_bound ? `${n(cr.not_bound, "receipt")} ${cr.not_bound === 1 ? "does" : "do"} not verify with the key or the mandate it names` : "receipts name another agent"}`
-            : undefined;
+          : !sameAgent
+            ? `the certificate is not tied to this log: ${facts.lines - facts.agentLines} of ${n(facts.lines, "receipt")} in the whole log ${facts.lines - facts.agentLines === 1 ? "names" : "name"} another agent than the certificate`
+            : cr.not_bound !== 0
+              ? `the certificate is not tied to this log: ${n(cr.not_bound, "receipt")} in the whole log ${cr.not_bound === 1 ? "does" : "do"} not verify with the key or the mandate it names`
+              : undefined;
+  const renewalLine = renewed ? [facts.renewedOn ? `replaced on ${facts.renewedOn}: covers the calls up to that day` : "replaced by a newer certificate on a day the check does not name"] : [];
+  const failedLine = failed.length ? [`the certificate does not hold for this period (${failed.join(", ")}): it is not used as evidence`] : [];
   const certLines = !cert
     ? [noCert]
     : notTied
       ? [`${certName}: present, not used`, notTied]
       : [
-          `${certName}: ${cert.label ?? (selfDeclared ? "self-declared" : cert.status)}${cert.reasons.length ? ` (${cert.reasons.join(", ")})` : ""}`,
-          `tied to this log: ${n(cr!.count, "receipt")} ${cr!.count === 1 ? "verifies" : "verify"} with the key it names`,
-          ...(certFailed.length ? [`the certificate does not hold for this period (${certFailed.join(", ")}): it is not used as evidence`] : []),
-          ...(cr!.ok ? [] : ["the receipts break this certificate's mandate (see Problems in the period)"]),
+          `${certName}: ${cert.label ?? (selfDeclared ? "self-declared" : cert.status)}${reasons.length ? ` (${reasons.join(", ")})` : ""}`,
+          `tied to this log: all ${n(facts.lines, "receipt")} of the whole log name its agent, and none fails the key it names`,
+          ...renewalLine,
+          ...failedLine,
+          ...(cr!.ok ? [] : [`the certificate's receipt check found problems in the whole log (${cr!.problems.join(", ")}): see Problems in the period, and run a report for the days outside it`]),
         ];
+  const selfNote = "the operator wrote this mandate itself; Stet did not check it";
   const mandateLines = mandate
     ? [
         `mandate in the ${selfDeclared ? "self-declared " : ""}certificate: ${n(mandate.actions.length, "action")}, ${n(mandate.limits?.length ?? 0, "limit")}, argument rules for ${n(facts.argRuleActions, "action")}${cert!.expires ? `, certificate expires ${cert!.expires}` : ""}`,
-        ...(selfDeclared ? ["the operator wrote this mandate itself; Stet did not check it"] : []),
+        ...renewalLine,
+        ...(selfDeclared ? [selfNote] : []),
       ]
     : !cert
       ? [`${noCert}: no mandate seen`]
       : notTied
         ? [notTied]
-        : certFailed.length
-          ? [`the certificate does not hold for this period (${certFailed.join(", ")}): its mandate is not used as evidence`]
+        : failed.length
+          ? [...renewalLine, `the certificate does not hold for this period (${failed.join(", ")}): its mandate is not used as evidence`]
           : ["the certificate names no mandate"];
   const sig = certGood ? facts.mandateSignature : undefined;
   const sigLine = sig ? `mandate signed by ${sig.signed_by} at ${sig.signed_at}${sig.key_confirmed ? " (the issuer confirmed the key)" : " (key not confirmed by an issuer: the operator's word)"}` : "no mandate signature that verifies";
@@ -298,52 +329,65 @@ export function frameworkSection(id: string, r: Omit<AuditReport, "framework">, 
   const unsigned = r.acts.length - signed.length;
   const logLines = !logOk
     ? [brokenLog, ...(r.acts.length ? [`${n(r.acts.length, "act line")} present in the period, not counted`] : [])]
-    : [acts ? `${n(acts, "act receipt")} in the period ${acts === 1 ? "verifies" : "verify"}: ${byGateway} signed by the gateway key, ${acts - byGateway} by the agent's own key` : "no act receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : [])];
+    : [acts ? `${n(acts, "act receipt")} in the period ${acts === 1 ? "verifies" : "verify"}: ${byGateway} with the gateway key given to this report, ${acts - byGateway} with the agent's own key` : "no act receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : [])];
   const approvalLines = [
     `${n(asks, "call")} needed a person: ${n(validApprovals, "signed approval")} checked and valid`,
-    ...(approvalObjects ? [`${n(approvalObjects, "approval object")} in the receipts, not checked${certGood ? " or not valid" : ""}: not counted${certGood ? "" : " (a check needs a Stet certificate that holds, is tied to this log and lists the approvers)"}`] : []),
+    ...(approvalObjects ? [`${n(approvalObjects, "approval object")} in the receipts, not checked${stetCert ? " or not valid" : ""}: not counted${stetCert ? "" : " (a check needs a Stet certificate that holds, is tied to this log and lists the approvers)"}`] : []),
     ...(nameOnly || r.ask_without_approver ? [`${nameOnly} with a name only, ${r.ask_without_approver} without an approver`] : []),
   ];
-  const blockedLine = logOk ? `${n(blocked, "denied or blocked call")} in the period${deniedRan ? `, ${deniedRan} denied but ran` : ""}` : brokenLog;
-  const gatewayLine = logOk
-    ? `${n(byGateway, "act receipt")} signed by the gateway key${byGateway ? (certGood && !selfDeclared ? " (the Stet certificate names this gateway key)" : ": a second key from the operator's folder or from --gateway-key; without a Stet certificate that names it, nothing shows it is outside the agent") : ""}`
-    : brokenLog;
+  const blockedLine = logOk ? `${n(blocked, "denied or blocked call")} in the period${blocked ? ` (${blocked - blockedByGateway} signed by the agent's own key: the agent's own statement; ${blockedByGateway} with the gateway key given to this report)` : ""}${deniedRan ? `, ${deniedRan} denied but ran` : ""}` : brokenLog;
+  const gatewayLine = !logOk
+    ? brokenLog
+    : `${n(byGateway, "act receipt")} in the period ${byGateway === 1 ? "verifies" : "verify"} with the gateway key given to this report${
+        certGateway > 0
+          ? `; the Stet certificate names a gateway key, and its check counted ${n(certGateway, "receipt")} of the whole log signed by that key`
+          : byGateway
+            ? ": a key the operator or the auditor supplied; no Stet certificate that holds names it, so it is context, not evidence of a check outside the agent"
+            : ""
+      }`;
   const stopLine = facts.stopFile ? "a stop file is present now; it is not signed, so it is not evidence" : "no stop file is present now, and a past stop leaves no receipt";
   const st = facts.status;
-  const statusUsable = logOk && st.receipts > 0;
+  // A status is evidence only from a gateway the Stet certificate names; an agent-signed status is the agent's own claim.
+  const statusProven = logOk && gatewayProven && st.gateway > 0;
   const statusLines = !logOk
     ? [brokenLog]
     : [
         st.receipts
-          ? `${n(st.receipts, "act receipt")} ${st.receipts === 1 ? "names" : "name"} the revocation list ${st.receipts === 1 ? "its" : "their"} decision used (${st.gateway} signed by the gateway key, ${st.receipts - st.gateway} by the agent's own key: the signer's own statement)${st.oldest_seconds !== undefined ? `; the oldest list was ${age(st.oldest_seconds)} old at the decision` : ""}`
+          ? `${n(st.receipts, "act receipt")} ${st.receipts === 1 ? "names" : "name"} the revocation list ${st.receipts === 1 ? "its" : "their"} decision used: ${st.gateway} with the gateway key given to this report${statusProven ? " (the Stet certificate names a gateway key)" : ""}, ${st.receipts - st.gateway} signed by the agent's own key${statusProven ? "" : "; without a gateway key that a Stet certificate names, these are the signer's own claims: context, not evidence"}${st.oldest_seconds !== undefined ? `; the oldest list was ${age(st.oldest_seconds)} old at the decision, as the receipts say` : ""}`
           : "no act receipt names the revocation list its decision used: the age of the list is not known",
         ...(st.future ? [`${n(st.future, "act receipt")} ${st.future === 1 ? "names" : "name"} a list dated after the decision: not used for the age`] : []),
       ];
+  const otherFailed = failed.filter((x) => x !== "revoked");
+  const failedNote = otherFailed.length ? `; the certificate itself failed: ${otherFailed.join(", ")}` : "";
   const revocationLine = !cert
     ? `${noCert}: revocation not checked`
-    : notTied
-      ? notTied
-      : selfDeclared
-        ? "a self-declared certificate has no revocation list"
-        : !listChecked
-          ? "revocation not checked for this certificate (no revocation list was read)"
-          : stale
-            ? `the revocation list is stale, so it is not evidence (${stale})`
-            : `revocation list checked for the certificate: ${revoked ? "REVOKED" : "not revoked"} on the check date`;
+    : reasons.includes("bad_revocation_list")
+      ? "the revocation list did not verify: not evidence"
+      : notTied
+        ? notTied
+        : selfDeclared
+          ? "a self-declared certificate has no revocation list"
+          : !failed.every((x) => x === "expired" || x === "revoked")
+            ? `the certificate does not hold for this period (${failed.join(", ")}): its revocation status is not used as evidence`
+            : !listRead
+              ? "revocation not checked for this certificate (no revocation list was read)"
+              : stale
+                ? `the revocation list is stale, so it is not evidence (${stale})`
+                : `revocation list read and verified for the certificate: ${revoked ? "REVOKED" : "not revoked"} on the check date${failedNote}`;
   const gateParts = mandate ? [mandate.human_approval_over ? `over ${mandate.human_approval_over}` : "", facts.askRuleActions ? `on a failed argument rule for ${n(facts.askRuleActions, "action")}` : "", facts.signedOnlyActions ? `for ${n(facts.signedOnlyActions, "signed-only action")}` : ""].filter(Boolean) : [];
 
   const ev: Record<string, () => { in_folder: boolean; evidence: string[] }> = {
     "IAM-AG-01": () => ({
-      in_folder: certGood && !selfDeclared,
+      in_folder: stetCert,
       evidence: [...certLines, ...(cert && !notTied && selfDeclared ? ["a self-declared certificate is the operator's own statement and is not in the Stet registry"] : [])],
     }),
-    "IAM-AG-02": () => ({ in_folder: !!mandate, evidence: mandateLines }),
+    "IAM-AG-02": () => ({ in_folder: mandate !== undefined, evidence: mandateLines }),
     "IAM-AG-03": () => ({
       in_folder: false,
       evidence: ["Stet writes no delegation chain evidence", ...(onBehalf ? [`${n(onBehalf, "call")} made on behalf of other agents (see On behalf of other agents): context, not delegation`] : [])],
     }),
     "IAM-AG-04": () => ({
-      in_folder: (listChecked && !stale) || statusUsable,
+      in_folder: listOk || statusProven,
       evidence: [revocationLine, ...statusLines, "no receipt shows how long a revocation took to reach the agent"],
     }),
     "LOG-AG-01": () => ({
@@ -351,12 +395,16 @@ export function frameworkSection(id: string, r: Omit<AuditReport, "framework">, 
       evidence: ["no baseline, drift check, alert or SIEM record in this folder: Stet writes none", `raw material only: ${logLines.join("; ")}`],
     }),
     "SEF-AG-01": () => ({
-      in_folder: revoked && listChecked && !stale,
-      evidence: [...(revoked ? ["the certificate is revoked (revocation list checked)"] : []), stopLine, blockedLine, "no record of a kill-switch test in this folder: Stet writes none"],
+      in_folder: revoked,
+      evidence: [...(revoked ? ["the certificate is revoked (revocation list read and verified)"] : []), stopLine, blockedLine, "no record of a kill-switch test in this folder: Stet writes none"],
     }),
     "GRC-AG-01": () => ({
       in_folder: gateParts.length > 0 || validApprovals > 0,
-      evidence: [gateParts.length ? `the mandate makes a call wait for a person ${gateParts.join(", ")}${mandate!.approvers?.length ? ` (${n(mandate!.approvers.length, "approver")} with a key)` : " (no approver keys)"}` : mandate ? "the mandate has no rule that makes a call wait for a person" : mandateLines.at(-1)!, ...(logOk ? approvalLines : [brokenLog])],
+      evidence: [
+        gateParts.length ? `the mandate makes a call wait for a person ${gateParts.join(", ")}${mandate!.approvers?.length ? ` (${n(mandate!.approvers.length, "approver")} with a key)` : " (no approver keys)"}` : mandate ? "the mandate has no rule that makes a call wait for a person" : mandateLines.at(-1)!,
+        ...(mandate && selfDeclared ? [selfNote] : []),
+        ...(logOk ? approvalLines : [brokenLog]),
+      ],
     }),
     Q11: () => ({ in_folder: acts > 0, evidence: [...logLines, ...(logOk ? approvalLines : [])] }),
     Q12: () => {
@@ -371,13 +419,13 @@ export function frameworkSection(id: string, r: Omit<AuditReport, "framework">, 
           : [brokenLog],
       };
     },
-    Q15: () => ({ in_folder: !!sig || validApprovals > 0, evidence: [...mandateLines, sigLine, ...(logOk ? approvalLines : [brokenLog])] }),
+    Q15: () => ({ in_folder: sig !== undefined || validApprovals > 0, evidence: [...mandateLines, sigLine, ...(logOk ? approvalLines : [brokenLog])] }),
     Q17: () => ({
-      in_folder: blocked > 0 || byGateway > 0 || (revoked && listChecked && !stale),
-      evidence: [blockedLine, ...(logOk ? [gatewayLine] : []), stopLine, ...(revoked ? ["the certificate is revoked (revocation list checked)"] : [])],
+      in_folder: blocked > 0 || gatewayProven || revoked,
+      evidence: [blockedLine, ...(logOk ? [gatewayLine] : []), stopLine, ...(revoked ? ["the certificate is revoked (revocation list read and verified)"] : [])],
     }),
     Q20: () => ({
-      in_folder: acts > 0 && certGood && !selfDeclared,
+      in_folder: acts > 0 && stetCert,
       evidence: [...certLines, ...logLines, `deleted lines at the end: ${r.integrity.head_checked === "none" ? "not checked (no head)" : r.integrity.truncated ? "FOUND" : "none"}`, ...(cert && !notTied && selfDeclared ? ["a self-declared certificate tells a customer nothing that the vendor did not write itself"] : [])],
     }),
   };
