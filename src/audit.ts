@@ -57,6 +57,7 @@ export interface AuditInput {
   stopped?: string; // the folder's stop state now (not a period fact)
   generated?: string; // ISO time
   framework?: string; // csa-agentic | nydfs-rfi-2026: add the framework map section (frameworkmap.ts)
+  stopFile?: boolean; // a STOP file is in the folder now (framework map only: context, never evidence)
 }
 
 type Amounts = Record<string, string>; // currency -> sum
@@ -315,7 +316,10 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   let askWithout = 0;
   const signedBy = { gateway: 0, agent: 0, none: 0 };
   // For the framework map only: act receipts that name the revocation list their decision used (status, since 0.21).
-  const statusSeen: { receipts: number; oldest_seconds?: number } = { receipts: 0 };
+  // Only from receipts whose own signature verifies (frameworkmap.ts uses them only when the whole log verifies too).
+  const statusSeen: { receipts: number; gateway: number; future: number; oldest_seconds?: number } = { receipts: 0, gateway: 0, future: 0 };
+  let hashedActs = 0;
+  let factReads = 0;
   const rows: ActRow[] = [];
   const own: Omit<AuditProblem, "in_period" | "scope">[] = [];
   const certValidFrom = i.cert?.not_before;
@@ -336,6 +340,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       builds.set(b, e);
     } else noBuild++;
     if (r.build_error !== undefined) buildErrors++;
+    if (r.kind === "read" && Array.isArray(r.facts) && r.facts.some((x) => x && typeof x === "object" && typeof x.sha256 === "string" && x.sha256 !== "")) factReads++;
     if (r.kind !== "act") continue;
 
     // Who really signed: the key that verifies, never the checked_by claim.
@@ -350,11 +355,19 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (renewedOn && day! > renewedOn) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after this certificate was renewed on ${renewedOn}: check it against the new certificate` });
     if (certValidTo && day! > certValidTo) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after the certificate expired (${certValidTo})` });
 
-    const st = r.status && typeof r.status === "object" ? r.status : undefined;
-    if (st) {
-      statusSeen.receipts++;
-      const listAge = (Date.parse(str(r.started_at) ?? r.ts) - Date.parse(String(st.list_updated))) / 1000;
-      if (Number.isFinite(listAge) && listAge >= 0) statusSeen.oldest_seconds = Math.max(statusSeen.oldest_seconds ?? 0, listAge);
+    if (signer !== "none") {
+      if (str(r.args_sha256) || str(r.result_sha256)) hashedActs++;
+      // A status that names a list: a plain object with a list time that parses and a list hash. Anything else is not counted.
+      const st = r.status && typeof r.status === "object" && !Array.isArray(r.status) ? (r.status as unknown as Record<string, unknown>) : undefined;
+      const listAt = st && typeof st.list_updated === "string" && dayOf(st.list_updated) ? Date.parse(st.list_updated) : NaN;
+      if (st && !Number.isNaN(listAt) && typeof st.list_sha256 === "string" && /^[0-9a-f]{64}$/.test(st.list_sha256)) {
+        statusSeen.receipts++;
+        if (signer === "gateway") statusSeen.gateway++;
+        const decidedAt = Date.parse(dayOf(r.started_at) ? r.started_at! : r.ts);
+        const listAge = (decidedAt - listAt) / 1000;
+        if (!Number.isFinite(listAge) || listAge < 0) statusSeen.future++;
+        else statusSeen.oldest_seconds = Math.max(statusSeen.oldest_seconds ?? 0, listAge);
+      }
     }
     const action = typeof r.action === "string" && r.action ? r.action : "(none)";
     const outcome = str(r.outcome);
@@ -536,8 +549,22 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     limits: AUDIT_LIMITS,
   };
   if (i.framework !== undefined) {
-    const argRules = certOk ? i.cert!.mandate?.arg_rules : undefined;
-    const section = frameworkSection(i.framework, report, { mandateSignature: certOk ? i.cert!.mandate_signature : undefined, argRuleActions: argRules && typeof argRules === "object" ? Object.keys(argRules).length : 0, status: statusSeen });
+    const m = certOk ? i.cert!.mandate : undefined;
+    const rules = m?.arg_rules && typeof m.arg_rules === "object" ? Object.values(m.arg_rules) : [];
+    const asksPerson = (a: unknown) => !!a && typeof a === "object" && Object.values(a).some((rule) => !!rule && typeof rule === "object" && (rule as { on_fail?: unknown }).on_fail === "ask");
+    const cr = i.cert?.receipts;
+    const section = frameworkSection(i.framework, report, {
+      // Lines that do not verify with the key the certificate names, or name another mandate: the certificate is not this log's.
+      ...(cr ? { certReceipts: { ok: cr.ok, count: cr.count, not_bound: cr.problems.filter((p) => p.problem === "bad_signature" || p.problem === "mandate_mismatch").length } } : {}),
+      mandateSignature: certOk ? i.cert!.mandate_signature : undefined,
+      argRuleActions: rules.length,
+      askRuleActions: rules.filter(asksPerson).length,
+      signedOnlyActions: Object.values(m?.on_behalf_actions ?? {}).filter((x) => x === "signed_only").length,
+      status: statusSeen,
+      hashedActs,
+      factReads,
+      stopFile: i.stopFile === true,
+    });
     // Keep `limits` last, as in a report without a framework.
     const { limits, ...rest } = report;
     return { ...rest, framework: section, limits };
@@ -591,7 +618,8 @@ const limitsText = (l: unknown[] | undefined) =>
     return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
   });
 
-const FRAMEWORK_LEGEND = "Two answers per requirement: how far Stet evidence can answer it at all (in full, in part, not at all), and whether this folder holds such evidence. Neither one says the requirement is met.";
+const FRAMEWORK_LEGEND = "Two answers per requirement: how far Stet evidence can answer it at all (in full, in part, not at all), and whether this folder holds such evidence that verified. Neither one says the requirement is met.";
+const titlesText = (t: string) => (t === "source" ? "The titles are the source's own." : "The source gives its questions no titles: the titles are Stet's own summary.");
 const coverageText = (c: string) => (c === "full" ? "in full" : c === "partial" ? "in part" : "not at all");
 
 export function renderAuditText(r: AuditReport): string {
@@ -643,7 +671,7 @@ export function renderAuditText(r: AuditReport): string {
   if (r.stopped_now) o.push("", `The agent is stopped now: ${clean(r.stopped_now)}`);
   if (r.framework) {
     const f = r.framework;
-    o.push("", `Framework map: ${clean(f.name)} (${f.rows.length})`, `  source: ${clean(f.source)}`, `  ${clean(f.status)}`, `  ${clean(f.disclaimer)}`, `  ${FRAMEWORK_LEGEND}`);
+    o.push("", `Framework map: ${clean(f.name)} (${f.rows.length})`, `  source: ${clean(f.source)}`, `  ${clean(f.status)}`, `  ${clean(f.mapped)}. ${titlesText(f.titles)}`, `  ${clean(f.disclaimer)}`, `  ${FRAMEWORK_LEGEND}`);
     for (const q of f.rows) {
       o.push(`  ${clean(q.id)}  ${clean(q.title)}`, `    asks (our short words): ${clean(q.asks)}`, `    Stet evidence can answer it: ${coverageText(q.coverage)}. ${clean(q.reason)}`, `    in this folder: ${q.in_folder ? "evidence found" : "NO evidence"}`);
       o.push(...q.evidence.map((e) => `      - ${clean(e)}`));
@@ -731,8 +759,12 @@ export function renderAuditMarkdown(r: AuditReport): string {
   if (r.stopped_now) o.push(`The agent is stopped now: ${md(r.stopped_now)}`, "");
   if (r.framework) {
     const f = r.framework;
-    o.push(`## Framework map: ${md(f.name)}`, "", `Source: <${f.source}>. ${md(f.status)}`, "", md(f.disclaimer), "", md(FRAMEWORK_LEGEND), "");
-    table(["Requirement", "Asks (our short words)", "Stet evidence can answer it", "Why", "In this folder", "Evidence here"], f.rows.map((q) => [`${q.id} ${q.title}`, q.asks, coverageText(q.coverage), q.reason, q.in_folder ? "evidence found" : "NO evidence", q.evidence.join("; ")]));
+    o.push(`## Framework map: ${md(f.name)}`, "", `Source: <${f.source}>. ${md(f.status)} ${md(f.mapped)}. ${md(titlesText(f.titles))}`, "", md(f.disclaimer), "", md(FRAMEWORK_LEGEND), "");
+    const head = ["Requirement", "Asks (our short words)", "Stet evidence can answer it", "Why", "In this folder", "Evidence here"];
+    o.push(mdRow(head), `|${head.map(() => "---").join("|")}|`);
+    // Evidence items are numbered and split with <br> after escaping, so operator text cannot pass as one more item.
+    for (const q of f.rows) o.push(`${mdRow([`${q.id} ${q.title}`, q.asks, coverageText(q.coverage), q.reason, q.in_folder ? "evidence found" : "NO evidence"]).slice(0, -1)}| ${q.evidence.map((e, k) => `${k + 1}. ${md(e)}`).join("<br>")} |`);
+    o.push("");
   }
   o.push("## Limits of this report", "", ...r.limits.map((l) => `- ${md(l)}`), "");
   return o.join("\n");

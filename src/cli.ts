@@ -50,7 +50,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   report --audit --from YYYY-MM-DD --to YYYY-MM-DD [--cert <file|serial|agent-id>] [--receipts f.jsonl --key public.pem [--gateway-key pem]]
          [--head <count>:<sha256>[:<day>]] [--sample N --seed random|<hex>] [--csv <file>] [--format markdown]
-         [--framework csa-agentic|nydfs-rfi-2026]   (adds a map: each outside requirement, and the evidence this folder holds for it)
+         [--framework csa-agentic|nydfs-rfi-2026]   (adds a map: 7 of the 15 controls of the CSA draft, or 5 of the 26 NYDFS questions, and the verified evidence this folder holds for each)
          [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...]
                                Evidence for auditors for one period: log integrity, actions, approvals by person, denied and blocked calls, builds (AUDITORS.md)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
@@ -1208,6 +1208,7 @@ async function auditReportCommand(root: string, flags: Flags) {
   let gatewayPem: string | undefined;
   let folderHead: { count: number; last_sha256: string } | undefined;
   let stoppedNow: string | undefined;
+  let stopFile = false;
   let source: string;
   const read = (f: string, what: string) => {
     try {
@@ -1233,7 +1234,10 @@ async function auditReportCommand(root: string, flags: Flags) {
     const { readHead } = await import("./anchor");
     const h = readHead(root);
     folderHead = h ? { count: h.count, last_sha256: h.last_sha256 } : undefined;
-    stoppedNow = (await import("./killswitch")).stopped(root);
+    const KS = await import("./killswitch");
+    stoppedNow = KS.stopped(root);
+    // The framework map looks at the file only, never at STET_STOP in the auditor's own shell.
+    stopFile = existsSync(KS.stopPath(root));
     source = root;
   }
   let keptHead: { count: number; last_sha256: string } | undefined;
@@ -1281,7 +1285,7 @@ async function auditReportCommand(root: string, flags: Flags) {
     // --seed random: 128 random bits, printed in the report so the sample can be repeated.
     const seedFlag = str(flags, "seed");
     const seed = seedFlag === "random" ? (await import("node:crypto")).randomBytes(16).toString("hex") : (seedFlag ?? "");
-    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(framework !== undefined ? { framework } : {}), ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
+    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(framework !== undefined ? { framework, stopFile } : {}), ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
   } catch (e) {
     return fail("BAD_ARGS", (e as Error).message, flags);
   }

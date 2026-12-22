@@ -76,23 +76,32 @@ For one call, the operator runs `stet receipts prove <id>`. This gives a Merkle 
 
 ## Framework map
 
-`--framework csa-agentic` or `--framework nydfs-rfi-2026` adds one section to the audit report (text, `--format markdown`, `--json`). It lists each outside requirement and the Stet evidence for it:
+`--framework csa-agentic` or `--framework nydfs-rfi-2026` adds one section to the audit report (text, `--format markdown`, `--json`). It lists some requirements of an outside document and the Stet evidence for each:
 
 ```bash
 stet report --audit --from 2026-01-01 --to 2026-12-31 --cert agent:acme.com/refund-bot --framework csa-agentic --format markdown
 ```
 
-| Name | Source | What it is |
-|---|---|---|
-| `csa-agentic` | [CSA agentic AICM supplement, gap analysis v1](https://labs.cloudsecurityalliance.org/agentic/agentic-aicm-supplement-gap-analysis-v1/) (2026-03-27) | A draft white paper of CSA Labs with proposed controls, not a released CSA standard. Mapped: IAM-AG-01 to IAM-AG-04, LOG-AG-01, SEF-AG-01, GRC-AG-01. Its other controls are not mapped. |
-| `nydfs-rfi-2026` | [NYDFS request for information on consumer-facing agentic AI](https://www.dfs.ny.gov/industry-guidance/industry-letters/il20261203-Request-for-Information-Regarding-Consumer-Facing-Agentic-AI) (2026-12-03) | Questions to the industry, not rules. Mapped: questions 11, 12, 15, 17, 20. |
+| Name | Source | What it is | Mapped |
+|---|---|---|---|
+| `csa-agentic` | [AICM Agentic Control Supplement: Domain-by-Domain Gap Analysis](https://labs.cloudsecurityalliance.org/agentic/agentic-aicm-supplement-gap-analysis-v1/) (CSA Labs, 2026-03-27) | A draft white paper with proposed controls, not a released CSA standard | 7 of its 15 controls: IAM-AG-01 to IAM-AG-04, LOG-AG-01, SEF-AG-01, GRC-AG-01. The titles are the page's own. |
+| `nydfs-rfi-2026` | [NYDFS request for information on consumer-facing agentic AI](https://www.dfs.ny.gov/industry-guidance/industry-letters/il20261203-Request-for-Information-Regarding-Consumer-Facing-Agentic-AI) (2026-12-03) | Questions to the industry, not rules | 5 of its 26 questions: 11, 12, 15, 17, 20. The letter gives its questions no titles: the titles in the report are Stet's own summary. |
 
 Each requirement gets two answers. Neither one says the requirement is met.
 
-1. **How far Stet evidence can answer it at all**: in full, in part, or not at all, with the reason in one sentence. Today no requirement is "in full", and one is "not at all": CSA IAM-AG-03, because Stet has no delegation chain between agents (on behalf of is a different thing). The revocation list is good until its `next_update` (24 hours by default), so IAM-AG-04 (five minutes) is "in part". Stet has no SIEM export format and keeps no behavioural baseline (LOG-AG-01), and records no kill-switch test (SEF-AG-01).
-2. **Whether this folder holds such evidence** for the period: `evidence found` or `NO evidence`, with what was counted (act receipts and who signed them, the certificate and its mandate, the mandate signature, signed approvals, denied and blocked calls, the stop state now, the age of the revocation list when the receipts name it). A feature that Stet has, but that left nothing in this log or certificate, shows as `NO evidence`. Without `--cert`, everything that needs the certificate shows as `NO evidence`.
+1. **How far Stet evidence can answer it at all**: in full, in part, or not at all, with the reason in one sentence. Today no requirement is "in full". Two are "not at all": CSA IAM-AG-03, because Stet has no delegation chain between agents (on behalf of is a different thing), and CSA LOG-AG-01, because Stet keeps no behavioural baseline, runs no drift detection, sends no alerts and has no SIEM export format (the signed receipts are only raw material for one). The revocation list is good until its `next_update` (24 hours by default), so IAM-AG-04 (five minutes) is "in part". Stet records no kill-switch test (SEF-AG-01).
+2. **Whether this folder holds such evidence** for the period: `evidence found` or `NO evidence`, with what was counted. A feature that Stet has, but that left nothing in this log or certificate, shows as `NO evidence`.
 
-The map is Stet's own reading, and the short text per requirement is our paraphrase: read the source for the exact words. CSA and NYDFS do not review or endorse Stet. In JSON the section is `framework` (`framework`, `name`, `source`, `status`, `disclaimer`, `rows` with `id`, `title`, `asks`, `coverage` `full|partial|none`, `reason`, `source`, `in_folder`, `evidence`). An unknown name exits 2. The table is in `src/frameworkmap.ts`.
+`evidence found` comes only from material that verified:
+
+- **The log**: the signatures and the chain of the whole log hold, and the receipt's own signature verifies. One changed line, unsigned lines or the wrong key give `NO evidence` for every row that reads the log.
+- **The certificate, its mandate and its revocation status**: the certificate has no failed check of its own (not expired, not revoked, signature and issuer hold), and it is tied to this log: at least one receipt, and every receipt verifies with the key the certificate names. A certificate of another agent, or a certificate for a folder without receipts, shows as "not tied to this log". A self-declared certificate that is tied to the log shows its mandate with the note that the operator wrote it. A stale revocation list is not evidence.
+- **Approvals**: only an approval that was checked against the approvers of a Stet certificate and is valid. Other approval objects show as "in the receipts, not checked".
+- **A stop** (`stet act stop`, `STET_STOP`) is never evidence: nobody signs it. The report shows a stop file as context.
+
+Everything else is context, in plain words ("present, not used", "not checked", "not counted"). A receipt signed by the agent's own key is still the agent's own statement, and the gateway key is a key outside the agent only when a Stet certificate names it.
+
+The map is Stet's own reading, and the short text per requirement is our paraphrase: read the source for the exact words. CSA and NYDFS do not review or endorse Stet. In JSON the section is `framework` (`framework`, `name`, `source`, `status`, `mapped`, `titles` `source|stet`, `disclaimer`, `rows` with `id`, `title`, `asks`, `coverage` `full|partial|none`, `reason`, `source`, `in_folder`, `evidence`). An unknown name exits 2. The table is in `src/frameworkmap.ts`.
 
 ## What the auditor still has to do
 
