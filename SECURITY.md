@@ -17,6 +17,10 @@ Email malte@vantar.xyz with "stet security" in the subject, or open a private ad
 | Change or remove receipt lines | Hash chain + Ed25519; head kept outside the folder detects deleted tail lines (`truncated`) | 0.2 / 0.7 |
 | Re-encode a signature | One encoding per signature | 0.7 |
 | Revoked agent certificate shown as valid | Online check fails closed (`status_unchecked`); revoke entries in the signed log count | 0.7 |
+| A revocation list signed to last for years (stolen status key, or a mistake), or dated in the future | Every verifier refuses a list with `next_update` more than 31 days after `updated` (`bad_revocation_list`); the kill switch denies a list dated more than 5 minutes ahead (`status_stale`) and never stores it | 0.24 |
+| Remove the kill switch's memory of a revocation by pointing one check at another registry | The status cache is written only after the fetched files verify, and each registry has its own cache file | 0.24 |
+| A STOP file the agent's user cannot see reads as "not stopped" | Only a clean "does not exist" is not stopped; any other error denies (`stop_unreadable`) | 0.24 |
+| A stopped agent still reads resources and prompts through the gateway | While stopped, the gateway forwards only `initialize`, `ping`, `tools/list` and cancels | 0.24 |
 | Fake trust root | Root pinned in code; `STET_TRUST_ROOTS` and `STET_TODAY` work only in test mode | 0.4 / 0.7 |
 | Another company's `stet.json` replaced | Signature, hashes, origin; first key per origin kept (`key_changed`); https only; 2 MB cap; MCP refuses private addresses | 0.2 / 0.7 |
 | Supply chain | Build in CI, npm provenance, staged publish approved with 2FA, actions pinned by SHA, frozen lockfile | 0.4 / 0.7 |

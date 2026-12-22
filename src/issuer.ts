@@ -91,12 +91,17 @@ export interface RevocationList {
 /** Default time from `updated` to `next_update`: the issuer re-signs the list at least this often (stet issuer refresh-status). */
 export const DEFAULT_NEXT_UPDATE_HOURS = 24;
 
+/** The longest time from `updated` to `next_update`. The issuer refuses more, and so does every verifier (verifyRevocations). */
+export const MAX_NEXT_UPDATE_HOURS = 31 * 24;
+/** Clock skew a verifier allows around `updated` and `next_update`. */
+export const NEXT_UPDATE_SKEW_MS = 5 * 60 * 1000;
+
 /** "24h" / "7d" → hours. Between 1 hour and 31 days. */
 export function parseNextUpdate(v: string | undefined): number {
   if (v === undefined) return DEFAULT_NEXT_UPDATE_HOURS;
   const m = /^(\d{1,4})(h|d)$/.exec(v.trim());
   const h = m ? Number(m[1]) * (m[2] === "d" ? 24 : 1) : NaN;
-  if (!m || h < 1 || h > 31 * 24) throw new Error("--next-update must look like 24h or 7d (1 hour to 31 days)");
+  if (!m || h < 1 || h > MAX_NEXT_UPDATE_HOURS) throw new Error("--next-update must look like 24h or 7d (1 hour to 31 days)");
   return h;
 }
 
@@ -213,6 +218,9 @@ export function verifyRevocations(list: RevocationList | undefined, issuer: Issu
   if (why) return { ok: false, why };
   // Review R-004: a status key always writes log_head (since 0.20), so a status-signed list without it is refused.
   if (list.log_head === undefined && issuer?.keys.find((k) => k?.key_id === list.key_id)?.role === "status") return { ok: false, why: `the revocation list is signed by status key ${list.key_id} but has no log_head` };
+  // No issuer signs a list for longer than MAX_NEXT_UPDATE_HOURS (parseNextUpdate). A list that claims more would
+  // pass for years and hide every later revocation, so it is refused whoever signed it. No clock is needed.
+  if (typeof list.next_update === "string" && Date.parse(list.next_update) - Date.parse(String(list.updated)) > MAX_NEXT_UPDATE_HOURS * 3_600_000) return { ok: false, why: `next_update ${list.next_update} is more than 31 days after updated ${String(list.updated)}` };
   return { ok: true };
 }
 

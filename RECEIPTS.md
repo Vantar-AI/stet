@@ -289,11 +289,11 @@ Limits:
 
 `stet act check` denies (exit 3, `kill_switch: true` in the JSON) before the mandate decision when:
 
-1. `.stet/agent/STOP` exists (`stet act stop [--reason ..]`; `stet act resume` removes it), or `STET_STOP` is set to anything but `0`.
+1. `.stet/agent/STOP` exists (`stet act stop [--reason ..]`; `stet act resume` removes it), or `STET_STOP` is set to anything but `0`. Since 0.24 the check also denies when it cannot tell (`stop_unreadable` in `why`): only a clean "does not exist" counts as not stopped. A STOP path in a folder this user cannot search or read (for example `stet act stop` run by root with umask 077), a STOP path that is a directory or a symlink to nothing, or a `.stet/agent` that is not a folder all stop. Make the file readable for the user that checks, or remove it as its owner.
 2. `--cert <file | serial | agent id>` (or `STET_CERT`) is given, and the certificate is not good: revoked, expired, not yet valid, bad signature, untrusted issuer, not in the log, superseded, another receipt key than this folder's key, or, with `--receipts <file>`, `build_changed`. Earlier mandate problems in those receipts are a warning, not a deny.
 3. A certificate looked up by serial or agent id is not the one asked for (another serial or agent id), or is self-declared. A lookup always needs a Stet certificate, from the registry and from the cache.
 4. The status is unknown: the registry cannot be read and there is no fresh cached status, or the check itself fails (`status_unchecked`).
-5. The revocation list is stale (`status_stale`): later than its `next_update` plus 5 minutes, or, for a list without `next_update`, older than `--status-max-age`. See [AGENT-CERT.md](AGENT-CERT.md#revocation) for the window.
+5. The revocation list is stale (`status_stale`): later than its `next_update` plus 5 minutes, or, for a list without `next_update`, older than `--status-max-age`. Since 0.24 also a list whose `updated` is more than 5 minutes in the future (`status_stale`), and a list whose `next_update` is more than 31 days after its `updated` (`bad_revocation_list`: no issuer signs one). See [AGENT-CERT.md](AGENT-CERT.md#revocation) for the window.
 6. Possible rollback (`status_rollback`): the registry serves an issuer document without a key or key revocation the cache has seen, an older list or a shorter log that no longer verifies with the served issuer document, or a log that is not an extension of the cached log.
 
 These denies apply with `--observe` too.
@@ -302,10 +302,18 @@ Status: the issuer document, the signed revocation list and the issuance log fro
 
 Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issuer document), plus certificates looked up by serial or agent id. Within `--status-max-age` seconds (default 300) the cache is used without reading the registry. Signatures are checked again every time the cache is read, so an edited list or log gives a deny, and `next_update` bounds how long a cached list counts. When the registry later serves an older signed list or a shorter log than the cache holds, the newer ones stay when they still verify with the served issuer document; else the check denies (`status_rollback`). `--offline` uses the cache only: no cache, or a cache older than `--status-max-age`, is a deny.
 
+Since 0.24:
+- The cache is written only when the fetched list and log verify with the fetched issuer document and the pinned roots, and the list is not dated in the future. A fetch that fails never replaces what the folder has seen.
+- `status.json` belongs to the first registry the folder used. A check against another registry (`--registry`, `STET_REGISTRY`, another certificate's `status_uri`) uses its own file, `.stet/cache/status-<first 16 hex of sha256(registry)>.json`, so it cannot remove the list and log that the rollback check compares with.
+- `--status-max-age` over 300 gives a warning (on stderr, and in the result's `cert.warnings`): a revocation then takes that long to stop the agent. Over 2678400 (31 days, the longest life of a revocation list) it is capped at that value.
+
+`stet act stop` on an agent that is stopped already keeps the first `stopped_at` and `reason` and adds the new ones under `later` (at most 100) in the STOP file (since 0.24). `stet act resume` deletes the file and leaves no record: keep the incident record elsewhere.
+
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
 Limits:
 - A revocation takes up to `--status-max-age` seconds to stop the agent.
+- `stet act check` writes no receipt, also when the kill switch stops the call. A hook that wants the blocked call in the log runs `stet act record --decision deny --outcome blocked` (this works while stopped). `stet gateway` writes the blocked receipt itself.
 - Someone who can replay an old registry snapshot keeps a revoked agent running until the old list's `next_update` plus 5 minutes, at most (24 hours by default), also with no cache.
 - `fetched_at` in the cache is not signed. Someone who can write to `.stet/` can keep an old cache in use until its list's `next_update`, or delete the STOP file. They cannot remove a revocation from a list or log the cache has seen. The kill switch stops an agent that runs its hooks. It does not stop someone who can change the hooks or the folder.
 
@@ -323,7 +331,7 @@ A gateway receipt names the revocation list the kill switch used for that call:
 }
 ```
 
-- `source`: `registry` (read for this call) or `cache` (`.stet/cache/status.json`, within `--status-max-age`).
+- `source`: `registry` (read for this call) or `cache` (`.stet/cache/status.json`, or since 0.24 `status-<hash>.json` for a second registry, within `--status-max-age`).
 - `fetched_at`: when THIS gateway folder fetched the list. It is the gateway's own time, not a time the list's issuer wrote, so the issuer cannot move it later. Each gateway folder has its own cache and its own time: for an auditor, the time that counts is the one of the folder that decided.
 - `list_key`, `list_updated`: the list's signing key and signed time. `list_sha256`: which list exactly, so an auditor with the issuer's lists can see which entries the gateway had.
 - The member is signed with the receipt. A self-declared certificate (no registry) gives no `status`. Receipts before 0.21 have none and still verify. Stet verifiers before 0.21 ignore the member; the receipt JSON schema before 0.21 (`additionalProperties: false`) refuses it, so validate 0.21 receipts with the 0.21 schema.

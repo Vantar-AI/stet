@@ -266,7 +266,7 @@ export class Gateway {
   private gatewayPub?: string;
   private peerCerts = new Map<string, string>(); // requester agent id -> certificate file
   private lock = new RwLock();
-  private log: (line: string) => void;
+  log: (line: string) => void; // also used by ProxySession
 
   private constructor(readonly o: GatewayOptions) {
     this.root = resolve(o.root);
@@ -601,6 +601,13 @@ export function looseMethod(m: string): string {
     .toLowerCase();
 }
 
+/**
+ * What a stopped gateway still sends upstream: what MCP needs to connect and stay connected, the tool list (no
+ * effect), and the cancel of a running call. tools/call has its own check with a receipt. Answers to the server's
+ * own requests (no method) always pass.
+ */
+const PASS_WHEN_STOPPED = new Set(["initialize", "notifications/initialized", "ping", "tools/list", "notifications/cancelled"]);
+
 /** How long a cancelled call waits for the upstream's answer before it ends as an error (the lock is held meanwhile). */
 export const CANCEL_GRACE_MS = 30_000;
 
@@ -659,6 +666,17 @@ export class ProxySession {
     if (validId(id)) this.send(this.down, { jsonrpc: "2.0", id, error: { code, message } });
   }
 
+  /**
+   * The local stop (STOP file, STET_STOP) also holds for what is not a tools/call: while stopped, only the methods in
+   * PASS_WHEN_STOPPED reach the upstream. Returns why this message is stopped, or undefined.
+   */
+  private stoppedFor(method: string | undefined): string | undefined {
+    if (method === undefined || PASS_WHEN_STOPPED.has(method)) return undefined;
+    const stop = stopped(this.g.root);
+    if (stop) this.g.log(`DENY ${JSON.stringify(method.slice(0, 80))}: stopped: ${stop}`);
+    return stop;
+  }
+
   private fromDown(m: Record<string, unknown>) {
     const method = typeof m.method === "string" ? m.method : undefined;
     // Never let anything that may read as tools/call reach the server unchecked (review F-7).
@@ -673,9 +691,12 @@ export class ProxySession {
         if (!validId(m.id)) return; // not a request the gateway can answer: never forward it
         return void this.toolCall(m);
       }
+      const stop = this.stoppedFor(method);
+      if (stop) return this.refuse(m.id, -32000, `Blocked by stet gateway (stopped): ${stop}`);
       if (method === "tools/list" && this.g.o.hideUnmapped) this.lists.add(m.id as Id);
       if (typeof m.id === "string" && m.id.startsWith("stet-gw-")) this.forwarded.add(m.id);
     }
+    if (isNotification(m) && this.stoppedFor(method)) return; // a notification has no answer: dropped
     if (isNotification(m) && method === "notifications/cancelled") {
       const params = (m.params ?? {}) as { requestId?: Id };
       if (params.requestId !== undefined && this.calls.has(params.requestId)) {

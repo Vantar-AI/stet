@@ -1142,6 +1142,9 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
   if (keyPath === "-" && listen === "stdio") die("--key - reads stdin, which is the MCP channel in stdio mode: pass a file");
   const maxAge = str(flags, "status-max-age");
   if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) die("--status-max-age must be a number of seconds");
+  // More than the default 300 s is allowed, with a warning; more than 31 days is capped (killswitch.ts, statusMaxAge).
+  const ageWarning = maxAge === undefined ? undefined : (await import("./killswitch")).statusMaxAge(Number(maxAge)).warning;
+  if (ageWarning) process.stderr.write(`stet gateway: warning: ${ageWarning}\n`);
   const int = (k: string, min: number) => {
     const v = str(flags, k);
     if (v === undefined) return undefined;
@@ -1300,7 +1303,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
-    return out({ ok: true, stopped: true, ...r }, () => `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, flags);
+    return out({ ok: true, stopped: true, ...r }, () => (r.already_stopped ? `Already stopped since ${r.stopped_at}: the first time and reason are kept, this one is added. Undo with stet act resume. (${r.file})` : `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`), flags);
   }
   if (pos[0] === "resume") {
     const r = K.resumeAgent(root);
@@ -1329,6 +1332,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (certRef) {
         const maxAge = str(flags, "status-max-age");
         if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) fail("BAD_ARGS", "--status-max-age must be a number of seconds", flags);
+        // More than the default 300 s is allowed, with a warning; more than 31 days is capped (killswitch.ts, statusMaxAge).
+        const ageWarning = maxAge === undefined ? undefined : K.statusMaxAge(Number(maxAge)).warning;
+        if (ageWarning) process.stderr.write(`stet: warning: ${ageWarning}\n`);
         try {
           cert = await K.certStatus(root, certRef, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") });
         } catch (e) {

@@ -1,17 +1,31 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { stetDir } from "./config";
 import { isPresentation } from "./disclose";
-import { SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
+import { MAX_NEXT_UPDATE_HOURS, NEXT_UPDATE_SKEW_MS, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
 import { canonical, samePublicKey, sha } from "./keys";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 
 export const DEFAULT_STATUS_MAX_AGE = 300; // seconds
+/** No revocation list lives longer than this (the issuer's largest next_update), so a longer cache age changes nothing. */
+export const MAX_STATUS_MAX_AGE = MAX_NEXT_UPDATE_HOURS * 3600; // seconds
+
+/**
+ * --status-max-age as the kill switch uses it. More than the default is allowed with a warning (a revocation then
+ * takes that long to stop the agent); more than MAX_STATUS_MAX_AGE is capped; not a number of seconds counts as 0.
+ */
+export function statusMaxAge(v: number | undefined): { seconds: number; warning?: string } {
+  if (v === undefined) return { seconds: DEFAULT_STATUS_MAX_AGE };
+  if (!Number.isFinite(v) || v < 0) return { seconds: 0, warning: "--status-max-age is not a number of seconds: 0 is used (the status is read every time)" };
+  if (v > MAX_STATUS_MAX_AGE) return { seconds: MAX_STATUS_MAX_AGE, warning: `--status-max-age ${v} is capped at ${MAX_STATUS_MAX_AGE} s (31 days, the longest life of a revocation list): a revocation takes up to that long to stop this agent (default ${DEFAULT_STATUS_MAX_AGE} s)` };
+  if (v > DEFAULT_STATUS_MAX_AGE) return { seconds: v, warning: `--status-max-age ${v}: a revocation takes up to ${v} s to stop this agent (default ${DEFAULT_STATUS_MAX_AGE} s)` };
+  return { seconds: v };
+}
 
 export const stopPath = (root: string) => join(stetDir(root), "agent", "STOP");
 export const statusCachePath = (root: string) => join(stetDir(root), "cache", "status.json");
@@ -21,29 +35,71 @@ export const statusCachePath = (root: string) => join(stetDir(root), "cache", "s
  */
 export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
 
-/** Stop every action of this agent until `stet act resume`. */
-export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): { file: string; stopped_at: string } {
+/**
+ * The STOP file as this user sees it. `absent` only for a clean "does not exist": every folder on the way could be
+ * searched and has no such entry. Any other error (no permission, a directory, a symlink to nothing, .stet/agent
+ * is a file) is `error`, and that stops: the file may be there (fail closed).
+ */
+function readStop(file: string): { absent: true } | { text: string } | { error: string } {
+  const code = (e: unknown) => (e as NodeJS.ErrnoException)?.code ?? "error";
+  try {
+    return { text: readFileSync(file, "utf8") };
+  } catch (e) {
+    if (code(e) !== "ENOENT") return { error: code(e) };
+  }
+  try {
+    lstatSync(file);
+    return { error: "a symlink to nothing" };
+  } catch (e) {
+    return code(e) === "ENOENT" ? { absent: true } : { error: code(e) };
+  }
+}
+
+const MAX_LATER_STOPS = 100;
+
+/**
+ * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason (the file
+ * stays the same stop for every reader) and adds its own under `later`.
+ */
+export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): { file: string; stopped_at: string; already_stopped?: true } {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
+  const cur = readStop(file);
+  if ("text" in cur) {
+    let d: { type?: unknown; stopped_at?: unknown; later?: unknown } | undefined;
+    try {
+      d = JSON.parse(cur.text);
+    } catch {}
+    if (d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string") {
+      const later = [...(Array.isArray(d.later) ? d.later : []), { stopped_at: at, reason }].slice(-MAX_LATER_STOPS);
+      writeFileSync(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
+      return { file, stopped_at: d.stopped_at, already_stopped: true };
+    }
+  }
   writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
   return { file, stopped_at: at };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {
   const file = stopPath(root);
-  const was = existsSync(file);
+  const was = !("absent" in readStop(file));
   rmSync(file, { force: true });
   return { file, was_stopped: was };
 }
 
-/** Why the agent is stopped, or undefined. A STOP file that cannot be read still stops. */
+/**
+ * Why the agent is stopped, or undefined. A STOP file that cannot be read still stops, and so does a STOP path that
+ * cannot be checked (`stop_unreadable`): only a clean "does not exist" means not stopped.
+ */
 export function stopped(root: string, env: string | undefined = process.env.STET_STOP): string | undefined {
   if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return "stopped by the operator (STET_STOP is set)";
   const file = stopPath(root);
-  if (!existsSync(file)) return undefined;
+  const cur = readStop(file);
+  if ("absent" in cur) return undefined;
+  if ("error" in cur) return `stopped by the operator (stop_unreadable: the STOP file ${file} cannot be checked, ${cur.error}); make it readable for this user, or run stet act resume as its owner`;
   let reason: string | undefined;
   try {
-    const d = JSON.parse(readFileSync(file, "utf8")) as { reason?: unknown; stopped_at?: unknown };
+    const d = JSON.parse(cur.text) as { reason?: unknown; stopped_at?: unknown };
     reason = [typeof d.stopped_at === "string" ? `since ${d.stopped_at}` : "", typeof d.reason === "string" && d.reason ? `: ${d.reason}` : ""].join("");
   } catch {}
   return `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}); run stet act resume to go on`;
@@ -74,6 +130,16 @@ function readCache(path: string): StatusCache | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * status.json belongs to the first registry this folder used. Any other registry has its own file, so a check
+ * against it never replaces what this folder has seen from the first one (the rollback comparison).
+ */
+function ownCachePath(root: string, registry: string): string {
+  const main = statusCachePath(root);
+  const c = readCache(main);
+  return !c || c.registry === registry ? main : join(stetDir(root), "cache", `status-${sha(registry).slice(0, 16)}.json`);
 }
 
 function writeCache(root: string, p: string, c: StatusCache) {
@@ -118,11 +184,15 @@ function mergeWithCache(fetched: Required<StatusDocs>, cached: StatusCache | und
   return { docs: out };
 }
 
-export const NEXT_UPDATE_SKEW_MS = 5 * 60 * 1000;
+export { NEXT_UPDATE_SKEW_MS };
 
-/** Why a signed revocation list is too old to stop a revoked agent, or undefined. */
+/** Why a signed revocation list is too old (or dated in the future) to stop a revoked agent, or undefined. */
 function staleness(list: RevocationList | undefined, nowMs: number, maxAge: number): string | undefined {
   if (!list) return undefined;
+  // A list from "later than now" would outrank every real list in the cache, and its window starts when its signer likes.
+  const signed = Date.parse(String(list.updated));
+  if (Number.isNaN(signed)) return "the revocation list has a bad updated time";
+  if (signed > nowMs + NEXT_UPDATE_SKEW_MS) return `the revocation list is dated in the future (updated ${list.updated})`;
   if (list.next_update !== undefined) {
     const nu = Date.parse(String(list.next_update));
     if (typeof list.next_update !== "string" || Number.isNaN(nu) || nu <= Date.parse(list.updated)) return "the revocation list has a bad next_update";
@@ -219,8 +289,9 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
 
 async function certStatusInner(root: string, ref: string, o: CertStatusOptions): Promise<CertStatus> {
   const now = o.now ?? new Date();
-  const maxAge = o.maxAge ?? DEFAULT_STATUS_MAX_AGE;
-  const warnings: string[] = [];
+  const age = statusMaxAge(o.maxAge);
+  const maxAge = age.seconds;
+  const warnings: string[] = age.warning ? [age.warning] : [];
   const deny = (why: string, extra: Partial<CertStatus> = {}): CertStatus => ({ ok: false, why, reasons: [], source: "none", warnings, ...extra });
   let roots: TrustRoots;
   try {
@@ -244,7 +315,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   let registry = o.registry ?? process.env.STET_REGISTRY;
   if (!registry && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) registry = cert.status_uri.split("/v1/agents/")[0];
   registry ??= DEFAULT_REGISTRY;
-  const cachePath = o.peer !== undefined ? peerCachePath(root, registry) : statusCachePath(root);
+  const cachePath = o.peer !== undefined ? peerCachePath(root, registry) : ownCachePath(root, registry);
   const cached = readCache(cachePath);
 
   // The folder writes the receipts: the certificate must name its key, else it is someone else's certificate.
@@ -351,6 +422,10 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   const merged = mergeWithCache(docs as Required<StatusDocs>, cached?.registry === registry ? cached : undefined, roots.roots);
   if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}`, { ...base(), reasons: ["status_rollback"] });
   const fetchedAt = now.toISOString();
-  writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: fetchedAt, ...merged.docs, certs });
-  return decide(merged.docs, "registry", 0, fetchedAt);
+  // Only documents that verify are stored: a failed fetch never replaces what this folder has seen, and a list
+  // dated in the future never becomes the newest list seen.
+  const m = merged.docs;
+  const stored = verifyRevocations(m.revoked, m.issuer, roots.roots).ok && verifyLog(m.log, m.issuer, roots.roots).ok && !(Date.parse(String(m.revoked.updated)) > now.getTime() + NEXT_UPDATE_SKEW_MS);
+  if (stored) writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: fetchedAt, ...m, certs });
+  return decide(m, "registry", 0, fetchedAt);
 }
