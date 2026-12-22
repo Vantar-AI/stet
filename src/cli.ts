@@ -1325,8 +1325,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         process.exitCode = 3;
         return out({ decision: "deny", why, action, kill_switch: true, ...extra }, () => `DENY ${action}: ${why}`, flags);
       };
-      const stop = K.stopped(root);
-      if (stop) return halt(stop);
+      const stop = K.stopState(root);
+      if (stop) return halt(stop.why, { reason: stop.code }); // reason: "stopped" or "stop_unreadable"
       const certRef = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined);
       let cert: Awaited<ReturnType<typeof K.certStatus>> | undefined;
       if (certRef) {

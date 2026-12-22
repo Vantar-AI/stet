@@ -232,6 +232,7 @@ test("K4: a stopped gateway forwards only initialize, ping, tools/list and what 
   send({ id: 201, method: "ping" });
   send({ id: 202, method: "tools/list" });
   send({ method: "notifications/cancelled", params: { requestId: 7 } });
+  tUp.onmessage!({ jsonrpc: "2.0", id: "srv-1", method: "ping" }); // the server asks; the client's answer passes
   send({ id: "srv-1", result: {} });
   expect(up.map((m) => m.method ?? "response")).toEqual(["initialize", "notifications/initialized", "ping", "tools/list", "notifications/cancelled", "response"]);
   // Resume: forwarded again.

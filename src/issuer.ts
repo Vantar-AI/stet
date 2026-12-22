@@ -96,6 +96,14 @@ export const MAX_NEXT_UPDATE_HOURS = 31 * 24;
 /** Clock skew a verifier allows around `updated` and `next_update`. */
 export const NEXT_UPDATE_SKEW_MS = 5 * 60 * 1000;
 
+const ISO_UTC_RE = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/;
+/** The time of an ISO UTC string with Z ("2026-12-01T00:00:00.000Z"), else undefined. Nothing else counts as a time. */
+export function isoUtcMs(v: unknown): number | undefined {
+  if (typeof v !== "string" || !ISO_UTC_RE.test(v)) return undefined;
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? undefined : t;
+}
+
 /** "24h" / "7d" → hours. Between 1 hour and 31 days. */
 export function parseNextUpdate(v: string | undefined): number {
   if (v === undefined) return DEFAULT_NEXT_UPDATE_HOURS;
@@ -218,9 +226,23 @@ export function verifyRevocations(list: RevocationList | undefined, issuer: Issu
   if (why) return { ok: false, why };
   // Review R-004: a status key always writes log_head (since 0.20), so a status-signed list without it is refused.
   if (list.log_head === undefined && issuer?.keys.find((k) => k?.key_id === list.key_id)?.role === "status") return { ok: false, why: `the revocation list is signed by status key ${list.key_id} but has no log_head` };
+  // The times are what every freshness rule stands on, so their form is fixed: ISO UTC with Z, as every Stet issuer
+  // writes them (toISOString). Anything else (missing, a number, no time zone, a date only) is refused here, for
+  // every verifier at once, and never reaches a comparison that a NaN would pass.
+  const up = isoUtcMs(list.updated);
+  if (up === undefined) return { ok: false, why: `the revocation list has no valid updated time (${JSON.stringify(list.updated) ?? "missing"}): it must be ISO UTC, like 2026-12-01T00:00:00.000Z` };
+  if (list.next_update === undefined) {
+    // Issuers before 0.13 wrote no next_update; such a list still verifies (its age is the reader's problem: a
+    // warning in verifyCert, --status-max-age in the kill switch). A status key (since 0.20) always writes one.
+    if (issuer?.keys.find((k) => k?.key_id === list.key_id)?.role === "status") return { ok: false, why: `the revocation list is signed by status key ${list.key_id} but has no next_update` };
+    return { ok: true };
+  }
+  const nu = isoUtcMs(list.next_update);
+  if (nu === undefined) return { ok: false, why: `the revocation list has a next_update that is not an ISO UTC time (${JSON.stringify(list.next_update)})` };
+  if (nu <= up) return { ok: false, why: `next_update ${String(list.next_update)} is not later than updated ${String(list.updated)}` };
   // No issuer signs a list for longer than MAX_NEXT_UPDATE_HOURS (parseNextUpdate). A list that claims more would
   // pass for years and hide every later revocation, so it is refused whoever signed it. No clock is needed.
-  if (typeof list.next_update === "string" && Date.parse(list.next_update) - Date.parse(String(list.updated)) > MAX_NEXT_UPDATE_HOURS * 3_600_000) return { ok: false, why: `next_update ${list.next_update} is more than 31 days after updated ${String(list.updated)}` };
+  if (nu - up > MAX_NEXT_UPDATE_HOURS * 3_600_000) return { ok: false, why: `next_update ${String(list.next_update)} is more than 31 days after updated ${String(list.updated)}` };
   return { ok: true };
 }
 

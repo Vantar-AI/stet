@@ -1395,6 +1395,8 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       const nu = o.revoked.next_update;
       const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
       if (typeof nu === "string" && nowMs > Date.parse(nu)) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
+      // A list of an issuer before 0.13: nothing says when a newer one was due, so its age is not known.
+      if (nu === undefined) warnings.push("status_stale: the revocation list names no next_update: its age is not known, a newer revocation may be missing");
       // Against the real clock only: with --on (a past day) a list signed later is what a verifier should hold.
       if ((o.now || !o.on) && Date.parse(String(o.revoked.updated)) > nowMs + NEXT_UPDATE_SKEW_MS) {
         revokedFuture = true;

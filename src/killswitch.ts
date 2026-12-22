@@ -1,12 +1,12 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { stetDir } from "./config";
 import { isPresentation } from "./disclose";
 import { MAX_NEXT_UPDATE_HOURS, NEXT_UPDATE_SKEW_MS, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
-import { canonical, samePublicKey, sha } from "./keys";
+import { canonical, keyFingerprint, samePublicKey, sha, verifySealed } from "./keys";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
@@ -33,25 +33,64 @@ export const statusCachePath = (root: string) => join(stetDir(root), "cache", "s
  * Since 0.15: requesters' certificates have their own cache, one file per registry, so a requester from another
  * registry never replaces the agent's own status cache (or another registry's peer cache).
  */
-export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
+export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(normRegistry(registry)).slice(0, 16)}.json`);
+
+/**
+ * One spelling per registry, for the cache: no trailing slashes; for a URL, scheme and host in lower case and no
+ * default port. The path keeps its case. So "https://Stet.example/" and "https://stet.example" share one cache.
+ */
+export function normRegistry(registry: string): string {
+  const r = registry.trim();
+  if (/^https?:\/\//i.test(r)) {
+    try {
+      const u = new URL(r);
+      return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+    } catch {}
+  }
+  return r.replace(/\/+$/, "") || r;
+}
+
+const MAX_STOP_BYTES = 1024 * 1024;
+const errCode = (e: unknown) => (e as NodeJS.ErrnoException)?.code ?? "error";
 
 /**
  * The STOP file as this user sees it. `absent` only for a clean "does not exist": every folder on the way could be
- * searched and has no such entry. Any other error (no permission, a directory, a symlink to nothing, .stet/agent
- * is a file) is `error`, and that stops: the file may be there (fail closed).
+ * searched and has no such entry. Any other state is `error`, and that stops (fail closed): no permission, a
+ * directory, a symlink to nothing or in a loop, .stet/agent is a file. The file is read only when it is a regular
+ * file of at most 1 MiB: a FIFO or a device at that path would make a reader wait for ever.
  */
 function readStop(file: string): { absent: true } | { text: string } | { error: string } {
-  const code = (e: unknown) => (e as NodeJS.ErrnoException)?.code ?? "error";
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(file);
+  } catch (e) {
+    if (errCode(e) !== "ENOENT") return { error: errCode(e) };
+    try {
+      lstatSync(file);
+      return { error: "a symlink to nothing" };
+    } catch (e2) {
+      if (errCode(e2) !== "ENOENT") return { error: errCode(e2) };
+    }
+    // No such file. But a .stet/agent that is a symlink to nothing gives the same answer, and stet act stop cannot
+    // write a STOP file there: that is not a clean "does not exist".
+    try {
+      lstatSync(dirname(file));
+    } catch {
+      return { absent: true }; // no agent folder at all
+    }
+    try {
+      statSync(dirname(file));
+      return { absent: true };
+    } catch (e3) {
+      return { error: `the folder ${dirname(file)} cannot be checked (${errCode(e3)})` };
+    }
+  }
+  if (!st.isFile()) return { error: st.isDirectory() ? "it is a directory" : "it is not a regular file" };
+  if (st.size > MAX_STOP_BYTES) return { error: "it is larger than 1 MiB" };
   try {
     return { text: readFileSync(file, "utf8") };
   } catch (e) {
-    if (code(e) !== "ENOENT") return { error: code(e) };
-  }
-  try {
-    lstatSync(file);
-    return { error: "a symlink to nothing" };
-  } catch (e) {
-    return code(e) === "ENOENT" ? { absent: true } : { error: code(e) };
+    return { error: errCode(e) };
   }
 }
 
@@ -82,27 +121,42 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {
   const file = stopPath(root);
-  const was = !("absent" in readStop(file));
-  rmSync(file, { force: true });
-  return { file, was_stopped: was };
+  if ("absent" in readStop(file)) return { file, was_stopped: false };
+  let dir = false;
+  try {
+    dir = lstatSync(file).isDirectory();
+  } catch {}
+  // Never remove a folder for the operator: what is in it is not ours to judge.
+  if (dir) throw new Error(`${file} is a directory, not a STOP file: stet act resume does not remove folders. Look at what is in it and remove it by hand (rmdir, or rm -r); the agent stays stopped until then`);
+  try {
+    rmSync(file, { force: true });
+  } catch (e) {
+    throw new Error(`cannot remove ${file} (${errCode(e)}): remove it by hand as its owner; the agent stays stopped until then`);
+  }
+  return { file, was_stopped: true };
 }
 
 /**
- * Why the agent is stopped, or undefined. A STOP file that cannot be read still stops, and so does a STOP path that
- * cannot be checked (`stop_unreadable`): only a clean "does not exist" means not stopped.
+ * Whether the agent is stopped, with a code: `stopped` (STET_STOP, or a STOP file, also one whose text is not a
+ * stop document) or `stop_unreadable` (the STOP path cannot be checked). Only a clean "does not exist" is undefined.
  */
-export function stopped(root: string, env: string | undefined = process.env.STET_STOP): string | undefined {
-  if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return "stopped by the operator (STET_STOP is set)";
+export function stopState(root: string, env: string | undefined = process.env.STET_STOP): { code: "stopped" | "stop_unreadable"; why: string } | undefined {
+  if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return { code: "stopped", why: "stopped by the operator (STET_STOP is set)" };
   const file = stopPath(root);
   const cur = readStop(file);
   if ("absent" in cur) return undefined;
-  if ("error" in cur) return `stopped by the operator (stop_unreadable: the STOP file ${file} cannot be checked, ${cur.error}); make it readable for this user, or run stet act resume as its owner`;
+  if ("error" in cur) return { code: "stop_unreadable", why: `stopped by the operator (stop_unreadable: the STOP file ${file} cannot be checked, ${cur.error}); make it readable for this user, or run stet act resume as its owner` };
   let reason: string | undefined;
   try {
     const d = JSON.parse(cur.text) as { reason?: unknown; stopped_at?: unknown };
     reason = [typeof d.stopped_at === "string" ? `since ${d.stopped_at}` : "", typeof d.reason === "string" && d.reason ? `: ${d.reason}` : ""].join("");
   } catch {}
-  return `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}); run stet act resume to go on`;
+  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}); run stet act resume to go on` };
+}
+
+/** Why the agent is stopped, or undefined (the text of stopState). */
+export function stopped(root: string, env: string | undefined = process.env.STET_STOP): string | undefined {
+  return stopState(root, env)?.why;
 }
 
 /** The registry files as fetched. Signatures are checked every time they are used, never when stored. */
@@ -123,31 +177,95 @@ interface StatusCache {
   certs?: Record<string, AgentCert>; // certificates found by serial or agent id
 }
 
-function readCache(path: string): StatusCache | undefined {
+/**
+ * Only the key documents and key revocations the root signed. The issuer document itself is not signed, so anyone
+ * on the way can add members: an unsigned one must never be remembered (it would look like a rollback when it is
+ * gone again) and never counts in the comparison.
+ */
+function signedOnly(doc: IssuerDoc): IssuerDoc {
+  let fp: string | undefined;
   try {
-    const c = JSON.parse(readFileSync(path, "utf8")) as StatusCache;
-    return c && c.type === "stet-status-cache" && c.v === 1 && typeof c.registry === "string" && typeof c.fetched_at === "string" ? c : undefined;
-  } catch {
-    return undefined;
-  }
+    fp = keyFingerprint(doc.root);
+  } catch {}
+  const good = (x: unknown): boolean => {
+    try {
+      return !!x && typeof x === "object" && fp !== undefined && (x as { root_sha256?: unknown }).root_sha256 === fp && verifySealed(doc.root, x as { sig?: unknown });
+    } catch {
+      return false;
+    }
+  };
+  return { ...doc, keys: (Array.isArray(doc.keys) ? doc.keys : []).filter(good), revoked_keys: (Array.isArray(doc.revoked_keys) ? doc.revoked_keys : []).filter(good) };
 }
 
 /**
- * status.json belongs to the first registry this folder used. Any other registry has its own file, so a check
- * against it never replaces what this folder has seen from the first one (the rollback comparison).
+ * A cache file: `absent` only for a clean "does not exist". A file that is there but cannot be read, is not JSON,
+ * is cut short, or has no issuer document is `bad`: what this folder has seen is then not known, so the caller
+ * denies. It is never treated as "no cache" (that would forget a revocation and let the next answer in).
  */
-function ownCachePath(root: string, registry: string): string {
-  const main = statusCachePath(root);
-  const c = readCache(main);
-  return !c || c.registry === registry ? main : join(stetDir(root), "cache", `status-${sha(registry).slice(0, 16)}.json`);
+function loadCache(path: string): { cache: StatusCache } | { absent: true } | { bad: string } {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (e) {
+    return errCode(e) === "ENOENT" ? { absent: true } : { bad: `cannot be read (${errCode(e)})` };
+  }
+  let c: StatusCache;
+  try {
+    c = JSON.parse(text) as StatusCache;
+  } catch {
+    return { bad: "is not JSON (cut short?)" };
+  }
+  if (!c || typeof c !== "object" || c.type !== "stet-status-cache" || c.v !== 1 || typeof c.registry !== "string" || typeof c.fetched_at !== "string") return { bad: "is not a stet status cache of this version" };
+  if (!c.issuer || typeof c.issuer !== "object" || typeof c.issuer.root !== "string") return { bad: "has no issuer document" };
+  return { cache: { ...c, issuer: signedOnly(c.issuer) } };
 }
 
-function writeCache(root: string, p: string, c: StatusCache) {
+const badCache = (path: string, why: string) => `status unknown: the status cache ${path} ${why}, so what this folder has seen before is not known. Look at the file; to start again without that memory, delete it and check again`;
+
+/**
+ * Store the cache in one step (temp file, then rename), so no reader sees half a file. What is on disk is merged
+ * in first: a process that fetched earlier and writes later never lowers the newest list and log seen.
+ * Exported for tests.
+ */
+export function writeStatusCache(root: string, p: string, c: StatusCache, roots: string[], nowMs: number) {
   mkdirSync(dirname(p), { recursive: true });
-  writeFileSync(p, JSON.stringify(c) + "\n");
+  const cur = loadCache(p);
+  if ("bad" in cur) return; // not ours to replace: the next check denies and names the file
+  let out = c;
+  if ("cache" in cur && c.issuer && c.revoked && c.log) {
+    const m = mergeWithCache({ issuer: c.issuer, revoked: c.revoked, log: c.log }, cur.cache, roots, nowMs);
+    if ("rollback" in m) return; // the file holds something newer that does not fit: keep it
+    out = { ...c, ...m.docs, certs: { ...(normRegistry(cur.cache.registry) === normRegistry(c.registry) ? cur.cache.certs : {}), ...c.certs } };
+  }
+  const tmp = `${p}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(out) + "\n");
+    renameSync(tmp, p);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
   const gi = join(stetDir(root), ".gitignore");
   const text = existsSync(gi) ? readFileSync(gi, "utf8") : "";
   if (!text.split("\n").includes("cache/")) appendFileSync(gi, `${text && !text.endsWith("\n") ? "\n" : ""}cache/\n`);
+}
+
+/** Every status*.json in the folder's cache (the own registry's and any other's): what this folder has seen. */
+function seenCaches(root: string): { caches: StatusCache[] } | { bad: string } {
+  const dir = join(stetDir(root), "cache");
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((f) => /^status.*\.json$/.test(f)).sort();
+  } catch (e) {
+    return errCode(e) === "ENOENT" ? { caches: [] } : { bad: badCache(dir, `cannot be listed (${errCode(e)})`) };
+  }
+  const caches: StatusCache[] = [];
+  for (const f of names) {
+    const c = loadCache(join(dir, f));
+    if ("bad" in c) return { bad: badCache(join(dir, f), c.bad) };
+    if ("cache" in c) caches.push(c.cache);
+  }
+  return { caches };
 }
 
 const ids = (xs: unknown, k: string) => new Set((Array.isArray(xs) ? xs : []).map((x) => (x as Record<string, unknown>)?.[k]).filter((v): v is string => typeof v === "string"));
@@ -158,15 +276,23 @@ const ids = (xs: unknown, k: string) => new Set((Array.isArray(xs) ? xs : []).ma
  * list, or a shorter or different log, that is a possible rollback: keep the newer cached item when it still
  * verifies with the served issuer document, else deny. A cached item is never dropped silently.
  */
-function mergeWithCache(fetched: Required<StatusDocs>, cached: StatusCache | undefined, roots: string[]): { docs: Required<StatusDocs> } | { rollback: string } {
+function mergeWithCache(fetched: Required<StatusDocs>, cached: StatusCache | undefined, roots: string[], nowMs: number): { docs: Required<StatusDocs> } | { rollback: string } {
   if (!cached?.issuer) return { docs: fetched };
   const ci = cached.issuer;
   const fi = fetched.issuer;
+  // The memory is per issuer root, not per registry address: a mirror of the same issuer is compared, another issuer is not.
+  let sameRoot = false;
+  try {
+    sameRoot = samePublicKey(ci.root, fi.root);
+  } catch {}
+  if (!sameRoot) return { docs: fetched };
   const lostKeys = [...ids(ci.keys, "key_id")].filter((k) => !ids(fi.keys, "key_id").has(k));
   const lostRevs = [...ids(ci.revoked_keys, "key_id")].filter((k) => !ids(fi.revoked_keys, "key_id").has(k));
   if (lostKeys.length || lostRevs.length) return { rollback: `the registry's issuer document lacks ${[...lostKeys.map((k) => `key ${k}`), ...lostRevs.map((k) => `the revocation of key ${k}`)].join(", ")} that this folder has seen before (possible rollback)` };
   const out = { ...fetched };
-  if (cached.revoked && verifyRevocations(cached.revoked, ci, roots).ok && Date.parse(cached.revoked.updated) > Date.parse(fetched.revoked.updated)) {
+  // A cached list dated in the future (a cache written before 0.24) is not "newer": it is ignored, not kept.
+  const cachedAt = cached.revoked ? Date.parse(String(cached.revoked.updated)) : NaN;
+  if (cached.revoked && !(cachedAt > nowMs + NEXT_UPDATE_SKEW_MS) && verifyRevocations(cached.revoked, ci, roots).ok && !(cachedAt <= Date.parse(String(fetched.revoked.updated)))) {
     if (!verifyRevocations(cached.revoked, fi, roots).ok) return { rollback: `the registry serves a revocation list from ${fetched.revoked.updated}, older than the one seen before (${cached.revoked.updated}) (possible rollback)` };
     out.revoked = cached.revoked;
   }
@@ -192,7 +318,7 @@ function staleness(list: RevocationList | undefined, nowMs: number, maxAge: numb
   // A list from "later than now" would outrank every real list in the cache, and its window starts when its signer likes.
   const signed = Date.parse(String(list.updated));
   if (Number.isNaN(signed)) return "the revocation list has a bad updated time";
-  if (signed > nowMs + NEXT_UPDATE_SKEW_MS) return `the revocation list is dated in the future (updated ${list.updated})`;
+  if (signed > nowMs + NEXT_UPDATE_SKEW_MS) return `the revocation list is dated in the future (updated ${list.updated}, this machine's clock says ${new Date(nowMs).toISOString()}): check this machine's clock`;
   if (list.next_update !== undefined) {
     const nu = Date.parse(String(list.next_update));
     if (typeof list.next_update !== "string" || Number.isNaN(nu) || nu <= Date.parse(list.updated)) return "the revocation list has a bad next_update";
@@ -297,26 +423,25 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
   try {
     roots = o.roots ?? trustRoots();
   } catch (e) {
-    return deny((e as Error).message);
+    return deny((e as Error).message, { reasons: ["status_unchecked"] });
   }
   const receipts = o.receiptsFile ? readFileSync(resolve(o.receiptsFile), "utf8").split("\n").filter(Boolean) : undefined;
   const byRef = !existsSync(ref) && (SERIAL_RE.test(ref) || AGENT_ID_RE.test(ref));
-  if (!existsSync(ref) && !byRef) return deny(`--cert: no such file, and not a serial or agent id: ${ref}`);
+  if (!existsSync(ref) && !byRef) return deny(`--cert: no such file, and not a serial or agent id: ${ref}`, { reasons: ["cert_not_found"] });
 
   let cert: AgentCert | undefined;
   if (!byRef) {
     try {
       cert = unwrap(JSON.parse(readFileSync(ref, "utf8")));
     } catch (e) {
-      return deny(`--cert: cannot read ${ref}: ${(e as Error).message}`);
+      return deny(`--cert: cannot read ${ref}: ${(e as Error).message}`, { reasons: ["cert_not_found"] });
     }
   }
   // Where the status comes from. Trust comes from the pinned roots, not from the location.
   let registry = o.registry ?? process.env.STET_REGISTRY;
   if (!registry && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) registry = cert.status_uri.split("/v1/agents/")[0];
   registry ??= DEFAULT_REGISTRY;
-  const cachePath = o.peer !== undefined ? peerCachePath(root, registry) : ownCachePath(root, registry);
-  const cached = readCache(cachePath);
+  const reg = normRegistry(registry); // one spelling per registry, for the cache
 
   // The folder writes the receipts: the certificate must name its key, else it is someone else's certificate.
   const ownKey = () => {
@@ -342,7 +467,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     const asOf = (source === "registry" || source === "cache") && fetchedAt ? statusAsOf(docs.revoked, source, fetchedAt) : undefined;
     const at = asOf ? { status_as_of: asOf } : {};
     const wrong = ownKey();
-    if (wrong) return deny(wrong, { ...base(), source, age_s, ...at });
+    if (wrong) return deny(wrong, { ...base(), reasons: ["cert_mismatch"], source, age_s, ...at });
     const r = verifyCert(cert!, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, receipts, on: o.on ?? today(), now });
     warnings.push(...r.warnings.filter((w) => w !== "domain not checked"));
     const stop: string[] = r.reasons.filter((x) => !WARN_ONLY.includes(x));
@@ -359,7 +484,21 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, ...at, warnings, ...(o.peer !== undefined ? { cert } : {}) };
   };
 
-  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", base()) : decide({}, "self_declared");
+  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", { ...base(), reasons: ["cert_mismatch"] }) : decide({}, "self_declared");
+
+  // The cache. status.json belongs to the first registry this folder used; any other registry has its own file.
+  // A file that is there but cannot be used is a deny, never "no cache" (loadCache).
+  const unknown = (why: string) => deny(why, { ...base(), reasons: ["status_unchecked"] });
+  let cachePath: string;
+  if (o.peer !== undefined) cachePath = peerCachePath(root, registry);
+  else {
+    const main = loadCache(statusCachePath(root));
+    if ("bad" in main) return unknown(badCache(statusCachePath(root), main.bad));
+    cachePath = "absent" in main || normRegistry(main.cache.registry) === reg ? statusCachePath(root) : join(stetDir(root), "cache", `status-${sha(reg).slice(0, 16)}.json`);
+  }
+  const own = loadCache(cachePath);
+  if ("bad" in own) return unknown(badCache(cachePath, own.bad));
+  const cached = "cache" in own && normRegistry(own.cache.registry) === reg ? own.cache : undefined;
 
   // A certificate looked up by serial or agent id must be that certificate, and Stet issued (never self-declared).
   const bound = (c: AgentCert | undefined): string | undefined => {
@@ -370,24 +509,24 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     return undefined;
   };
 
-  const fresh = cached && cached.registry === registry ? (now.getTime() - Date.parse(cached.fetched_at)) / 1000 : NaN;
-  const useCache = cached && cached.registry === registry && fresh >= 0 && fresh <= maxAge;
+  const fresh = cached ? (now.getTime() - Date.parse(cached.fetched_at)) / 1000 : NaN;
+  const useCache = cached && fresh >= 0 && fresh <= maxAge;
   if (useCache) {
     if (byRef) {
       cert = cached!.certs?.[ref];
       const wrong = cert ? bound(cert) : undefined;
-      if (wrong) return deny(wrong, { source: "cache" });
+      if (wrong) return deny(wrong, { reasons: ["cert_mismatch"], source: "cache" });
     }
     if (cert) return decide(cached!, "cache", Math.round(fresh), cached!.fetched_at);
-    if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`);
+    if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`, { reasons: ["cert_not_found"] });
   } else if (o.offline) {
-    return deny(cached && cached.registry === registry ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${cachePath}`);
+    return unknown(cached ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${cachePath}`);
   }
-  if (o.offline) return deny("offline: no status");
+  if (o.offline) return unknown("offline: no status");
 
   // Read the registry now. Any failure: the status is unknown and the cache is too old, so deny.
   const docs: StatusDocs = {};
-  const certs: Record<string, AgentCert> = { ...(cached?.registry === registry ? cached.certs ?? {} : {}) };
+  const certs: Record<string, AgentCert> = { ...(cached?.certs ?? {}) };
   try {
     const json = async <T>(rel: string) => {
       const t = await readRegistryFile(registry!, rel);
@@ -398,14 +537,14 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
       if (AGENT_ID_RE.test(ref)) {
         const index = await json<RegistryIndex>(PATHS.index);
         const s = index?.agents?.[ref];
-        if (!s || !SERIAL_RE.test(s)) return deny(`${ref} is not in the registry ${registry}`);
+        if (!s || !SERIAL_RE.test(s)) return deny(`${ref} is not in the registry ${registry}`, { reasons: ["cert_not_found"] });
         serial = s;
       }
       const doc = await json<unknown>(PATHS.agent(serial));
-      if (!doc) return deny(`${serial} is not in the registry ${registry}`);
+      if (!doc) return deny(`${serial} is not in the registry ${registry}`, { reasons: ["cert_not_found"] });
       cert = unwrap(doc);
       const wrong = bound(cert) ?? (AGENT_ID_RE.test(ref) && cert.serial !== serial ? `the registry index names ${serial} for ${ref}, the entry is ${String(cert.serial)}` : undefined);
-      if (wrong) return deny(wrong);
+      if (wrong) return deny(wrong, { reasons: ["cert_mismatch"] });
       certs[ref] = cert;
     }
     docs.issuer = await json<IssuerDoc>(PATHS.issuer);
@@ -413,19 +552,28 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
     const logText = await readRegistryFile(registry, PATHS.log);
     docs.log = logText === undefined ? undefined : logText.split("\n").filter(Boolean);
   } catch (e) {
-    return deny(`status unknown: ${(e as Error).message}; the cached status is ${Number.isNaN(fresh) ? "missing" : `${Math.round(fresh)} s old`} (max ${maxAge} s)`, { ...base() });
+    return deny(`status unknown: ${(e as Error).message}; the cached status is ${Number.isNaN(fresh) ? "missing" : `${Math.round(fresh)} s old`} (max ${maxAge} s)`, { ...base(), reasons: ["status_unchecked"] });
   }
   if (!docs.issuer || !docs.revoked || !docs.log) {
     const missing = [!docs.issuer && "issuer document", !docs.revoked && "revocation list", !docs.log && "issuance log"].filter(Boolean).join(", ");
     return deny(`status unknown: no ${missing} at ${registry}`, { ...base(), reasons: ["status_unchecked"] });
   }
-  const merged = mergeWithCache(docs as Required<StatusDocs>, cached?.registry === registry ? cached : undefined, roots.roots);
-  if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}`, { ...base(), reasons: ["status_rollback"] });
+  // The issuer document is a container nobody signed: only what the root signed in it is compared and stored.
+  if (typeof docs.issuer === "object" && typeof docs.issuer.root === "string") docs.issuer = signedOnly(docs.issuer);
+  // Never go back, for this issuer root: compare with every cache of this folder (this registry's, a mirror's,
+  // another spelling's), not only with the file of this registry address.
+  const seen = seenCaches(root);
+  if ("bad" in seen) return unknown(seen.bad);
+  let merged: ReturnType<typeof mergeWithCache> = { docs: docs as Required<StatusDocs> };
+  for (const c of [...(cached ? [cached] : []), ...seen.caches]) {
+    merged = mergeWithCache(merged.docs, c, roots.roots, now.getTime());
+    if ("rollback" in merged) return deny(`status not trusted: ${merged.rollback}. If the registry is right and this folder's memory is wrong, delete ${join(stetDir(root), "cache")} (the folder then forgets what it has seen) and check again`, { ...base(), reasons: ["status_rollback"] });
+  }
   const fetchedAt = now.toISOString();
   // Only documents that verify are stored: a failed fetch never replaces what this folder has seen, and a list
   // dated in the future never becomes the newest list seen.
   const m = merged.docs;
   const stored = verifyRevocations(m.revoked, m.issuer, roots.roots).ok && verifyLog(m.log, m.issuer, roots.roots).ok && !(Date.parse(String(m.revoked.updated)) > now.getTime() + NEXT_UPDATE_SKEW_MS);
-  if (stored) writeCache(root, cachePath, { v: 1, type: "stet-status-cache", registry, fetched_at: fetchedAt, ...m, certs });
+  if (stored) writeStatusCache(root, cachePath, { v: 1, type: "stet-status-cache", registry: reg, fetched_at: fetchedAt, ...m, certs }, roots.roots, now.getTime());
   return decide(m, "registry", 0, fetchedAt);
 }
