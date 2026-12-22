@@ -350,7 +350,7 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
   }
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
   // Since 0.20: a signed mandate (stet mandate sign) carries its signature into the request and the certificate.
-  if (!mandate.summary) input.warnings?.push(`the mandate is filed as format ${mandate.format}, by hash only: the certificate gets no summary, and act receipts cannot be checked against it (stet agent verify --receipts reports mandate_not_checkable)`);
+  if (!mandate.summary) input.warnings?.push(`the mandate is filed as format ${mandate.format}, by hash only: the certificate gets no summary, and act receipts cannot be checked against it (stet agent verify --receipts warns mandate_not_checkable)`);
   const signature = certMandateSignature(root, input.mandateFile, mandate.sha256);
   if (signature) mandate.signature = signature;
   const build = requestBuild(root, input.buildFile, mandate.sha256);
@@ -1189,9 +1189,14 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     return k === "gateway" ? cert.agent.gateway_key : k === "agent" ? cert.agent.receipt_key : undefined;
   };
   problems.push(...actProblemsAll(summary, acts, warnings, requesters, signerKey));
-  // Since 0.24: without a mandate summary (format ap2-intent-mandate or other: stored by hash only) no act receipt can
-  // be checked against the mandate. That is a problem, never a silent ok.
-  if (!summary && hidden === 0 && acts.some((r) => r.kind === "act")) problems.push({ id: "certificate", problem: "mandate_not_checkable", detail: `the certificate has no mandate summary (format ${String(cert.mandate.format)}): its act receipts cannot be checked against the mandate` });
+  // Since 0.24: without a mandate summary no act receipt can be checked against the mandate. Never a silent ok.
+  // Formats other and ap2-intent-mandate are documented as stored by hash only: ok as before, with a warning.
+  // Any other certificate without a summary (stet-mandate-v1 from 0.23 or a hand-built file): a problem.
+  if (!summary && hidden === 0 && acts.some((r) => r.kind === "act")) {
+    const fmt = cert.mandate.format as string | undefined;
+    if (fmt === "other" || fmt === "ap2-intent-mandate") warnings.push(`mandate_not_checkable: the mandate is not in a form Stet can check: the receipts were not compared with it (format ${fmt}, stored by hash only)`);
+    else problems.push({ id: "certificate", problem: "mandate_not_checkable", detail: `the certificate has no mandate summary (format ${String(fmt)}): its act receipts cannot be checked against the mandate` });
+  }
   if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
   return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}) };
 }

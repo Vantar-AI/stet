@@ -165,7 +165,7 @@ test("M-002: a near-mandate is never filed as format other: agent init fails wit
   expect(() => buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: write(base()), mandateFormat: "other" })).toThrow(/cannot be filed as --mandate-format other/);
 });
 
-test("M-002: a certificate without a mandate summary never gives receipts ok for act receipts; stet-mandate-v1 without summary is bad_format for new certificates", () => {
+test("M-002: a certificate without a mandate summary is never a silent ok: a warning for formats other and ap2-intent-mandate, a problem for stet-mandate-v1", () => {
   const noSummary = (c: LooseCert) => {
     delete c.mandate.summary;
     c.mandate.format = "other";
@@ -174,10 +174,23 @@ test("M-002: a certificate without a mandate summary never gives receipts ok for
   expect(certShapeProblems(cert)).toEqual([]); // format other is a documented format: stored by hash only
   expect(checkReceipts(cert, [])).toMatchObject({ ok: true }); // no act receipt: nothing to check
   act(root, { amount: "99999.00" });
-  const r = checkReceipts(cert, readReceiptLines(root));
-  expect(r.ok).toBe(false);
-  expect(r.problems).toEqual([{ id: "certificate", problem: "mandate_not_checkable", detail: expect.stringContaining("format other") }]);
-  expect(verifyCert(cert, { roots: [], receipts: readReceiptLines(root) }).reasons).toContain("bad_receipts");
+  // Formats other and ap2-intent-mandate are documented as "by hash only": ok as before, with a warning, never silent.
+  for (const format of ["other", "ap2-intent-mandate"]) {
+    const c = forge((x) => {
+      delete x.mandate.summary;
+      x.mandate.format = format;
+    });
+    const r = checkReceipts(c, readReceiptLines(root));
+    expect(r).toMatchObject({ ok: true, problems: [] });
+    expect(r.warnings?.join("\n")).toContain("mandate_not_checkable: the mandate is not in a form Stet can check: the receipts were not compared with it");
+    const v = verifyCert(c, { roots: [], receipts: readReceiptLines(root) });
+    expect(v.reasons).not.toContain("bad_receipts");
+    // The audit report says it in a note.
+    const rep = buildAuditReport({ lines: readReceiptLines(root), publicPem: readFileSync(join(root, ".stet", "keys", "public.pem"), "utf8"), from: "2000-01-01", to: "2099-01-31", source: root, cert: v });
+    expect(rep.problems.map((p) => p.problem)).not.toContain("mandate_not_checkable");
+    expect(JSON.stringify(rep.certificate)).toContain("mandate_not_checkable");
+    expect(JSON.stringify(rep)).toContain("the receipts were not compared with it");
+  }
   // format stet-mandate-v1 with no summary: 0.23.0 could issue it (--mandate-format on another file), so a
   // certificate from before the cut-off keeps its shape with a warning, and still mandate_not_checkable.
   const v1 = (c: LooseCert) => {
@@ -188,6 +201,7 @@ test("M-002: a certificate without a mandate summary never gives receipts ok for
   expect(certShapeProblems(forge(v1), w)).toEqual([]);
   expect(w.join("\n")).toContain("format stet-mandate-v1 without a summary");
   expect(checkReceipts(forge(v1), readReceiptLines(root)).problems.map((p) => p.problem)).toEqual(["mandate_not_checkable"]);
+  expect(verifyCert(forge(v1), { roots: [], receipts: readReceiptLines(root) }).reasons).toContain("bad_receipts");
   expect(certShapeProblems(forge(v1, AFTER))).toEqual(["mandate.format stet-mandate-v1 needs mandate.summary"]);
 });
 

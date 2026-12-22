@@ -429,7 +429,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   // ---------- certificate ----------
   let certificate: AuditReport["certificate"];
   const notes: string[] = [];
-  for (const w of i.cert?.receipts?.warnings ?? []) if (w.startsWith("agent_name_differs")) notes.push(w);
+  for (const w of i.cert?.receipts?.warnings ?? []) if (w.startsWith("agent_name_differs") || w.startsWith("mandate_not_checkable")) notes.push(w);
   if (i.cert) {
     const c = i.cert;
     const m = c.mandate;
