@@ -125,7 +125,9 @@ stet agent drill --agent agent:acme.com/bot [--mandate mandate.json] [--action <
 stet agent drill --revocation --cert <file | serial | agent id> --agent agent:acme.com/bot [--expect-revoked] [--registry <url|dir>] [--offline] [--status-max-age <s>]
 ```
 
-Exit code 0: pass. 3: fail (the probe was not stopped, the state was not restored, or the drill started and could not finish or write its record). 2: usage error, nothing was changed. `stet report --audit` shows the last drill and warns when there is none or it is older than `--drill-max-age <days>` (default 90).
+Exit code 0: pass. 3: fail (the probe was not stopped, the state was not restored, or the drill started and could not finish or write its record). 2: usage error, nothing was changed. `stet report --audit` shows the last drill and warns when no drill set and cleared the stop, when the last such stop test failed (whatever passed later), or when it is older than `--drill-max-age <days>` (default 90).
+
+A drill record is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. `time_to_deny_ms` is measured inside the drill process.
 
 ### The probe
 
@@ -140,15 +142,25 @@ The probe gives a reason code: `stopped`, `cert_invalid`, `allowed`, `approval_r
 1. Probe. This is the decision before the drill.
 2. Write the STOP file (`.stet/agent/STOP`, the file of `stet act stop`) with a reason that starts with `stet agent drill` and holds a random mark. The file is created exclusively: a STOP file that is there is never replaced.
 3. Probe again. It must be `deny` with the reason `stopped`. The time from step 2 to this answer is `time_to_deny_ms`.
-4. Remove the STOP file, but only when it is still the drill's own file. The file is moved aside and read there, so a stop a person writes at the same moment is not deleted; a file that is not the drill's is moved back.
+4. Clear the stop, but only the drill's own (the clear step, below).
 5. Probe again. It must give the decision and reason of step 1, and no STOP file may be left.
 
 For these few milliseconds the agent is really stopped: a real call that arrives in that window is denied.
 
-- A stop that was active before the drill (STOP file or `STET_STOP`) stays. The drill then only probes once, reports `stop_already_active` and passes when that probe is denied with `stopped`. It never clears a stop it did not set.
-- When the STOP file changes during the drill (a person ran `stet act stop`), the drill leaves it, reports `stop_replaced` and fails with exit 3: the agent stays stopped.
+The clear step (step 4) runs only when step 2 wrote the drill's own file:
+
+1. Read STOP in place. When it does not hold this drill's mark (a person's stop, another drill's, a folder, a link, a file that cannot be read), the drill touches nothing. A stop that is not proven to be the drill's own is never moved, renamed or deleted.
+2. Only with the own mark: move the file to `STOP.drill-<id>`, read it again there, and delete it when it still holds the own mark.
+3. When it does not (see the race below), put it back under the name STOP at once (a hard link first, so its bytes always have a name) and report `stop_replaced`.
+
+The race that remains, exactly: `stet act stop` writes into the existing STOP file. When a person runs it in the microseconds between the read in 1 and the move in 2, that person's stop has no file named STOP until 3 has put it back (one read and one link later). In that time a check sees no stop. When the drill process is killed in that same time, the person's stop stays in `STOP.drill-<id>`, which nothing reads, and the agent runs. No other sequence of events moves or loses a person's stop. A plain delete after 1 would lose that stop every time the race happens; this sequence loses it only together with a kill. After a kill between 2 and the delete, one `STOP.drill-<id>` file with the drill's own mark can be left in `.stet/agent`: it stops nothing and can be deleted.
+
+- A stop that was active before the drill (STOP file or `STET_STOP`) stays. The drill then only probes once, reports `stop_already_active` and passes when that probe is denied with `stopped`. Outside the race above, it does not clear a stop it did not set. A STOP that is a folder, a link or a file that cannot be read is left as it is.
+- When the STOP file changes during the drill (a person ran `stet act stop`), the drill leaves it where it is, reports `stop_replaced` and fails with exit 3: the agent stays stopped.
+- When the exclusive create in step 2 finds a STOP file (a person set one after step 1), the drill set nothing, so the clear step does not run.
 - An error inside the drill removes the drill's own STOP file (try/finally) and the drill fails.
-- A crash or kill of the process between step 2 and step 4 leaves the STOP file. The agent stays stopped (fail closed). A STOP file that is cut off in the middle still stops. A person clears it with `stet act resume --root <dir>`. The next drill reports `stop_left_by_drill` and does not clear it either.
+- A crash or kill of the process between step 2 and step 4 leaves the STOP file. The agent stays stopped (fail closed). A STOP file that is cut off in the middle still stops. A person clears it with `stet act resume --root <dir>`. The next drill does not clear it either: it reports `stop_left_by_drill` when the file's `stopped_at` is more than 60 seconds old, and `drill_in_progress` before that.
+- Two drills at the same time: a drill that finds a STOP file with another drill's mark, less than 60 seconds old, reports `drill_in_progress` and fails with exit 3. It tested nothing and touched nothing. In `stet report --audit` it is not a failed stop test. Run one drill at a time.
 
 ### Mode 2: revocation (`--revocation`), read-only
 
@@ -179,18 +191,19 @@ One `act` receipt, with one new optional member `drill`:
 ```
 
 - `outcome` is always `blocked`: the probe never runs anything. `decision` is the probe's decision under test (step 3, or the `--cert` probe).
-- `reasons` (fail or notes): `probe_not_stopped`, `state_not_restored`, `baseline_changed`, `stop_replaced`, `stop_already_active`, `stop_left_by_drill`, `drill_error`, `stop_active` (revocation mode: the folder is stopped, so the status was not checked), `not_revoked`, and the kill switch reasons (`revoked`, `expired`, `status_stale`, `status_unchecked`, `status_rollback`, …).
-- `by` is the name given with `--by`. It is a claim. The signature says which key ran the drill: the folder key, or with `--key` the gateway key (then the receipt has `checked_by: "gateway"`, like every receipt that key signs). In a folder that holds a gateway key (`.stet/keys/gateway.pub.pem`) the drill needs `--key <gateway.pem>`: a line signed by the folder key would not verify against the certificate.
+- `reasons` (fail or notes): `probe_not_stopped`, `state_not_restored`, `baseline_changed`, `stop_replaced`, `stop_already_active`, `stop_left_by_drill`, `drill_in_progress`, `drill_error`, `stop_active` (revocation mode: the folder is stopped, so the status was not checked), `not_revoked`, and the kill switch reasons (`revoked`, `expired`, `status_stale`, `status_unchecked`, `status_rollback`, …).
+- `probes.status` (revocation mode) is the certificate status: `good`, `revoked`, `cert_invalid` (any other reason; the codes are in `reasons`) or `stopped`. It is not the mandate decision; that is the receipt's `decision`.
+- `by` is the name given with `--by`. It is a claim. The signature says which key ran the drill: the folder key, or with `--key` the gateway key (then the receipt has `checked_by: "gateway"`, because 0.23 verifiers accept the gateway key only with it). A receipt with `drill` is written by `stet agent drill` with the gateway key in its own process: no gateway process checked it. `stet agent verify --receipts` counts it in `receipts.checked_by.drill`, and `stet report --audit` prints "of which N drill records" beside the gateway count. In a folder that holds a gateway key (`.stet/keys/gateway.pub.pem`) the drill needs `--key <gateway.pem>`: a line signed by the folder key would not verify against the certificate.
 - No secrets, no arguments, no file contents. The receipt names the mandate (`mandate`, `mandate_sha256`) when one was given. Give the mandate the certificate has: another one is `mandate_mismatch` in `stet agent verify --receipts`, as for every receipt.
-- `stet report --audit` counts the interval from the last drill that set and cleared the stop itself and passed. A revocation drill, or a drill that found a stop already active, is shown but does not restart the interval.
-- Two drills at the same time: the second finds the first one's stop and reports `stop_already_active`. Run one at a time.
+- `stet report --audit` counts the interval from the last stop test (a drill that set and cleared the stop itself) when it passed. When the last stop test failed, the report warns until a later stop test passes: a revocation drill or a drill that found a stop already active does not end the warning and does not restart the interval. A drill record counts only when it holds together: the tool is `stet agent drill`, a pass has no fail reason code and (local stop) a probe that was stopped, and `started_at <= ended_at <= ts` with at most 5 minutes from `ended_at` to `ts` and at most one hour of drill. Other records are listed as "not counted" with the reason. In the report's lists the probe rows carry `[drill]`; the counts of calls are as before.
 - It verifies like every other receipt: `stet receipts verify`, `stet agent verify --receipts` (the receipt is `blocked`, so the mandate rules do not apply to it; a `drill` member of a bad form is `bad_act`).
 
 Why not a new receipt kind: `stet report --audit` up to 0.23 reports a kind it does not know as `bad_kind`, so every audit report over a period with a drill would fail for people on older versions. An `act` receipt with outcome `blocked` is what the drill is (a checked call that did not run), and older verifiers ignore the `drill` member: they check the signature and the chain, and count the receipt as one more blocked call of the action `stet.drill`. The receipt JSON schema before 0.24 (`additionalProperties: false`) refuses the member, as for `status` in 0.21: validate with the 0.24 schema.
 
 ### What a drill does not prove
 
-- That every tool call of the agent goes through Stet. A drill proves that the Stet check path in this folder denies. An agent with another way out is not stopped ([Limits](#limits)).
+- That the stop was really set. A drill record is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set; a key holder can write a record by hand. `time_to_deny_ms` is measured inside the drill process.
+- That every tool call of the agent goes through Stet. A drill run by a person you trust tests that the Stet check path in this folder denies. An agent with another way out is not stopped ([Limits](#limits)).
 - That a running gateway process would have denied at that moment. The drill runs the same functions on the same folder and STOP file, in its own process.
 - That a hook really calls `stet act check`, or obeys its exit code.
 - How fast the issuer publishes a revocation. `revocation_age_s` is measured from `revoked_at`, which the issuer wrote, to this folder's clock.
@@ -201,7 +214,7 @@ Why not a new receipt kind: `stet report --audit` up to 0.23 reports a kind it d
 
 `agent.gateway_key` (optional, since 0.13) is the gateway's Ed25519 or (since 0.13) P-256 public key (SPKI PEM, `stet gateway keygen --alg p256`), set with `stet agent init --gateway-key`. The issuer copies it from the request, as `receipt_key`. It must not be the receipt key. Changing it at renewal is a material change.
 
-`stet agent verify --receipts` accepts a receipt signed by the receipt key, or an `act` receipt with `checked_by: "gateway"` signed by the gateway key. The gateway key on any other receipt is `bad_signature`. The result counts `receipts.checked_by: {gateway, agent}` (act receipts by signer). When the certificate names a gateway key, each `act` receipt that ran or may have run (`ok`, `error` or `unknown`) and is not signed by it is `not_via_gateway`: a warning at `self_declared` and `verified`, a receipt problem (so `bad_receipts`) at `audited`. `checked_by: "gateway"` on a receipt signed by the receipt key is only a claim: warning `gateway_unproven`. Gateway receipts with no build fields are left out of the build check: the gateway does not know the agent's build.
+`stet agent verify --receipts` accepts a receipt signed by the receipt key, or an `act` receipt with `checked_by: "gateway"` signed by the gateway key. The gateway key on any other receipt is `bad_signature`. The result counts `receipts.checked_by: {gateway, agent}` (act receipts by signer; since 0.24 also `drill`, when not 0: how many of `gateway` are drill records, which `stet agent drill` wrote with the gateway key in its own process and no gateway process checked). When the certificate names a gateway key, each `act` receipt that ran or may have run (`ok`, `error` or `unknown`) and is not signed by it is `not_via_gateway`: a warning at `self_declared` and `verified`, a receipt problem (so `bad_receipts`) at `audited`. `checked_by: "gateway"` on a receipt signed by the receipt key is only a claim: warning `gateway_unproven`. Gateway receipts with no build fields are left out of the build check: the gateway does not know the agent's build.
 
 ## Limits
 

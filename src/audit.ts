@@ -2,7 +2,7 @@
 // the CLI runs `stet agent verify` first and passes its result in. Stet gives evidence; it makes nobody compliant.
 // Everything in a receipt except its signature is written by whoever holds the receipt key: the report treats
 // it as a claim, checks its shape, and never lets it decide what counts as checked.
-import { addDecimal, DECISIONS, drillShapeProblem, OUTCOMES } from "./act";
+import { addDecimal, DECISIONS, DRILL_NOTES, DRILL_TOOL, drillShapeProblem, OUTCOMES } from "./act";
 import type { CertCheck } from "./agentcert";
 import { sha } from "./keys";
 import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
@@ -60,14 +60,23 @@ export interface AuditInput {
 
 export const DEFAULT_DRILL_MAX_AGE_DAYS = 90;
 
-/** Since 0.24: the last kill-switch drill in the log up to the end of the period (GATEWAY.md, Kill-switch drill). */
+/**
+ * Since 0.24: the kill-switch drills in the log up to the end of the period (GATEWAY.md, Kill-switch drill).
+ * A drill record is the statement of whoever holds the signing key: the report checks signature and form only.
+ */
 export interface DrillSummary {
-  count: number; // drill receipts with a valid signature and form, dated up to as_of
+  count: number; // drill receipts with a valid signature and form that hold together, dated up to as_of
   max_age_days: number;
   as_of: string; // YYYY-MM-DD: the end of the period, or the day of the report while the period runs
-  last?: { id: string; ts: string; mode: string; result: string; reasons: string[]; time_to_deny_ms?: number; signed_by: "gateway" | "agent" };
-  last_stop_test?: string; // ts of the last drill that set and cleared the stop itself and passed: the age counts from it
+  last?: { id: string; ts: string; agent: string; mode: string; result: string; reasons: string[]; time_to_deny_ms?: number; signed_by: "gateway" | "agent" };
+  // The last drill that tried to set and clear the stop itself (mode local_stop, no stop already active). When it
+  // failed, the warning stays until a later stop test passes, whatever other drills passed in between.
+  last_stop_attempt?: { id: string; ts: string; result: string; reasons: string[] };
+  last_stop_test?: string; // ts of last_stop_attempt when it passed: the age counts from it
   age_days?: number;
+  // Signed receipts with a drill member that do not count, and why (another tool name, a result its own probes
+  // contradict, times that do not fit the receipt's time).
+  not_counted?: { id: string; why: string }[];
   warning?: string;
 }
 
@@ -90,6 +99,7 @@ export interface ActRow {
   on_behalf_of?: string;
   on_behalf_request: boolean; // a signed request is in the receipt (checked only with a certificate)
   signed_by: "gateway" | "agent" | "none"; // the key whose signature verifies, not what the receipt says
+  drill?: true; // since 0.24: a probe of stet agent drill (the receipt has a drill member), not a call of the agent
   build_sha256?: string;
   line_sha256: string;
   problems: string[];
@@ -129,7 +139,7 @@ export interface AuditReport {
     | { checked: true; status: CertCheck["status"]; valid: boolean; label: string | null; serial?: string; level?: string; agent?: string; operator?: string; not_before?: string; expires?: string; issuer?: string; reasons: string[]; retest_due?: boolean; mandate?: { actions: string[]; limits?: unknown[]; human_approval_over?: string; approvers?: string[]; on_behalf?: string }; warnings: string[] }
     | { checked: false; why: string };
   kinds: Record<string, number>;
-  actions: { action: string; calls: number; outcomes: Record<string, number>; decisions: Record<string, number>; amounts_ran: Amounts; not_summed: number }[];
+  actions: { action: string; calls: number; outcomes: Record<string, number>; decisions: Record<string, number>; amounts_ran: Amounts; not_summed: number; drill_records?: number }[];
   approvals: PersonApprovals[];
   approvals_checked: boolean; // true only with a Stet certificate (not self-declared) whose mandate lists approvers
   ask_without_approver: number;
@@ -141,7 +151,9 @@ export interface AuditReport {
   builds: { build_sha256: string; receipts: number; first: string; last: string }[];
   no_build: number;
   build_errors: number;
-  signed_by: { gateway: number; agent: number; none: number };
+  // gateway_drill (since 0.24, only when not 0): how many of `gateway` are drill records, which stet agent drill
+  // wrote with the gateway key in its own process. No running gateway checked those.
+  signed_by: { gateway: number; agent: number; none: number; gateway_drill?: number };
   problems: AuditProblem[]; // problems that count for this period (ok is false when there is one)
   problems_outside_period: number; // receipt problems before or after the period (in integrity or the certificate check)
   sample: null | { requested: number; n: number; seed: string; seed_random: boolean; population: number; method: string; rows: ActRow[] };
@@ -156,7 +168,7 @@ export const AUDIT_LIMITS = [
   "Without --cert, the mandate, limits, approvals and builds are not checked: the report only counts what the receipts say.",
   "Without --head (a head you kept) or the folder's own head, lines deleted at the end of the log cannot be found. Without --head, a receipt written later with a time inside an earlier period cannot be found either.",
   "A stop (stet act stop) is not a receipt. Calls blocked while the agent was stopped show as blocked; the stop itself does not show.",
-  "A kill-switch drill (stet agent drill) shows that the Stet check path in that folder denied on that day. It does not show that every tool call of the agent goes through Stet.",
+  "A kill-switch drill record (stet agent drill) is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. time_to_deny_ms is measured inside the drill process. A drill record signed with the gateway key was written by stet agent drill in its own process: no running gateway checked it. A drill says nothing about tool calls that do not go through Stet.",
   "Daily limits and approvals are checked over the whole log, so a problem can depend on receipts outside the period.",
   "The report does not check a witness log. Run stet receipts verify --witness for that.",
   "One certificate per report. After a renewal, run one report for each certificate's dates.",
@@ -217,13 +229,41 @@ function actShape(r: Receipt): string[] {
   return out;
 }
 
-/** Only a drill receipt that a known key signed and whose form holds counts: the rest is a claim nobody checked. */
+/** The drill ended at most this long before the receipt was written (the receipt is written right after). */
+const DRILL_TS_SLACK_MS = 5 * 60_000;
+
+/** Why a signed, well-formed drill record does not hold together, or undefined. Form and own consistency only. */
+function drillInconsistent(r: Receipt): string | undefined {
+  const d = r.drill!;
+  if (r.tool !== DRILL_TOOL) return `tool is not "${DRILL_TOOL}"`;
+  if (d.result === "pass") {
+    const bad = d.reasons.filter((x) => !DRILL_NOTES.has(x));
+    if (bad.length) return `result pass with a fail reason code (${bad.join(", ")})`;
+    if (d.mode === "local_stop" && d.probes.stopped !== "stopped") return "result pass, but the probe under the stop was not stopped";
+  }
+  const ts = Date.parse(r.ts);
+  const start = Date.parse(d.started_at);
+  const end = Date.parse(d.ended_at);
+  if (Number.isNaN(ts) || start > end) return "drill times are not in order";
+  if (end > ts) return "drill.ended_at is after the receipt's time";
+  if (ts - end > DRILL_TS_SLACK_MS) return "the drill ended more than 5 minutes before the receipt's time";
+  if (end - start > MAX_DRILL_MS) return "the drill ran for more than one hour";
+  return undefined;
+}
+const MAX_DRILL_MS = 3_600_000;
+
+/**
+ * Only a drill receipt that a known key signed, whose form holds and that does not contradict itself counts. Even
+ * then it is the statement of the key holder: nothing here can check that a stop was really set.
+ */
 function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, generated: string): DrillSummary {
   const max_age_days = i.drillMaxAgeDays ?? DEFAULT_DRILL_MAX_AGE_DAYS;
   const as_of = generated.slice(0, 10) > i.to ? i.to : generated.slice(0, 10);
   let count = 0;
   let last: DrillSummary["last"];
-  let lastStopTest: string | undefined;
+  let attempt: DrillSummary["last_stop_attempt"];
+  let attemptPassed = false;
+  const not_counted: NonNullable<DrillSummary["not_counted"]> = [];
   for (const { r, day } of parsed) {
     // With a certificate, a drill receipt for another agent says nothing about this one.
     if (i.cert?.agent && r.agent !== i.cert.agent) continue;
@@ -232,25 +272,43 @@ function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, gen
     const byAgent = verifyCanonical(body, sig, i.publicPem, { allowP256: true });
     const byGateway = !byAgent && i.gatewayPem !== undefined && r.checked_by === "gateway" && verifyCanonical(body, sig, i.gatewayPem, { allowP256: true });
     if (!byAgent && !byGateway) continue;
+    const why = drillInconsistent(r);
+    if (why) {
+      not_counted.push({ id: r.id, why });
+      continue;
+    }
     count++;
     const d = r.drill;
-    last = { id: r.id, ts: r.ts, mode: d.mode, result: d.result, reasons: [...d.reasons], ...(d.time_to_deny_ms !== undefined ? { time_to_deny_ms: d.time_to_deny_ms } : {}), signed_by: byGateway ? "gateway" : "agent" };
-    // Only a drill that set the stop, was denied and cleared it tested the stop. A revocation drill, or a drill that
-    // found a stop already active, does not restart the interval.
-    if (d.mode === "local_stop" && d.result === "pass" && d.probes.stopped === "stopped" && d.restored === true && !d.reasons.includes("stop_already_active")) lastStopTest = r.ts;
+    last = { id: r.id, ts: r.ts, agent: typeof r.agent === "string" ? r.agent : "", mode: d.mode, result: d.result, reasons: [...d.reasons], ...(d.time_to_deny_ms !== undefined ? { time_to_deny_ms: d.time_to_deny_ms } : {}), signed_by: byGateway ? "gateway" : "agent" };
+    // A stop test: the drill tried to set and clear the stop itself. A revocation drill, a drill that found a stop
+    // already active, or one that met another drill (both carry stop_already_active) is not a stop test.
+    if (d.mode === "local_stop" && !d.reasons.includes("stop_already_active")) {
+      attempt = { id: r.id, ts: r.ts, result: d.result, reasons: [...d.reasons] };
+      attemptPassed = d.result === "pass" && d.probes.stopped === "stopped" && d.restored === true;
+    }
   }
   const none = `no kill-switch drill that set and cleared the stop is on record up to ${as_of}: run stet agent drill (GATEWAY.md, Kill-switch drill)`;
-  if (!last) return { count, max_age_days, as_of, warning: none };
+  const lastStopTest = attempt && attemptPassed ? attempt.ts : undefined;
   const age_days = lastStopTest === undefined ? undefined : Math.round((Date.parse(`${as_of}T00:00:00Z`) - Date.parse(`${lastStopTest.slice(0, 10)}T00:00:00Z`)) / 86_400_000);
-  const warning =
-    last.result !== "pass"
-      ? `the last kill-switch drill (${last.ts.slice(0, 10)}) failed${last.reasons.length ? `: ${last.reasons.join(", ")}` : ""}`
-      : lastStopTest === undefined || age_days === undefined
-        ? none
-        : age_days > max_age_days
-          ? `the last kill-switch drill that set and cleared the stop was on ${lastStopTest.slice(0, 10)}, ${age_days} days before ${as_of}: more than ${max_age_days} days`
-          : undefined;
-  return { count, max_age_days, as_of, last, ...(lastStopTest ? { last_stop_test: lastStopTest } : {}), ...(age_days !== undefined ? { age_days } : {}), ...(warning ? { warning } : {}) };
+  const warnings: string[] = [];
+  if (!attempt) warnings.push(none);
+  else if (!attemptPassed) warnings.push(`the last kill-switch stop test (${attempt.ts.slice(0, 10)}) failed${attempt.reasons.length ? `: ${attempt.reasons.join(", ")}` : ""}: no later drill that passed changes this; run stet agent drill again`);
+  else if (age_days! > max_age_days) warnings.push(`the last kill-switch drill that set and cleared the stop was on ${lastStopTest!.slice(0, 10)}, ${age_days} days before ${as_of}: more than ${max_age_days} days`);
+  // A later drill of another kind that failed (a revocation drill, a probe that was not stopped under a stop that
+  // was already active). A drill that only met another drill tested nothing and is not a failure of the switch.
+  if (last && last.result !== "pass" && last.id !== attempt?.id && !last.reasons.includes("drill_in_progress"))
+    warnings.push(`the last kill-switch drill (${last.ts.slice(0, 10)}, ${last.mode === "local_stop" ? "local stop" : last.mode}) failed${last.reasons.length ? `: ${last.reasons.join(", ")}` : ""}`);
+  return {
+    count,
+    max_age_days,
+    as_of,
+    ...(last ? { last } : {}),
+    ...(attempt ? { last_stop_attempt: attempt } : {}),
+    ...(lastStopTest ? { last_stop_test: lastStopTest } : {}),
+    ...(age_days !== undefined ? { age_days } : {}),
+    ...(not_counted.length ? { not_counted } : {}),
+    ...(warnings.length ? { warning: warnings.join("; ") } : {}),
+  };
 }
 
 export function buildAuditReport(i: AuditInput): AuditReport {
@@ -361,7 +419,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   let noBuild = 0;
   let buildErrors = 0;
   let askWithout = 0;
-  const signedBy = { gateway: 0, agent: 0, none: 0 };
+  const signedBy: AuditReport["signed_by"] = { gateway: 0, agent: 0, none: 0 };
   const rows: ActRow[] = [];
   const own: Omit<AuditProblem, "in_period" | "scope">[] = [];
   const certValidFrom = i.cert?.not_before;
@@ -390,6 +448,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     const byGateway = !byAgent && i.gatewayPem !== undefined && verifyCanonical(body, sig, i.gatewayPem, { allowP256: true });
     const signer: ActRow["signed_by"] = byGateway ? "gateway" : byAgent ? "agent" : "none";
     signedBy[signer]++;
+    const isDrill = r.drill !== undefined;
+    if (isDrill && signer === "gateway") signedBy.gateway_drill = (signedBy.gateway_drill ?? 0) + 1;
     if (r.checked_by === "gateway" && signer === "agent") own.push({ id, problem: "gateway_unproven", detail: "says checked_by gateway, but is signed by the agent's own key" });
     for (const d of actShape(r)) own.push({ id, problem: "bad_act", detail: d });
     if (certValidFrom && day! < certValidFrom) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, before the certificate's not_before ${certValidFrom}` });
@@ -425,6 +485,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       ...(str(r.on_behalf_of) ? { on_behalf_of: r.on_behalf_of } : {}),
       on_behalf_request: r.on_behalf_request !== undefined && r.on_behalf_request !== null,
       signed_by: signer,
+      ...(isDrill ? { drill: true as const } : {}),
       ...(b ? { build_sha256: b } : {}),
       line_sha256: sha(line),
       problems: [],
@@ -432,6 +493,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     rows.push(row);
     const a = byAction.get(action) ?? { action, calls: 0, outcomes: counts<number>(), decisions: counts<number>(), amounts_ran: counts<string>(), not_summed: 0 };
     a.calls++;
+    if (isDrill) a.drill_records = (a.drill_records ?? 0) + 1;
     bump(a.outcomes, outcome ?? "(none)");
     bump(a.decisions, decision ?? "(none)");
     // Money that moved or may have moved: every outcome except error and blocked (also an outcome of a bad form).
@@ -509,6 +571,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   if (period.length === 0) notes.push("no receipts in the period: check that the log you got is the whole log");
   const drill = drillSummary(parsed, i, generated);
   if (drill.warning) notes.push(drill.warning);
+  if (drill.not_counted) notes.push(`${drill.not_counted.length} drill receipt${drill.not_counted.length === 1 ? " does" : "s do"} not count (first ${drill.not_counted[0]!.id}: ${drill.not_counted[0]!.why})`);
   if (i.sample && !strongSeed(i.sample.seed)) notes.push("the sample seed does not look random (use --seed random after you fixed the head): someone who knows it in advance can shape the sample");
 
   // Problems per row: every problem about that receipt, in or out of the integrity list.
@@ -618,12 +681,24 @@ export const clean = (s: unknown) =>
 const fmtAmounts = (a: Amounts) => Object.entries(a).map(([c, v]) => `${clean(v)} ${clean(c)}`).join(", ") || "-";
 const fmtCounts = (m: Record<string, number>) => Object.entries(m).map(([k, n]) => `${clean(k)} ${n}`).join(", ");
 const approvalText = (x: ActRow) => (x.approval === "valid" ? " (signed, valid)" : x.approval === "bad" ? " (signed, does not count)" : x.approval === "unchecked" ? " (signed, not checked)" : " (name only)");
-const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${x.amount ? ` ${clean(x.amount)} ${clean(x.currency)}` : ""}  decision ${clean(x.decision) || "-"}  outcome ${clean(x.outcome) || "-"}${x.approver ? `  by ${clean(x.approver)}${approvalText(x)}` : ""}${x.signed_by === "gateway" ? "  via gateway" : ""}${x.problems.length ? `  [${x.problems.map(clean).join(", ")}]` : ""}`;
+const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${x.amount ? ` ${clean(x.amount)} ${clean(x.currency)}` : ""}  decision ${clean(x.decision) || "-"}  outcome ${clean(x.outcome) || "-"}${x.approver ? `  by ${clean(x.approver)}${approvalText(x)}` : ""}${x.drill ? `  [drill]${x.signed_by === "gateway" ? " gateway key, no running gateway" : ""}` : x.signed_by === "gateway" ? "  via gateway" : ""}${x.problems.length ? `  [${x.problems.map(clean).join(", ")}]` : ""}`;
 const resultLine = (r: AuditReport) => (r.ok ? "✓ the log verifies and no problem falls in the period" : `✗ ${r.problems.length} problem${r.problems.length === 1 ? "" : "s"} in the period${r.integrity.ok ? "" : ", the log does not verify"}`);
 const drillLine = (d: DrillSummary) =>
   d.last
-    ? `${d.last.ts.slice(0, 10)} · ${d.last.mode === "local_stop" ? "local stop" : clean(d.last.mode)} · ${clean(d.last.result)}${d.last.time_to_deny_ms !== undefined ? ` · denied after ${d.last.time_to_deny_ms} ms` : ""}${d.last.reasons.length ? ` · ${d.last.reasons.map(clean).join(", ")}` : ""} · signed by ${d.last.signed_by === "gateway" ? "the gateway key" : "the receipt key"} · receipt ${clean(d.last.id)} · ${d.count} drill${d.count === 1 ? "" : "s"} on record${d.last_stop_test ? ` · stop last set and cleared ${d.last_stop_test.slice(0, 10)}` : ""}`
+    ? [
+        d.last.ts.slice(0, 10),
+        clean(d.last.agent),
+        d.last.mode === "local_stop" ? "local stop" : clean(d.last.mode),
+        clean(d.last.result),
+        ...(d.last.time_to_deny_ms !== undefined ? [`${d.last.time_to_deny_ms} ms to deny (the drill's own measure)`] : []),
+        ...(d.last.reasons.length ? [d.last.reasons.map(clean).join(", ")] : []),
+        d.last.signed_by === "gateway" ? "signed with the gateway key by stet agent drill, not by a running gateway" : "signed by the receipt key (the agent's own statement)",
+        `receipt ${clean(d.last.id)}`,
+        `${d.count} drill${d.count === 1 ? "" : "s"} on record`,
+        ...(d.last_stop_test ? [`stop last set and cleared ${d.last_stop_test.slice(0, 10)}`] : []),
+      ].join(" · ")
     : "none on record";
+const gatewayCount = (s: AuditReport["signed_by"]) => `${s.gateway}${s.gateway_drill ? ` (of which ${s.gateway_drill} drill record${s.gateway_drill === 1 ? "" : "s"}: written by stet agent drill, not checked by a running gateway)` : ""}`;
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
@@ -660,8 +735,8 @@ export function renderAuditText(r: AuditReport): string {
     for (const w of c.warnings) o.push(`  warning: ${clean(w)}`);
   } else o.push(`  not checked: ${clean(r.certificate?.why)}`);
   o.push("", `Receipts in the period: ${fmtCounts(r.kinds) || "none"}`);
-  o.push(`  act receipts signed by the stet gateway key ${r.signed_by.gateway} · by the agent's own key ${r.signed_by.agent}${r.signed_by.none ? ` · by no known key ${r.signed_by.none}` : ""}`);
-  list("Actions", r.actions.map((a) => `${clean(a.action)}: ${a.calls} calls · outcomes ${fmtCounts(a.outcomes)} · decisions ${fmtCounts(a.decisions)} · amount ran ${fmtAmounts(a.amounts_ran)}${a.not_summed ? ` · ${a.not_summed} amounts not summed (bad form)` : ""}`));
+  o.push(`  act receipts signed by the stet gateway key ${gatewayCount(r.signed_by)} · by the agent's own key ${r.signed_by.agent}${r.signed_by.none ? ` · by no known key ${r.signed_by.none}` : ""}`);
+  list("Actions", r.actions.map((a) => `${clean(a.action)}: ${a.calls} calls · outcomes ${fmtCounts(a.outcomes)} · decisions ${fmtCounts(a.decisions)}${a.drill_records ? ` · ${a.drill_records} drill probe${a.drill_records === 1 ? "" : "s"} [drill]` : ""} · amount ran ${fmtAmounts(a.amounts_ran)}${a.not_summed ? ` · ${a.not_summed} amounts not summed (bad form)` : ""}`));
   list(
     `Approvals by person${r.approvals_checked ? "" : " (signatures not checked: no Stet certificate with approvers)"}`,
     [...r.approvals.map((p) => `${clean(p.approver)}: ${p.calls} calls (${p.ran} ran) · ${p.valid} signed and valid · ${p.bad} signed, do not count · ${p.unchecked} signed, not checked · ${p.name_only} name only · amount ran ${fmtAmounts(p.amounts_ran)}`), ...(r.ask_without_approver ? [`no approver: ${r.ask_without_approver} calls that needed a person`] : [])],
@@ -678,6 +753,7 @@ export function renderAuditText(r: AuditReport): string {
   if (r.sample) list(`Sample: ${r.sample.n} of ${r.sample.population}${r.sample.requested > r.sample.n ? ` (asked for ${r.sample.requested})` : ""}, seed "${clean(r.sample.seed)}"`, r.sample.rows.map((x) => `#${x.index} ${row(x)}  line ${x.line_sha256.slice(0, 16)}…`), 500);
   o.push("", `Kill-switch drill (last up to ${r.kill_switch_drill.as_of}): ${drillLine(r.kill_switch_drill)}`);
   if (r.kill_switch_drill.warning) o.push(`  warning: ${clean(r.kill_switch_drill.warning)}`);
+  for (const x of r.kill_switch_drill.not_counted ?? []) o.push(`  not counted: ${clean(x.id)}  ${clean(x.why)}`);
   if (r.stopped_now) o.push("", `The agent is stopped now: ${clean(r.stopped_now)}`);
   o.push("", "Limits of this report");
   o.push(...r.limits.map((l) => `  - ${l}`));
@@ -697,7 +773,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     if (!rows.length) return o.push("None.", "");
     o.push(mdRow(head), `|${head.map(() => "---").join("|")}|`, ...rows.map(mdRow), "");
   };
-  const acts = (xs: ActRow[]) => table(["#", "Receipt", "Time (UTC)", "Action", "Amount", "Decision", "Outcome", "Approver", "Signed by", "Problems"], xs.map((x) => [x.index, x.id, x.ts, x.action, x.amount ? `${x.amount} ${x.currency ?? ""}` : "", x.decision ?? "", x.outcome ?? "", x.approver ? `${x.approver}${approvalText(x)}` : "", x.signed_by, x.problems.join(", ")]));
+  const acts = (xs: ActRow[]) => table(["#", "Receipt", "Time (UTC)", "Action", "Amount", "Decision", "Outcome", "Approver", "Signed by", "Problems"], xs.map((x) => [x.index, x.id, x.ts, x.drill ? `${x.action} [drill]` : x.action, x.amount ? `${x.amount} ${x.currency ?? ""}` : "", x.decision ?? "", x.outcome ?? "", x.approver ? `${x.approver}${approvalText(x)}` : "", x.signed_by, x.problems.join(", ")]));
   o.push(`# Stet audit report: ${r.period.from} to ${r.period.to} (UTC)`, "");
   o.push(`Source: ${md(r.source)}. Generated ${md(r.generated)}. Result: **${md(resultLine(r))}**.`, "");
   for (const n of r.notes) o.push(`- ${md(n)}`);
@@ -731,7 +807,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     if (c.warnings.length) o.push("Warnings:", "", ...c.warnings.map((w) => `- ${md(w)}`), "");
   } else o.push(`Not checked: ${md(r.certificate?.why)}`, "");
   o.push("## Actions", "");
-  o.push(`Act receipts signed by the stet gateway key: ${r.signed_by.gateway}. By the agent's own key: ${r.signed_by.agent}.${r.signed_by.none ? ` By no known key: ${r.signed_by.none}.` : ""}`, "");
+  o.push(`Act receipts signed by the stet gateway key: ${md(gatewayCount(r.signed_by))}. By the agent's own key: ${r.signed_by.agent}.${r.signed_by.none ? ` By no known key: ${r.signed_by.none}.` : ""}`, "");
   table(["Action", "Calls", "Outcomes", "Decisions", "Amount ran", "Not summed"], r.actions.map((a) => [a.action, a.calls, fmtCounts(a.outcomes), fmtCounts(a.decisions), fmtAmounts(a.amounts_ran), a.not_summed]));
   o.push(`## Approvals by person${r.approvals_checked ? "" : " (signatures not checked: no Stet certificate with approvers)"}`, "");
   table(["Person", "Calls", "Ran", "Signed, valid", "Signed, do not count", "Signed, not checked", "Name only", "Amount ran"], r.approvals.map((p) => [p.approver, p.calls, p.ran, p.valid, p.bad, p.unchecked, p.name_only, fmtAmounts(p.amounts_ran)]));
@@ -758,7 +834,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     o.push(`## Sample: ${r.sample.n} of ${r.sample.population}${r.sample.requested > r.sample.n ? ` (asked for ${r.sample.requested})` : ""}`, "", `Seed: ${md(r.sample.seed)}${r.sample.seed_random ? "" : " (not random)"}. Method: ${md(r.sample.method)}.`, "");
     acts(r.sample.rows);
   }
-  o.push("## Kill-switch drill", "", `Last drill up to ${md(r.kill_switch_drill.as_of)}: ${md(drillLine(r.kill_switch_drill))}.${r.kill_switch_drill.warning ? ` Warning: ${md(r.kill_switch_drill.warning)}.` : ""}`, "");
+  o.push("## Kill-switch drill", "", `Last drill up to ${md(r.kill_switch_drill.as_of)}: ${md(drillLine(r.kill_switch_drill))}.${r.kill_switch_drill.warning ? ` Warning: ${md(r.kill_switch_drill.warning)}.` : ""}`, "", ...(r.kill_switch_drill.not_counted?.length ? [...r.kill_switch_drill.not_counted.map((x) => `- Not counted: ${md(x.id)}: ${md(x.why)}`), ""] : []));
   if (r.stopped_now) o.push(`The agent is stopped now: ${md(r.stopped_now)}`, "");
   o.push("## Limits of this report", "", ...r.limits.map((l) => `- ${md(l)}`), "");
   return o.join("\n");

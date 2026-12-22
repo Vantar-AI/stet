@@ -960,7 +960,7 @@ export interface CertCheck {
   reasons: Reason[];
   details: string[];
   warnings: string[];
-  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number; drill?: number } };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   // since 0.20: a mandate signature that verifies. key_confirmed: the issuer named this key in its mandate_signed check
   // (always false for self-declared: the operator's word only).
@@ -1121,7 +1121,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
   const signerOf = new Map<Receipt, Signer>();
   const gk = cert.agent.gateway_key;
   const acts: Receipt[] = [];
-  const by = { gateway: 0, agent: 0 };
+  const by: { gateway: number; agent: number; drill?: number } = { gateway: 0, agent: 0 };
   let unproven = 0;
   const notVia: string[] = [];
   for (const line of lines) {
@@ -1140,8 +1140,11 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
     acts.push(r);
     if (r.kind !== "act" || !signer) continue;
-    if (signer === "gateway") by.gateway++;
-    else {
+    if (signer === "gateway") {
+      by.gateway++;
+      // Since 0.24: a drill record. stet agent drill wrote it with the gateway key; no running gateway checked it.
+      if (r.drill !== undefined) by.drill = (by.drill ?? 0) + 1;
+    } else {
       by.agent++;
       if (r.checked_by === "gateway") unproven++;
       // With a gateway key in the certificate, a call that ran without it skipped the gateway.

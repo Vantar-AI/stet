@@ -57,13 +57,13 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `approved_by` | for `ask` with `ok` | `person:<email>` who approved |
 | `approval` | no | (0.13) The signed approval for an `ask`, the full `stet-approval` object. When it counts, `approved_by` equals its `approver`. When it does not count, `approved_by` is left out and the approval stays as evidence. See [Signed approvals](#signed-approvals-since-013). |
 | `started_at` | no | (0.13) ISO time in UTC when the call started (the time of `stet act check`). Not after `ts`. Approvals are checked at this time. |
-| `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. |
+| `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. Exception (0.24): a receipt with `drill` is written by `stet agent drill` with the gateway key in its own process; no gateway process checked it. |
 | `args_checked` | no | (0.15) The names of the mandate's argument rules for this action that passed, sorted. Only when the mandate has `arg_rules` for the action. See [Argument rules](#argument-rules-since-015). |
 | `args_rules_sha256` | with `args_checked` | (0.15) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 | `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
-| `drill` | no | (0.24) The record of one kill-switch drill, written by `stet agent drill` on a receipt with outcome `blocked`: mode, start and end time, result, reason codes, the reason of each probe, the time from the stop to the first denied probe, and for a revocation drill the list's times. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024). A bad form, or another outcome than `blocked`, is `bad_act`. |
+| `drill` | no | (0.24) The record of one kill-switch drill, written by `stet agent drill` on a receipt with outcome `blocked`: mode, start and end time, result, reason codes, the reason of each probe, the time from the stop to the first denied probe, and for a revocation drill the list's times. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024). A bad form, or another outcome than `blocked`, is `bad_act`. A drill record is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. `time_to_deny_ms` is measured inside the drill process. A receipt with `drill` and `checked_by: "gateway"` is written by `stet agent drill` with the gateway key in its own process: no gateway process checked it. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -305,7 +305,7 @@ Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issu
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
-Test it (since 0.24): `stet agent drill` sets the stop, checks that a probe is denied, clears the stop and writes one signed receipt with the result; `stet agent drill --revocation --cert <ref>` verifies the signed revocation list and records its age. A stop that was active before stays. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
+Test it (since 0.24): `stet agent drill` sets the stop, checks that a probe is denied, clears the stop and writes one signed receipt with the result; `stet agent drill --revocation --cert <ref>` verifies the signed revocation list and records its age. A stop that was active before stays. The receipt is the statement of whoever holds the signing key: Stet checks its signature and form, not that the stop was set. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
 
 Limits:
 - A revocation takes up to `--status-max-age` seconds to stop the agent.

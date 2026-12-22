@@ -1,14 +1,14 @@
 // stet agent drill (GATEWAY.md, Kill-switch drill): the kill switch is tested and one signed receipt records it.
 // Every folder, key and issuer here is a throwaway under the system temp folder.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020";
 import { actProblemsAll, drillShapeProblem, recordAction } from "../src/act";
 import { buildRequest, checkReceipts, issueIntoState, type AgentCert } from "../src/agentcert";
-import { buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
-import { DRILL_ACTION, drillExitCode, probe, runDrill, type Probe } from "../src/drill";
+import { AUDIT_LIMITS, buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
+import { clearOwnStop, DRILL_ACTION, drillExitCode, probe, runDrill, type Probe } from "../src/drill";
 import { delegate, refreshRevocations, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { resumeAgent, stopAgent, stopPath, stopped } from "../src/killswitch";
@@ -235,7 +235,14 @@ await runDrill(${JSON.stringify(root)}, { agent: ${JSON.stringify(AGENT)}, actio
   writeFileSync(stopPath(root), whole.slice(0, 20));
   expect(stopped(root, undefined)).toContain("stopped by the operator");
   writeFileSync(stopPath(root), whole);
-  // The next drill does not clear it either; it names the leftover.
+  // The next drill does not clear it either. In the first 60 s it cannot tell a killed drill from a running one
+  // (D-006): a fail. After that it names the leftover.
+  const soon = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+  expect(soon.drill.reasons).toEqual(["stop_already_active", "drill_in_progress"]);
+  expect(readFileSync(stopPath(root), "utf8")).toBe(whole);
+  const aged = JSON.parse(whole);
+  aged.stopped_at = new Date(Date.now() - 120_000).toISOString();
+  writeFileSync(stopPath(root), JSON.stringify(aged, null, 2) + "\n");
   const next = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
   expect(next.drill.reasons).toEqual(["stop_already_active", "stop_left_by_drill"]);
   expect(existsSync(stopPath(root))).toBe(true);
@@ -465,7 +472,7 @@ test("a gateway folder: the drill needs the gateway key, and its receipt verifie
   expect(verifyLines(lines, pub()).ok).toBe(false); // the folder key did not sign it
   const c = checkReceipts(s.cert as AgentCert, lines);
   expect(c.problems).toEqual([]);
-  expect(c.checked_by).toEqual({ gateway: 1, agent: 0 });
+  expect(c.checked_by).toEqual({ gateway: 1, agent: 0, drill: 1 }); // D-003: the one gateway-signed receipt is a drill record
   // The revocation drill checks the certificate as stet gateway does: it must name the gateway key.
   const rev = cli(["agent", "drill", "--revocation", "--cert", s.certFile, "--registry", s.reg, "--agent", AGENT, "--mandate", mandate, "--key", gpem], s.testEnv);
   expect(rev.json.why).toBeDefined();
@@ -488,7 +495,7 @@ test("revocation drill: a good status passes and records the list; the issuer st
   const o = { registry: s.reg, roots: s.roots };
   const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, revocation: { cert: s.certFile, status: o } });
   expect(r.ok).toBe(true);
-  expect(r.drill).toMatchObject({ mode: "revocation", result: "pass", reasons: [], probes: { status: "allowed" } });
+  expect(r.drill).toMatchObject({ mode: "revocation", result: "pass", reasons: [], probes: { status: "good" } });
   const v = r.drill.revocation!;
   expect(v).toMatchObject({ expect: "good", max_age_s: 300, fetch_age_s: 0, serial: s.cert.serial });
   const list = JSON.parse(readFileSync(join(s.reg, "v1", "revoked.json"), "utf8"));
@@ -518,7 +525,7 @@ test("revocation drill: a revoked test certificate is denied, with the time sinc
   const issuerBefore = [...snapshot(s.state), ...snapshot(s.reg)];
   const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, revocation: { cert: s.certFile, expectRevoked: true, status: o } });
   expect(r.ok).toBe(true);
-  expect(r.drill).toMatchObject({ result: "pass", reasons: ["revoked"], probes: { status: "cert_invalid" } });
+  expect(r.drill).toMatchObject({ result: "pass", reasons: ["revoked"], probes: { status: "revoked" } });
   expect(r.drill.revocation).toMatchObject({ expect: "revoked", max_age_s: 0, serial: s.cert.serial });
   expect(r.drill.revocation!.revoked_at).toMatch(/Z$/);
   expect(r.drill.revocation!.revocation_age_s!).toBeLessThan(300); // inside the five minutes the control asks for
@@ -595,7 +602,7 @@ test("report --audit shows the last drill and warns when there is none, an old o
   expect(ok.kill_switch_drill).toMatchObject({ count: 2, age_days: 30, last: { id: fresh.id, ts: "2026-12-01T10:00:00.000Z" } });
   expect(ok.kill_switch_drill.warning).toBeUndefined();
   expect(ok.notes.join(" ")).not.toContain("kill-switch drill");
-  expect(renderAuditText(ok)).toContain("2026-12-01 · local stop · pass · denied after 4 ms");
+  expect(renderAuditText(ok)).toContain(`2026-12-01 · ${AGENT} · local stop · pass · 4 ms to deny (the drill's own measure)`);
   expect(renderAuditMarkdown(ok)).toContain("## Kill-switch drill");
   expect(ok.kinds).toEqual({ act: 2 });
   expect(ok.problems).toEqual([]);
@@ -607,7 +614,7 @@ test("report --audit shows the last drill and warns when there is none, an old o
   rmSync(join(tmp, ".state"), { recursive: true, force: true });
   drillAt("2026-06-01T10:00:00.000Z");
   drillAt("2026-12-02T10:00:00.000Z", { probes: { stopped: "stopped" }, reasons: ["stop_already_active"], time_to_deny_ms: undefined, restored: undefined });
-  drillAt("2026-12-03T10:00:00.000Z", { mode: "revocation", probes: { status: "allowed" }, time_to_deny_ms: undefined, restored: undefined, revocation: { expect: "good", max_age_s: 300 } });
+  drillAt("2026-12-03T10:00:00.000Z", { mode: "revocation", probes: { status: "good" }, time_to_deny_ms: undefined, restored: undefined, revocation: { expect: "good", max_age_s: 300 } });
   const weak = report();
   expect(weak.kill_switch_drill).toMatchObject({ count: 3, age_days: 213, last_stop_test: "2026-06-01T10:00:00.000Z", last: { mode: "revocation" } });
   expect(weak.kill_switch_drill.warning).toContain("set and cleared the stop was on 2026-06-01");
@@ -637,6 +644,304 @@ test("report --audit on the CLI: the real drill shows up, and --drill-max-age is
   expect(cli(["report", "--audit", "--from", "2026-01-01", "--to", day, "--drill-max-age", "0"]).code).toBe(2);
   expect(cli(["report", "--audit", "--from", "2026-01-01", "--to", day, "--drill-max-age", "x"]).code).toBe(2);
   expect(cli(["report", "--audit", "--from", "2026-01-01", "--to", day, "--drill-max-age", "30"]).json.kill_switch_drill.max_age_days).toBe(30);
+});
+
+// ---------- review of b67a0c6: D-001 to D-008 ----------
+
+/** The agent folder as the file system sees it: a rename, a create or a delete in it changes this. */
+const agentDir = () => {
+  const d = join(root, ".stet", "agent");
+  const st = statSync(d, { bigint: true });
+  return `${st.mtimeNs} ${readdirSync(d).sort().join(",")} ${readdirSync(d).map((f) => lstatSync(join(d, f), { bigint: true }).ino).join(",")}`;
+};
+const personStop = (reason: string) => {
+  stopAgent(root, reason);
+  return { bytes: readFileSync(stopPath(root), "utf8"), dir: agentDir() };
+};
+const DRILL_MARK = (id = "0000") => `stet agent drill ${id}: a drill sets this stop for a moment; if no drill runs, clear it with stet act resume`;
+
+test("D-001: a person's stop is never moved or renamed: set during the drill, or just before the drill's own stop", async () => {
+  // During the probe under the stop: the person's stop replaces the drill's. The clear step must not touch it.
+  let n = 0;
+  let person: ReturnType<typeof personStop> | undefined;
+  const racing = async (r: string, action: string, o = {}): Promise<Probe> => {
+    if (++n === 2) person = personStop("real incident");
+    return probe(r, action, o);
+  };
+  const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, probe: racing });
+  expect(r.drill.reasons).toContain("stop_replaced");
+  expect(r.stopped_now).toBe(true);
+  expect(readFileSync(stopPath(root), "utf8")).toBe(person!.bytes);
+  expect(agentDir()).toBe(person!.dir); // no rename, no create, no delete in the folder since the person's stop
+  // Between the first probe and the exclusive create (EEXIST): the drill set nothing, so the clear step does not run.
+  resumeAgent(root);
+  n = 0;
+  const early = async (r: string, action: string, o = {}): Promise<Probe> => {
+    const p = await probe(r, action, o);
+    if (++n === 1) person = personStop("just before");
+    return p;
+  };
+  const e = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, probe: early });
+  expect(e.drill.reasons).toEqual(["stop_already_active"]);
+  expect(readFileSync(stopPath(root), "utf8")).toBe(person!.bytes);
+  expect(agentDir()).toBe(person!.dir);
+});
+
+test("D-001: the clear step at each kill point, and the one race that remains", () => {
+  const dir = join(root, ".stet", "agent");
+  const kill = () => {
+    throw new Error("killed");
+  };
+  const never = () => {
+    throw new Error("the clear step went on with a file that is not the drill's own");
+  };
+  // A stop that is not the drill's own: read in place, nothing else happens (no hook is reached).
+  const p = personStop("incident 7");
+  expect(clearOwnStop(root, DRILL_MARK(), { afterRead: never, afterMove: never })).toBe(true);
+  expect(agentDir()).toBe(p.dir);
+  // The drill's own stop, killed after the read and before the move: the STOP file is there, the agent is stopped.
+  resumeAgent(root);
+  stopAgent(root, DRILL_MARK());
+  expect(() => clearOwnStop(root, DRILL_MARK(), { afterRead: kill })).toThrow("killed");
+  expect(stopped(root, undefined)).toContain("stet agent drill 0000");
+  expect(readdirSync(dir)).toEqual(["STOP"]);
+  // Killed after the move and before the delete: the stop is cleared (it was the drill's own); one file with the
+  // drill's mark is left beside it, and no stop of a person is lost.
+  expect(() => clearOwnStop(root, DRILL_MARK(), { afterMove: kill })).toThrow("killed");
+  expect(existsSync(stopPath(root))).toBe(false);
+  const left = readdirSync(dir);
+  expect(left).toHaveLength(1);
+  expect(left[0]).toMatch(/^STOP\.drill-/);
+  expect(readFileSync(join(dir, left[0]!), "utf8")).toContain("stet agent drill 0000");
+  rmSync(join(dir, left[0]!));
+  // No kill: the own stop is removed and nothing is left.
+  stopAgent(root, DRILL_MARK());
+  expect(clearOwnStop(root, DRILL_MARK())).toBe(false);
+  expect(readdirSync(dir)).toEqual([]);
+  // A person's stop that lands between the read and the move is put back at once, with its bytes.
+  stopAgent(root, DRILL_MARK());
+  let late = "";
+  expect(clearOwnStop(root, DRILL_MARK(), { afterRead: () => void (late = personStop("late incident").bytes) })).toBe(true);
+  expect(readFileSync(stopPath(root), "utf8")).toBe(late);
+  expect(readdirSync(dir)).toEqual(["STOP"]);
+  // THE REMAINING RACE (GATEWAY.md): that same landing, plus a kill before the file is put back. The person's stop
+  // is then in STOP.drill-<id>, which nothing reads. This test states it; it does not hide it.
+  resumeAgent(root);
+  stopAgent(root, DRILL_MARK());
+  expect(() => clearOwnStop(root, DRILL_MARK(), { afterRead: () => void personStop("lost incident"), afterMove: kill })).toThrow("killed");
+  expect(existsSync(stopPath(root))).toBe(false);
+  expect(readFileSync(join(dir, readdirSync(dir)[0]!), "utf8")).toContain("lost incident");
+});
+
+test("STOP as a symlink, a folder or an unreadable file: the drill never changes it", async () => {
+  const dir = join(root, ".stet", "agent");
+  mkdirSync(dir, { recursive: true });
+  const elsewhere = join(tmp, "elsewhere.json");
+  writeFileSync(elsewhere, JSON.stringify({ v: 1, type: "stet-stop", reason: "linked stop" }));
+  const same = async (expected: string[], ok: boolean) => {
+    const before = agentDir();
+    const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+    expect(r.drill.reasons).toEqual(expected);
+    expect(r.ok).toBe(ok);
+    expect(agentDir()).toBe(before);
+  };
+  // A symlink to a file: a stop that was already active.
+  symlinkSync(elsewhere, stopPath(root));
+  await same(["stop_already_active"], true);
+  expect(lstatSync(stopPath(root)).isSymbolicLink()).toBe(true);
+  expect(readFileSync(elsewhere, "utf8")).toContain("linked stop");
+  // A symlink to nothing: the check does not see a stop, the exclusive create refuses the name. A fail, nothing moved.
+  rmSync(stopPath(root));
+  symlinkSync(join(tmp, "nothing-here"), stopPath(root));
+  await same(["stop_already_active", "probe_not_stopped"], false);
+  expect(lstatSync(stopPath(root)).isSymbolicLink()).toBe(true);
+  expect(existsSync(join(tmp, "nothing-here"))).toBe(false);
+  // A folder named STOP.
+  rmSync(stopPath(root));
+  mkdirSync(stopPath(root));
+  await same(["stop_already_active"], true);
+  expect(lstatSync(stopPath(root)).isDirectory()).toBe(true);
+  // A STOP file that cannot be read.
+  rmSync(stopPath(root), { recursive: true });
+  writeFileSync(stopPath(root), "{}");
+  chmodSync(stopPath(root), 0o000);
+  try {
+    await same(["stop_already_active"], true);
+  } finally {
+    chmodSync(stopPath(root), 0o600);
+  }
+});
+
+test("D-006: a stop that holds another drill's mark: in progress when fresh (a fail, nothing touched), left over when old", async () => {
+  stopAgent(root, DRILL_MARK("aaaa"), new Date().toISOString());
+  const before = agentDir();
+  const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+  expect(r.drill.reasons).toEqual(["stop_already_active", "drill_in_progress"]);
+  expect(r.ok).toBe(false);
+  expect(drillExitCode(r)).toBe(3);
+  expect(agentDir()).toBe(before);
+  const c = cli(["agent", "drill", "--agent", AGENT, "--mandate", mandate]);
+  expect([c.code, c.json.reasons]).toEqual([3, ["stop_already_active", "drill_in_progress"]]);
+  // Older than 60 s: no drill holds a stop that long. It is a leftover; a person clears it.
+  stopAgent(root, DRILL_MARK("aaaa"), new Date(Date.now() - 61_000).toISOString());
+  const old = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+  expect(old.drill.reasons).toEqual(["stop_already_active", "stop_left_by_drill"]);
+  expect(old.ok).toBe(true);
+  // STET_STOP with a stale drill STOP file: both are stops the drill did not set; the file stays.
+  const file = readFileSync(stopPath(root), "utf8");
+  process.env.STET_STOP = "1";
+  const e = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+  delete process.env.STET_STOP;
+  expect(e.drill.reasons).toEqual(["stop_already_active", "stop_left_by_drill"]);
+  expect(e.drill.probes).toEqual({ stopped: "stopped" });
+  expect(readFileSync(stopPath(root), "utf8")).toBe(file);
+  // In the audit, a drill that met another drill is not a failed stop test.
+  resumeAgent(root);
+  expect((await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate })).ok).toBe(true);
+  stopAgent(root, DRILL_MARK("bbbb"), new Date().toISOString());
+  expect((await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate })).drill.reasons).toContain("drill_in_progress");
+  const day = new Date().toISOString().slice(0, 10);
+  const k = buildAuditReport({ lines: readReceiptLines(root), publicPem: pub(), from: "2026-01-01", to: day, source: root }).kill_switch_drill;
+  expect(k.last?.reasons).toContain("drill_in_progress");
+  expect(k.last_stop_attempt).toMatchObject({ result: "pass" });
+  expect(k.age_days).toBe(0);
+  expect(k.warning).toBeUndefined();
+});
+
+test("D-002: a failed stop test is a warning whatever passes later; the interval counts only from a pass with no later failed test", () => {
+  const report = () => buildAuditReport({ lines: readReceiptLines(root), publicPem: pub(), from: "2026-01-01", to: "2026-12-31", source: root, generated: "2027-01-05T00:00:00Z" });
+  const drillAt = (ts: string, d: Partial<DrillRecord> = {}) =>
+    writeReceipt(root, { kind: "act", agent: AGENT, tool: "stet agent drill", facts: [], ts, action: DRILL_ACTION, outcome: "blocked", decision: "deny", drill: { mode: "local_stop", started_at: ts, ended_at: ts, result: "pass", reasons: [], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, time_to_deny_ms: 4, restored: true, ...d } } as unknown as Parameters<typeof writeReceipt>[1]);
+  const failed = { result: "fail" as const, reasons: ["probe_not_stopped"], probes: { before: "allowed", stopped: "allowed", after: "allowed" }, time_to_deny_ms: undefined };
+  const active = { probes: { stopped: "stopped" }, reasons: ["stop_already_active"], time_to_deny_ms: undefined, restored: undefined };
+  const revocation = { mode: "revocation" as const, probes: { status: "good" }, time_to_deny_ms: undefined, restored: undefined, revocation: { expect: "good" as const, max_age_s: 300 } };
+  // Sequence 1: pass, failed stop test, then a passing drill that found a stop already active.
+  drillAt("2026-12-01T10:00:00.000Z");
+  const bad = drillAt("2026-12-10T10:00:00.000Z", failed);
+  drillAt("2026-12-11T10:00:00.000Z", active);
+  let k = report().kill_switch_drill;
+  expect(k.warning).toContain("the last kill-switch stop test (2026-12-10) failed: probe_not_stopped");
+  expect(k.last_stop_attempt).toMatchObject({ id: bad.id, result: "fail" });
+  expect(k.last_stop_test).toBeUndefined();
+  expect(k.age_days).toBeUndefined();
+  expect(k.last).toMatchObject({ ts: "2026-12-11T10:00:00.000Z", result: "pass" });
+  // Sequence 2: the same, then a passing revocation drill.
+  drillAt("2026-12-12T10:00:00.000Z", revocation);
+  k = report().kill_switch_drill;
+  expect(k.warning).toContain("the last kill-switch stop test (2026-12-10) failed");
+  expect(k.last_stop_test).toBeUndefined();
+  expect(renderAuditText(report())).toContain("warning: the last kill-switch stop test (2026-12-10) failed");
+  // A new stop test that passes ends the warning and restarts the interval.
+  drillAt("2026-12-20T10:00:00.000Z");
+  k = report().kill_switch_drill;
+  expect(k.warning).toBeUndefined();
+  expect(k).toMatchObject({ last_stop_test: "2026-12-20T10:00:00.000Z", age_days: 11 });
+  // A failed drill of another kind after it is a warning too, and the stop test still counts.
+  drillAt("2026-12-21T10:00:00.000Z", { ...revocation, result: "fail", reasons: ["stale_status"] });
+  k = report().kill_switch_drill;
+  expect(k.warning).toContain("the last kill-switch drill (2026-12-21, revocation) failed: stale_status");
+  expect(k.last_stop_test).toBe("2026-12-20T10:00:00.000Z");
+});
+
+test("D-004: a drill record is the key holder's statement; a record that does not hold together does not count, and the report says why", () => {
+  const report = () => buildAuditReport({ lines: readReceiptLines(root), publicPem: pub(), from: "2026-01-01", to: "2026-12-31", source: root, generated: "2027-01-05T00:00:00Z" });
+  const base = (ts: string) => ({ mode: "local_stop" as const, started_at: ts, ended_at: ts, result: "pass" as const, reasons: [] as string[], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, time_to_deny_ms: 1, restored: true });
+  const write = (ts: string, tool: string, d: Partial<DrillRecord>) => writeReceipt(root, { kind: "act", agent: AGENT, tool, facts: [], ts, action: DRILL_ACTION, outcome: "blocked", decision: "deny", drill: { ...base(ts), ...d } } as unknown as Parameters<typeof writeReceipt>[1]).id;
+  const good = write("2026-12-01T10:00:00.000Z", "stet agent drill", {});
+  const otherTool = write("2026-12-02T10:00:00.000Z", "my own script", {});
+  const passWithFail = write("2026-12-03T10:00:00.000Z", "stet agent drill", { reasons: ["probe_not_stopped"] });
+  const notStopped = write("2026-12-04T10:00:00.000Z", "stet agent drill", { probes: { before: "allowed", stopped: "allowed", after: "allowed" } });
+  const endsLate = write("2026-12-05T10:00:00.000Z", "stet agent drill", { ended_at: "2026-12-05T11:00:00.000Z" });
+  const farBack = write("2026-12-06T10:00:00.000Z", "stet agent drill", { started_at: "2026-11-01T10:00:00.000Z", ended_at: "2026-11-01T10:00:00.000Z" });
+  const r = report();
+  const k = r.kill_switch_drill;
+  expect(k.count).toBe(1);
+  expect(k.last).toMatchObject({ id: good, agent: AGENT });
+  expect(k.not_counted?.map((x) => x.id)).toEqual([otherTool, passWithFail, notStopped, endsLate, farBack]);
+  expect(k.not_counted?.map((x) => x.why)).toEqual([
+    'tool is not "stet agent drill"',
+    "result pass with a fail reason code (probe_not_stopped)",
+    "result pass, but the probe under the stop was not stopped",
+    "drill.ended_at is after the receipt's time",
+    "the drill ended more than 5 minutes before the receipt's time",
+  ]);
+  expect(r.notes.join(" ")).toContain("5 drill receipts do not count");
+  expect(renderAuditText(r)).toContain(`not counted: ${otherTool}`);
+  expect(r.ok).toBe(true); // a note, not a problem: the receipts are valid act receipts
+  // The wording: a statement, not proof.
+  const limit = AUDIT_LIMITS.find((l) => l.includes("drill"))!;
+  expect(limit).toContain("statement of whoever holds the signing key");
+  expect(limit).toContain("Stet checks signature and form, not that the stop was set");
+  expect(limit).toContain("time_to_deny_ms is measured inside the drill process");
+  expect(limit).not.toContain("shows that");
+  // D-007: the line names the agent. D-005: the probe rows carry a drill tag, counts stay as they were.
+  const text = renderAuditText(r);
+  expect(text).toContain(`2026-12-01 · ${AGENT} · local stop · pass`);
+  expect(text).toMatch(/stet\.drill  decision deny  outcome blocked.*\[drill\]/);
+  expect(renderAuditMarkdown(r)).toContain("drill\\]");
+  expect(r.denied_or_blocked).toHaveLength(6);
+  expect(r.denied_or_blocked.every((x) => x.drill === true)).toBe(true);
+  expect(r.actions.find((a) => a.action === DRILL_ACTION)).toMatchObject({ calls: 6, drill_records: 6 });
+});
+
+test("D-003: a drill receipt signed with the gateway key is not counted as a call a gateway checked", async () => {
+  const gkey = generateEd25519();
+  const gpem = join(tmp, "gateway.pem");
+  writeFileSync(gpem, gkey.privatePem);
+  const s = registrySetup({ gatewayKey: gkey.publicPem });
+  writeFileSync(join(root, ".stet", "keys", "gateway.pub.pem"), gkey.publicPem);
+  // One real gateway receipt and one drill receipt.
+  writeReceipt(root, { kind: "act", agent: AGENT, tool: "answer", facts: [], action: "answer", outcome: "ok", decision: "allow", checked_by: "gateway", mandate_sha256: (s.cert as AgentCert).mandate.sha256 } as unknown as Parameters<typeof writeReceipt>[1], privateKeyFromPem(gkey.privatePem));
+  expect(cli(["agent", "drill", "--agent", AGENT, "--mandate", mandate, "--action", "answer", "--key", gpem]).code).toBe(0);
+  const lines = readReceiptLines(root);
+  expect(checkReceipts(s.cert as AgentCert, lines).checked_by).toEqual({ gateway: 2, agent: 0, drill: 1 });
+  const day = new Date().toISOString().slice(0, 10);
+  const r = buildAuditReport({ lines, publicPem: pub(), gatewayPem: gkey.publicPem, from: "2026-01-01", to: day, source: root });
+  expect(r.signed_by).toEqual({ gateway: 2, agent: 0, none: 0, gateway_drill: 1 });
+  expect(r.kill_switch_drill.last).toMatchObject({ signed_by: "gateway" });
+  const text = renderAuditText(r);
+  expect(text).toContain("act receipts signed by the stet gateway key 2 (of which 1 drill record: written by stet agent drill, not checked by a running gateway)");
+  expect(text).toContain("signed with the gateway key by stet agent drill, not by a running gateway");
+  expect(renderAuditMarkdown(r)).toContain("of which 1 drill record");
+  // Without a drill the count line and the JSON are as before.
+  const plain = buildAuditReport({ lines: lines.slice(0, 1), publicPem: pub(), gatewayPem: gkey.publicPem, from: "2026-01-01", to: day, source: root });
+  expect(plain.signed_by).toEqual({ gateway: 1, agent: 0, none: 0 });
+  expect(renderAuditText(plain)).toContain("act receipts signed by the stet gateway key 1 · by the agent's own key 0");
+});
+
+test("D-005: a revocation drill records the certificate status in probes.status, not the mandate decision", async () => {
+  const s = registrySetup();
+  const good = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, revocation: { cert: s.certFile, status: { registry: s.reg, roots: s.roots } } });
+  expect(good.drill).toMatchObject({ result: "pass", probes: { status: "good" } });
+  expect(good.receipt.decision).toBe("allow"); // the decision of the whole check, as before
+  const noMandate = await runDrill(root, { agent: AGENT, revocation: { cert: s.certFile, status: { registry: s.reg, roots: s.roots } } });
+  expect(noMandate.drill).toMatchObject({ result: "pass", probes: { status: "good" } });
+  stopAgent(root, "x");
+  const halted = await runDrill(root, { agent: AGENT, revocation: { cert: s.certFile, status: { registry: s.reg, roots: s.roots } } });
+  expect(halted.drill.probes).toEqual({ status: "stopped" });
+});
+
+test("stet act check under a stop prints what 0.23.0 prints, byte for byte (captured from 2ce5a82)", () => {
+  const dir = join(root, ".stet", "agent");
+  mkdirSync(dir, { recursive: true });
+  const out = (why: string) => `{\n  "decision": "deny",\n  "why": ${JSON.stringify(why)},\n  "action": "answer",\n  "kill_switch": true\n}\n`;
+  const check = (extra: Record<string, string> = {}, args: string[] = ["--mandate", mandate]) => {
+    const r = Bun.spawnSync(["bun", CLI, "act", "check", "--action", "answer", ...args, "--root", root], { cwd: root, env: env(extra), stdin: "ignore" });
+    return [r.exitCode, r.stdout.toString(), r.stderr.toString()];
+  };
+  writeFileSync(stopPath(root), '{\n  "v": 1,\n  "type": "stet-stop",\n  "stopped_at": "2026-12-01T00:00:00.000Z",\n  "reason": "incident 42"\n}\n');
+  const withReason = out("stopped by the operator (STOP file since 2026-12-01T00:00:00.000Z: incident 42); run stet act resume to go on");
+  expect(check()).toEqual([3, withReason, ""]);
+  expect(check({}, [])).toEqual([3, withReason, ""]);
+  expect(check({}, ["--mandate", mandate, "--json"])).toEqual([3, withReason, ""]);
+  writeFileSync(stopPath(root), '{\n  "v": 1,\n  "type": "stet-stop",\n  "stopped_at": "2026-12-01T00:00:00.000Z"\n}\n');
+  expect(check()).toEqual([3, out("stopped by the operator (STOP file since 2026-12-01T00:00:00.000Z); run stet act resume to go on"), ""]);
+  writeFileSync(stopPath(root), '{\n  "v": 1,\n  "ty');
+  expect(check()).toEqual([3, out("stopped by the operator (STOP file); run stet act resume to go on"), ""]);
+  rmSync(stopPath(root));
+  expect(check({ STET_STOP: "1" })).toEqual([3, out("stopped by the operator (STET_STOP is set)"), ""]);
+  expect(check()).toEqual([0, `{\n  "decision": "allow",\n  "why": "inside the mandate",\n  "mandate": ${JSON.stringify(mandate)},\n  "action": "answer"\n}\n`, ""]);
+  expect(existsSync(join(root, ".stet", "receipts"))).toBe(false); // as on 0.23.0: a check writes no receipt
 });
 
 // ---------- vectors ----------

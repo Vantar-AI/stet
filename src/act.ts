@@ -284,6 +284,10 @@ const DRILL_REVOCATION_KEYS = ["expect", "max_age_s", "list_updated", "next_upda
 const DRILL_CODE = /^[a-z0-9_]{1,64}$/;
 
 /** Since 0.24: the shape of an act receipt's `drill` (GATEWAY.md, Kill-switch drill). A string says what is wrong. */
+/** The tool name of a drill receipt, and the reason codes that say what happened without making a drill fail. */
+export const DRILL_TOOL = "stet agent drill";
+export const DRILL_NOTES: ReadonlySet<string> = new Set(["stop_already_active", "stop_left_by_drill", "revoked"]);
+
 export function drillShapeProblem(d: unknown): string | undefined {
   const x = d as Record<string, unknown> | null;
   const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);

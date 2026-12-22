@@ -1727,9 +1727,9 @@ async function drillCommand(root: string, pos: string[], flags: Flags) {
   out({ ok: r.ok, result: d.result, mode: d.mode, reasons: d.reasons, drill: d, receipt: r.receipt.id, stop_file: r.stop_file, stopped_now: r.stopped_now, why: r.why, ...(r.error ? { error: r.error } : {}) }, () => {
     const lines = [`${r.ok ? "✓" : "✗"} drill ${d.result} (${d.mode === "local_stop" ? "local stop" : "revocation, read-only"})${d.reasons.length ? `: ${d.reasons.join(", ")}` : ""}`];
     if (d.mode === "local_stop") {
-      if (d.reasons.includes("stop_already_active")) lines.push(`  stop was already active: the drill did not set or clear it${d.reasons.includes("stop_left_by_drill") ? " (it is from an earlier drill that did not finish: clear it with stet act resume)" : ""}`);
+      if (d.reasons.includes("stop_already_active")) lines.push(`  stop was already active: the drill did not set or clear it${d.reasons.includes("stop_left_by_drill") ? " (it is from an earlier drill that did not finish: clear it with stet act resume)" : d.reasons.includes("drill_in_progress") ? " (it holds another drill's mark and is less than 60 s old: another drill runs now, or was killed a moment ago; nothing was tested, run one drill at a time)" : ""}`);
       if (d.probes.before) lines.push(`  probe before the stop: ${d.probes.before}`);
-      if (d.probes.stopped) lines.push(`  probe under the stop: ${d.probes.stopped}${d.time_to_deny_ms !== undefined ? ` (denied ${d.time_to_deny_ms} ms after the stop was set)` : ""}`);
+      if (d.probes.stopped) lines.push(`  probe under the stop: ${d.probes.stopped}${d.time_to_deny_ms !== undefined ? ` (denied ${d.time_to_deny_ms} ms after the stop was set, measured by this process)` : ""}`);
       if (d.probes.after) lines.push(`  probe after the stop was cleared: ${d.probes.after}`);
     } else {
       const v = d.revocation!;

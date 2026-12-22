@@ -2,17 +2,19 @@
 // The probe runs the functions `stet act check` runs (killSwitch, then checkAction). It never calls a tool.
 // The drill never issues or revokes a certificate: the revocation mode only reads and verifies the signed list.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
+import { linkSync, lstatSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
-import { checkAction, recordAction, type Decision, type RecordInput } from "./act";
+import { checkAction, DRILL_NOTES, DRILL_TOOL, recordAction, type Decision, type RecordInput } from "./act";
 import type { RevocationList } from "./issuer";
 import { canonical, sha } from "./keys";
 import { DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopAgent, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
 import type { DrillRecord, Receipt } from "./receipts";
 
 export const DRILL_ACTION = "stet.drill";
-export const DRILL_TOOL = "stet agent drill";
+export { DRILL_TOOL };
 const STOP_MARK = "stet agent drill ";
+/** A drill holds its stop for milliseconds. A STOP file with a drill's mark older than this is a leftover. */
+export const DRILL_STALE_MS = 60_000;
 
 export interface Probe {
   decision: Decision;
@@ -62,38 +64,72 @@ export interface DrillResult {
 /** The exit code of `stet agent drill`: 0 pass, 3 fail (as a deny of stet act check). Usage errors are 2. */
 export const drillExitCode = (r: { ok: boolean }): 0 | 3 => (r.ok ? 0 : 3);
 
-const stopReason = (root: string): string | undefined => stopText(stopPath(root));
-
-const stopText = (file: string): string | undefined => {
+const stopInfo = (file: string): { reason?: string; at?: number } => {
   try {
-    const d = JSON.parse(readFileSync(file, "utf8")) as { reason?: unknown };
-    return typeof d.reason === "string" ? d.reason : undefined;
+    const d = JSON.parse(readFileSync(file, "utf8")) as { reason?: unknown; stopped_at?: unknown };
+    const at = typeof d.stopped_at === "string" ? Date.parse(d.stopped_at) : NaN;
+    return { ...(typeof d.reason === "string" ? { reason: d.reason } : {}), ...(Number.isNaN(at) ? {} : { at }) };
   } catch {
-    return undefined;
+    return {}; // not there, a folder, a link to nothing, not readable, not JSON: never the drill's own file
+  }
+};
+/** Something has the name (a file, a folder, a link to nothing): existsSync would miss the last one. */
+const present = (file: string): boolean => {
+  try {
+    lstatSync(file);
+    return true;
+  } catch {
+    return false;
   }
 };
 
+/** Tests only: a point between two steps of the clear step (a kill, or a stop a person sets at that moment). */
+export interface ClearHooks {
+  afterRead?: () => void;
+  afterMove?: () => void;
+}
+
 /**
- * Remove the STOP file only when it is the drill's own. The file is moved aside first and read there, so the choice
- * is made on the file that was moved: a stop a person writes at the same moment is never deleted. A file that is
- * not the drill's is moved back (or, when a new STOP file is there already, dropped: the agent stays stopped).
- * Returns true when a stop that is not the drill's is in place.
+ * Remove the STOP file, but only the drill's own. Returns true when something else has the name STOP after it.
+ *
+ * 1. Read STOP in place. Not this drill's mark (a person's stop, another drill's, a folder, a link, not readable):
+ *    touch nothing. A stop that is not proven to be the drill's own is never moved, renamed or deleted.
+ * 2. Only with the own mark: move the file aside and read it again there. Still the own mark: delete it.
+ * 3. Not the own mark any more (a person's stet act stop wrote into the file between 1 and 2): put it back at once
+ *    under the name STOP (a hard link, so its bytes are never without a name), then drop the other name.
+ *
+ * What remains (GATEWAY.md, Kill-switch drill): a stop that a person writes in the microseconds between the read
+ * in 1 and the move in 2 is without the name STOP until 3 has put it back; a process killed exactly then leaves it
+ * in STOP.drill-<id>, which nothing reads. A plain delete after 1 would lose that stop every time; this loses it only
+ * with a kill in the same microseconds.
  */
-function clearOwnStop(root: string, mark: string): boolean {
+export function clearOwnStop(root: string, mark: string, hooks: ClearHooks = {}): boolean {
   const file = stopPath(root);
-  if (!existsSync(file)) return false;
+  if (stopInfo(file).reason !== mark) return present(file);
+  hooks.afterRead?.();
   const aside = `${file}.drill-${randomUUID()}`;
   try {
     renameSync(file, aside);
   } catch {
-    return existsSync(file); // it went away, or cannot be moved: never delete what was not read
+    return present(file); // it went away, or cannot be moved: nothing was changed
   }
-  if (stopText(aside) === mark) {
+  hooks.afterMove?.();
+  if (stopInfo(aside).reason === mark) {
     rmSync(aside, { force: true });
-    return existsSync(file);
+    return present(file);
   }
-  if (existsSync(file)) rmSync(aside, { force: true });
-  else renameSync(aside, file);
+  try {
+    linkSync(aside, file);
+  } catch (e) {
+    // EEXIST: a newer stop has the name already, the agent is stopped. Else (no hard links here): move it back.
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+      try {
+        renameSync(aside, file);
+      } catch {}
+      return true; // when the move back failed too, the file stays beside STOP: never delete a stop that is not the drill's
+    }
+  }
+  rmSync(aside, { force: true });
   return true;
 }
 
@@ -132,8 +168,7 @@ export async function runDrill(root: string, o: DrillOptions): Promise<DrillResu
   return { ok: drill.result === "pass", drill, receipt, stop_file: stopPath(root), stopped_now: stopped(root) !== undefined, why: out.why, ...(out.error ? { error: out.error } : {}) };
 }
 
-/** Reason codes that say what happened without making the drill fail. */
-const NOTES = new Set(["stop_already_active", "stop_left_by_drill", "revoked"]);
+const NOTES = DRILL_NOTES;
 
 interface Outcome {
   pass: boolean;
@@ -151,10 +186,16 @@ interface Outcome {
 /** A stop that the drill did not set: probe once, never clear it. */
 async function alreadyStopped(root: string, action: string, run: typeof probe, o: DrillOptions, first?: Probe): Promise<Outcome> {
   const reasons = ["stop_already_active"];
-  if (stopReason(root)?.startsWith(STOP_MARK)) reasons.push("stop_left_by_drill");
+  const stop = stopInfo(stopPath(root));
+  if (stop.reason?.startsWith(STOP_MARK)) {
+    // Another drill's stop. Fresh: that drill runs now and will clear it (run one drill at a time): a fail, nothing
+    // tested. Old, or with no time: a drill that was killed left it; a person clears it with stet act resume.
+    const age = stop.at === undefined ? Infinity : Date.now() - stop.at;
+    reasons.push(age >= 0 && age < DRILL_STALE_MS ? "drill_in_progress" : "stop_left_by_drill");
+  }
   const p = first ?? (await run(root, action, { mandateFile: o.mandateFile }));
   if (!isStopped(p)) reasons.push("probe_not_stopped");
-  return { pass: isStopped(p), decision: p.decision, reasons, probes: { stopped: p.reason }, why: [`stopped: ${p.why}`] };
+  return { pass: isStopped(p) && !reasons.includes("drill_in_progress"), decision: p.decision, reasons, probes: { stopped: p.reason }, why: [`stopped: ${p.why}`] };
 }
 
 async function localDrill(root: string, action: string, run: typeof probe, o: DrillOptions): Promise<Outcome> {
@@ -169,11 +210,13 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
   let error: string | undefined;
   let ms: number | undefined;
   let replaced = false;
+  let created = false; // the drill's own STOP file was written: only then is there anything to clear
   const t0 = performance.now();
   try {
     // 2. The existing stop, created exclusively: a stop a person set in the meantime is never replaced.
     try {
       stopAgent(root, mark, new Date().toISOString(), true);
+      created = true;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "EEXIST") return alreadyStopped(root, action, run, o);
       throw e;
@@ -184,10 +227,11 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
   } catch (e) {
     error = (e as Error).message;
   } finally {
-    // 4. Clear the stop, but only the drill's own. A process killed before this line leaves the agent stopped.
-    replaced = clearOwnStop(root, mark);
+    // 4. Clear the stop, but only the drill's own, and only when the drill set one (not after EEXIST, not after a
+    // create that failed). A process killed before this line leaves the agent stopped.
+    if (created) replaced = clearOwnStop(root, mark);
   }
-  const cleared = !existsSync(stopPath(root));
+  const cleared = !present(stopPath(root));
   // 5. The earlier decision must be back.
   if (cleared && !error) {
     try {
@@ -239,10 +283,13 @@ async function revocationDrill(root: string, action: string, run: typeof probe, 
   const expect = r.expectRevoked ? "revoked" : "good";
   const max_age_s = r.status?.maxAge ?? DEFAULT_STATUS_MAX_AGE;
   const p = await run(root, action, { mandateFile: o.mandateFile, cert: { ref: r.cert, options: r.status } });
-  const base = { decision: p.decision, probes: { status: p.reason }, why: [`status: ${p.why}`] };
+  const s = p.cert;
+  // The certificate status, not the mandate decision that follows it: good, revoked, cert_invalid (any other reason),
+  // or stopped (the status check was never reached).
+  const status = p.reason === "stopped" ? "stopped" : s?.ok ? "good" : s?.reasons.includes("revoked") ? "revoked" : "cert_invalid";
+  const base = { decision: p.decision, probes: { status }, why: [`status: ${p.why}`] };
   // A stopped folder never reaches the status check: the drill cannot say anything about the list.
   if (p.reason === "stopped") return { ...base, pass: false, reasons: ["stop_active"], revocation: { expect, max_age_s } };
-  const s = p.cert;
   const now = Date.now();
   const trusted = !!s && !s.reasons.some((x) => UNVERIFIED.has(x));
   const list = trusted && s?.status_as_of ? listUsed(root, s.status_as_of.list_sha256) : undefined;
