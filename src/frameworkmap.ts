@@ -218,7 +218,7 @@ export interface EvidenceFacts {
   cert_in_dates: boolean; // not_before <= the check day <= expires, compared here
   cert_tied: boolean; // log_verified, at least one line, and EVERY line of the whole log: names the certificate's agent, was accepted by the certificate check with one of the certificate's keys, and carries no other mandate hash
   cert_passed: boolean; // the check's own verdict is valid (or self_declared), or each of its reasons is one this map can back with a fact (behaviour-only receipt problems; a renewal after the last call of the period)
-  cert_usable: boolean; // signature, tie, dates and verdict hold; for Stet also issuer, log entry and verified list
+  cert_usable: boolean; // signature, tie, dates and verdict hold; for Stet also issuer, log entry and list_fresh (a verified list of any other age shows nothing about today)
   stet_cert: boolean; // cert_usable and not self-declared
   mandate_complete: boolean; // cert_usable, the check counted 0 hidden fields that were not disclosed, and the certificate carries a mandate summary
   mandate_signed: boolean; // mandate_complete and the check returned a mandate signature that verified
@@ -240,6 +240,7 @@ export interface EvidenceFacts {
   ctx_cert_agent_acts: number; // with cert_tied: period acts accepted with the certificate's receipt key
   ctx_cert_gateway_acts: number; // with cert_tied: period acts accepted with the certificate's gateway key
   ctx_report_gateway_acts: number; // period acts that verified with the key passed as gateway key to the report
+  ctx_blocked: { agent: number; gateway: number; report_gateway: number }; // the same three counts over the denied or blocked calls only
   ctx_foreign_lines: number; // lines that name another agent than the certificate
   ctx_unbound_lines: number; // lines the certificate check did not accept, or with another mandate hash
   ctx_gateway_named: boolean;
@@ -296,7 +297,10 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const cert_list_verified = cf?.revocation.verified === true;
   const stetBase = !self && cert_signature && cf?.issuer_trusted === true && cert_in_log && cert_tied;
   const cert_passed = passed(false);
-  const cert_usable = cert_in_dates && cert_passed && (self ? cert_signature && cert_tied : stetBase && cert_list_verified);
+  const nu = cf?.revocation.next_update;
+  const up = cf?.revocation.updated;
+  const list_fresh = cert_list_verified && typeof nu === "string" && typeof up === "string" && Date.parse(nu) >= cf!.check_ms && Date.parse(up) <= Date.now() + SKEW_MS;
+  const cert_usable = cert_in_dates && cert_passed && (self ? cert_signature && cert_tied : stetBase && list_fresh);
   const stet_cert = cert_usable && !self;
   const m = cert_usable && cf!.hidden_fields === 0 ? c!.mandate : undefined;
   const mandate_complete = m !== undefined;
@@ -309,9 +313,6 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
 
   // ----- revocation -----
   const revocation_usable = stetBase && passed(true);
-  const nu = cf?.revocation.next_update;
-  const up = cf?.revocation.updated;
-  const list_fresh = cert_list_verified && typeof nu === "string" && typeof up === "string" && Date.parse(nu) >= cf!.check_ms && Date.parse(up) <= Date.now() + SKEW_MS;
 
   // ----- gateway: which of the CERTIFICATE's keys accepted each line -----
   const certSigner = (lineSha: string) => (cert_tied ? cf!.accepted.get(lineSha) : undefined);
@@ -378,6 +379,11 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     ctx_cert_agent_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "agent").length,
     ctx_cert_gateway_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "gateway").length,
     ctx_report_gateway_acts: signedRows.filter((x) => x.signed_by === "gateway").length,
+    ctx_blocked: {
+      agent: signedRows.filter((x) => isBlocked(x) && certSigner(x.line_sha256) === "agent").length,
+      gateway: signedRows.filter((x) => isBlocked(x) && certSigner(x.line_sha256) === "gateway").length,
+      report_gateway: signedRows.filter((x) => isBlocked(x) && x.signed_by === "gateway").length,
+    },
     ctx_foreign_lines: typeof c?.agent === "string" ? i.totalLines - i.all.filter((p) => p.r.agent === c.agent).length : 0,
     ctx_unbound_lines: i.totalLines - tiedLines,
     ctx_gateway_named: cf?.gateway_key_sha256 !== undefined,
@@ -457,6 +463,8 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
                       ? undefined
                       : !self && !F.cert_list_verified
                         ? `${F.ctx_list.given ? "the revocation list did not verify" : "no revocation list was read"}: nothing shows that the certificate is still in force, so nothing in it is used`
+                        : !self && !F.list_fresh && !F.revoked_by_list && !F.revoked_by_log
+                          ? `the revocation list is not fresh on the check date: nothing shows that the certificate is still in force (${F.ctx_list.next_update === undefined ? `updated ${F.ctx_list.updated}, it names no next_update` : `updated ${F.ctx_list.updated}, next update ${F.ctx_list.next_update}`}), so nothing in it is used`
                         : !F.cert_passed || !F.cert_in_dates
                           ? `the certificate does not hold for this period (${F.ctx_reasons.join(", ") || "its dates"}): it is not used as evidence`
                           : undefined;
@@ -471,8 +479,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
       : [
           `${certName}: ${cert.label ?? (self ? "self-declared" : cert.status)}${F.ctx_reasons.length ? ` (${F.ctx_reasons.join(", ")})` : ""}`,
           F.lines === 1 ? "tied to this log: the 1 receipt of the whole log names its agent and verifies with a key it names" : `tied to this log: all ${F.lines} receipts of the whole log name its agent and verify with a key it names`,
-          ...(self ? [] : ["its signature, its issuer key, its entry in the issuer's log and the revocation list verified"]),
-          ...(!self && !F.list_fresh ? ["the revocation list that was read is not fresh on the check date: a later revocation would not show here"] : []),
+          ...(self ? [] : ["its signature, its issuer key, its entry in the issuer's log and the revocation list verified; the list is fresh on the check date"]),
           ...renewalLine,
           ...periodNote,
           ...(F.ctx_receipt_problems.length ? [`the certificate's receipt check found problems in the whole log (${F.ctx_receipt_problems.join(", ")}): see Problems in the period, and run a report for the days outside it`] : []),
@@ -496,9 +503,11 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
   const brokenLog = "the log does not verify (see Log and integrity): nothing in it is counted as evidence";
   const unsigned = F.ctx_act_lines - F.acts;
   // Who signed: named by the certificate's keys when the certificate is tied to the log, never by which flag carried a key.
-  const signers = F.cert_tied
-    ? `${F.ctx_cert_agent_acts} with the certificate's receipt key (the agent's own statement), ${F.ctx_cert_gateway_acts} with the gateway key the certificate names`
-    : `with the keys given to this report; no certificate that holds says whose keys they are${F.ctx_report_gateway_acts ? ` (${F.ctx_report_gateway_acts} with the key passed as gateway key)` : ""}`;
+  const signersOf = (c: { agent: number; gateway: number; report_gateway: number }) =>
+    F.cert_tied
+      ? `${c.agent} with the certificate's receipt key (the agent's own statement), ${c.gateway} with the gateway key the certificate names`
+      : `with the keys given to this report; no certificate that holds says whose keys they are${c.report_gateway ? ` (${c.report_gateway} with the key passed as gateway key)` : ""}`;
+  const signers = signersOf({ agent: F.ctx_cert_agent_acts, gateway: F.ctx_cert_gateway_acts, report_gateway: F.ctx_report_gateway_acts });
   const logLines = !F.log_verified
     ? [brokenLog, ...(F.ctx_act_lines ? [`${n(F.ctx_act_lines, "act line")} present in the period, not counted`] : [])]
     : [F.acts ? `${n(F.acts, "act receipt")} in the period ${F.acts === 1 ? "verifies" : "verify"}: ${signers}` : F.ctx_period_receipts ? "no act receipts in the period" : "no receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : [])];
@@ -507,7 +516,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
     ...(F.ctx_approval_objects ? [`${n(F.ctx_approval_objects, "approval object")} in the receipts, not checked${F.stet_cert ? " or not valid" : ""}: not counted${F.stet_cert ? "" : " (a check needs a Stet certificate that holds, is tied to this log and lists the approvers)"}`] : []),
     ...(r.approvals.some((p) => p.name_only > 0) || r.ask_without_approver ? [`${r.approvals.reduce((s, p) => s + p.name_only, 0)} with a name only, ${r.ask_without_approver} without an approver`] : []),
   ];
-  const blockedLine = F.log_verified ? `${n(F.blocked, "denied or blocked call")} in the period${F.blocked ? `, signed ${signers}` : ""}${F.denied_ran ? `; ${F.denied_ran} denied but ran` : ""}` : brokenLog;
+  const blockedLine = F.log_verified ? `${n(F.blocked, "denied or blocked call")} in the period${F.blocked ? `, signed ${signersOf(F.ctx_blocked)}` : ""}${F.denied_ran ? `; ${F.denied_ran} denied but ran` : ""}` : brokenLog;
   const gatewayLine = !F.log_verified
     ? brokenLog
     : F.gateway_proven
