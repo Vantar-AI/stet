@@ -305,6 +305,8 @@ Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issu
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
+Since 0.24 `stet act stop`, `stet act resume` and `stet agent drill` take one lock (`.stet/agent/STOP.lock`) while they write or remove the STOP file. `stet act stop` waits at most 2 seconds for it and then writes its stop anyway (`unlocked: true`): a stop never fails because of the lock. A lock file older than 10 seconds is taken over. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
+
 Test it (since 0.24): `stet agent drill` sets the stop, checks that a probe is denied, clears the stop and writes one signed receipt with the result; `stet agent drill --revocation --cert <ref>` verifies the signed revocation list and records its age. A stop that was active before stays. The receipt is the statement of whoever holds the signing key: Stet checks its signature and form, not that the stop was set. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
 
 Limits:

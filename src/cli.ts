@@ -1309,7 +1309,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
-    return out({ ok: true, stopped: true, ...r }, () => `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, flags);
+    return out({ ok: true, stopped: true, ...r }, () => `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})${r.unlocked ? "\nNote: the STOP lock was not free in time (a stet agent drill may run, or a lock was left behind); the stop was written without it. Check with stet act check that the agent is still stopped in a moment." : ""}`, flags);
   }
   if (pos[0] === "resume") {
     const r = K.resumeAgent(root);

@@ -147,15 +147,22 @@ The probe gives a reason code: `stopped`, `cert_invalid`, `allowed`, `approval_r
 
 For these few milliseconds the agent is really stopped: a real call that arrives in that window is denied.
 
-The clear step (step 4) runs only when step 2 wrote the drill's own file:
+The STOP lock (since 0.24). Every writer of the STOP file takes one lock: `stet act stop`, `stet act resume` and both steps of the drill (set and clear). The lock is the file `.stet/agent/STOP.lock`, created exclusively; it holds the pid and the time and is removed after the write. A writer waits at most 2 seconds for it. A lock file older than 10 seconds belongs to a process that died and is taken over.
 
-1. Read STOP in place. When it does not hold this drill's mark (a person's stop, another drill's, a folder, a link, a file that cannot be read), the drill touches nothing. A stop that is not proven to be the drill's own is never moved, renamed or deleted.
-2. Only with the own mark: move the file to `STOP.drill-<id>`, read it again there, and delete it when it still holds the own mark.
-3. When it does not (see the race below), put it back under the name STOP at once (a hard link first, so its bytes always have a name) and report `stop_replaced`.
+- `stet act stop` never fails because of the lock: after the 2 seconds it writes its stop anyway and says so (`unlocked: true`, and a note). A person's stop does not wait on a drill.
+- The clear step (step 4) runs only when step 2 wrote the drill's own file. With the lock held it reads STOP in place. When the file does not hold this drill's mark (a person's stop, another drill's, a file with `later` entries, a folder, a link, a file that cannot be read), the drill touches nothing: a stop that is not proven to be the drill's own is never moved, renamed or deleted. When it holds the own mark, the drill deletes it and releases the lock. No file is moved aside.
+- When the drill cannot take the lock in 2 seconds, or when it held the lock for more than 1 second before the delete (the process was suspended, so a writer may have stopped waiting), it deletes nothing. The STOP file stays, the agent stays stopped, and the record says `drill_error`, `state_not_restored`. A person clears it with `stet act resume`.
+- A drill killed while it holds the lock leaves its STOP file and the lock file. The agent stays stopped. `stet act stop` in the next 10 seconds waits 2 seconds and writes anyway; after 10 seconds the lock is taken over.
 
-The race that remains, exactly: `stet act stop` writes into the existing STOP file. When a person runs it in the microseconds between the read in 1 and the move in 2, that person's stop has no file named STOP until 3 has put it back (one read and one link later). In that time a check sees no stop. When the drill process is killed in that same time, the person's stop stays in `STOP.drill-<id>`, which nothing reads, and the agent runs. No other sequence of events moves or loses a person's stop. A plain delete after 1 would lose that stop every time the race happens; this sequence loses it only together with a kill. After a kill between 2 and the delete, one `STOP.drill-<id>` file with the drill's own mark can be left in `.stet/agent`: it stops nothing and can be deleted.
+What remains, exactly. Between the drill's read and its delete (two system calls, microseconds, once per drill) a stop is lost only when it is written by something that does not take the lock:
 
-- A stop that was active before the drill (STOP file or `STET_STOP`) stays. The drill then only probes once, reports `stop_already_active` and passes when that probe is denied with `stopped`. Outside the race above, it does not clear a stop it did not set. A STOP that is a folder, a link or a file that cannot be read is left as it is.
+1. `stet act stop` of Stet 0.23 or older in the same folder, or a STOP file written by hand or by another tool. It writes into the drill's STOP file after the read; the drill deletes the file. The old `stet act stop` has already printed "Stopped", and the agent runs. Use one Stet version per folder, and do not run a drill while an operator may stop the agent with an older version.
+2. A `stet act stop` of this version that gave up the wait (the drill process was suspended for more than 2 seconds exactly between its hold-time check and its delete, which are next to each other).
+3. Two processes that take over the same stale lock in the same microseconds can both hold it.
+
+After PR #89 (`stet act stop` on a stopped agent keeps the first entry and adds `later`), a person's stop during a drill is added to the drill's own file. The clear step treats a file with `later` entries as not its own and leaves it, so that stop is kept; `stet act resume` clears it.
+
+- A stop that was active before the drill (STOP file or `STET_STOP`) stays. The drill then only probes once, reports `stop_already_active` and passes when that probe is denied with `stopped`. Outside the three cases above, it does not clear a stop it did not set. A STOP that is a folder, a link or a file that cannot be read is left as it is.
 - When the STOP file changes during the drill (a person ran `stet act stop`), the drill leaves it where it is, reports `stop_replaced` and fails with exit 3: the agent stays stopped.
 - When the exclusive create in step 2 finds a STOP file (a person set one after step 1), the drill set nothing, so the clear step does not run.
 - An error inside the drill removes the drill's own STOP file (try/finally) and the drill fails.

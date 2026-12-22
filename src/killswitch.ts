@@ -1,6 +1,7 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { stetDir } from "./config";
@@ -22,21 +23,83 @@ export const statusCachePath = (root: string) => join(stetDir(root), "cache", "s
 export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
 
 /**
+ * Since 0.24: one lock for every writer of the STOP file (stet act stop, stet act resume, stet agent drill), so the
+ * drill's "read STOP, then delete my own file" cannot have a person's stop written in between.
+ * The lock is the file STOP.lock, created exclusively; it holds the pid and the time and is removed after the write.
+ * A lock file older than STOP_LOCK_STALE_MS belongs to a process that died: it is taken over.
+ */
+export const STOP_LOCK_STALE_MS = 10_000;
+/** How long a writer waits for the lock. After that stet act stop writes its stop anyway: a person's stop never waits on a lock. */
+export const STOP_LOCK_WAIT_MS = 2_000;
+export const stopLockPath = (root: string) => `${stopPath(root)}.lock`;
+export interface StopLock {
+  release(): void;
+  heldMs(): number;
+}
+const sleepSync = (ms: number) => void Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/** Take the STOP lock, or undefined when it is not free within `waitMs` (or cannot be created at all). */
+export function takeStopLock(root: string, waitMs = STOP_LOCK_WAIT_MS): StopLock | undefined {
+  const file = stopLockPath(root);
+  const body = JSON.stringify({ v: 1, type: "stet-stop-lock", pid: process.pid, id: randomUUID(), at: new Date().toISOString() }) + "\n";
+  const t0 = Date.now();
+  for (;;) {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, body, { flag: "wx" });
+      const took = performance.now();
+      return {
+        heldMs: () => performance.now() - took,
+        // Only our own lock file: after a take-over (we were too slow) the file is another writer's.
+        release: () => {
+          try {
+            if (readFileSync(file, "utf8") === body) rmSync(file, { force: true });
+          } catch {}
+        },
+      };
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+    }
+    try {
+      const seen = readFileSync(file, "utf8");
+      if (Date.now() - statSync(file).mtimeMs > STOP_LOCK_STALE_MS) {
+        // Take over: remove it only when it is still the file that was seen, then try the exclusive create again.
+        if (readFileSync(file, "utf8") === seen) rmSync(file, { force: true });
+        continue;
+      }
+    } catch {} // gone in the meantime, or not readable: wait and try again
+    if (Date.now() - t0 >= waitMs) return undefined;
+    sleepSync(10);
+  }
+}
+
+/**
  * Stop every action of this agent until `stet act resume`.
  * `exclusive` (since 0.24, stet agent drill): fail with EEXIST when a STOP file is there, never replace it.
+ * `unlocked` (since 0.24): the STOP lock was not free in time and the stop was written without it (fail closed).
  */
-export function stopAgent(root: string, reason?: string, at = new Date().toISOString(), exclusive = false): { file: string; stopped_at: string } {
+export function stopAgent(root: string, reason?: string, at = new Date().toISOString(), exclusive = false): { file: string; stopped_at: string; unlocked?: true } {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n", exclusive ? { flag: "wx" } : {});
-  return { file, stopped_at: at };
+  const lock = takeStopLock(root);
+  try {
+    writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n", exclusive ? { flag: "wx" } : {});
+  } finally {
+    lock?.release();
+  }
+  return { file, stopped_at: at, ...(lock ? {} : { unlocked: true as const }) };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {
   const file = stopPath(root);
-  const was = existsSync(file);
-  rmSync(file, { force: true });
-  return { file, was_stopped: was };
+  const lock = takeStopLock(root); // not free in time: resume anyway, it is a person's command
+  try {
+    const was = existsSync(file);
+    rmSync(file, { force: true });
+    return { file, was_stopped: was };
+  } finally {
+    lock?.release();
+  }
 }
 
 /** Why the agent is stopped, or undefined. A STOP file that cannot be read still stops. */
