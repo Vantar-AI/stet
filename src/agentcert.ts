@@ -975,6 +975,28 @@ export interface CertCheck {
   acts?: ActCheck[]; // since 0.23: with VerifyOptions.act, two questions per past action; never changes valid
 }
 
+/**
+ * Read-only facts of one certificate check: what each step did and found (stet report --audit --framework reads them,
+ * src/frameworkmap.ts). They change no decision, reason or warning. They are kept beside the result, not in it, so
+ * no existing output changes: certCheckFacts(result) gives them for a result object that verifyCert returned.
+ */
+export interface CertCheckFacts {
+  check_ms: number; // the time the dates and next_update were judged at (VerifyOptions.now, else the end of `on`, else the clock)
+  self_declared: boolean; // the certificate's level
+  signature_verified: boolean; // the certificate signature verifies: with the issuer key (Stet) or agent.receipt_key (self-declared)
+  issuer_trusted: boolean; // Stet only: the issuer key is trusted under the roots for the issue date (and belongs to the auditor named)
+  receipt_key_sha256?: string; // fingerprint of agent.receipt_key
+  gateway_key_sha256?: string; // fingerprint of agent.gateway_key, when the certificate names one
+  mandate_sha256: string; // the mandate hash the certificate carries
+  receipts_given: boolean;
+  accepted: Map<string, "agent" | "gateway">; // sha256 of each receipt line whose signature verified, and with which of the certificate's keys
+  hidden_fields: number; // mandate or other fields that are hidden and were not disclosed for this check
+  revocation: { given: boolean; verified: boolean; listed: boolean; updated?: string; next_update?: string }; // verified: signature, issuer and log head hold
+  log: { given: boolean; verified: boolean; issue_entry: boolean; revoke_entry: boolean; renewed_on?: string }; // issue_entry: an entry for this serial and certificate hash
+}
+const CHECK_FACTS = new WeakMap<CertCheck, CertCheckFacts>();
+export const certCheckFacts = (c: CertCheck): CertCheckFacts | undefined => CHECK_FACTS.get(c);
+
 export interface VerifyOptions {
   roots: string[];
   rootsSource?: "pinned" | "override";
@@ -1289,11 +1311,40 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const m = AGENT_ID_RE.exec(cert.agent.id);
   if (!m || m[1] !== cert.operator.domain) add("bad_format", "agent id domain does not match operator.domain");
 
+  // Facts only (CertCheckFacts): nothing below reads them.
+  const fp = (pem: unknown) => {
+    try {
+      return typeof pem === "string" ? keyFingerprint(pem) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const sdFields = (cert as unknown as { _sd?: unknown })._sd;
+  const facts: CertCheckFacts = {
+    check_ms: o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now(),
+    self_declared: cert.level === "self_declared",
+    signature_verified: false,
+    issuer_trusted: false,
+    receipt_key_sha256: fp(cert.agent.receipt_key),
+    gateway_key_sha256: fp(cert.agent.gateway_key),
+    mandate_sha256: cert.mandate.sha256,
+    receipts_given: !!o.receipts,
+    accepted: new Map(),
+    hidden_fields: o.mandate ? o.mandate.hidden : Array.isArray(sdFields) ? sdFields.length : 0,
+    revocation: { given: !!o.revoked, verified: false, listed: false },
+    log: { given: !!o.log, verified: false, issue_entry: false, revoke_entry: false },
+  };
+  const withFacts = (c: CertCheck): CertCheck => {
+    CHECK_FACTS.set(c, facts);
+    return c;
+  };
+
   let receipts: CertCheck["receipts"];
   let retest_due = false;
   const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
   if (o.receipts) {
     receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers);
+    for (const [line, signer] of signers) if (signer) facts.accepted.set(sha(line), signer);
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
@@ -1353,9 +1404,10 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   };
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
+    facts.signature_verified = verifySealed(cert.agent.receipt_key, cert, { allowP256: true });
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...actsOf() };
+    return withFacts({ valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...actsOf() });
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
@@ -1365,10 +1417,13 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const pub = key.ok ? key.key.public_key : key.key?.public_key;
   if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
   if (key.ok && key.key.role === "auditor" && cert.auditor.id !== key.key.auditor) add("untrusted_issuer", `key ${key.key.key_id} belongs to ${key.key.auditor}, not ${cert.auditor.id}`);
+  facts.signature_verified = !!pub && verifySealed(pub, cert);
+  facts.issuer_trusted = key.ok && !(key.key.role === "auditor" && cert.auditor.id !== key.key.auditor);
 
   if (o.revoked) {
     const r = verifyRevocations(o.revoked, o.issuer, o.roots);
     const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
+    if (r.ok) facts.revocation = { given: true, verified: !head, listed: o.revoked.entries.some((e) => e.serial === cert.serial), updated: o.revoked.updated, next_update: o.revoked.next_update };
     if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
     else {
       revokedOk = o.revoked;
@@ -1405,10 +1460,12 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       // The log is append-only and signed line by line: a revoke entry there counts even when an
       // older revocation list (from before the revocation) is served.
       const rev = l.entries.find((e) => e.event === "revoke" && e.serial === cert.serial);
+      facts.log = { given: true, verified: true, issue_entry: l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h), revoke_entry: !!rev };
       if (rev) add("revoked", `revoke entry in the log${(rev as { reason?: string }).reason ? ` (${(rev as { reason?: string }).reason})` : ""}`);
       const trustedRenew = (e: (typeof l.entries)[number]) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial);
       const by = l.entries.find((e) => e.event === "renew" && e.renews === cert.serial && trustedRenew(e));
       if (by) {
+        facts.log.renewed_on = by.ts.slice(0, 10);
         add("superseded", `renewed as ${by?.serial}${by?.reason ? ` (${by.reason})` : ""} on ${by?.ts.slice(0, 10)}: verify that certificate`);
       }
     }
@@ -1430,7 +1487,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
   const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}), ...actsOf() };
+  return withFacts({ valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}), ...actsOf() });
 }
 
 
