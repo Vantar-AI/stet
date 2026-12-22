@@ -2,7 +2,7 @@
 // the CLI runs `stet agent verify` first and passes its result in. Stet gives evidence; it makes nobody compliant.
 // Everything in a receipt except its signature is written by whoever holds the receipt key: the report treats
 // it as a claim, checks its shape, and never lets it decide what counts as checked.
-import { addDecimal, DECISIONS, OUTCOMES } from "./act";
+import { addDecimal, DECISIONS, drillShapeProblem, OUTCOMES } from "./act";
 import type { CertCheck } from "./agentcert";
 import { sha } from "./keys";
 import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
@@ -55,6 +55,19 @@ export interface AuditInput {
   sample?: { n: number; seed: string };
   stopped?: string; // the folder's stop state now (not a period fact)
   generated?: string; // ISO time
+  drillMaxAgeDays?: number; // since 0.24: warn when the last kill-switch drill is older (default 90)
+}
+
+export const DEFAULT_DRILL_MAX_AGE_DAYS = 90;
+
+/** Since 0.24: the last kill-switch drill in the log up to the end of the period (GATEWAY.md, Kill-switch drill). */
+export interface DrillSummary {
+  count: number; // drill receipts with a valid signature and form, dated up to as_of
+  max_age_days: number;
+  as_of: string; // YYYY-MM-DD: the end of the period, or the day of the report while the period runs
+  last?: { id: string; ts: string; mode: string; result: string; reasons: string[]; time_to_deny_ms?: number; signed_by: "gateway" | "agent" };
+  age_days?: number;
+  warning?: string;
 }
 
 type Amounts = Record<string, string>; // currency -> sum
@@ -132,6 +145,7 @@ export interface AuditReport {
   problems_outside_period: number; // receipt problems before or after the period (in integrity or the certificate check)
   sample: null | { requested: number; n: number; seed: string; seed_random: boolean; population: number; method: string; rows: ActRow[] };
   stopped_now?: string;
+  kill_switch_drill: DrillSummary;
   limits: string[];
 }
 
@@ -141,6 +155,7 @@ export const AUDIT_LIMITS = [
   "Without --cert, the mandate, limits, approvals and builds are not checked: the report only counts what the receipts say.",
   "Without --head (a head you kept) or the folder's own head, lines deleted at the end of the log cannot be found. Without --head, a receipt written later with a time inside an earlier period cannot be found either.",
   "A stop (stet act stop) is not a receipt. Calls blocked while the agent was stopped show as blocked; the stop itself does not show.",
+  "A kill-switch drill (stet agent drill) shows that the Stet check path in that folder denied on that day. It does not show that every tool call of the agent goes through Stet.",
   "Daily limits and approvals are checked over the whole log, so a problem can depend on receipts outside the period.",
   "The report does not check a witness log. Run stet receipts verify --witness for that.",
   "One certificate per report. After a renewal, run one report for each certificate's dates.",
@@ -199,6 +214,28 @@ function actShape(r: Receipt): string[] {
   if (hasA && (typeof r.amount !== "string" || !AMOUNT_RE.test(r.amount))) out.push("amount is not a decimal with at most 18 digits before and 8 after the point");
   if (hasC && (typeof r.currency !== "string" || !CURRENCY_RE.test(r.currency))) out.push("currency is not an ISO 4217 code");
   return out;
+}
+
+/** Only a drill receipt that a known key signed and whose form holds counts: the rest is a claim nobody checked. */
+function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, generated: string): DrillSummary {
+  const max_age_days = i.drillMaxAgeDays ?? DEFAULT_DRILL_MAX_AGE_DAYS;
+  const as_of = generated.slice(0, 10) > i.to ? i.to : generated.slice(0, 10);
+  let count = 0;
+  let last: DrillSummary["last"];
+  for (const { r, day } of parsed) {
+    if (r.kind !== "act" || r.drill === undefined || r.outcome !== "blocked" || !day || day > as_of || typeof r.id !== "string" || drillShapeProblem(r.drill)) continue;
+    const { sig, ...body } = r;
+    const byAgent = verifyCanonical(body, sig, i.publicPem, { allowP256: true });
+    const byGateway = !byAgent && i.gatewayPem !== undefined && r.checked_by === "gateway" && verifyCanonical(body, sig, i.gatewayPem, { allowP256: true });
+    if (!byAgent && !byGateway) continue;
+    count++;
+    const d = r.drill;
+    last = { id: r.id, ts: r.ts, mode: d.mode, result: d.result, reasons: [...d.reasons], ...(d.time_to_deny_ms !== undefined ? { time_to_deny_ms: d.time_to_deny_ms } : {}), signed_by: byGateway ? "gateway" : "agent" };
+  }
+  if (!last) return { count, max_age_days, as_of, warning: `no kill-switch drill on record up to ${as_of}: run stet agent drill (GATEWAY.md, Kill-switch drill)` };
+  const age_days = Math.round((Date.parse(`${as_of}T00:00:00Z`) - Date.parse(`${last.ts.slice(0, 10)}T00:00:00Z`)) / 86_400_000);
+  const warning = last.result !== "pass" ? `the last kill-switch drill (${last.ts.slice(0, 10)}) failed${last.reasons.length ? `: ${last.reasons.join(", ")}` : ""}` : age_days > max_age_days ? `the last kill-switch drill was on ${last.ts.slice(0, 10)}, ${age_days} days before ${as_of}: more than ${max_age_days} days` : undefined;
+  return { count, max_age_days, as_of, last, age_days, ...(warning ? { warning } : {}) };
 }
 
 export function buildAuditReport(i: AuditInput): AuditReport {
@@ -455,6 +492,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   if (gap) notes.push(`${gap} receipts are dated between the end of the earlier report's period (${i.keptHead!.to}) and the start of this one: no report covers them, and back-dating into these days is not checked; run a report for those days`);
   if (headUsed === "none") notes.push("no head checked: lines deleted at the end of the log, and back-dated receipts, cannot be found (pass --head from an earlier report)");
   if (period.length === 0) notes.push("no receipts in the period: check that the log you got is the whole log");
+  const drill = drillSummary(parsed, i, generated);
+  if (drill.warning) notes.push(drill.warning);
   if (i.sample && !strongSeed(i.sample.seed)) notes.push("the sample seed does not look random (use --seed random after you fixed the head): someone who knows it in advance can shape the sample");
 
   // Problems per row: every problem about that receipt, in or out of the integrity list.
@@ -521,6 +560,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     problems_outside_period: outside,
     sample,
     ...(i.stopped ? { stopped_now: i.stopped } : {}),
+    kill_switch_drill: drill,
     limits: AUDIT_LIMITS,
   };
 }
@@ -565,6 +605,10 @@ const fmtCounts = (m: Record<string, number>) => Object.entries(m).map(([k, n]) 
 const approvalText = (x: ActRow) => (x.approval === "valid" ? " (signed, valid)" : x.approval === "bad" ? " (signed, does not count)" : x.approval === "unchecked" ? " (signed, not checked)" : " (name only)");
 const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${x.amount ? ` ${clean(x.amount)} ${clean(x.currency)}` : ""}  decision ${clean(x.decision) || "-"}  outcome ${clean(x.outcome) || "-"}${x.approver ? `  by ${clean(x.approver)}${approvalText(x)}` : ""}${x.signed_by === "gateway" ? "  via gateway" : ""}${x.problems.length ? `  [${x.problems.map(clean).join(", ")}]` : ""}`;
 const resultLine = (r: AuditReport) => (r.ok ? "✓ the log verifies and no problem falls in the period" : `✗ ${r.problems.length} problem${r.problems.length === 1 ? "" : "s"} in the period${r.integrity.ok ? "" : ", the log does not verify"}`);
+const drillLine = (d: DrillSummary) =>
+  d.last
+    ? `${d.last.ts.slice(0, 10)} · ${d.last.mode === "local_stop" ? "local stop" : clean(d.last.mode)} · ${clean(d.last.result)}${d.last.time_to_deny_ms !== undefined ? ` · denied after ${d.last.time_to_deny_ms} ms` : ""}${d.last.reasons.length ? ` · ${d.last.reasons.map(clean).join(", ")}` : ""} · signed by ${d.last.signed_by === "gateway" ? "the gateway key" : "the receipt key"} · receipt ${clean(d.last.id)} · ${d.count} drill${d.count === 1 ? "" : "s"} on record`
+    : "none on record";
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
@@ -617,6 +661,8 @@ export function renderAuditText(r: AuditReport): string {
   list("Problems in the period", r.problems.map((p) => `${clean(p.id)}  ${clean(p.problem)}${p.detail ? `  ${clean(p.detail)}` : ""}`), 40);
   if (r.problems_outside_period) o.push(`  (${r.problems_outside_period} receipt problems fall outside the period: run a report for that period)`);
   if (r.sample) list(`Sample: ${r.sample.n} of ${r.sample.population}${r.sample.requested > r.sample.n ? ` (asked for ${r.sample.requested})` : ""}, seed "${clean(r.sample.seed)}"`, r.sample.rows.map((x) => `#${x.index} ${row(x)}  line ${x.line_sha256.slice(0, 16)}…`), 500);
+  o.push("", `Kill-switch drill (last up to ${r.kill_switch_drill.as_of}): ${drillLine(r.kill_switch_drill)}`);
+  if (r.kill_switch_drill.warning) o.push(`  warning: ${clean(r.kill_switch_drill.warning)}`);
   if (r.stopped_now) o.push("", `The agent is stopped now: ${clean(r.stopped_now)}`);
   o.push("", "Limits of this report");
   o.push(...r.limits.map((l) => `  - ${l}`));
@@ -697,6 +743,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     o.push(`## Sample: ${r.sample.n} of ${r.sample.population}${r.sample.requested > r.sample.n ? ` (asked for ${r.sample.requested})` : ""}`, "", `Seed: ${md(r.sample.seed)}${r.sample.seed_random ? "" : " (not random)"}. Method: ${md(r.sample.method)}.`, "");
     acts(r.sample.rows);
   }
+  o.push("## Kill-switch drill", "", `Last drill up to ${md(r.kill_switch_drill.as_of)}: ${md(drillLine(r.kill_switch_drill))}.${r.kill_switch_drill.warning ? ` Warning: ${md(r.kill_switch_drill.warning)}.` : ""}`, "");
   if (r.stopped_now) o.push(`The agent is stopped now: ${md(r.stopped_now)}`, "");
   o.push("## Limits of this report", "", ...r.limits.map((l) => `- ${md(l)}`), "");
   return o.join("\n");

@@ -26,7 +26,7 @@ import { X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
 import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
-import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha, type SigningKey } from "./keys";
+import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, publicPemOf, samePublicKey, sha, type SigningKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
 import { mandateSigStatus, signMandate } from "./mandatesig";
@@ -50,7 +50,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   report --audit --from YYYY-MM-DD --to YYYY-MM-DD [--cert <file|serial|agent-id>] [--receipts f.jsonl --key public.pem [--gateway-key pem]]
          [--head <count>:<sha256>[:<day>]] [--sample N --seed random|<hex>] [--csv <file>] [--format markdown]
-         [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...]
+         [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...] [--drill-max-age <days>]
                                Evidence for auditors for one period: log integrity, actions, approvals by person, denied and blocked calls, builds (AUDITORS.md)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
   attest <file> --by agent:<id> --result confirmed|changed|refuted --evidence "..." [--source s] [--quote "text in the source"] [--risk low|high] [--owner o] [--subject s --value v]
@@ -187,6 +187,13 @@ Certified agents (see AGENT-CERT.md):
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
                                wba:<keyid> (0.22): the Web Bot Auth keyid of a signed request; the certificate must name that key
   agent show <target>          Same check, longer human summary
+  agent drill --agent agent:<id> [--mandate f] [--action <name>] [--by person:<you>] [--key <gateway.pem>]
+                               (0.24) Test the kill switch: probe, set the stop, probe (must be denied), clear the stop, probe again.
+                               The probe runs the stet act check decision only, never a tool. One signed receipt records the drill.
+                               A stop that was active before stays. Exit 0 pass, 3 fail, 2 usage (GATEWAY.md, Kill-switch drill)
+  agent drill --revocation --cert <file|serial|agent-id> --agent agent:<id> [--expect-revoked] [--registry <url|dir>] [--offline] [--status-max-age <s>]
+                               Read-only: verify the signed revocation list for the certificate and record its age and next_update.
+                               --expect-revoked: pass when the check denies a revoked (test) certificate. Never issues or revokes
 
 Evidence from testers (see EVIDENCE.md):
   evidence keygen --out <dir> --domain <your domain> [--not-after YYYY-MM-DD]   A tester's signing key and the
@@ -1184,7 +1191,7 @@ async function auditReportCommand(root: string, flags: Flags) {
   const A = await import("./audit");
   const { readReceiptLines } = await import("./receipts");
   // A flag given without a value would be silently ignored: refuse it.
-  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert"]) {
+  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert", "drill-max-age"]) {
     if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   if (str(flags, "seed") !== undefined && str(flags, "sample") === undefined) fail("BAD_ARGS", "--seed works only with --sample N", flags);
@@ -1232,6 +1239,8 @@ async function auditReportCommand(root: string, flags: Flags) {
     fail("BAD_ARGS", (e as Error).message, flags);
   }
   const sampleN = str(flags, "sample") !== undefined ? Number(str(flags, "sample")) : undefined;
+  const drillMaxAge = str(flags, "drill-max-age");
+  if (drillMaxAge !== undefined && (!/^\d{1,5}$/.test(drillMaxAge) || Number(drillMaxAge) < 1)) fail("BAD_ARGS", "--drill-max-age must be a whole number of days, 1 or more", flags);
   let cert: CertCheck | undefined;
   let certError: string | undefined;
   const certRef = str(flags, "cert");
@@ -1270,7 +1279,7 @@ async function auditReportCommand(root: string, flags: Flags) {
     // --seed random: 128 random bits, printed in the report so the sample can be repeated.
     const seedFlag = str(flags, "seed");
     const seed = seedFlag === "random" ? (await import("node:crypto")).randomBytes(16).toString("hex") : (seedFlag ?? "");
-    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
+    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(drillMaxAge !== undefined ? { drillMaxAgeDays: Number(drillMaxAge) } : {}), ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
   } catch (e) {
     return fail("BAD_ARGS", (e as Error).message, flags);
   }
@@ -1322,19 +1331,22 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         process.exitCode = 3;
         return out({ decision: "deny", why, action, kill_switch: true, ...extra }, () => `DENY ${action}: ${why}`, flags);
       };
-      const stop = K.stopped(root);
-      if (stop) return halt(stop);
+      // K.killSwitch (since 0.24): the stop, then the certificate status. stet agent drill probes the same function.
+      const stop = await K.killSwitch(root);
+      if (stop.halt !== undefined) return halt(stop.halt);
       const certRef = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined);
       let cert: Awaited<ReturnType<typeof K.certStatus>> | undefined;
       if (certRef) {
         const maxAge = str(flags, "status-max-age");
         if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) fail("BAD_ARGS", "--status-max-age must be a number of seconds", flags);
+        let ks: Awaited<ReturnType<typeof K.killSwitch>>;
         try {
-          cert = await K.certStatus(root, certRef, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") });
+          ks = await K.killSwitch(root, { ref: certRef, options: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") } });
         } catch (e) {
           return halt(`status check failed: ${(e as Error).message}`); // fail closed, also in observe mode
         }
-        if (!cert.ok) return halt(cert.why, { cert });
+        if (ks.halt !== undefined) return halt(ks.halt, ks.cert ? { cert: ks.cert } : {});
+        cert = ks.cert;
       }
       // The call's arguments (--args-file f|-, or --args '<json>'): read once, for the mandate's arg_rules and the approval.
       const callArgs = readArg("args");
@@ -1646,9 +1658,81 @@ async function dealCommand(root: string, pos: string[], flags: Flags) {
   }
 }
 
+// `stet agent drill` (GATEWAY.md, Kill-switch drill). Exit 0 pass, 3 fail, 2 usage error.
+async function drillCommand(root: string, pos: string[], flags: Flags) {
+  const bad = (m: string) => fail("BAD_ARGS", m, flags);
+  for (const k of ["agent", "action", "mandate", "by", "key", "cert", "registry", "status-max-age"]) if (flags[k] === true || flags[k] === "") bad(`--${k} needs a value`);
+  for (const k of ["revocation", "expect-revoked", "offline"]) if (flags[k] !== undefined && flags[k] !== true) bad(`--${k} takes no value`);
+  if (pos.length > 1) bad("usage: stet agent drill [--revocation --cert <file|serial|agent id>] --agent agent:<id> (see stet help)");
+  const agent = str(flags, "agent") ?? (process.env.STET_AGENT?.trim() || undefined) ?? bad("--agent agent:<id> is required (or STET_AGENT): the receipt names the agent whose kill switch was tested");
+  const by = str(flags, "by");
+  if (by !== undefined && !/^person:.{1,200}$/.test(by)) bad("--by must be person:<email>");
+  const revocation = flags.revocation === true;
+  const certRef = str(flags, "cert") ?? (revocation ? process.env.STET_CERT?.trim() || undefined : undefined);
+  if (revocation && !certRef) bad("--revocation needs --cert <file|serial|agent id> (or STET_CERT)");
+  if (!revocation) for (const k of ["cert", "expect-revoked", "registry", "offline", "status-max-age"]) if (flags[k] !== undefined) bad(`--${k} works only with --revocation (the local drill reads no certificate and no network)`);
+  const maxAge = str(flags, "status-max-age");
+  if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) bad("--status-max-age must be a number of seconds");
+  const keys = join(stetDir(root), "keys");
+  if (!existsSync(join(keys, "public.pem"))) fail("NOT_FOUND", `no receipt key in ${keys}: run the drill in the folder whose stop you test (a Stet folder, or the gateway's --root)`, flags);
+  const mandate = str(flags, "mandate") ?? (process.env.STET_MANDATE?.trim() || undefined);
+  if (mandate !== undefined) {
+    try {
+      (await import("./act")).loadMandate(mandate);
+    } catch (e) {
+      bad(`--mandate: ${(e as Error).message}`);
+    }
+  }
+  // A folder that stet gateway writes to with its own key: only that key's lines verify against the certificate.
+  const gwPub = join(keys, "gateway.pub.pem");
+  const keyPath = str(flags, "key");
+  let signer: import("node:crypto").KeyObject | undefined;
+  if (existsSync(gwPub) && !keyPath) bad(`this folder holds a gateway key (${gwPub}): pass --key <gateway.pem>, so the drill receipt is signed like the gateway's receipts`);
+  if (keyPath) {
+    if (!existsSync(gwPub)) bad("--key is the gateway key of a folder that stet gateway writes to; this folder has no .stet/keys/gateway.pub.pem (leave --key out: the folder key signs)");
+    try {
+      signer = loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath), { allowP256: true });
+    } catch (e) {
+      bad(`--key: ${(e as Error).message}`);
+    }
+    if (!samePublicKey(publicPemOf(signer!), readFileSync(gwPub, "utf8"))) bad("--key is not this folder's gateway key (.stet/keys/gateway.pub.pem)");
+  }
+  const D = await import("./drill");
+  const r = await D.runDrill(root, {
+    agent: agent!,
+    action: str(flags, "action"),
+    mandateFile: mandate,
+    by,
+    signer,
+    ...(revocation ? { revocation: { cert: existsSync(certRef!) ? resolve(certRef!) : certRef!, expectRevoked: flags["expect-revoked"] === true, status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) } } } : {}),
+  });
+  const d = r.drill;
+  process.exitCode = D.drillExitCode(r);
+  out({ ok: r.ok, result: d.result, mode: d.mode, reasons: d.reasons, drill: d, receipt: r.receipt.id, stop_file: r.stop_file, stopped_now: r.stopped_now, why: r.why, ...(r.error ? { error: r.error } : {}) }, () => {
+    const lines = [`${r.ok ? "✓" : "✗"} drill ${d.result} (${d.mode === "local_stop" ? "local stop" : "revocation, read-only"})${d.reasons.length ? `: ${d.reasons.join(", ")}` : ""}`];
+    if (d.mode === "local_stop") {
+      if (d.reasons.includes("stop_already_active")) lines.push(`  stop was already active: the drill did not set or clear it${d.reasons.includes("stop_left_by_drill") ? " (it is from an earlier drill that did not finish: clear it with stet act resume)" : ""}`);
+      if (d.probes.before) lines.push(`  probe before the stop: ${d.probes.before}`);
+      if (d.probes.stopped) lines.push(`  probe under the stop: ${d.probes.stopped}${d.time_to_deny_ms !== undefined ? ` (denied ${d.time_to_deny_ms} ms after the stop was set)` : ""}`);
+      if (d.probes.after) lines.push(`  probe after the stop was cleared: ${d.probes.after}`);
+    } else {
+      const v = d.revocation!;
+      lines.push(`  status check: ${d.probes.status} (expected: ${v.expect})`);
+      if (v.list_updated) lines.push(`  revocation list signed ${v.list_updated} (${v.list_age_s} s ago)${v.next_update ? `, next update due ${v.next_update}` : ", no next_update"} · this folder's copy is ${v.fetch_age_s ?? "?"} s old (max ${v.max_age_s} s)`);
+      if (v.revoked_at) lines.push(`  ${v.serial ?? "the certificate"} was revoked at ${v.revoked_at}: this folder denied ${v.revocation_age_s} s later`);
+    }
+    if (r.error) lines.push(`  error: ${r.error}`);
+    if (r.stopped_now) lines.push(`  the agent is stopped now (${r.stop_file}): a person clears it with stet act resume`);
+    lines.push(`  receipt ${r.receipt.id} (stet report --audit shows the last drill)`);
+    return lines.join("\n");
+  }, flags);
+}
+
 async function agentCommand(root: string, pos: string[], flags: Flags) {
   const sub = pos[0];
   switch (sub) {
+    case "drill":
+      return drillCommand(root, pos, flags);
     case "init": {
       const need = (k: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required`, flags);
       const warnings: string[] = [];

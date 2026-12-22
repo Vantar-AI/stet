@@ -12,7 +12,7 @@ import { compareDecimal } from "./deal";
 import { keyFingerprint, sha } from "./keys";
 import { loadPeople } from "./people";
 import { mandateSigProblem } from "./mandatesig";
-import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
+import { lastLine, readReceipts, writeReceipt, type DrillRecord, type Receipt } from "./receipts";
 import { today } from "./spec";
 
 export type Decision = "allow" | "ask" | "deny";
@@ -259,6 +259,8 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   onBehalfRequest?: unknown;
   // since 0.21 (RECEIPTS.md, Status at decision time): the revocation list the decision used (from certStatus)
   statusAsOf?: Receipt["status"];
+  // since 0.24 (GATEWAY.md, Kill-switch drill): the record of a drill. Only with outcome blocked.
+  drill?: DrillRecord;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -274,6 +276,41 @@ export function statusShapeProblem(s: unknown): string | undefined {
   if (!iso(x.fetched_at) || !iso(x.list_updated)) return "status.fetched_at and status.list_updated must be ISO times in UTC";
   if (typeof x.list_key !== "string" || !x.list_key || x.list_key.length > 200) return "status.list_key must be a key id";
   if (typeof x.list_sha256 !== "string" || !SHA256_HEX.test(x.list_sha256)) return "status.list_sha256 must be sha256 hex";
+  return undefined;
+}
+
+const DRILL_KEYS = ["mode", "started_at", "ended_at", "result", "reasons", "probes", "time_to_deny_ms", "restored", "by", "revocation"];
+const DRILL_REVOCATION_KEYS = ["expect", "max_age_s", "list_updated", "next_update", "list_age_s", "fetch_age_s", "serial", "revoked_at", "revocation_age_s"];
+const DRILL_CODE = /^[a-z0-9_]{1,64}$/;
+
+/** Since 0.24: the shape of an act receipt's `drill` (GATEWAY.md, Kill-switch drill). A string says what is wrong. */
+export function drillShapeProblem(d: unknown): string | undefined {
+  const x = d as Record<string, unknown> | null;
+  const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const iso = (v: unknown) => typeof v === "string" && ISO_UTC.test(v) && !Number.isNaN(Date.parse(v));
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!obj(x)) return "drill must be an object";
+  const extra = Object.keys(x).filter((k) => !DRILL_KEYS.includes(k));
+  if (extra.length) return `drill has unknown members: ${extra.join(", ")}`;
+  if (x.mode !== "local_stop" && x.mode !== "revocation") return "drill.mode must be local_stop or revocation";
+  if (!iso(x.started_at) || !iso(x.ended_at) || Date.parse(x.started_at as string) > Date.parse(x.ended_at as string)) return "drill.started_at and drill.ended_at must be ISO times in UTC, in order";
+  if (x.result !== "pass" && x.result !== "fail") return "drill.result must be pass or fail";
+  if (!Array.isArray(x.reasons) || x.reasons.length > 32 || !x.reasons.every((r) => typeof r === "string" && DRILL_CODE.test(r))) return "drill.reasons must be a list of reason codes";
+  if (!obj(x.probes) || !Object.entries(x.probes).every(([k, v]) => ["before", "stopped", "after", "status"].includes(k) && typeof v === "string" && DRILL_CODE.test(v))) return "drill.probes must name a reason code for before, stopped, after or status";
+  if (x.time_to_deny_ms !== undefined && !count(x.time_to_deny_ms)) return "drill.time_to_deny_ms must be a whole number of milliseconds";
+  if (x.restored !== undefined && typeof x.restored !== "boolean") return "drill.restored must be true or false";
+  if (x.by !== undefined && (typeof x.by !== "string" || !/^person:.{1,200}$/.test(x.by))) return "drill.by must be person:<email>";
+  if ((x.mode === "revocation") !== (x.revocation !== undefined)) return "drill.revocation goes with mode revocation";
+  if (x.revocation !== undefined) {
+    const v = x.revocation;
+    if (!obj(v)) return "drill.revocation must be an object";
+    const more = Object.keys(v).filter((k) => !DRILL_REVOCATION_KEYS.includes(k));
+    if (more.length) return `drill.revocation has unknown members: ${more.join(", ")}`;
+    if (v.expect !== "good" && v.expect !== "revoked") return "drill.revocation.expect must be good or revoked";
+    for (const k of ["max_age_s", "list_age_s", "fetch_age_s", "revocation_age_s"]) if ((k === "max_age_s" || v[k] !== undefined) && !count(v[k])) return `drill.revocation.${k} must be a whole number of seconds`;
+    for (const k of ["list_updated", "next_update", "revoked_at"]) if (v[k] !== undefined && !iso(v[k])) return `drill.revocation.${k} must be an ISO time in UTC`;
+    if (v.serial !== undefined && (typeof v.serial !== "string" || v.serial.length > 64)) return "drill.revocation.serial must be a serial";
+  }
   return undefined;
 }
 
@@ -394,6 +431,11 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     const bad = statusShapeProblem(i.statusAsOf);
     if (bad) throw new Error(bad);
   }
+  if (i.drill !== undefined) {
+    const bad = drillShapeProblem(i.drill);
+    if (bad) throw new Error(bad);
+    if (i.outcome !== "blocked") throw new Error("a drill receipt has outcome blocked: the probe never runs a tool");
+  }
   if (!i.action) throw new Error("--action is required");
   if (!OUTCOMES.includes(i.outcome)) throw new Error(`--outcome must be one of ${OUTCOMES.join(", ")}`);
   if (!DECISIONS.includes(i.decision)) throw new Error(`--decision must be one of ${DECISIONS.join(", ")}`);
@@ -467,6 +509,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     ...(request ? { on_behalf_request: request } : {}),
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
     ...(i.statusAsOf !== undefined ? { status: i.statusAsOf } : {}),
+    ...(i.drill !== undefined ? { drill: i.drill } : {}),
   }, i.signer);
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
   if (requestIssues.length) throw new RequestNotKept(receipt, requestIssues);
@@ -609,6 +652,12 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       const bad = statusShapeProblem(r.status);
       if (bad) add("bad_act", bad);
       else if (Date.parse(r.status.fetched_at) > t) add("bad_act", "status.fetched_at is after ts");
+    }
+    // Since 0.24: the record of a kill-switch drill. The probe never runs, so the receipt must say blocked.
+    if (r.drill !== undefined) {
+      const bad = drillShapeProblem(r.drill);
+      if (bad) add("bad_act", bad);
+      else if (r.outcome !== "blocked") add("bad_act", "a receipt with drill must have outcome blocked");
     }
     // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
     let approved = false;

@@ -21,11 +21,14 @@ export const statusCachePath = (root: string) => join(stetDir(root), "cache", "s
  */
 export const peerCachePath = (root: string, registry: string) => join(stetDir(root), "cache", `peer-status-${sha(registry).slice(0, 16)}.json`);
 
-/** Stop every action of this agent until `stet act resume`. */
-export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): { file: string; stopped_at: string } {
+/**
+ * Stop every action of this agent until `stet act resume`.
+ * `exclusive` (since 0.24, stet agent drill): fail with EEXIST when a STOP file is there, never replace it.
+ */
+export function stopAgent(root: string, reason?: string, at = new Date().toISOString(), exclusive = false): { file: string; stopped_at: string } {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
+  writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n", exclusive ? { flag: "wx" } : {});
   return { file, stopped_at: at };
 }
 
@@ -147,6 +150,25 @@ export interface CertStatusOptions {
   // Since 0.15 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
   // agent id, Stet issued (never self-declared) and hide no fields; the receipt key is not compared with this folder's.
   peer?: string;
+}
+
+/** What the kill switch said: `halt` is why the call is denied; `cert` is the certificate status when one was checked. */
+export interface KillSwitch {
+  halt?: string;
+  reason?: "stopped" | "cert_invalid";
+  cert?: CertStatus;
+}
+
+/**
+ * The kill switch as `stet act check` runs it (RECEIPTS.md, Kill switch): the operator stop first, then, with a
+ * certificate, its status. Since 0.24 one function, so that `stet agent drill` probes the code that `act check` runs.
+ */
+export async function killSwitch(root: string, cert?: { ref: string; options?: CertStatusOptions }): Promise<KillSwitch> {
+  const stop = stopped(root);
+  if (stop) return { halt: stop, reason: "stopped" };
+  if (!cert) return {};
+  const s = await certStatus(root, cert.ref, cert.options);
+  return s.ok ? { cert: s } : { halt: s.why, reason: "cert_invalid", cert: s };
 }
 
 /**

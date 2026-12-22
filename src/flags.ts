@@ -38,11 +38,13 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "disclosures",
   "disclosures-out",
   "domain",
+  "drill-max-age", // report --audit (since 0.24)
   "enforce",
   "evidence",
   "evidence-keys",
   "executor-key",
   "expires",
+  "expect-revoked", // agent drill --revocation (since 0.24)
   "fetch",
   "file",
   "for",
@@ -128,6 +130,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "result-file",
   "result-sha256",
   "reveal",
+  "revocation", // agent drill (since 0.24)
   "revoked",
   "risk",
   "role",

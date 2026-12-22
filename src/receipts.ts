@@ -22,6 +22,33 @@ export interface FactRef {
   checked_by?: string;
 }
 
+/**
+ * Since 0.24, kind act: the record of one kill-switch drill (GATEWAY.md, Kill-switch drill). Written by
+ * `stet agent drill` only, on a receipt with outcome blocked (the probe never runs a tool).
+ */
+export interface DrillRecord {
+  mode: "local_stop" | "revocation";
+  started_at: string;
+  ended_at: string;
+  result: "pass" | "fail";
+  reasons: string[]; // reason codes: why it failed, and notes like stop_already_active
+  probes: { before?: string; stopped?: string; after?: string; status?: string }; // the reason code of each probe
+  time_to_deny_ms?: number; // local_stop: from writing the STOP file to the first denied probe
+  restored?: boolean; // local_stop: the stop is cleared and the earlier decision is back
+  by?: string; // who ran it, as given with --by (a claim; the signature names the key)
+  revocation?: {
+    expect: "good" | "revoked";
+    max_age_s: number; // --status-max-age: how long this folder uses its copy of the list
+    list_updated?: string;
+    next_update?: string;
+    list_age_s?: number; // now minus list_updated
+    fetch_age_s?: number; // age of this folder's copy of the list
+    serial?: string;
+    revoked_at?: string;
+    revocation_age_s?: number; // now minus revoked_at: how long after the revocation this folder denied
+  };
+}
+
 export interface Receipt {
   v: 1;
   id: string;
@@ -55,6 +82,7 @@ export interface Receipt {
   on_behalf_of?: string; // since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
   on_behalf_request?: OnBehalfRequest; // since 0.15: the requester's signed request for this call, when it signed one
   status?: { source: "registry" | "cache"; fetched_at: string; list_key: string; list_updated: string; list_sha256: string }; // since 0.21, kind act: the revocation list the decision used (RECEIPTS.md, Status at decision time)
+  drill?: DrillRecord; // since 0.24, kind act, outcome blocked: a kill-switch drill (GATEWAY.md, Kill-switch drill)
   seq?: number; // since 0.17, opt-in (receipts.seq): 0-based position of this line in the log, signed (RECEIPTS.md, Sequence numbers)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
   sig?: string; // ed25519 over canonical JSON of all other fields

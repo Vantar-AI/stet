@@ -40,7 +40,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), and `seq` (0.17, only with `receipts: { seq: true }`). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), `seq` (0.17, only with `receipts: { seq: true }`), `status` (0.21, gateway receipts) and `drill` (0.24, only written by `stet agent drill`). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -63,6 +63,8 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 | `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
+
+| `drill` | no | (0.24) The record of one kill-switch drill, written by `stet agent drill` on a receipt with outcome `blocked`: mode, start and end time, result, reason codes, the reason of each probe, the time from the stop to the first denied probe, and for a revocation drill the list's times. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024). A bad form, or another outcome than `blocked`, is `bad_act`. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
 
@@ -303,6 +305,8 @@ Status: the issuer document, the signed revocation list and the issuance log fro
 Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issuer document), plus certificates looked up by serial or agent id. Within `--status-max-age` seconds (default 300) the cache is used without reading the registry. Signatures are checked again every time the cache is read, so an edited list or log gives a deny, and `next_update` bounds how long a cached list counts. When the registry later serves an older signed list or a shorter log than the cache holds, the newer ones stay when they still verify with the served issuer document; else the check denies (`status_rollback`). `--offline` uses the cache only: no cache, or a cache older than `--status-max-age`, is a deny.
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
+
+Test it (since 0.24): `stet agent drill` sets the stop, checks that a probe is denied, clears the stop and writes one signed receipt with the result; `stet agent drill --revocation --cert <ref>` verifies the signed revocation list and records its age. A stop that was active before stays. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
 
 Limits:
 - A revocation takes up to `--status-max-age` seconds to stop the agent.
