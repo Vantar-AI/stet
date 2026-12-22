@@ -260,7 +260,9 @@
               "type": "string"
             },
             "human_approval_over": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^\\s*[0-9]+(\\.[0-9]{1,8})?\\s+[A-Z]{3}\\s*$",
+              "description": "\"<amount> <currency>\" like \"250.00 USD\""
             },
             "approvers": {
               "type": "array",

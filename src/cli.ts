@@ -1420,7 +1420,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         }
       }
       // --observe: report the decision but never block (shadow mode before you enforce).
-      if (!observe) process.exitCode = r.decision === "allow" || (r.decision === "ask" && approval?.approved_by) ? 0 : r.decision === "ask" ? 4 : 3;
+      // internal_error (since 0.24): the check itself failed. Never exit 0 for it, also in observe mode (as the gateway).
+      process.exitCode = A.checkExitCode(r, !!approval?.approved_by, observe);
       const said = approval?.approved_by ? `, signed approval by ${approval.approved_by}` : approval?.problems ? `, approval not valid: ${approval.problems.join("; ")}` : "";
       return out({ ...r, action, ...(approval ? { approval } : {}), ...(cert ? { cert } : {}), ...(observe ? { mode: "observe" } : {}) }, () => `${r.decision.toUpperCase()} ${action}: ${r.why}${said}${cert ? ` (${cert.why})` : ""}${observe ? " (observe mode: not blocked)" : ""}`, flags);
     }
@@ -1478,8 +1479,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       try {
         const text = readFileSync(resolve(exFile!), "utf8");
         if (text.trimStart().startsWith("{")) {
-          const d = JSON.parse(text) as { certificate?: { agent?: Record<string, unknown> }; agent?: Record<string, unknown> };
-          const ag = (d.certificate ?? d).agent ?? {};
+          // The same wrapper rule as stet agent verify (since 0.24): a presentation or a registry entry, nothing else.
+          const { unwrapCertificate } = await import("./disclose");
+          const ag = ((unwrapCertificate(JSON.parse(text)) as unknown as { agent?: unknown } | null)?.agent ?? {}) as Record<string, unknown>;
           exPem = String(ag.gateway_key ?? ag.receipt_key ?? "");
         } else exPem = text;
         exPem = keyFingerprint(exPem);
@@ -1519,6 +1521,10 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           forRequest = null; // the call ran: still write its receipt; the request is not kept (exit 1)
         }
       }
+      // Since 0.24: a warning, not a refusal, when --agent is not this folder's agent id (the call ran already; its
+      // receipt must exist). A certificate check then reports agent_name_differs, or agent_mismatch with an approval.
+      const ownAgent = (await import("./scitt")).defaultIssuer(root, undefined);
+      if (ownAgent && str(flags, "agent") && str(flags, "agent") !== ownAgent) console.error(`warning: --agent ${str(flags, "agent")} is not this folder's agent id ${ownAgent} (.stet/agent/request.json): the receipt will not match the certificate's agent`);
       let r: import("./receipts").Receipt;
       try {
         r = A.recordAction(root, {

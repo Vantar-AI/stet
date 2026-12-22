@@ -8,18 +8,22 @@
   "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"] },
   "additionalProperties": false,
   "properties": {
+    "$schema": { "type": "string", "description": "A note for editors. Not enforced, not in the certificate." },
+    "description": { "type": "string", "description": "A note for people. Not enforced, not in the certificate." },
+    "comment": { "type": "string", "description": "A note for people. Not enforced, not in the certificate." },
     "v": { "const": 1 },
     "type": { "const": "stet-mandate" },
     "agent": { "type": "string", "description": "agent:<domain>/<name>" },
-    "actions": { "type": "array", "items": { "type": "string" } },
+    "actions": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "limits": {
       "type": "array",
       "items": {
         "type": "object",
         "required": ["action", "currency"],
+        "anyOf": [{ "required": ["max_per_action"] }, { "required": ["max_per_day"] }],
         "additionalProperties": false,
         "properties": {
-          "action": { "type": "string" },
+          "action": { "type": "string", "minLength": 1 },
           "max_per_action": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
           "max_per_day": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
           "currency": { "type": "string", "pattern": "^[A-Z]{3}$", "description": "ISO 4217 code" }
@@ -94,7 +98,7 @@
             }
       }
     },
-    "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "description": "A real calendar day, YYYY-MM-DD" },
     "signed_by": { "type": "string", "description": "person:<email> of the responsible person" }
   }
 }

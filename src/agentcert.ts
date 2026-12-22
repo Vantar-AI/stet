@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
 import { certMandateSignature } from "./mandatesig";
-import { looksLikeStetMandate, mandatePartProblems, parseMandate } from "./mandate";
+import { claimsStetMandate, looksLikeStetMandate, mandatePartProblems, parseMandate } from "./mandate";
 import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
@@ -298,9 +298,13 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
   // A document that says it is a stet-mandate v1 goes through the strict parser (since 0.24): a key twice, an unknown
   // field or a value of the wrong type fails here, before a certificate names this mandate. Before, a mandate with
   // a typo got a certificate whose summary silently missed the limit.
-  const isStet = looksLikeStetMandate(text);
+  // Since 0.24 also a near-mandate: the format stet-mandate-v1 was asked for, or the text says "stet-mandate" (under
+  // a BOM, with type "stet-mandat"-like slips caught by the format flag, with "v": 2 or with `type` twice). Before,
+  // such a file became format "other" with no summary and no warning, and every receipt then verified.
+  const isStet = looksLikeStetMandate(text) || format === "stet-mandate-v1" || claimsStetMandate(text);
   const fmt = format ?? (isStet ? "stet-mandate-v1" : "other");
   if (!MANDATE_FORMATS.includes(fmt)) throw new Error(`--mandate-format must be one of ${MANDATE_FORMATS.join(", ")}`);
+  if (isStet && fmt !== "stet-mandate-v1") throw new Error(`${file} says it is a stet-mandate: it cannot be filed as --mandate-format ${fmt}`);
   let summary: MandateSummary | undefined;
   let signed_by: string | undefined;
   if (isStet) {
@@ -346,6 +350,7 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
   }
   const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
   // Since 0.20: a signed mandate (stet mandate sign) carries its signature into the request and the certificate.
+  if (!mandate.summary) input.warnings?.push(`the mandate is filed as format ${mandate.format}, by hash only: the certificate gets no summary, and act receipts cannot be checked against it (stet agent verify --receipts reports mandate_not_checkable)`);
   const signature = certMandateSignature(root, input.mandateFile, mandate.sha256);
   if (signature) mandate.signature = signature;
   const build = requestBuild(root, input.buildFile, mandate.sha256);
@@ -456,7 +461,7 @@ function requestMandateSigCheck(req: AgentRequest): void {
  * the wrong shape, so no certificate is signed that every verifier then calls bad_format.
  */
 function requestMandateShapeCheck(req: AgentRequest): void {
-  const p = mandatePartProblems(req?.mandate, false);
+  const p = mandatePartProblems(req?.mandate, { hidden: false, mode: "new" });
   if (p.length) throw new Error(`request: ${p.join("; ")}`);
 }
 
@@ -1021,7 +1026,8 @@ export function gatewayKeyProblem(key: unknown, receiptKey: unknown): string | u
 const TOP_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "facts", "receipts", "links", "evidence", "hardware", "inference", "checks", "auditor", "issued", "not_before", "expires", "status_uri", "issuer", "_sd", "sd_alg", "sig"];
 const REQUIRED_KEYS = ["v", "type", "serial", "level", "agent", "operator", "mandate", "checks", "auditor", "issued", "not_before", "expires", "issuer", "sig"];
 
-export function certShapeProblems(c: unknown): string[] {
+/** `warnings`: receives what was accepted only because the certificate is older than 0.24 (mandate.ts, legacy). */
+export function certShapeProblems(c: unknown, warnings?: string[]): string[] {
   if (!c || typeof c !== "object" || Array.isArray(c)) return ["not a JSON object"];
   const x = c as Record<string, unknown>;
   const p: string[] = [];
@@ -1064,7 +1070,7 @@ export function certShapeProblems(c: unknown): string[] {
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
   // Since 0.24 (AGENT-CERT.md, Unknown mandate fields): an unknown field in mandate or mandate.summary fails closed,
   // and actions, limits and human_approval_over are type-checked. A hidden field (_sd) may be summary.actions.
-  p.push(...mandatePartProblems(m, Array.isArray(x._sd) && x._sd.length > 0));
+  p.push(...mandatePartProblems(m, { hidden: Array.isArray(x._sd) && x._sd.length > 0, mode: "verify", issued: x.issued, warnings }));
   if (m?.signature !== undefined) {
     const s = m.signature as unknown as Record<string, unknown>;
     if (!s || typeof s !== "object" || Array.isArray(s)) p.push("mandate.signature must be an object");
@@ -1137,6 +1143,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
   const by = { gateway: 0, agent: 0 };
   let unproven = 0;
   const notVia: string[] = [];
+  const otherName: string[] = []; // act receipts that name another agent, without an approval or a signed request
   for (const line of lines) {
     let r: Receipt;
     try {
@@ -1153,7 +1160,12 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
     // Since 0.24: an act receipt must name the certificate's agent. Approvals and signed requests bind the receipt's
     // own `agent`, so without this a key holder could count an approval a person gave to another agent.
-    if (r.kind === "act" && r.agent !== cert.agent.id) problems.push({ id: r.id, problem: "agent_mismatch", detail: `the receipt names ${String(r.agent)}, the certificate is for ${cert.agent.id}` });
+    // Only where the binding matters (a signed approval or a signed request on the receipt): an old log whose
+    // receipts were recorded with another spelling of the agent name stays valid, with a warning.
+    if (r.kind === "act" && r.agent !== cert.agent.id) {
+      if (r.approval !== undefined || r.on_behalf_request !== undefined) problems.push({ id: r.id, problem: "agent_mismatch", detail: `the receipt names ${String(r.agent)}, the certificate is for ${cert.agent.id}` });
+      else otherName.push(r.id);
+    }
     acts.push(r);
     if (r.kind !== "act" || !signer) continue;
     if (signer === "gateway") by.gateway++;
@@ -1165,6 +1177,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     }
   }
   const warnings: string[] = [];
+  if (otherName.length) warnings.push(`agent_name_differs: ${otherName.length} act receipt${otherName.length === 1 ? " names" : "s name"} another agent than the certificate's ${cert.agent.id} (first ${otherName[0]}): record with --agent ${cert.agent.id}`);
   if (notVia.length) {
     const d = "the certificate names a gateway key, but this call was not checked by the gateway";
     if (cert.level === "audited") for (const id of notVia) problems.push({ id, problem: "not_via_gateway", detail: d });
@@ -1176,6 +1189,9 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     return k === "gateway" ? cert.agent.gateway_key : k === "agent" ? cert.agent.receipt_key : undefined;
   };
   problems.push(...actProblemsAll(summary, acts, warnings, requesters, signerKey));
+  // Since 0.24: without a mandate summary (format ap2-intent-mandate or other: stored by hash only) no act receipt can
+  // be checked against the mandate. That is a problem, never a silent ok.
+  if (!summary && hidden === 0 && acts.some((r) => r.kind === "act")) problems.push({ id: "certificate", problem: "mandate_not_checkable", detail: `the certificate has no mandate summary (format ${String(cert.mandate.format)}): its act receipts cannot be checked against the mandate` });
   if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
   return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}) };
 }
@@ -1280,7 +1296,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     if (!reasons.includes(r)) reasons.push(r);
     details.push(`${r}: ${d}`);
   };
-  const shape = certShapeProblems(cert);
+  const shape = certShapeProblems(cert, warnings);
   if (shape.length) {
     shape.forEach((s) => add("bad_format", s));
     if (o.act) warnings.push("acts not checked: the certificate format is invalid");

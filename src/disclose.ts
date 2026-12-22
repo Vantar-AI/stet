@@ -85,7 +85,7 @@ export const isPresentation = (v: unknown): v is Presentation => !!v && typeof v
 /**
  * The certificate inside a known wrapper, else the document itself (since 0.24, one rule for stet agent verify and
  * the kill switch). Known wrappers: a presentation, and a registry agent entry (`/v1/agents/<serial>.json`: no
- * `type`, its `serial` and `agent` are those of the certificate it holds). Any other document with a `certificate`
+ * `type`, and it names the `serial` and `agent` of the certificate it holds). Any other document with a `certificate`
  * member is returned as it is, so the format check refuses it (bad_format). Before, any object with a `certificate`
  * member was unwrapped whatever its type and whatever its own fields said.
  */
@@ -95,7 +95,9 @@ export function unwrapCertificate(v: unknown, o: { entryFields?: boolean } = {})
   if (!x || typeof x !== "object" || Array.isArray(x) || !x.certificate || typeof x.certificate !== "object") return v as AgentCert;
   const c = x.certificate;
   // entryFields false: the caller compares the certificate with what it looked up itself (killswitch.ts `bound`).
-  const fieldsOk = o.entryFields === false || ((x.serial === undefined || x.serial === c.serial) && (x.agent === undefined || x.agent === c.agent?.id));
+  // A registry entry names its serial and agent, and they are the certificate's. (Both must be there: a bare
+  // { certificate } is not a registry entry.)
+  const fieldsOk = o.entryFields === false || (typeof x.serial === "string" && x.serial === c.serial && typeof x.agent === "string" && x.agent === c.agent?.id);
   const entry = x.type === undefined && fieldsOk;
   return entry ? c : (v as AgentCert);
 }

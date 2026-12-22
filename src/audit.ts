@@ -420,9 +420,16 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   const otherKey = (i.cert?.receipts?.problems ?? []).filter((p) => p.problem === "bad_signature" && !p.detail && !logBadSig.has(p.id));
   if (otherKey.length) add({ id: "certificate", problem: "certificate_other_key", detail: `${otherKey.length} receipt${otherKey.length === 1 ? "" : "s"} in the log (first ${otherKey[0]!.id}) verify with the log's key but not with a key the certificate names: this is not the certificate of this log` }, false);
 
+  // Since 0.24: the same for the agent. A receipt with a signed approval or a signed on-behalf request that names
+  // another agent than the certificate: the certificate is another agent's (also when it has the same key). It counts
+  // whatever the period is. Another name on a receipt without those is a note (older logs wrote free names).
+  const otherAgent = (i.cert?.receipts?.problems ?? []).filter((p) => p.problem === "agent_mismatch");
+  if (otherAgent.length) add({ id: "certificate", problem: "certificate_other_agent", detail: `${otherAgent.length} receipt${otherAgent.length === 1 ? "" : "s"} with an approval or a signed request in the log (first ${otherAgent[0]!.id}) name another agent than the certificate${i.cert?.agent ? ` (${i.cert.agent})` : ""}: this is not the certificate of this agent` }, false);
+
   // ---------- certificate ----------
   let certificate: AuditReport["certificate"];
   const notes: string[] = [];
+  for (const w of i.cert?.receipts?.warnings ?? []) if (w.startsWith("agent_name_differs")) notes.push(w);
   if (i.cert) {
     const c = i.cert;
     const m = c.mandate;

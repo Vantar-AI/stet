@@ -207,6 +207,16 @@ export function sumDecimals(amounts: string[]): string {
   return total;
 }
 
+/**
+ * The exit code of stet act check: 0 allow (or ask with a valid signed approval), 4 ask, 3 deny. --observe reports
+ * and exits 0, but never for internal_error (since 0.24): then the check itself failed, and a caller in shadow mode
+ * must see that, as with the gateway.
+ */
+export function checkExitCode(r: Pick<Decided, "decision" | "code">, approved: boolean, observe: boolean): 0 | 3 | 4 {
+  if (observe && r.code !== "internal_error") return 0;
+  return r.decision === "allow" || (r.decision === "ask" && approved) ? 0 : r.decision === "ask" ? 4 : 3;
+}
+
 /** Sum of today's `act` receipts with outcome ok or unknown for this action and currency. */
 export function spentToday(root: string, action: string, currency: string | undefined, on = today()): string {
   const amounts: string[] = [];

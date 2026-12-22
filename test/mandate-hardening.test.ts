@@ -180,6 +180,7 @@ test("W3: two limits for one action are refused at load, by decide and in a cert
   expect(d.why).toContain("2 limits for refund");
   const cert = JSON.parse(readFileSync(join(VEC, "agent-cert", "valid.json"), "utf8")) as AgentCert;
   cert.mandate.summary!.limits = [...cert.mandate.summary!.limits!, { ...cert.mandate.summary!.limits![0]!, max_per_action: "99999.00" }];
+  cert.issued = "2027-02-01T00:00:00Z"; // before this date a 0.23 certificate keeps a second limit, with a warning (review M-001)
   expect(certShapeProblems(cert).join("; ")).toContain('mandate.summary.limits[1].action: a second limit for "issue_refund"');
 });
 
@@ -201,7 +202,7 @@ test("W9: unknown fields in a certificate's mandate and mandate.summary are bad_
   expect(problems((c) => (c.mandate.summary.limits = { action: "issue_refund" }))).toContain("mandate.summary.limits must be a list");
   expect(problems((c) => (c.mandate.summary.limits = [{ action: "issue_refund", currency: "USD", max_per_action: 250 }]))).toContain("mandate.summary.limits[0].max_per_action must be a decimal string");
   expect(problems((c) => (c.mandate.summary.limits = [{ action: "issue_refund", currency: "USD", max_per_action: "250.000000001" }]))).toContain("at most 8 decimals");
-  expect(problems((c) => (c.mandate.summary.limits = [{ action: "issue_refund", currency: "USD", per_call: "1.00" }]))).toContain('mandate.summary.limits[0]: unknown field "per_call"');
+  expect(problems((c) => ((c.issued = "2027-02-01T00:00:00Z"), (c.mandate.summary.limits = [{ action: "issue_refund", currency: "USD", per_call: "1.00" }])))).toContain('mandate.summary.limits[0]: unknown field "per_call"');
   expect(problems((c) => (c.mandate.summary.human_approval_over = "lots"))).toContain("mandate.summary.human_approval_over must be");
   expect(problems((c) => (c.mandate.summary = [] as never))).toContain("mandate.summary must be an object");
   // verify says bad_format (fail closed), never valid.

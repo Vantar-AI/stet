@@ -90,15 +90,60 @@ Every reader of a `stet-mandate` v1 uses one strict parser (`src/mandate.ts`): `
 
 - a key appears twice in one object, at any depth (before, the last one won);
 - a field is not in [schema/mandate.v1.schema.json](schema/mandate.v1.schema.json), at any level, for example `limit` for `limits` or `actoin` in a limit (before, it was ignored and the limit was gone);
-- a field has the wrong type; an amount (`max_per_action`, `max_per_day`, `human_approval_over`) is not a decimal with at most 8 decimals; a limit's `currency` is not three capital letters; `expires` is not `YYYY-MM-DD`;
+- a field has the wrong type; an amount (`max_per_action`, `max_per_day`, `human_approval_over`) is not a decimal with at most 8 decimals; a limit's `currency` is not three capital letters; `expires` is not a real day `YYYY-MM-DD` (`2027-02-31` and a timestamp are refused);
 - two `limits` entries name the same action (before, the first one won);
-- a limit, an `arg_rules` entry or an `on_behalf_actions` entry names an action that `actions` does not list (a rule that never applies).
+- a limit, a `tool_map` entry, an `arg_rules` entry or an `on_behalf_actions` entry names an action that `actions` does not list (a rule that never applies);
+- a limit sets neither `max_per_action` nor `max_per_day`; an action name is an empty string.
+
+Three top-level fields are notes for people and are allowed as strings: `$schema`, `description` and `comment`. They cannot change what is enforced, they are not copied into the certificate, and the mandate hash and signature cover them like every other byte. Notes anywhere else (inside a limit, for example) are refused.
 
 The bytes of a valid mandate are not changed, so its `sha256` and its signature stay the same. **Behaviour change:** a mandate with one of these mistakes was accepted before 0.24 and is now refused at load: `stet act check` ends with an error (hooks treat that as deny), the gateway does not start, `stet mandate verify` says `bad`, and `stet agent init` stops. Fix the field the message names. `agent` and `signed_by` are still not required at run time (the schema requires them).
 
+**Behaviour change, check before you upgrade.** These mandates loaded in 0.23 and stop loading in 0.24:
+
+| In the mandate | 0.23 | 0.24 |
+|---|---|---|
+| A free top-level field other than `$schema`, `description`, `comment` (for example `notes`, `owner`, `version`) | ignored | refused: `unknown field "notes"` |
+| A free field inside a limit, an approver or a `tool_map` entry (for example `"note": "agreed with finance"`) | ignored (and copied into the certificate for a limit) | refused |
+| A limit, `tool_map` entry, `arg_rules` entry or `on_behalf_actions` entry kept for an action that was removed from `actions` | ignored | refused: `"refund" is not in actions`. Remove the rule or put the action back |
+| `expires` as a timestamp (`2027-06-30T00:00:00Z`) or a day that does not exist | compared as text | refused: use `YYYY-MM-DD` |
+| Two limits for one action | the first one counted | refused: write one limit |
+| A limit with neither `max_per_action` nor `max_per_day` | a limit that limited nothing | refused |
+| An amount as a JSON number, or with more than 8 decimals | every check ended with an error | refused at load, with the field |
+| A file that says `stet-mandate` but is not a valid one (`"v": 2`, a byte order mark, `type` twice) | `stet agent init` filed it as format `other`, without a summary and without a warning | `stet agent init` stops with the reason |
+
+Run `stet mandate verify <file>` on each mandate before the upgrade: it names the field.
+
+### Certificates issued before 0.24
+
+0.23 and older copied `limits` from the mandate into the signed summary as written. So a certificate that is already issued may carry what 0.24 no longer issues. A verifier must not turn such a certificate invalid when 0.23 enforced it correctly. The rule is one constant, `LEGACY_SUMMARY_BEFORE = "2027-02-01T00:00:00Z"` in `src/mandate.ts`: for a certificate whose `issued` is before it, the verifier accepts the first three rows below and reports each as a warning (`stet agent verify` prints it, `--json` has it in `warnings`), never silently. From that `issued` time on, and for every new certificate (`stet agent init`, self-declared, issuer) at any date, all rows are `bad_format` or refused.
+
+| In `mandate.summary` of an issued certificate | 0.23.0 (measured) | 0.24, `issued` before the cut-off | 0.24, later |
+|---|---|---|---|
+| An unknown field inside a `limits[]` entry | limit enforced, receipts verified | valid, warning `limit entry has fields this verifier does not know: <names>` | `bad_format` |
+| Two limits for one action | the first one enforced | valid, warning; `--receipts` and `stet deal verify` check a receipt against every limit for the action (stricter than 0.23 when the second limit is lower) | `bad_format` |
+| `format: stet-mandate-v1` without a summary (0.23 made it with `--mandate-format stet-mandate-v1` on another file) | valid, receipts not checked | valid, warning; act receipts give `mandate_not_checkable` | `bad_format` |
+| An amount as a JSON number | every check and `--receipts` ended with an error; no call ran | `bad_format` | `bad_format` |
+| An amount with more than 8 decimals | the same error | `bad_format` | `bad_format` |
+| `human_approval_over` that does not parse | every call denied | `bad_format` | `bad_format` |
+
+An unknown field in `mandate` or directly in `mandate.summary` is `bad_format` at any date: 0.23 never copied one there.
+
+To see which files of a registry or a folder are affected before a release (read-only, no network):
+
+```
+bun scripts/cert-shape-scan.ts <folder> [--json]
+```
+
+It lists each certificate file with `problems` (`bad_format` with this version), the warnings, and `after_cutoff` (what the same certificate fails with when it is issued on or after the cut-off: fix the mandate before the next renewal). Exit code 1 when a file has problems.
+
+### A certificate without a mandate summary (since 0.24)
+
+Formats `ap2-intent-mandate` and `other` are stored by hash only: the certificate proves which document was agreed, and a verifier cannot read its rules. Before 0.24, `stet agent verify --receipts` said the receipts were fine for such a certificate, whatever the calls were. Since 0.24 it reports the problem `mandate_not_checkable` (id `certificate`) when the log has `act` receipts: signatures, the chain and the mandate hash are still checked, but nobody may read the result as "inside the mandate". Without `act` receipts nothing changes. `stet agent init` prints a warning when it files a mandate by hash only. A file whose text says `stet-mandate` is never filed by hash only: it must be a valid Stet mandate.
+
 ### Unknown mandate fields in a certificate (since 0.24)
 
-The same rule as for the rest of the certificate now holds for `mandate` and `mandate.summary`: an unknown field is `bad_format`. `summary.actions` must be a list of strings (it may be missing only when the certificate has hidden fields, `_sd`), `summary.limits` must be a list of limits with decimal amounts of at most 8 decimals and one entry per action, and `summary.human_approval_over` must read as `"<amount> <currency>"`. The issuer and `stet agent self-declare` refuse a request that breaks these rules.
+The same rule as for the rest of the certificate now holds for `mandate` and `mandate.summary`: an unknown field is `bad_format`. `summary.actions` must be a list of strings (it may be missing only when the certificate has hidden fields, `_sd`), `summary.limits` must be a list of limits with decimal amounts of at most 8 decimals and one entry per action (for certificates issued before 0.24 see [Certificates issued before 0.24](#certificates-issued-before-024)), and `summary.human_approval_over` must read as `"<amount> <currency>"`. The issuer and `stet agent self-declare` refuse a request that breaks these rules.
 
 Why: a verifier that ignores a summary field it does not know may ignore a restriction, and then call receipts fine that break it. What was true before: verifiers up to 0.23 did not check this in code (only the JSON schema said `additionalProperties: false`), so they ignore unknown summary fields; that is why `approvers`, `arg_rules` and `on_behalf` could be added without breaking them. From 0.24 on, a new field in `mandate` or `mandate.summary` is opt-in like every other certificate field: only written when the mandate sets it, with its minimum verifier named here, because verifiers from 0.24 on reject a certificate that carries a field they do not know. Every published vector (`test/vectors/agent-cert`, `test/vectors/mandate-sig`) and the opt-in field `mandate.signature` keep verifying unchanged.
 
@@ -180,7 +225,7 @@ The Stet root decides whose evidence counts for the audited level. The issuer do
 | If `agent.web_bot_auth` is set (online only): the operator's key directory lists that key | `wba_key_missing` |
 | The log verifies and has an `issue` or `renew` line with this serial and certificate hash | `not_in_log` |
 | `https://<operator.domain>/.well-known/stet-agent.json` lists the serial | `domain_mismatch` |
-| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. Since 0.24 an `act` receipt must name the certificate's agent (`agent_mismatch`): approvals and signed requests bind the receipt's own `agent`, so a receipt for another agent could carry an approval given to that agent. `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)). Since 0.13 an `act` receipt with `checked_by: "gateway"` may instead be signed by `agent.gateway_key`; with a gateway key in the certificate, an `act` receipt that ran without it is `not_via_gateway` (a problem at `audited`, a warning below) ([GATEWAY.md](GATEWAY.md#certificate-and-verify)) | `bad_receipts` |
+| With `--receipts`: every receipt is signed by `receipt_key`, the chain holds, and `mandate_sha256` (when present) equals `mandate.sha256`. Since 0.24 an `act` receipt that carries a signed approval or a signed on-behalf request must name the certificate's agent (`agent_mismatch`): approvals and signed requests bind the receipt's own `agent`, so a receipt for another agent could carry an approval given to that agent. An `act` receipt without those that names another agent is a warning (`agent_name_differs`), so an older log recorded with a free name (`--agent bot`) stays valid; `stet act record` prints a warning when `--agent` is not the folder's agent id and still writes the receipt (the call ran). A certificate without a mandate summary gives `mandate_not_checkable` when the log has `act` receipts ([above](#a-certificate-without-a-mandate-summary-since-024)). `act` receipts follow the mandate (problems `action_outside_mandate`, `over_limit`, `unapproved`, `bad_act`, and since 0.13 `approval_bad`, `approval_reused`, `ts_backwards`, `mandate_hidden`; see [RECEIPTS.md](RECEIPTS.md#actions-kind-act-since-012)). Since 0.13 an `act` receipt with `checked_by: "gateway"` may instead be signed by `agent.gateway_key`; with a gateway key in the certificate, an `act` receipt that ran without it is `not_via_gateway` (a problem at `audited`, a warning below) ([GATEWAY.md](GATEWAY.md#certificate-and-verify)) | `bad_receipts` |
 | Since 0.13, each statement in `evidence` (from `--evidence <dir>` or the operator's `.well-known`): key, signature, build, expiry and the tester's accreditation. Failures only at `audited` and only for accredited testers' statements, warnings otherwise. Online, a listed statement the operator does not serve is `evidence_missing`; offline it is the warning `evidence_unchecked` ([EVIDENCE.md](EVIDENCE.md#verify)) | `evidence_bad`, `evidence_expired`, `evidence_build_mismatch`, `evidence_missing` |
 | Since 0.20, if `mandate.signature` is set: it verifies with its `key` over the body in [Mandate](#mandate). Without it and with `signed_by`: the warning `mandate not signed` | `mandate_bad_signature` |
 | Level is self-declared | `self_declared` |
@@ -225,7 +270,7 @@ Each entry also has `ran`: `false` when the call was blocked or denied (it never
 
 Two different times: `not_revoked_at_act` uses the list and log the verifier holds **now** (what was true at `t`). `status_known_at_act` uses the list the gateway held **then** (what the gateway could know at `t`). A later revocation for `key_compromise` never makes an earlier action look clean: it is `unknown`.
 
-A file or URL may hold the certificate itself or one of two wrappers: a presentation (`stet-agent-presentation`) or a registry entry (`/v1/agents/<serial>.json`: no `type`, and its `serial` and `agent` are those of the certificate inside). Since 0.24 any other document with a `certificate` member is not unwrapped and is `bad_format`. Before, the inner certificate was checked whatever the outer document said about itself.
+A file or URL may hold the certificate itself or one of two wrappers: a presentation (`stet-agent-presentation`) or a registry entry (`/v1/agents/<serial>.json`: no `type`, and it names the `serial` and the `agent` of the certificate inside; both must be there). `stet gateway --peer-certs` and `stet act request --executor-key` use the same rule. Since 0.24 any other document with a `certificate` member is not unwrapped and is `bad_format`. Before, the inner certificate was checked whatever the outer document said about itself.
 
 ## Revocation
 
