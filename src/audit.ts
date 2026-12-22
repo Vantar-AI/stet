@@ -315,11 +315,6 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   let buildErrors = 0;
   let askWithout = 0;
   const signedBy = { gateway: 0, agent: 0, none: 0 };
-  // For the framework map only: act receipts that name the revocation list their decision used (status, since 0.21).
-  // Only from receipts whose own signature verifies (frameworkmap.ts uses them only when the whole log verifies too).
-  const statusSeen: { receipts: number; gateway: number; future: number; oldest_seconds?: number } = { receipts: 0, gateway: 0, future: 0 };
-  let hashedActs = 0;
-  let factReads = 0;
   const rows: ActRow[] = [];
   const own: Omit<AuditProblem, "in_period" | "scope">[] = [];
   const certValidFrom = i.cert?.not_before;
@@ -340,7 +335,6 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       builds.set(b, e);
     } else noBuild++;
     if (r.build_error !== undefined) buildErrors++;
-    if (r.kind === "read" && Array.isArray(r.facts) && r.facts.some((x) => x && typeof x === "object" && typeof x.sha256 === "string" && x.sha256 !== "")) factReads++;
     if (r.kind !== "act") continue;
 
     // Who really signed: the key that verifies, never the checked_by claim.
@@ -355,20 +349,6 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (renewedOn && day! > renewedOn) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after this certificate was renewed on ${renewedOn}: check it against the new certificate` });
     if (certValidTo && day! > certValidTo) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after the certificate expired (${certValidTo})` });
 
-    if (signer !== "none") {
-      if (str(r.args_sha256) || str(r.result_sha256)) hashedActs++;
-      // A status that names a list: a plain object with a list time that parses and a list hash. Anything else is not counted.
-      const st = r.status && typeof r.status === "object" && !Array.isArray(r.status) ? (r.status as unknown as Record<string, unknown>) : undefined;
-      const listAt = st && typeof st.list_updated === "string" && dayOf(st.list_updated) ? Date.parse(st.list_updated) : NaN;
-      if (st && !Number.isNaN(listAt) && typeof st.list_sha256 === "string" && /^[0-9a-f]{64}$/.test(st.list_sha256)) {
-        statusSeen.receipts++;
-        if (signer === "gateway") statusSeen.gateway++;
-        const decidedAt = Date.parse(dayOf(r.started_at) ? r.started_at! : r.ts);
-        const listAge = (decidedAt - listAt) / 1000;
-        if (!Number.isFinite(listAge) || listAge < 0) statusSeen.future++;
-        else statusSeen.oldest_seconds = Math.max(statusSeen.oldest_seconds ?? 0, listAge);
-      }
-    }
     const action = typeof r.action === "string" && r.action ? r.action : "(none)";
     const outcome = str(r.outcome);
     const decision = str(r.decision);
@@ -549,26 +529,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     limits: AUDIT_LIMITS,
   };
   if (i.framework !== undefined) {
-    const m = certOk ? i.cert!.mandate : undefined;
-    const rules = m?.arg_rules && typeof m.arg_rules === "object" ? Object.values(m.arg_rules) : [];
-    const asksPerson = (a: unknown) => !!a && typeof a === "object" && Object.values(a).some((rule) => !!rule && typeof rule === "object" && (rule as { on_fail?: unknown }).on_fail === "ask");
-    const cr = i.cert?.receipts;
-    const section = frameworkSection(i.framework, report, {
-      // Lines that do not verify with the key the certificate names, or name another mandate: the certificate is not this log's.
-      ...(cr ? { certReceipts: { ok: cr.ok, count: cr.count, not_bound: cr.problems.filter((p) => p.problem === "bad_signature" || p.problem === "mandate_mismatch").length, gateway: cr.checked_by?.gateway ?? 0, problems: [...new Set(cr.problems.map((p) => p.problem))] } } : {}),
-      // Over the whole log, whatever the dates: every line must name the certificate's agent for the certificate to be this log's.
-      lines: i.lines.length,
-      agentLines: typeof i.cert?.agent === "string" && i.cert.agent ? parsed.filter((p) => p.r.agent === i.cert!.agent).length : 0,
-      ...(renewedOn ? { renewedOn } : {}),
-      mandateSignature: certOk ? i.cert!.mandate_signature : undefined,
-      argRuleActions: rules.length,
-      askRuleActions: rules.filter(asksPerson).length,
-      signedOnlyActions: Object.values(m?.on_behalf_actions ?? {}).filter((x) => x === "signed_only").length,
-      status: statusSeen,
-      hashedActs,
-      factReads,
-      stopFile: i.stopFile === true,
-    });
+    // The section reads positive facts only (frameworkmap.ts, EvidenceFacts): it gets the raw lines and the check result.
+    const section = frameworkSection(i.framework, { report, totalLines: i.lines.length, all: parsed, period, cert: i.cert, stopFile: i.stopFile === true });
     // Keep `limits` last, as in a report without a framework.
     const { limits, ...rest } = report;
     return { ...rest, framework: section, limits };

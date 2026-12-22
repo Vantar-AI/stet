@@ -7,7 +7,7 @@ import { makeApproval } from "../src/approval";
 import { buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
 import { COVERAGES, FRAMEWORK_IDS, FRAMEWORKS, frameworkById } from "../src/frameworkmap";
 import { delegate, refreshRevocations, revokeCert } from "../src/issuer";
-import { generateEd25519, privateKeyFromPem } from "../src/keys";
+import { generateEd25519, privateKeyFromPem, sealWith } from "../src/keys";
 import { buildRegistry } from "../src/registry";
 import { readReceiptLines, writeReceipt, type Receipt } from "../src/receipts";
 
@@ -69,7 +69,7 @@ const receiptFile = () => {
  * before the period), with three sets of registry files: a fresh revocation list, a stale one, and one that revokes
  * the certificate. `args(set, cert)` gives the CLI arguments; pass `env` so the test root is trusted.
  */
-function issued(o: { gatewayKey?: string; renewOn?: string } = {}) {
+function issued(o: { gatewayKey?: string; renewOn?: string; hide?: string[] } = {}) {
   const state = join(tmp, "issuer-state");
   const root = generateEd25519();
   const issuing = generateEd25519();
@@ -85,7 +85,9 @@ function issued(o: { gatewayKey?: string; renewOn?: string } = {}) {
   };
   const issue = (folder: string, agent: string, domain: string, from: string, days: number, gatewayKey?: string) => issueIntoState(state, request(folder, agent, domain, gatewayKey), { level: "verified", checks, priv: key, registry: "https://registry.test", issued: from, days });
   const expired = issue(tmp, AGENT, "acme.com", "2026-06-01T00:00:00Z", 30); // first: the later one renews it
-  const cert = issue(tmp, AGENT, "acme.com", "2026-10-01T00:00:00Z", 365, o.gatewayKey);
+  const cert = o.hide
+    ? issueIntoState(state, request(tmp, AGENT, "acme.com", o.gatewayKey), { level: "verified", checks, priv: key, registry: "https://registry.test", issued: "2026-10-01T00:00:00Z", days: 365, hide: o.hide, onDisclosures: () => {} })
+    : issue(tmp, AGENT, "acme.com", "2026-10-01T00:00:00Z", 365, o.gatewayKey);
   const other = issue(join(tmp, "other-folder"), "agent:evil.com/other", "evil.com", "2026-10-01T00:00:00Z", 365);
   for (const [name, c] of [["cert", cert], ["other", other], ["expired", expired]] as const) writeFileSync(join(tmp, `${name}.json`), JSON.stringify(c));
   const dump = (name: string) => {
@@ -108,6 +110,7 @@ function issued(o: { gatewayKey?: string; renewOn?: string } = {}) {
   }
   return {
     cert,
+    key,
     env: { STET_TEST: "1", STET_TRUST_ROOTS: join(tmp, "root.pem") },
     args: (set: "reg-fresh" | "reg-stale" | "reg-revoked" | "reg-renewed", name: "cert" | "other" | "expired" = "cert") => ["--root", tmp, "--cert", join(tmp, `${name}.json`), "--issuer", join(tmp, set, "issuer.json"), "--revoked", join(tmp, set, "revoked.json"), "--log", join(tmp, set, "log.jsonl"), "--offline"],
   };
@@ -270,9 +273,9 @@ test("a Stet-issued certificate that holds and is tied to the log gives certific
   expect(c.exit).toBe(0);
   expect(c.r.certificate).toMatchObject({ status: "certified", valid: true });
   expect(c.found).toEqual(["IAM-AG-01", "IAM-AG-02", "IAM-AG-04", "GRC-AG-01"]);
-  expect(c.text("IAM-AG-01")).toContain("tied to this log: all 4 receipts of the whole log name its agent, and none fails the key it names");
+  expect(c.text("IAM-AG-01")).toContain("tied to this log: all 4 receipts of the whole log name its agent and verify with a key it names");
   expect(c.text("IAM-AG-02")).toContain("mandate in the certificate: 2 actions, 1 limit");
-  expect(c.text("IAM-AG-04")).toContain("revocation list read and verified for the certificate: not revoked on the check date |");
+  expect(c.text("IAM-AG-04")).toMatch(/revocation list read and verified \(updated \S+, next update \S+\): not revoked on the check date \|/);
   expect(c.text("GRC-AG-01")).toContain("the mandate makes a call wait for a person over 100.00 USD (1 approver with a key)");
   expect(c.text("GRC-AG-01")).toContain("1 signed approval checked and valid");
   expect(c.rows["LOG-AG-01"]!.in_folder).toBe(false); // coverage none: the raw log is context
@@ -286,7 +289,7 @@ test("F-005: a stale revocation list is not evidence for IAM-AG-04", () => {
   seed({ mandate_sha256: s.cert.mandate.sha256 });
   const c = cli(["--framework", "csa-agentic", ...s.args("reg-stale")], s.env);
   expect(c.rows["IAM-AG-04"]!.in_folder).toBe(false);
-  expect(c.text("IAM-AG-04")).toContain("the revocation list is stale, so it is not evidence");
+  expect(c.text("IAM-AG-04")).toContain("the revocation list is not fresh on the check date (updated 2026-11-01T00:00:00.000Z, next update 2026-11-02T00:00:00.000Z): not evidence");
   expect(c.found).toEqual(["IAM-AG-01", "IAM-AG-02", "GRC-AG-01"]);
 });
 
@@ -297,10 +300,10 @@ test("F-003/F-006: a revoked certificate gives no mandate evidence, and the repo
   expect(c.exit).toBe(1);
   expect(c.r.certificate.reasons).toContain("revoked");
   expect(c.found).toEqual(["IAM-AG-04", "SEF-AG-01"]);
-  expect(c.text("IAM-AG-04")).toContain("revocation list read and verified for the certificate: REVOKED on the check date |");
+  expect(c.text("IAM-AG-04")).toContain("revocation list read and verified: the certificate is REVOKED (also a revoke entry in the issuer's log) |");
   expect(c.text("IAM-AG-04")).not.toContain("revocation not checked");
   expect(c.text("SEF-AG-01")).toContain("the certificate is revoked (revocation list read and verified)");
-  expect(c.text("IAM-AG-02")).toContain("does not hold for this period (revoked): its mandate is not used as evidence");
+  expect(c.text("IAM-AG-02")).toContain("does not hold for this period (revoked): it is not used as evidence");
   expect(c.text("IAM-AG-01")).not.toContain("self-declared");
   // the approval was signed by a listed approver, but the certificate that lists her does not hold
   expect(c.text("GRC-AG-01")).toContain("0 signed approvals checked and valid");
@@ -313,7 +316,7 @@ test("F-003: a certificate that expired before the period gives no certificate o
   const c = cli(["--framework", "csa-agentic", ...s.args("reg-fresh", "expired")], s.env);
   expect(c.r.certificate.reasons).toContain("expired");
   for (const id of ["IAM-AG-01", "IAM-AG-02", "GRC-AG-01", "SEF-AG-01"]) expect(c.rows[id]!.in_folder).toBe(false);
-  expect(c.text("IAM-AG-02")).toContain("its mandate is not used as evidence");
+  expect(c.text("IAM-AG-02")).toContain("(expired): it is not used as evidence");
   // G-006: the fresh list is still read and verified for it, and the row says that the certificate expired
   expect(c.found).toEqual(["IAM-AG-04"]);
   expect(c.text("IAM-AG-04")).toContain("not revoked on the check date; the certificate itself failed: expired");
@@ -360,7 +363,7 @@ test("F-003: a certificate file edited to carry a revoked serial is not evidence
   expect(c.r.certificate.reasons).toContain("bad_signature");
   expect(c.found).toEqual([]);
   expect(c.text("SEF-AG-01")).not.toContain("the certificate is revoked");
-  expect(c.text("IAM-AG-01")).toContain("the certificate has a failed check (bad_signature, not_in_log): nothing in it is used");
+  expect(c.text("IAM-AG-01")).toContain("the certificate's signature did not verify: nothing in it is used");
   expect(cli(["--framework", "nydfs-rfi-2026", ...a], s.env).text("Q17")).not.toContain("the certificate is revoked");
 });
 
@@ -442,7 +445,7 @@ test("F-010: only a status that names a list counts; the oldest list age, the si
   odd("2026-11-02T09:04:00Z", st("2026-11-01T21:04:00Z"));
   // G-005: an agent-signed status with no certificate is the agent's own claim: shown, never evidence
   expect(row().in_folder).toBe(false);
-  expect(row().evidence.join(" | ")).toContain("1 act receipt names the revocation list its decision used: 0 with the gateway key given to this report, 1 signed by the agent's own key; without a gateway key that a Stet certificate names, these are the signer's own claims: context, not evidence; the oldest list was 12 hours old at the decision, as the receipts say");
+  expect(row().evidence.join(" | ")).toContain("1 act receipt names the revocation list its decision used: 0 signed by the gateway key the Stet certificate names, 1 not (the signer's own claim: context, not evidence); the oldest list was 12 hours old at the decision, as the receipts say");
   odd("2026-11-02T09:05:00Z", st("2026-11-03T00:00:00Z"));
   expect(row().evidence.join(" | ")).toContain("2 act receipts name the revocation list their decision used");
   expect(row().evidence.join(" | ")).toContain("1 act receipt names a list dated after the decision: not used for the age");
@@ -455,8 +458,8 @@ test("Q17: a receipt signed by a second key counts as gateway-signed, and the te
   const lines = readReceiptLines(tmp);
   const r = buildAuditReport({ lines, publicPem: pub(), gatewayPem: gw.publicPem, from: "2026-11-01", to: "2026-11-30", source: tmp, generated: "2026-12-09T00:00:00Z", framework: "nydfs-rfi-2026" });
   const q = r.framework!.rows.find((x) => x.id === "Q17")!;
-  expect(q.evidence.join(" | ")).toContain("0 act receipts in the period verify with the gateway key given to this report");
-  expect(q.evidence.join(" | ")).toContain("1 denied or blocked call in the period (1 signed by the agent's own key: the agent's own statement; 0 with the gateway key given to this report)");
+  expect(q.evidence.join(" | ")).toContain("no gateway evidence: no Stet certificate that holds names a gateway key");
+  expect(q.evidence.join(" | ")).toContain("1 denied or blocked call in the period, signed with the keys given to this report; no certificate that holds says whose keys they are");
   expect(FRAMEWORKS["nydfs-rfi-2026"]!.requirements.find((x) => x.id === "Q17")!.reason).toContain("only a certificate that names the gateway key");
 });
 
@@ -516,7 +519,7 @@ test("G-003: a key handed over as the gateway key, which the certificate does no
   expect(c.r.signed_by).toMatchObject({ gateway: 1 });
   expect(c.rows.Q17!.in_folder).toBe(false);
   expect(c.text("Q17")).not.toContain("names a gateway key");
-  expect(c.text("Q17")).toContain("a key the operator or the auditor supplied; no Stet certificate that holds names it, so it is context, not evidence of a check outside the agent");
+  expect(c.text("Q17")).toContain("1 act receipt verifies with the key passed as gateway key, which is context, not evidence of a check outside the agent");
   // the same without any certificate
   const none = cli(["--framework", "nydfs-rfi-2026", "--receipts", join(tmp, "r.jsonl"), "--key", join(tmp, "junk.pem"), "--gateway-key", join(tmp, ".stet", "keys", "public.pem")]);
   expect(none.rows.Q17!.in_folder).toBe(false);
@@ -534,10 +537,10 @@ test("G-003/G-005: a gateway key the Stet certificate names gives gateway and st
   const c = cli(["--framework", "csa-agentic", ...args], s.env);
   expect(c.r.certificate.valid).toBe(true);
   expect(c.rows["IAM-AG-04"]!.in_folder).toBe(true);
-  expect(c.text("IAM-AG-04")).toContain("1 act receipt names the revocation list its decision used: 1 with the gateway key given to this report (the Stet certificate names a gateway key), 0 signed by the agent's own key; the oldest list was 30 seconds old at the decision, as the receipts say");
+  expect(c.text("IAM-AG-04")).toContain("1 act receipt names the revocation list its decision used: 1 signed by the gateway key the Stet certificate names, 0 not; the oldest list was 30 seconds old at the decision, as the receipts say");
   const q = cli(["--framework", "nydfs-rfi-2026", ...args], s.env);
   expect(q.rows.Q17!.in_folder).toBe(true);
-  expect(q.text("Q17")).toContain("1 act receipt in the period verifies with the gateway key given to this report; the Stet certificate names a gateway key, and its check counted 1 receipt of the whole log signed by that key");
+  expect(q.text("Q17")).toContain("1 act receipt in the period verifies with the gateway key the Stet certificate names (matched by the key itself, not by the flag that carried it); every line of the whole log that says checked_by gateway (1) is signed by that key");
 });
 
 test("G-004: a certificate replaced by a renewal covers only the calls up to the renewal day", () => {
@@ -555,7 +558,7 @@ test("G-004: a certificate replaced by a renewal covers only the calls up to the
   expect(c.found).toEqual([]);
   expect(c.text("IAM-AG-01")).toContain("replaced on 2026-11-10: covers the calls up to that day");
   expect(c.text("IAM-AG-01")).toContain("does not hold for this period (superseded)");
-  expect(c.text("IAM-AG-02")).toContain("(superseded): its mandate is not used as evidence");
+  expect(c.text("IAM-AG-02")).toContain("(superseded): it is not used as evidence");
   expect(c.text("IAM-AG-04")).toContain("(superseded): its revocation status is not used as evidence");
   expect(cli(["--framework", "nydfs-rfi-2026", ...s.args("reg-renewed")], s.env).found).toEqual(["Q11", "Q17"]);
 });
@@ -564,7 +567,7 @@ test("G-005: agent-signed status claims without a certificate give no IAM-AG-04 
   writeReceipt(tmp, { kind: "act", agent: "agent:nobody.com/x", tool: "t", facts: [], ts: "2026-11-15T10:00:00Z", action: "answer", outcome: "ok", decision: "allow", status: { source: "registry", fetched_at: "2026-11-15T09:59:59Z", list_key: "made-up", list_updated: "2026-11-15T09:59:30Z", list_sha256: "a".repeat(64) } } as unknown as Parameters<typeof writeReceipt>[1]);
   const c = cli(["--framework", "csa-agentic", "--root", tmp]);
   expect(c.found).toEqual([]);
-  expect(c.text("IAM-AG-04")).toContain("these are the signer's own claims: context, not evidence");
+  expect(c.text("IAM-AG-04")).toContain("(the signer's own claim: context, not evidence)");
 });
 
 test("F-013: operator text cannot inject terminal escapes, break a table or pass as one more evidence item", () => {
@@ -616,4 +619,125 @@ test("CLI: --framework adds the section (JSON shape, markdown); a bad name exits
   expect(run([...period, "--framework", "", "--json"]).exitCode).toBe(2);
   expect(run(["--framework", "csa-agentic", "--json"]).exitCode).toBe(2); // only with --audit
   expect(run([...period, "--frameworks", "csa-agentic", "--json"]).exitCode).toBe(2); // unknown flag
+});
+
+// ----- round 3: evidence comes from positive verified facts only -----
+
+/** A certificate that names gateway key G; one October receipt really signed by G, one November receipt signed by the agent key that says checked_by gateway. */
+function swapCase() {
+  const gw = generateEd25519();
+  const s = issued({ gatewayKey: gw.publicPem });
+  const b = { kind: "act", agent: AGENT, tool: "t", facts: [], action: "answer", outcome: "ok", decision: "allow", checked_by: "gateway", mandate_sha256: s.cert.mandate.sha256 };
+  writeReceipt(tmp, { ...b, ts: "2026-10-15T10:00:00Z" } as unknown as Parameters<typeof writeReceipt>[1], privateKeyFromPem(gw.privatePem));
+  writeReceipt(tmp, { ...b, ts: "2026-11-15T10:00:00Z", status: { source: "registry", fetched_at: "2026-11-15T09:59:59Z", list_key: "made-up", list_updated: "2026-11-15T09:59:30Z", list_sha256: "a".repeat(64) } } as unknown as Parameters<typeof writeReceipt>[1]);
+  return { s, gw, agentPub: pub() };
+}
+const expectNoGateway = (csa: ReturnType<typeof cli>, ny: ReturnType<typeof cli>) => {
+  expect(csa.r.certificate.valid).toBe(true);
+  expect(csa.rows["IAM-AG-04"]!.in_folder).toBe(false); // the list is stale, and the status claim is the agent's own
+  expect(csa.text("IAM-AG-04")).toContain("0 signed by the gateway key the Stet certificate names, 1 not (the signer's own claim: context, not evidence)");
+  expect(ny.rows.Q17!.in_folder).toBe(false);
+  expect(ny.text("Q17")).toContain("no gateway evidence: 2 of the whole log's act lines say checked_by gateway, 1 of them verify with the gateway key the Stet certificate names, 0 in the period");
+  // the labels come from the certificate's keys, not from the flag or file that carried a key
+  expect(ny.text("Q11")).toContain("1 act receipt in the period verifies: 1 with the certificate's receipt key (the agent's own statement), 0 with the gateway key the certificate names");
+};
+
+test("H-001: keys passed in swapped flags give no gateway evidence (the key identity decides, not the flag)", () => {
+  const { s, gw, agentPub } = swapCase();
+  writeFileSync(join(tmp, "r.jsonl"), readReceiptLines(tmp).join("\n") + "\n");
+  writeFileSync(join(tmp, "gw.pem"), gw.publicPem);
+  writeFileSync(join(tmp, "agent.pem"), agentPub);
+  const reg = s.args("reg-stale").slice(2);
+  for (const [k, g] of [["gw.pem", "agent.pem"], ["agent.pem", "gw.pem"]]) {
+    const args = ["--receipts", join(tmp, "r.jsonl"), "--key", join(tmp, k!), "--gateway-key", join(tmp, g!), ...reg];
+    expectNoGateway(cli(["--framework", "csa-agentic", ...args], s.env), cli(["--framework", "nydfs-rfi-2026", ...args], s.env));
+  }
+});
+
+test("H-001: key files swapped in the folder give no gateway evidence", () => {
+  const { s, gw, agentPub } = swapCase();
+  writeFileSync(join(tmp, ".stet", "keys", "public.pem"), gw.publicPem);
+  writeFileSync(join(tmp, ".stet", "keys", "gateway.pub.pem"), agentPub);
+  expectNoGateway(cli(["--framework", "csa-agentic", ...s.args("reg-stale")], s.env), cli(["--framework", "nydfs-rfi-2026", ...s.args("reg-stale")], s.env));
+});
+
+test("H-002: a certificate with hidden mandate fields that were not disclosed gives no mandate evidence", () => {
+  const s = issued({ hide: ["mandate.summary.limits.issue_refund", "mandate.summary.human_approval_over"] });
+  act("2026-11-15T10:00:00Z", { action: "answer", outcome: "ok", decision: "allow", mandate_sha256: s.cert.mandate.sha256 });
+  const c = cli(["--framework", "csa-agentic", ...s.args("reg-fresh")], s.env);
+  expect(c.found).toEqual(["IAM-AG-01", "IAM-AG-04"]);
+  for (const id of ["IAM-AG-02", "GRC-AG-01"]) {
+    expect(c.text(id)).toContain("2 fields of the certificate are hidden and not disclosed: the mandate view is not complete, so it is not used as evidence");
+    expect(c.text(id)).not.toContain("0 limits");
+    expect(c.text(id)).not.toContain("no rule that makes a call wait");
+  }
+  const q = cli(["--framework", "nydfs-rfi-2026", ...s.args("reg-fresh")], s.env);
+  expect(q.rows.Q15!.in_folder).toBe(false);
+  expect(q.text("Q15")).toContain("the mandate view is not complete");
+});
+
+test("H-003: without the issuer's log, an older signed list does not make a revoked certificate evidence", () => {
+  const s = issued(); // the certificate is revoked after reg-fresh was written
+  seed({ mandate_sha256: s.cert.mandate.sha256 });
+  const noLog = s.args("reg-fresh").filter((x, k, a) => x !== "--log" && a[k - 1] !== "--log");
+  const c = cli(["--framework", "csa-agentic", ...noLog], s.env);
+  expect(c.r.certificate.valid).toBe(true); // the certificate check itself only warns "log not checked"
+  expect(c.found).toEqual([]);
+  expect(c.text("IAM-AG-01")).toContain("the issuer's log was not read (pass --log, or run without --offline): nothing shows that the certificate is in the log, so nothing in it is used");
+  expect(cli(["--framework", "nydfs-rfi-2026", ...noLog], s.env).found).toEqual(["Q11", "Q17"]);
+  // the older list with the current log: the revoke entry in the log decides, and the text says where it comes from
+  const mixed = [...noLog, "--log", join(tmp, "reg-revoked", "log.jsonl")];
+  const m = cli(["--framework", "csa-agentic", ...mixed], s.env);
+  expect(m.found).toEqual(["IAM-AG-04", "SEF-AG-01"]);
+  expect(m.text("IAM-AG-04")).toContain("revoke entry in the issuer's verified log: the certificate is REVOKED (the revocation list that was read is older and does not name it yet)");
+  expect(m.text("IAM-AG-04")).not.toContain("revocation list read and verified");
+  expect(m.text("SEF-AG-01")).toContain("the certificate is revoked (revoke entry in the issuer's verified log)");
+});
+
+test("H-004: a signed revocation list without next_update is not evidence of the revocation status", () => {
+  const s = issued();
+  seed({ mandate_sha256: s.cert.mandate.sha256 });
+  const { sig: _sig, next_update: _n, updated: _u, ...rest } = JSON.parse(readFileSync(join(tmp, "reg-fresh", "revoked.json"), "utf8"));
+  writeFileSync(join(tmp, "no-next.json"), JSON.stringify(sealWith(s.key, { ...rest, updated: "2026-01-01T00:00:00.000Z" })));
+  const args = s.args("reg-fresh").map((x) => (x === join(tmp, "reg-fresh", "revoked.json") ? join(tmp, "no-next.json") : x));
+  const c = cli(["--framework", "csa-agentic", ...args], s.env);
+  expect(c.r.certificate.reasons).toEqual([]);
+  expect(c.rows["IAM-AG-04"]!.in_folder).toBe(false);
+  expect(c.text("IAM-AG-04")).toContain("the revocation list (updated 2026-01-01T00:00:00.000Z) names no next_update: its age is not known, not evidence");
+  expect(c.text("IAM-AG-01")).toContain("the revocation list that was read is not fresh on the check date: a later revocation would not show here");
+});
+
+test("H-005: the certificate row carries the check's warnings, and says when the period holds no calls or no receipts", () => {
+  const s = issued();
+  act("2026-10-20T10:00:00Z", { action: "answer", outcome: "ok", decision: "allow", mandate_sha256: s.cert.mandate.sha256 });
+  let c = cli(["--framework", "csa-agentic", ...s.args("reg-fresh")], s.env);
+  expect(c.rows["IAM-AG-01"]!.in_folder).toBe(true);
+  expect(c.text("IAM-AG-01")).toContain("the certificate check adds: ");
+  expect(c.text("IAM-AG-01")).toContain("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
+  expect(c.text("IAM-AG-01")).toContain("domain not checked");
+  expect(c.text("IAM-AG-01")).toContain("| no receipts in the period |");
+  writeReceipt(tmp, { kind: "read", agent: AGENT, tool: "get", facts: [], ts: "2026-11-08T10:00:00Z", mandate_sha256: s.cert.mandate.sha256 } as unknown as Parameters<typeof writeReceipt>[1]);
+  c = cli(["--framework", "csa-agentic", ...s.args("reg-fresh")], s.env);
+  expect(c.text("IAM-AG-01")).toContain("| no calls in the period |");
+  expect(c.text("IAM-AG-01")).not.toContain("no receipts in the period");
+});
+
+test("H-005: a superseded certificate with no calls in the period says so", () => {
+  const s = issued({ renewOn: "2026-11-10" });
+  writeReceipt(tmp, { kind: "read", agent: AGENT, tool: "get", facts: [], ts: "2026-11-08T10:00:00Z", mandate_sha256: s.cert.mandate.sha256 } as unknown as Parameters<typeof writeReceipt>[1]);
+  const c = cli(["--framework", "csa-agentic", ...s.args("reg-renewed")], s.env);
+  expect(c.r.certificate.reasons).toEqual(["superseded"]);
+  expect(c.text("IAM-AG-01")).toContain("replaced on 2026-11-10: covers the calls up to that day | no calls in the period");
+});
+
+test("round 3: the certificate check facts stay out of every existing output", () => {
+  const s = issued();
+  seed({ mandate_sha256: s.cert.mandate.sha256 });
+  const a = s.args("reg-fresh");
+  const v = Bun.spawnSync(["bun", CLI, "agent", "verify", join(tmp, "cert.json"), "--json", ...a.slice(a.indexOf("--issuer"))], { cwd: tmp, env: { ...process.env, ...s.env } as Record<string, string> });
+  const out = v.stdout.toString();
+  expect(JSON.parse(out).results[0].status).toBe("certified");
+  for (const k of ["check_ms", "hidden_fields", "gateway_key_sha256", "receipt_key_sha256", "issue_entry", "signature_verified"]) expect(out).not.toContain(k);
+  const r = cli(a, s.env).r;
+  expect(JSON.stringify(r)).not.toContain("hidden_fields");
 });
