@@ -138,7 +138,7 @@ Format and the mapping to the IETF agent-evidence draft: [RECEIPTS.md](RECEIPTS.
 
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
 
-For one period, `stet report --audit --from 2026-01-01 --to 2026-12-31 --cert <agent>` gives auditors the log integrity, the actions, the approvals by person, the denied and blocked calls, the builds and a repeatable sample (`--sample N --seed random`), as text, markdown, JSON or CSV. The questions auditors ask and the evidence for each: [AUDITORS.md](AUDITORS.md).
+For one period, `stet report --audit --from 2026-01-01 --to 2026-12-31 --cert <agent>` gives auditors the log integrity, the actions, the approvals by person, the denied and blocked calls, the builds and a repeatable sample (`--sample N --seed random`), as text, markdown, JSON or CSV. The questions auditors ask and the evidence for each: [AUDITORS.md](AUDITORS.md). `--framework csa-agentic|nydfs-rfi-2026` adds a map from each requirement of the CSA agentic AICM supplement (a draft) or each question of the NYDFS request for information on agentic AI to the evidence this folder holds, with an honest "in part" or "not at all" where Stet has a gap; CSA and NYDFS do not review or endorse Stet ([AUDITORS.md](AUDITORS.md#framework-map)).
 
 ## Verify an agent
 

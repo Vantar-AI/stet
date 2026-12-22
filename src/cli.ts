@@ -50,6 +50,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   report [--html <file>] [--format markdown]   Folder health for people: what to sign, conflicts, expired, receipts (terminal, HTML or JSON)
   report --audit --from YYYY-MM-DD --to YYYY-MM-DD [--cert <file|serial|agent-id>] [--receipts f.jsonl --key public.pem [--gateway-key pem]]
          [--head <count>:<sha256>[:<day>]] [--sample N --seed random|<hex>] [--csv <file>] [--format markdown]
+         [--framework csa-agentic|nydfs-rfi-2026]   (adds a map: each outside requirement, and the evidence this folder holds for it)
          [--registry r] [--offline] [--issuer f --revoked f --log f] [--for-cert f,...]
                                Evidence for auditors for one period: log integrity, actions, approvals by person, denied and blocked calls, builds (AUDITORS.md)
   renew [--max N] [--sources]  Work queue for an agent (--sources: also re-read sources and put changed ones first): which facts to re-check and the exact next command
@@ -463,6 +464,7 @@ async function main() {
       }
       case "report": {
         if (flags.audit === true) return auditReportCommand(root, flags);
+        if (flags.framework !== undefined) fail("BAD_ARGS", "--framework works only with report --audit", flags);
         const r = buildReport(root);
         const html = str(flags, "html");
         if (html) {
@@ -1184,8 +1186,17 @@ async function auditReportCommand(root: string, flags: Flags) {
   const A = await import("./audit");
   const { readReceiptLines } = await import("./receipts");
   // A flag given without a value would be silently ignored: refuse it.
-  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert"]) {
+  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert", "framework"]) {
     if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  }
+  // The framework map (frameworkmap.ts): an unknown name stops here, before any file is read.
+  const framework = str(flags, "framework");
+  if (framework !== undefined) {
+    try {
+      (await import("./frameworkmap")).frameworkById(framework);
+    } catch (e) {
+      fail("BAD_ARGS", (e as Error).message, flags);
+    }
   }
   if (str(flags, "seed") !== undefined && str(flags, "sample") === undefined) fail("BAD_ARGS", "--seed works only with --sample N", flags);
   if (str(flags, "format") !== undefined && str(flags, "format") !== "markdown") fail("BAD_ARGS", "--format markdown is the only format (JSON: --json)", flags);
@@ -1270,7 +1281,7 @@ async function auditReportCommand(root: string, flags: Flags) {
     // --seed random: 128 random bits, printed in the report so the sample can be repeated.
     const seedFlag = str(flags, "seed");
     const seed = seedFlag === "random" ? (await import("node:crypto")).randomBytes(16).toString("hex") : (seedFlag ?? "");
-    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
+    r = A.buildAuditReport({ lines, publicPem, gatewayPem, from: from!, to: to!, source, folderHead, keptHead, cert, certError, stopped: stoppedNow, ...(framework !== undefined ? { framework } : {}), ...(sampleN !== undefined ? { sample: { n: sampleN, seed } } : {}) });
   } catch (e) {
     return fail("BAD_ARGS", (e as Error).message, flags);
   }

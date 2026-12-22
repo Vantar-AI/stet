@@ -50,6 +50,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "act",
   "for-request",
   "format",
+  "framework",
   "from",
   "gateway-key",
   "head",

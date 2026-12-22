@@ -5,6 +5,7 @@
 import { addDecimal, DECISIONS, OUTCOMES } from "./act";
 import type { CertCheck } from "./agentcert";
 import { sha } from "./keys";
+import { frameworkById, frameworkSection, type FrameworkSection } from "./frameworkmap";
 import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
 
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -55,6 +56,7 @@ export interface AuditInput {
   sample?: { n: number; seed: string };
   stopped?: string; // the folder's stop state now (not a period fact)
   generated?: string; // ISO time
+  framework?: string; // csa-agentic | nydfs-rfi-2026: add the framework map section (frameworkmap.ts)
 }
 
 type Amounts = Record<string, string>; // currency -> sum
@@ -132,6 +134,7 @@ export interface AuditReport {
   problems_outside_period: number; // receipt problems before or after the period (in integrity or the certificate check)
   sample: null | { requested: number; n: number; seed: string; seed_random: boolean; population: number; method: string; rows: ActRow[] };
   stopped_now?: string;
+  framework?: FrameworkSection; // only with --framework: each outside requirement and the evidence this period holds
   limits: string[];
 }
 
@@ -206,6 +209,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   if (i.from > i.to) throw new Error("--from is after --to");
   if (i.sample && (!Number.isInteger(i.sample.n) || i.sample.n < 1)) throw new Error("--sample must be a whole number of 1 or more");
   if (i.sample && !i.sample.seed) throw new Error("--sample needs --seed <text>: the seed makes the sample repeatable (--seed random makes one)");
+  if (i.framework !== undefined) frameworkById(i.framework); // an unknown name is a bad argument, before any work
   const generated = i.generated ?? new Date().toISOString();
   const futureLimit = Date.parse(generated) + FUTURE_SKEW_MS;
 
@@ -310,6 +314,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   let buildErrors = 0;
   let askWithout = 0;
   const signedBy = { gateway: 0, agent: 0, none: 0 };
+  // For the framework map only: act receipts that name the revocation list their decision used (status, since 0.21).
+  const statusSeen: { receipts: number; oldest_seconds?: number } = { receipts: 0 };
   const rows: ActRow[] = [];
   const own: Omit<AuditProblem, "in_period" | "scope">[] = [];
   const certValidFrom = i.cert?.not_before;
@@ -344,6 +350,12 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     if (renewedOn && day! > renewedOn) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after this certificate was renewed on ${renewedOn}: check it against the new certificate` });
     if (certValidTo && day! > certValidTo) own.push({ id, problem: "outside_certificate", detail: `dated ${day}, after the certificate expired (${certValidTo})` });
 
+    const st = r.status && typeof r.status === "object" ? r.status : undefined;
+    if (st) {
+      statusSeen.receipts++;
+      const listAge = (Date.parse(str(r.started_at) ?? r.ts) - Date.parse(String(st.list_updated))) / 1000;
+      if (Number.isFinite(listAge) && listAge >= 0) statusSeen.oldest_seconds = Math.max(statusSeen.oldest_seconds ?? 0, listAge);
+    }
     const action = typeof r.action === "string" && r.action ? r.action : "(none)";
     const outcome = str(r.outcome);
     const decision = str(r.decision);
@@ -481,7 +493,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
 
   const integrityOk = integrity.length === 0;
   const last = i.lines.at(-1);
-  return {
+  const report: AuditReport = {
     type: "stet-audit-report",
     v: 1,
     ok: integrityOk && problems.length === 0,
@@ -523,6 +535,14 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     ...(i.stopped ? { stopped_now: i.stopped } : {}),
     limits: AUDIT_LIMITS,
   };
+  if (i.framework !== undefined) {
+    const argRules = certOk ? i.cert!.mandate?.arg_rules : undefined;
+    const section = frameworkSection(i.framework, report, { mandateSignature: certOk ? i.cert!.mandate_signature : undefined, argRuleActions: argRules && typeof argRules === "object" ? Object.keys(argRules).length : 0, status: statusSeen });
+    // Keep `limits` last, as in a report without a framework.
+    const { limits, ...rest } = report;
+    return { ...rest, framework: section, limits };
+  }
+  return report;
 }
 
 // ---------- CSV (one row per act receipt) ----------
@@ -571,6 +591,9 @@ const limitsText = (l: unknown[] | undefined) =>
     return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
   });
 
+const FRAMEWORK_LEGEND = "Two answers per requirement: how far Stet evidence can answer it at all (in full, in part, not at all), and whether this folder holds such evidence. Neither one says the requirement is met.";
+const coverageText = (c: string) => (c === "full" ? "in full" : c === "partial" ? "in part" : "not at all");
+
 export function renderAuditText(r: AuditReport): string {
   const o: string[] = [];
   const list = (title: string, items: string[], max = 20, count = items.length) => {
@@ -618,6 +641,14 @@ export function renderAuditText(r: AuditReport): string {
   if (r.problems_outside_period) o.push(`  (${r.problems_outside_period} receipt problems fall outside the period: run a report for that period)`);
   if (r.sample) list(`Sample: ${r.sample.n} of ${r.sample.population}${r.sample.requested > r.sample.n ? ` (asked for ${r.sample.requested})` : ""}, seed "${clean(r.sample.seed)}"`, r.sample.rows.map((x) => `#${x.index} ${row(x)}  line ${x.line_sha256.slice(0, 16)}…`), 500);
   if (r.stopped_now) o.push("", `The agent is stopped now: ${clean(r.stopped_now)}`);
+  if (r.framework) {
+    const f = r.framework;
+    o.push("", `Framework map: ${clean(f.name)} (${f.rows.length})`, `  source: ${clean(f.source)}`, `  ${clean(f.status)}`, `  ${clean(f.disclaimer)}`, `  ${FRAMEWORK_LEGEND}`);
+    for (const q of f.rows) {
+      o.push(`  ${clean(q.id)}  ${clean(q.title)}`, `    asks (our short words): ${clean(q.asks)}`, `    Stet evidence can answer it: ${coverageText(q.coverage)}. ${clean(q.reason)}`, `    in this folder: ${q.in_folder ? "evidence found" : "NO evidence"}`);
+      o.push(...q.evidence.map((e) => `      - ${clean(e)}`));
+    }
+  }
   o.push("", "Limits of this report");
   o.push(...r.limits.map((l) => `  - ${l}`));
   return o.join("\n");
@@ -698,6 +729,11 @@ export function renderAuditMarkdown(r: AuditReport): string {
     acts(r.sample.rows);
   }
   if (r.stopped_now) o.push(`The agent is stopped now: ${md(r.stopped_now)}`, "");
+  if (r.framework) {
+    const f = r.framework;
+    o.push(`## Framework map: ${md(f.name)}`, "", `Source: <${f.source}>. ${md(f.status)}`, "", md(f.disclaimer), "", md(FRAMEWORK_LEGEND), "");
+    table(["Requirement", "Asks (our short words)", "Stet evidence can answer it", "Why", "In this folder", "Evidence here"], f.rows.map((q) => [`${q.id} ${q.title}`, q.asks, coverageText(q.coverage), q.reason, q.in_folder ? "evidence found" : "NO evidence", q.evidence.join("; ")]));
+  }
   o.push("## Limits of this report", "", ...r.limits.map((l) => `- ${md(l)}`), "");
   return o.join("\n");
 }

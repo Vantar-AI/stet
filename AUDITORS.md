@@ -74,6 +74,26 @@ For one call, the operator runs `stet receipts prove <id>`. This gives a Merkle 
 | IIA Global Internal Audit Standards | Information that is sufficient, reliable, relevant and useful | Internal audit uses the same report. |
 | EU AI Act, Art. 12 and Art. 26 | Only for high-risk AI systems (Art. 6 with Annex I or Annex III; most refund or payment agents are not): the provider builds in automatic logs (Art. 12), and the deployer keeps the logs under its control for at least six months (Art. 26) | The receipt log records each action and its check. It does not record how the model reached a decision. |
 
+## Framework map
+
+`--framework csa-agentic` or `--framework nydfs-rfi-2026` adds one section to the audit report (text, `--format markdown`, `--json`). It lists each outside requirement and the Stet evidence for it:
+
+```bash
+stet report --audit --from 2026-01-01 --to 2026-12-31 --cert agent:acme.com/refund-bot --framework csa-agentic --format markdown
+```
+
+| Name | Source | What it is |
+|---|---|---|
+| `csa-agentic` | [CSA agentic AICM supplement, gap analysis v1](https://labs.cloudsecurityalliance.org/agentic/agentic-aicm-supplement-gap-analysis-v1/) (2026-03-27) | A draft white paper of CSA Labs with proposed controls, not a released CSA standard. Mapped: IAM-AG-01 to IAM-AG-04, LOG-AG-01, SEF-AG-01, GRC-AG-01. Its other controls are not mapped. |
+| `nydfs-rfi-2026` | [NYDFS request for information on consumer-facing agentic AI](https://www.dfs.ny.gov/industry-guidance/industry-letters/il20261203-Request-for-Information-Regarding-Consumer-Facing-Agentic-AI) (2026-12-03) | Questions to the industry, not rules. Mapped: questions 11, 12, 15, 17, 20. |
+
+Each requirement gets two answers. Neither one says the requirement is met.
+
+1. **How far Stet evidence can answer it at all**: in full, in part, or not at all, with the reason in one sentence. Today no requirement is "in full", and one is "not at all": CSA IAM-AG-03, because Stet has no delegation chain between agents (on behalf of is a different thing). The revocation list is good until its `next_update` (24 hours by default), so IAM-AG-04 (five minutes) is "in part". Stet has no SIEM export format and keeps no behavioural baseline (LOG-AG-01), and records no kill-switch test (SEF-AG-01).
+2. **Whether this folder holds such evidence** for the period: `evidence found` or `NO evidence`, with what was counted (act receipts and who signed them, the certificate and its mandate, the mandate signature, signed approvals, denied and blocked calls, the stop state now, the age of the revocation list when the receipts name it). A feature that Stet has, but that left nothing in this log or certificate, shows as `NO evidence`. Without `--cert`, everything that needs the certificate shows as `NO evidence`.
+
+The map is Stet's own reading, and the short text per requirement is our paraphrase: read the source for the exact words. CSA and NYDFS do not review or endorse Stet. In JSON the section is `framework` (`framework`, `name`, `source`, `status`, `disclaimer`, `rows` with `id`, `title`, `asks`, `coverage` `full|partial|none`, `reason`, `source`, `in_folder`, `evidence`). An unknown name exits 2. The table is in `src/frameworkmap.ts`.
+
 ## What the auditor still has to do
 
 1. **Reconcile with the books.** The report shows what the log holds. A call that went around the agent's hooks or the gateway has no receipt. Match the calls in the period with the ERP or bank records: each payment needs a receipt, and each receipt with outcome `ok` needs a payment. Stet does not do this yet.
