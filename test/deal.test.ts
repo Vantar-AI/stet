@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, selfDeclare, type AgentCert, type CertCheck } from "../src/agentcert";
 import { acceptCancel, acceptDeal, cancelDeal, compareDecimal, dealBundle, dealSha, offerDeal, termsProblems, verifyDeal, type Deal, type DealTerms } from "../src/deal";
-import { readReceipts, verifyReceipts } from "../src/receipts";
+import { sealWith } from "../src/keys";
+import { folderPrivateKey, readReceipts, verifyReceipts } from "../src/receipts";
 
 let dirs: string[] = [];
 beforeEach(() => {
@@ -176,10 +177,16 @@ test("review F5: broken input gives bad_format, never a crash", () => {
 test("review F6: a limit that is not a plain decimal is bad_format; compareDecimal refuses junk", () => {
   for (const junk of ["0x1F4", " 500", "1.2.3", "5e2", "abc", ""]) expect(() => compareDecimal("1", junk)).toThrow(/decimal/);
   expect(compareDecimal("0500", "500")).toBe(0);
-  const buyer = agent("agent:acme.example/buyer", "acme.example", ["place_order"], "0x1F4");
+  // Since 0.24 the strict mandate parser refuses such a limit when the request is built (stet agent init) ...
+  expect(() => agent("agent:acme.example/buyer", "acme.example", ["place_order"], "0x1F4")).toThrow(/limits\[0\]\.max_per_action must be a decimal string/);
+  // ... and a certificate from other software that carries one is still bad_format for a deal.
+  const buyer = agent("agent:acme.example/buyer", "acme.example", ["place_order"], "500.00");
   const seller = agent("agent:supplier.example/sales", "supplier.example", ["place_order"], "10000.00");
-  const deal = acceptDeal(seller.dir, seller.cert, offerDeal(buyer.dir, buyer.cert, TERMS));
-  expect(verifyDeal(deal, { certs: [buyer.cert, seller.cert] }).reasons).toContain("bad_format");
+  const { sig: _sig, ...body } = structuredClone(buyer.cert);
+  body.mandate.summary!.limits![0]!.max_per_action = "0x1F4";
+  const junk = sealWith(folderPrivateKey(buyer.dir), body) as AgentCert; // signed with the agent's own key, like selfDeclare
+  const deal = acceptDeal(seller.dir, seller.cert, offerDeal(buyer.dir, junk, TERMS));
+  expect(verifyDeal(deal, { certs: [junk, seller.cert] }).reasons).toContain("bad_format");
 });
 
 test("review F7: both parties sign a cancel = cancelled", () => {

@@ -412,6 +412,13 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   }
   for (const p of own) add(p, false);
   for (const p of i.cert?.receipts?.problems ?? []) add(p, false);
+  // Since 0.24: the certificate must be the certificate of this log. A receipt that verifies with the log's key but
+  // not with a key the certificate names means another agent's certificate was given (or one that does not name the
+  // gateway key). That is a fact about the certificate, not about one receipt: it counts whatever the period is.
+  // Before, with every receipt outside the period, the report said ok next to a certificate block that said invalid.
+  const logBadSig = new Set(v.problems.filter((p) => p.problem === "bad_signature").map((p) => p.id));
+  const otherKey = (i.cert?.receipts?.problems ?? []).filter((p) => p.problem === "bad_signature" && !p.detail && !logBadSig.has(p.id));
+  if (otherKey.length) add({ id: "certificate", problem: "certificate_other_key", detail: `${otherKey.length} receipt${otherKey.length === 1 ? "" : "s"} in the log (first ${otherKey[0]!.id}) verify with the log's key but not with a key the certificate names: this is not the certificate of this log` }, false);
 
   // ---------- certificate ----------
   let certificate: AuditReport["certificate"];

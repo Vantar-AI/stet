@@ -6,6 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
 import { certMandateSignature } from "./mandatesig";
+import { looksLikeStetMandate, mandatePartProblems, parseMandate } from "./mandate";
 import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
@@ -293,33 +294,31 @@ export interface RequestInput {
 function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
   if (!existsSync(file)) throw new Error(`no such mandate file: ${file}`);
   const bytes = readFileSync(file);
-  let doc: Record<string, unknown> | undefined;
-  try {
-    doc = JSON.parse(bytes.toString("utf8"));
-  } catch {
-    doc = undefined;
-  }
-  const isStet = doc?.type === "stet-mandate" && doc.v === 1;
+  const text = bytes.toString("utf8");
+  // A document that says it is a stet-mandate v1 goes through the strict parser (since 0.24): a key twice, an unknown
+  // field or a value of the wrong type fails here, before a certificate names this mandate. Before, a mandate with
+  // a typo got a certificate whose summary silently missed the limit.
+  const isStet = looksLikeStetMandate(text);
   const fmt = format ?? (isStet ? "stet-mandate-v1" : "other");
   if (!MANDATE_FORMATS.includes(fmt)) throw new Error(`--mandate-format must be one of ${MANDATE_FORMATS.join(", ")}`);
   let summary: MandateSummary | undefined;
-  if (isStet && doc) {
-    if (!Array.isArray(doc.actions) || !doc.actions.every((a) => typeof a === "string")) throw new Error("stet mandate: actions must be a list of strings");
+  let signed_by: string | undefined;
+  if (isStet) {
+    const m = parseMandate(text, file);
+    signed_by = m.signed_by;
     summary = {
-      actions: doc.actions as string[],
-      limits: Array.isArray(doc.limits) ? (doc.limits as MandateLimit[]) : undefined,
-      counterparties: typeof doc.counterparties === "string" ? doc.counterparties : undefined,
-      human_approval_over: typeof doc.human_approval_over === "string" ? doc.human_approval_over : undefined,
-      approvers: parseApprovers(doc.approvers, "stet mandate"),
-      ...parseOnBehalf(doc, "stet mandate"),
+      actions: m.actions,
+      limits: m.limits,
+      counterparties: m.counterparties,
+      human_approval_over: m.human_approval_over,
+      approvers: m.approvers,
+      ...(m.on_behalf !== undefined ? { on_behalf: m.on_behalf } : {}),
+      ...(m.on_behalf_actions !== undefined ? { on_behalf_actions: m.on_behalf_actions } : {}),
+      ...(m.on_behalf_requires_signature !== undefined ? { on_behalf_requires_signature: m.on_behalf_requires_signature } : {}),
     };
-    // Since 0.15: a malformed rule fails here, before a certificate names this mandate.
-    if (doc.arg_rules !== undefined) {
-      parseArgRules(doc.arg_rules, "stet mandate");
-      summary.arg_rules = doc.arg_rules as Record<string, unknown>;
-    }
+    if (m.arg_rules_raw !== undefined) summary.arg_rules = m.arg_rules_raw; // as written (receipts carry its hash)
   }
-  return { summary, uri, sha256: sha(bytes), format: fmt, signed_by: isStet && typeof doc?.signed_by === "string" ? doc.signed_by : undefined };
+  return { summary, uri, sha256: sha(bytes), format: fmt, signed_by };
 }
 
 /** Build and sign a certificate request with the folder key (.stet/keys), which becomes agent.receipt_key. */
@@ -452,6 +451,15 @@ function requestMandateSigCheck(req: AgentRequest): void {
   if (p) throw new Error(`request: ${p}`);
 }
 
+/**
+ * Since 0.24: the issuer (and self-declare) refuse a request whose mandate part has an unknown field or a summary of
+ * the wrong shape, so no certificate is signed that every verifier then calls bad_format.
+ */
+function requestMandateShapeCheck(req: AgentRequest): void {
+  const p = mandatePartProblems(req?.mandate, false);
+  if (p.length) throw new Error(`request: ${p.join("; ")}`);
+}
+
 /** The issuer copies agent.key_storage only as declared: "attested" is reserved and refused (since 0.14). */
 function requestKeyStorageCheck(req: AgentRequest): void {
   const k = req.agent?.key_storage;
@@ -464,6 +472,7 @@ function requestKeyStorageCheck(req: AgentRequest): void {
 export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   requestKeyStorageCheck(req);
+  requestMandateShapeCheck(req);
   requestMandateSigCheck(req);
   const priv = folderPrivateKey(root);
   if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
@@ -539,6 +548,7 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (o.level !== "verified" && o.level !== "audited") throw new Error("--level must be verified or audited");
   if (!SERIAL_RE.test(o.serial)) throw new Error("bad serial");
   requestKeyStorageCheck(req);
+  requestMandateShapeCheck(req);
   requestMandateSigCheck(req);
   const checks = [...o.checks];
   // Since 0.20 (review B2 F-001): a signature proves only that some key signed. The issuer must confirm that the key
@@ -1052,6 +1062,9 @@ export function certShapeProblems(c: unknown): string[] {
   if (!o || typeof o.legal_name !== "string" || typeof o.domain !== "string") p.push("operator needs legal_name and domain");
   const m = x.mandate as MandatePart | undefined;
   if (!m || typeof m.sha256 !== "string") p.push("mandate needs sha256");
+  // Since 0.24 (AGENT-CERT.md, Unknown mandate fields): an unknown field in mandate or mandate.summary fails closed,
+  // and actions, limits and human_approval_over are type-checked. A hidden field (_sd) may be summary.actions.
+  p.push(...mandatePartProblems(m, Array.isArray(x._sd) && x._sd.length > 0));
   if (m?.signature !== undefined) {
     const s = m.signature as unknown as Record<string, unknown>;
     if (!s || typeof s !== "object" || Array.isArray(s)) p.push("mandate.signature must be an object");
@@ -1138,6 +1151,9 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     if (!signer) problems.push({ id: r.id, problem: "bad_signature" });
     else if (signer === "gateway" && (r.kind !== "act" || r.checked_by !== "gateway")) problems.push({ id: r.id, problem: "bad_signature", detail: "the gateway key signs only act receipts with checked_by gateway" });
     if (r.mandate_sha256 && r.mandate_sha256 !== cert.mandate.sha256) problems.push({ id: r.id, problem: "mandate_mismatch" });
+    // Since 0.24: an act receipt must name the certificate's agent. Approvals and signed requests bind the receipt's
+    // own `agent`, so without this a key holder could count an approval a person gave to another agent.
+    if (r.kind === "act" && r.agent !== cert.agent.id) problems.push({ id: r.id, problem: "agent_mismatch", detail: `the receipt names ${String(r.agent)}, the certificate is for ${cert.agent.id}` });
     acts.push(r);
     if (r.kind !== "act" || !signer) continue;
     if (signer === "gateway") by.gateway++;

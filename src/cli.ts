@@ -29,7 +29,7 @@ import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha, type SigningKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
-import { mandateSigStatus, signMandate } from "./mandatesig";
+import { mandateFileProblem, mandateSigStatus, signMandate } from "./mandatesig";
 import { hasFolderKey, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
@@ -906,8 +906,10 @@ async function main() {
           return out({ ok: true, file: r.file, mandate_sha256: r.sig.mandate_sha256, signed_by: r.sig.signed_by }, () => `Signed ${file} as ${r.sig.signed_by}: wrote ${r.file} (mandate sha256 ${r.sig.mandate_sha256.slice(0, 16)}…)`, flags);
         }
         const pubFile = str(flags, "pub");
-        const st = mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
-        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : `✗ bad signature: ${st.why}`), flags);
+        // Since 0.24: the mandate itself is checked first (strict parser), also when it has no signature file.
+        const fileProblem = mandateFileProblem(file!);
+        const st: ReturnType<typeof mandateSigStatus> = fileProblem ? { status: "bad", why: fileProblem } : mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
+        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : fileProblem ? `✗ bad mandate: ${st.why}` : `✗ bad signature: ${st.why}`), flags);
         process.exitCode = st.status === "signed" ? 0 : 1;
         return;
       }

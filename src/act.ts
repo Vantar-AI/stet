@@ -6,8 +6,9 @@ import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
-import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, parseOnBehalf, requestProblems, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
-import { approvalProblems, approvalShapeProblems, parseApprovers, type Approval, type ApprovalExpect, type Approver } from "./approval";
+import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, requestProblems, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
+import { approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type Approver } from "./approval";
+import { parseApproval, parseMandate as parseMandateStrict, type ToolMapEntry } from "./mandate";
 import { compareDecimal } from "./deal";
 import { keyFingerprint, sha } from "./keys";
 import { loadPeople } from "./people";
@@ -65,31 +66,39 @@ export function addDecimal(a: string, b: string): string {
   return n ? `${s.slice(0, -n)}.${s.slice(-n)}` : s;
 }
 
-/** "250.00 USD" → { amount, currency }, else undefined. */
-export function parseApproval(v: string): { amount: string; currency: string } | undefined {
-  const m = /^(\d+(?:\.\d{1,8})?)\s+([A-Z]{3})$/.exec(v.trim());
-  return m ? { amount: m[1]!, currency: m[2]! } : undefined;
-}
+export { parseApproval };
+
+/** What decide returns. `code` internal_error (since 0.24): the check itself failed, so the answer is deny. */
+export type Decided = { decision: Decision; why: string; code?: "internal_error" } & ArgsResult;
 
 /**
  * The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions.
  * Since 0.15: an action marked signed_only in on_behalf_actions becomes ask for a plain call (`withRequester` false):
  * it runs only with a person's approval, or for a signed request through the on-behalf check.
  */
-export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0", withRequester = false): { decision: Decision; why: string } & ArgsResult {
-  const d = decideInner(m, a, on, spentToday);
-  if (!withRequester && d.decision !== "deny" && isSignedOnly(m, a.action)) return { ...d, decision: "ask", why: `${a.action} runs only for a request signed by a certified agent whose mandate allows it, or with a person's approval (on_behalf_actions signed_only)` };
-  return d;
+export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0", withRequester = false): Decided {
+  // Since 0.24: an exception inside the check (a value the code cannot compare, a mandate object of the wrong shape)
+  // is a deny with a reason code, never a throw: a caller that does not catch must not let the call through.
+  try {
+    const d = decideInner(m, a, on, spentToday);
+    if (!withRequester && d.decision !== "deny" && isSignedOnly(m, a.action)) return { ...d, decision: "ask", why: `${a.action} runs only for a request signed by a certified agent whose mandate allows it, or with a person's approval (on_behalf_actions signed_only)` };
+    return d;
+  } catch (e) {
+    return { decision: "deny", code: "internal_error", why: `the mandate check failed (${(e as Error)?.message ?? String(e)}): denied` };
+  }
 }
 
-function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string): { decision: Decision; why: string } & ArgsResult {
+function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string): Decided {
   if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
   if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
   if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
   if (a.currency !== undefined && !CURRENCY_RE.test(a.currency)) return { decision: "deny", why: `currency "${a.currency}" is not an ISO 4217 code` };
   // A money action (tool_map gives it amount_arg) without an amount would skip human_approval_over (review F-4).
   if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount): pass --amount and --currency` };
-  const lim: MandateLimit | undefined = m.limits?.find((l) => l.action === a.action);
+  // One limit per action (since 0.24): with two, the first one won silently. The strict parser refuses such a mandate.
+  const lims: MandateLimit[] = m.limits?.filter((l) => l.action === a.action) ?? [];
+  if (lims.length > 1) return { decision: "deny", why: `the mandate has ${lims.length} limits for ${a.action}: one limit per action` };
+  const lim = lims[0];
   if (lim) {
     if (a.amount === undefined || a.currency === undefined) return { decision: "deny", why: `${a.action} has a limit: pass --amount and --currency` };
     if (a.currency !== lim.currency) return { decision: "deny", why: `the limit for ${a.action} is in ${lim.currency}, not ${a.currency}` };
@@ -132,7 +141,7 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
 }
 
 /** The mandate parsed from one read of the file, with those bytes: check a signature against the same bytes you use. */
-export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string; bytes: Buffer } {
+export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string; bytes: Buffer; toolMap?: Map<string, ToolMapEntry> } {
   const path = file ?? process.env.STET_MANDATE?.trim();
   if (!path) throw new Error("no mandate: pass --mandate <file> or set STET_MANDATE");
   const abs = resolve(path);
@@ -141,34 +150,31 @@ export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string
   return { ...parseMandate(bytes, path), bytes };
 }
 
-function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: string } {
-  const d = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
-  if (d.type !== "stet-mandate" || d.v !== 1 || !Array.isArray(d.actions)) throw new Error(`${path} is not a stet-mandate v1`);
+/**
+ * Since 0.24 the strict parser (mandate.ts) reads every mandate: a key twice, an unknown field at any level or a value
+ * of the wrong type throws with the file, the path and the field. Before, such a typo silently removed a limit.
+ */
+function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: string; toolMap?: Map<string, ToolMapEntry> } {
+  const m = parseMandateStrict(bytes.toString("utf8"), path);
+  // Actions that tool_map maps with amount_arg: they need an amount (GATEWAY.md).
+  const amount = [...new Set([...(m.tool_map?.values() ?? [])].filter((e) => e.amount_arg !== undefined).map((e) => e.action))];
   return {
     path,
+    toolMap: m.tool_map,
     doc: {
-      actions: (d.actions as unknown[]).filter((x): x is string => typeof x === "string"),
-      limits: Array.isArray(d.limits) ? (d.limits as MandateLimit[]) : undefined,
-      human_approval_over: typeof d.human_approval_over === "string" ? d.human_approval_over : undefined,
-      approvers: parseApprovers(d.approvers, path),
-      expires: typeof d.expires === "string" ? d.expires : undefined,
-      amount_actions: amountActions(d.tool_map),
-      // Since 0.15: a malformed or unknown rule makes the whole mandate invalid (fail closed).
-      arg_rules: parseArgRules(d.arg_rules, path),
-      arg_rules_raw: d.arg_rules as Record<string, unknown> | undefined,
-      ...parseOnBehalf(d, path), // since 0.15; throws when malformed
+      actions: m.actions,
+      limits: m.limits,
+      human_approval_over: m.human_approval_over,
+      approvers: m.approvers,
+      expires: m.expires,
+      amount_actions: amount.length ? amount : undefined,
+      arg_rules: m.arg_rules,
+      arg_rules_raw: m.arg_rules_raw,
+      ...(m.on_behalf !== undefined ? { on_behalf: m.on_behalf } : {}),
+      ...(m.on_behalf_actions !== undefined ? { on_behalf_actions: m.on_behalf_actions } : {}),
+      ...(m.on_behalf_requires_signature !== undefined ? { on_behalf_requires_signature: m.on_behalf_requires_signature } : {}),
     },
   };
-}
-
-/** Actions that the mandate's tool_map maps with amount_arg. The gateway checks tool_map in full. */
-function amountActions(v: unknown): string[] | undefined {
-  if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
-  const out = Object.values(v as Record<string, unknown>).flatMap((e) => {
-    const x = e as { action?: unknown; amount_arg?: unknown } | null;
-    return x && typeof x.action === "string" && typeof x.amount_arg === "string" ? [x.action] : [];
-  });
-  return out.length ? [...new Set(out)] : undefined;
 }
 
 /**
@@ -212,7 +218,7 @@ export function spentToday(root: string, action: string, currency: string | unde
   return sumDecimals(amounts);
 }
 
-export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): { decision: Decision; why: string; mandate: string; spent_today?: string } & ArgsResult {
+export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): Decided & { mandate: string; spent_today?: string } {
   const { doc, path, bytes } = loadMandateBytes(mandateFile);
   // Since 0.20: a mandate with a broken signature, or an unsigned one when the folder requires signatures, allows nothing.
   // The signature is checked against the same bytes the decision uses (review M-003).
@@ -663,18 +669,20 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision !== "ask") add("unapproved", `${r.action} is signed_only: a call with no signed request needs a person's approval`);
     // ... and that approval must be signed by a listed approver: a typed approved_by does not count (review N-2).
     else if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision === "ask" && !approvers && !approved) add("unapproved", `${r.action} is signed_only: a plain call needs a signed approval by an approver the mandate lists`);
-    const lim = m?.limits?.find((l) => l.action === r.action);
-    if (!lim) continue;
-    if (!okAmount || r.currency !== lim.currency) {
+    // A certificate with two limits for one action is bad_format since 0.24. Here every limit must hold, so a
+    // summary from another source never lets the first one win.
+    const lims = m?.limits?.filter((l) => l.action === r.action) ?? [];
+    if (!lims.length) continue;
+    if (!okAmount || lims.some((lim) => r.currency !== lim.currency)) {
       add("over_limit");
       continue;
     }
-    if (lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0) add("over_limit");
-    if (lim.max_per_day && countsToday(r.outcome) && typeof r.ts === "string") {
+    if (lims.some((lim) => lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0)) add("over_limit");
+    if (lims.some((lim) => lim.max_per_day) && countsToday(r.outcome) && typeof r.ts === "string") {
       const k = `${r.action}|${r.currency}|${r.ts.slice(0, 10)}`;
       const sum = addDecimal(day.get(k) ?? "0", r.amount!);
       day.set(k, sum);
-      if (compareDecimal(sum, lim.max_per_day) > 0) add("over_limit");
+      if (lims.some((lim) => lim.max_per_day && compareDecimal(sum, lim.max_per_day) > 0)) add("over_limit");
     }
   }
   if (claimedOnly) warnings.push(`on_behalf_claimed: ${claimedOnly} receipt${claimedOnly === 1 ? "" : "s"} name${claimedOnly === 1 ? "s" : ""} a requester without a signed request: on_behalf_of is only the caller's claim`);

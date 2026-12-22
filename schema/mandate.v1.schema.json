@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/mandate.v1.schema.json",
   "title": "Stet mandate v1",
-  "description": "A minimal written permission for one agent: what it may do, up to which amount, for whom. The certificate stores its sha256 and a summary. See AGENT-CERT.md. Stet Standard, (c) Vantar Group LLC.",
+  "description": "A minimal written permission for one agent: what it may do, up to which amount, for whom. The certificate stores its sha256 and a summary. See AGENT-CERT.md. Since 0.24 the code enforces this schema at load (no unknown field, no key twice), and also: one limit per action, and every action in limits, arg_rules and on_behalf_actions is listed in actions. Stet Standard, (c) Vantar Group LLC.",
   "type": "object",
   "required": ["v", "type", "agent", "actions", "signed_by"],
   "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"] },
@@ -20,14 +20,14 @@
         "additionalProperties": false,
         "properties": {
           "action": { "type": "string" },
-          "max_per_action": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" },
-          "max_per_day": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?$" },
-          "currency": { "type": "string", "description": "ISO 4217 code" }
+          "max_per_action": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
+          "max_per_day": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]{1,8})?$" },
+          "currency": { "type": "string", "pattern": "^[A-Z]{3}$", "description": "ISO 4217 code" }
         }
       }
     },
     "counterparties": { "type": "string" },
-    "human_approval_over": { "type": "string" },
+    "human_approval_over": { "type": "string", "pattern": "^\\s*[0-9]+(\\.[0-9]{1,8})?\\s+[A-Z]{3}\\s*$", "description": "\"<amount> <currency>\" like \"250.00 USD\"" },
     "approvers": {
       "type": "array",
       "description": "Since 0.13: who may sign approvals for ask actions (RECEIPTS.md, Signed approvals). With this list, a typed name no longer counts as approval.",
