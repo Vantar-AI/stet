@@ -4,6 +4,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "accept-new-key",
   "action",
   "adapter",
+  "after", // receipts export --format ocsf
   "agent",
   "agents-file",
   "alg",

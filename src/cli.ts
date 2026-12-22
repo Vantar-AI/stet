@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
@@ -14,7 +14,7 @@ import { brief } from "./brief";
 import { checkSources, drifted, sourceFingerprint } from "./sources";
 import { AGENT_RULES, withRules } from "./rules";
 import { factPath, readFact, scan } from "./scan";
-import { writePin } from "./anchor";
+import { readHead, writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
@@ -22,7 +22,7 @@ import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_L
 import { verifyTarget, applyStrict } from "./agentverify";
 import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffManifests, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, keygen, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
-import { X509Certificate } from "node:crypto";
+import { randomBytes, X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
 import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
@@ -31,6 +31,7 @@ import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
 import { mandateSigStatus, signMandate } from "./mandatesig";
 import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
+import { hardwarePath } from "./hwkeys";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { processReporter, type TermStateReporter } from "./termstate";
@@ -81,8 +82,9 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
                                Each act receipt as an audit-record-contract/1 record (docs/audit-record-mapping.md)
   receipts verify --format audit-record <records.jsonl> [--manifest m.json] [--strict] [--file f.jsonl --key public.pem [--principal id]]
                                §2.6 hashes + chain, record shape; --file: each record matches its signed receipt
-  receipts export --format ocsf [--file f.jsonl] [--key public.pem] [--gateway-key pem] [--out events.jsonl] [--since <ISO time>]
-                               Each receipt as one OCSF event line for a SIEM (RECEIPTS.md, Receipts in your SIEM); a file, not a live feed
+  receipts export --format ocsf [--file f.jsonl --key public.pem] [--gateway-key pem] [--out events.jsonl] [--after <log_head_sha256|log_count> | --since <ISO time>]
+                               Each receipt as one OCSF event line for a SIEM (RECEIPTS.md, Receipts in your SIEM); a file, not a live feed.
+                               --after: the head the last run printed. Exit 2: nothing written, alert on it
   receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
   receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
                                Also check the log against witnessed checkpoints (both keys pinned)
@@ -297,22 +299,77 @@ function fail(code: string, message: string, flags: Flags): never {
   process.exit(2);
 }
 
-/** True when `p` is `dir` or below it, after resolving symlinks (on macOS /var is /private/var). */
+/** The path with symlinks resolved, also when its last parts do not exist yet (on macOS /var is /private/var). */
+function realPath(x: string): string {
+  let cur = resolve(x);
+  const rest: string[] = [];
+  while (!existsSync(cur)) {
+    rest.unshift(basename(cur));
+    const up = dirname(cur);
+    if (up === cur) break;
+    cur = up;
+  }
+  return join(realpathSync(cur), ...rest);
+}
+
+/** True when `p` is `dir` or below it, after resolving symlinks. */
 function isInside(p: string, dir: string): boolean {
-  const real = (x: string): string => {
-    let cur = resolve(x);
-    const rest: string[] = [];
-    while (!existsSync(cur)) {
-      rest.unshift(basename(cur));
-      const up = dirname(cur);
-      if (up === cur) break;
-      cur = up;
-    }
-    return join(realpathSync(cur), ...rest);
-  };
-  const a = real(p);
-  const b = real(dir);
+  const a = realPath(p);
+  const b = realPath(dir);
   return a === b || a.startsWith(b + sep);
+}
+
+/**
+ * Where `stet receipts export` may write (--out). Refused: a symbolic link, a directory, the input file (--file), and
+ * any place inside a receipt log or a key folder (.stet/receipts, .stet/keys, of --root or of any other folder): a file
+ * there would replace the signed log or a key, or join the log as a new day file.
+ */
+function exportTarget(root: string, target: string, flags: Flags, input?: string): string {
+  const refuse = (why: string): never => fail("BAD_ARGS", `--out ${target}: ${why}. Nothing written`, flags);
+  let st: ReturnType<typeof lstatSync> | undefined;
+  try {
+    st = lstatSync(target);
+  } catch {}
+  if (st?.isSymbolicLink()) refuse("is a symbolic link");
+  if (st && !st.isFile()) refuse("is not a regular file");
+  const real = realPath(target);
+  for (const d of ["receipts", "keys"]) {
+    if (isInside(target, join(stetDir(root), d)) || real.includes(`${sep}.stet${sep}${d}${sep}`)) refuse(`is inside .stet/${d}`);
+  }
+  if (input !== undefined && real === realPath(input)) refuse("is the receipt file given with --file");
+  return target;
+}
+
+/**
+ * Write an export file so that a reader sees the old file or the whole new one, never a part: a temporary file in the
+ * same directory (mode 0600, created new), then a rename. `fill` gets a function that appends text. When `fill` throws,
+ * the temporary file is removed and the target is not touched.
+ */
+function writeExport(target: string, fill: (write: (text: string) => void) => void): void {
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const fd = openSync(tmp, "wx", 0o600);
+  let buf = "";
+  try {
+    fill((text) => {
+      buf += text;
+      if (buf.length > 1 << 20) {
+        writeSync(fd, buf);
+        buf = "";
+      }
+    });
+    if (buf) writeSync(fd, buf);
+    closeSync(fd);
+  } catch (e) {
+    try {
+      closeSync(fd);
+    } catch {}
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw e;
+  }
+  renameSync(tmp, target);
 }
 
 function fileArg(root: string, pos: string[], flags: Flags): string {
@@ -403,6 +460,10 @@ async function main() {
   if (!cmd || cmd === "help" || flags.help) return void process.stdout.write(HELP + "\n");
   const unknown = Object.keys(flags).filter((k) => !KNOWN_FLAGS.has(k));
   if (unknown.length) fail("BAD_ARGS", `unknown flag: --${unknown.join(", --")}${unknown.map((k) => suggestFlag(k)).filter(Boolean).map((x) => ` (did you mean --${x}?)`).join("")}`, flags);
+  // --since and --after belong to one command only: anywhere else they would be ignored without a word.
+  for (const k of ["since", "after"]) {
+    if (flags[k] !== undefined && !(cmd === "receipts" && pos[0] === "export" && flags.format === "ocsf")) fail("BAD_ARGS", `--${k} is only for stet receipts export --format ocsf`, flags);
+  }
   const root = resolve(str(flags, "root") ?? process.cwd());
   if (!existsSync(root)) fail("NOT_FOUND", `root does not exist: ${root}`, flags);
   const agent = str(flags, "agent") ?? process.env.STET_AGENT ?? "unknown";
@@ -694,50 +755,79 @@ async function main() {
             return fail("BAD_ARGS", (e as Error).message, flags);
           }
           if (!x.records.length) fail("NOT_FOUND", `no act receipts to export (${lines.length} receipts, none of kind act)`, flags);
-          const target = resolve(str(flags, "out") ?? join(stetDir(root), "audit-records.jsonl"));
-          const manifestFile = target.replace(/\.jsonl$/, "") + ".manifest.json";
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, x.lines.map((l) => l + "\n").join(""));
-          writeFileSync(manifestFile, JSON.stringify(AR.manifestFor(), null, 2) + "\n");
+          if (flags.out === true) fail("BAD_ARGS", "--out needs a value", flags);
+          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "audit-records.jsonl")), flags, file);
+          const manifestFile = exportTarget(root, target.replace(/\.jsonl$/, "") + ".manifest.json", flags, file);
+          writeExport(target, (w) => x.lines.forEach((l) => w(l + "\n")));
+          writeExport(manifestFile, (w) => w(JSON.stringify(AR.manifestFor(), null, 2) + "\n"));
           const head = x.records[x.records.length - 1]!.event_hash;
           return out({ ok: true, file: target, manifest: manifestFile, count: x.records.length, head, skipped: x.skipped, canonical_form: AR.CANONICAL_FORM }, () => `Wrote ${x.records.length} audit records (${AR.CANONICAL_FORM}, extension ${AR.STET_EXTENSION}) to ${target}\n  head ${head}${x.skipped.length ? `\n  skipped (not act): ${x.skipped.map((s) => `${s.count} ${s.kind}`).join(", ")}` : ""}\n  Manifest: ${manifestFile}\n  Check them with: stet receipts verify --format audit-record ${target} --file receipts.jsonl --key public.pem`, flags);
         }
         if (pos[0] === "export" && str(flags, "format") === "ocsf") {
           // One OCSF event line per receipt, for a SIEM (RECEIPTS.md, Receipts in your SIEM). Writes a file, no signature, no network.
-          // Keys, the folder head and a log that does not verify: the same as --format audit-record above.
+          // A log that does not verify exports nothing, as --format audit-record above.
           const O = await import("./ocsf");
+          for (const k of ["file", "key", "gateway-key", "out", "since", "after"]) if (flags[k] === true) fail("BAD_ARGS", `--${k} needs a value`, flags);
           const file = str(flags, "file");
           if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
           const keyFile = str(flags, "key");
           if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
           const keyDir = join(stetDir(root), "keys");
-          const publicPem = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) ? readFileSync(join(keyDir, "public.pem"), "utf8") : fail("BAD_ARGS", "--key <public.pem> is required outside the folder that wrote the receipts", flags);
-          const gwFile = str(flags, "gateway-key") ?? (!keyFile && existsSync(join(keyDir, "gateway.pub.pem")) ? join(keyDir, "gateway.pub.pem") : undefined);
+          const folderPub = join(keyDir, "public.pem");
+          const publicPem = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) && existsSync(folderPub) ? readFileSync(folderPub, "utf8") : fail("BAD_ARGS", "--key <public.pem> is required outside the folder that wrote the receipts", flags);
+          // The gateway key only from the flag: a gateway.pub.pem in the folder can be put there by whoever can write the folder.
+          const gwFile = str(flags, "gateway-key");
           if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
-          if (flags.since === true) fail("BAD_ARGS", "--since needs a value", flags);
           const since = str(flags, "since");
-          const sinceMs = since === undefined ? undefined : (O.parseSince(since) ?? fail("BAD_ARGS", "--since must be a UTC day or an ISO time with Z or an offset, like 2026-12-01 or 2026-12-01T10:00:00Z", flags));
+          const afterArg = str(flags, "after");
+          if (since !== undefined && afterArg !== undefined) fail("BAD_ARGS", "--since or --after, not both", flags);
+          const sinceMs = since === undefined ? undefined : (O.parseSince(since) ?? fail("BAD_ARGS", "--since must be a UTC day or an ISO time with seconds and Z or an offset, like 2026-12-01 or 2026-12-01T10:00:00Z", flags));
+          const after = afterArg === undefined ? undefined : (O.parseAfter(afterArg) ?? fail("BAD_ARGS", "--after must be the log_head_sha256 of the last run (64 hex) or its log_count (a number)", flags));
+          if (file && str(flags, "out") === undefined) fail("BAD_ARGS", "--file needs --out <events.jsonl>: the default place is inside the folder that wrote the receipts", flags);
+          const target = exportTarget(root, resolve(str(flags, "out") ?? join(stetDir(root), "ocsf-events.jsonl")), flags, file);
+          // From here a failed run must not leave an earlier export in place: a forwarder could not tell it from a fresh one.
+          const failRun = (code: string, message: string): never => {
+            let moved = "";
+            try {
+              if (existsSync(target)) {
+                renameSync(target, `${target}.stale`);
+                moved = ` The earlier ${target} is now ${target}.stale.`;
+              }
+            } catch {}
+            return fail(code, message + moved, flags);
+          };
           if (!file) {
-            // The folder's own log: also the head kept outside the folder (truncation).
+            // The folder's own log: also the head kept outside the folder (truncation). That check reads the folder's public.pem.
+            if (!existsSync(folderPub)) fail("BAD_ARGS", `${folderPub} is missing: export a copy of the log with --file <receipts.jsonl> --key <public.pem> --out <events.jsonl>`, flags);
             const folder = verifyReceipts(root);
-            if (!folder.ok) fail("BAD_ARGS", `the receipt log does not verify (${folder.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`, flags);
+            if (!folder.ok) failRun("BAD_ARGS", `the receipt log does not verify (${folder.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`);
           }
-          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceipts(root).map((r) => r.line);
-          // Person ids (config publish.people): as written only with `show`; else this folder's keyed pseudonym, or
-          // person:redacted where there is no folder key to make one.
-          const people = loadConfig(root).publish.people === "show" ? "show" : hasFolderKey(root) ? "pseudonym" : "redacted";
-          const person = people === "show" ? (id: string) => id : people === "pseudonym" ? (id: string) => pseudonym(root, id) : undefined;
-          let x: ReturnType<typeof O.exportOcsf>;
+          const headChecked = !file && readHead(root) !== undefined;
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceiptLines(root);
+          if (!lines.length) failRun("NOT_FOUND", "no receipts to export");
+          // Ids that are not agent:… (config publish.people): as written only with `show`. Else this folder's keyed
+          // pseudonym for person:… ids, when the key for it is there already: an export never writes into .stet.
+          // Anything else is person:redacted.
+          const canPseudonym = existsSync(hardwarePath(keyDir)) ? existsSync(join(keyDir, "hmac.key")) && existsSync(folderPub) : existsSync(join(keyDir, "private.pem")) && existsSync(folderPub);
+          const people = loadConfig(root).publish.people === "show" ? "show" : canPseudonym ? "pseudonym (this folder's key)" : "redacted";
+          const person = people === "show" ? (id: string) => id : people === "redacted" ? undefined : (id: string) => (id.startsWith("person:") ? pseudonym(root, id) : O.REDACTED_PERSON);
+          let x: import("./ocsf").OcsfSummary;
           try {
-            x = O.exportOcsf(lines, { publicPem: publicPem!, gatewayPem: gwFile ? readFileSync(gwFile, "utf8") : undefined, sinceMs, person, productVersion: VERSION });
+            let sum: import("./ocsf").OcsfSummary | undefined;
+            writeExport(target, (w) => {
+              sum = O.streamOcsf(lines, { publicPem: publicPem!, gatewayPem: gwFile ? readFileSync(gwFile, "utf8") : undefined, keySource: keyFile ? "flag" : "folder", headChecked, sinceMs, after, person, productVersion: VERSION }, (l) => w(l + "\n"));
+            });
+            x = sum!;
           } catch (e) {
-            return fail("BAD_ARGS", (e as Error).message, flags);
+            const m = (e as Error).message;
+            return failRun("BAD_ARGS", m + (m.includes("bad_signature") && !gwFile ? ". If stet gateway signs receipts here, pass --gateway-key <gateway.pub.pem> (a key in the folder is not used)" : ""));
           }
-          if (!lines.length) fail("NOT_FOUND", "no receipts to export", flags);
-          const target = resolve(str(flags, "out") ?? join(stetDir(root), "ocsf-events.jsonl"));
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, x.lines.map((l) => l + "\n").join(""));
-          return out({ ok: true, file: target, count: x.events.length, receipts: x.total, before_since: x.before_since, since: sinceMs === undefined ? undefined : new Date(sinceMs).toISOString(), ocsf_version: O.OCSF_VERSION, by_class: x.by_class, people }, () => `Wrote ${x.events.length} OCSF ${O.OCSF_VERSION} events (${x.total} receipts verified${sinceMs === undefined ? "" : `, ${x.before_since} before --since`}) to ${target}\n  person ids: ${people}\n  An export of the signed log, not a live feed. Check an event later: unmapped.stet.receipt_sha256 is the sha256 of its receipt line.`, flags);
+          return out(
+            { ok: true, file: target, count: x.count, receipts: x.total, skipped: x.skipped, unmappable: x.unmappable, ts_backwards: x.ts_backwards, since: sinceMs === undefined ? undefined : new Date(sinceMs).toISOString(), after, ocsf_version: O.OCSF_VERSION, by_class: x.by_class, people, key_source: keyFile ? "flag" : "folder", head_checked: headChecked, log_count: x.log_count, log_head_sha256: x.log_head_sha256 },
+            () =>
+              `Wrote ${x.count} OCSF ${O.OCSF_VERSION} events (${x.total} receipts verified${x.skipped ? `, ${x.skipped} left out by --${after === undefined ? "since" : "after"}` : ""}) to ${target}${x.unmappable ? `\n  ${x.unmappable} receipts could not be mapped: Base Events with severity High (unmapped.stet.unmappable)` : ""}${x.ts_backwards ? `\n  ${x.ts_backwards} receipts are out of time order (unmapped.stet.ts_backwards)` : ""}\n  person ids: ${people}\n  log: ${x.log_count} receipts, head ${x.log_head_sha256}\n  Next run: stet receipts export --format ocsf --after ${x.log_head_sha256} --out <new file>\n  An export of the signed log, not a live feed. Check an event later: unmapped.stet.receipt_sha256 is the sha256 of its receipt line.`,
+            flags,
+          );
         }
         if (pos[0] === "export") {
           if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt, --format audit-record or --format ocsf", flags);

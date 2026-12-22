@@ -6,7 +6,7 @@
 // Every attribute outside `unmapped` is an attribute of the pinned OCSF version; all Stet fields are in `unmapped.stet`.
 import { createHash } from "node:crypto";
 import { canonical, keyFingerprint, sha, verifyWith } from "./keys";
-import { verifyLines, type Receipt } from "./receipts";
+import { verifyLines, type Receipt, type VerifyResult } from "./receipts";
 
 /** The one OCSF version the events are written for (metadata.version). */
 export const OCSF_VERSION = "1.10.0";
@@ -17,20 +17,27 @@ export const CLASS_BASE_EVENT = 0; // category 0, Uncategorized
 /** OCSF severity_id values used here. */
 export const SEVERITY = { informational: 1, low: 2, medium: 3, high: 4 } as const;
 const SEVERITY_CAPTION: Record<number, string> = { 1: "Informational", 2: "Low", 3: "Medium", 4: "High" };
+const ACTION_CAPTION: Record<number, string> = { 1: "Allowed", 2: "Denied", 3: "Observed" };
 
 /** type_uid = class_uid * 100 + activity_id (OCSF, base event attribute type_uid). */
 export const typeUid = (classUid: number, activityId: number) => classUid * 100 + activityId;
 
 export class OcsfExportError extends Error {}
 
-export type DecisionLabel = "allowed" | "denied" | "asked" | "approved";
+export type DecisionLabel = "allowed" | "denied" | "asked" | "approved" | "approved_name_only";
+/**
+ * What the receipt says about an approval. `signed`: `approved_by` and a `stet-approval` object (the writer of the
+ * receipt found that the approval counts). `name_only`: `approved_by` alone, a typed name. `none`: no `approved_by`
+ * (an approval object without it did not count, RECEIPTS.md, Signed approvals).
+ */
+export type ApprovalState = "none" | "name_only" | "signed";
 
-/** What one act receipt maps to. The table in RECEIPTS.md is written from this function. */
+/** What one act receipt maps to. The table in RECEIPTS.md is written from this function, row for row. */
 export interface ActMapping {
   decision: DecisionLabel;
   status_id: 0 | 1 | 2;
-  action_id: 1 | 2;
-  disposition_id: 1 | 2 | 8 | 99;
+  action_id: 1 | 2 | 3;
+  disposition_id: 1 | 2 | 8 | 15 | 99;
   disposition: string;
   permission_result_id: 1 | 2 | 99;
   permission_result: string;
@@ -44,40 +51,51 @@ const STATUS: Record<string, { id: 0 | 1 | 2; caption: string; detail: string }>
   ok: { id: 1, caption: "Success", detail: "the call ran and the tool answered" },
   error: { id: 2, caption: "Failure", detail: "the call ran and the tool answered with an error" },
   blocked: { id: 2, caption: "Failure", detail: "the call did not run" },
-  unknown: { id: 0, caption: "Unknown", detail: "the call was sent, its result is not known (it may have run)" },
+  unknown: { id: 0, caption: "Unknown", detail: "the call was sent and may have run; its result is not known" },
 };
 
 /**
  * Decision and outcome of an act receipt -> OCSF status, action, disposition and severity.
- * `approved`: decision `ask` and the receipt names an approver (`approved_by`). The export does not check the approval
- * against the mandate's approvers: `stet report --audit --cert` does.
+ * action_id 2 (Denied) only for a call that did not run. A call that ran, or may have run, against the decision is
+ * action_id 3 (Observed) with disposition 15 (Detected): the control saw it and did not stop it.
  */
-export function mapAct(decision: string, outcome: string, approvedBy: boolean): ActMapping | undefined {
+export function mapAct(decision: string, outcome: string, approval: ApprovalState): ActMapping | undefined {
   const st = own(STATUS, outcome);
   if (!st || !["allow", "ask", "deny"].includes(decision)) return undefined;
   const ran = outcome !== "blocked"; // ok, error, unknown: the call ran or may have run
+  const ranWords = outcome === "unknown" ? "the call may have run (its result is not known)" : outcome === "error" ? "the call ran (the tool answered with an error)" : "the call ran";
+  const byOutcome = outcome === "ok" ? 1 : outcome === "unknown" ? 3 : 2;
   const base = { status_id: st.id, status_detail: st.detail };
+  const perm = decision === "allow" ? { permission_result_id: 1 as const, permission_result: "Allowed" } : decision === "deny" ? { permission_result_id: 2 as const, permission_result: "Denied" } : { permission_result_id: 99 as const, permission_result: "ask" };
+  const blocked = (d: DecisionLabel, sev: 2 | 3, why: string): ActMapping => ({ ...base, ...perm, decision: d, action_id: 2, disposition_id: 2, disposition: "Blocked", severity_id: sev, status_detail: `${why}; the call did not run` });
   if (decision === "allow") {
-    return { ...base, decision: "allowed", action_id: 1, disposition_id: 1, disposition: "Allowed", permission_result_id: 1, permission_result: "Allowed", severity_id: outcome === "ok" ? 1 : outcome === "unknown" ? 3 : 2 };
+    if (!ran) return blocked("allowed", 2, "the mandate check said allow");
+    return { ...base, ...perm, decision: "allowed", action_id: 1, disposition_id: 1, disposition: "Allowed", severity_id: byOutcome };
   }
   if (decision === "deny") {
-    return ran
-      ? { ...base, decision: "denied", action_id: 2, disposition_id: 99, disposition: "Denied, call ran", permission_result_id: 2, permission_result: "Denied", severity_id: 4, status_detail: `the mandate check said deny, but ${st.detail}` }
-      : { ...base, decision: "denied", action_id: 2, disposition_id: 2, disposition: "Blocked", permission_result_id: 2, permission_result: "Denied", severity_id: 3, status_detail: "the mandate check said deny; the call did not run" };
+    if (!ran) return blocked("denied", 3, "the mandate check said deny");
+    return { ...base, ...perm, decision: "denied", action_id: 3, disposition_id: 15, disposition: "Detected", severity_id: 4, status_detail: `the mandate check said deny, but ${ranWords}` };
   }
   // ask: a person had to approve
-  if (!ran) return { ...base, decision: approvedBy ? "approved" : "asked", action_id: 2, disposition_id: 2, disposition: "Blocked", permission_result_id: 99, permission_result: "ask", severity_id: 2, status_detail: "a person had to approve; the call did not run" };
-  if (approvedBy) return { ...base, decision: "approved", action_id: 1, disposition_id: 8, disposition: "Approved", permission_result_id: 99, permission_result: "ask", severity_id: outcome === "ok" ? 1 : outcome === "unknown" ? 3 : 2 };
-  return { ...base, decision: "asked", action_id: 2, disposition_id: 99, disposition: "Approval required, call ran", permission_result_id: 99, permission_result: "ask", severity_id: 4, status_detail: `a person had to approve and the receipt names no approver, but ${st.detail}` };
+  if (!ran) return blocked("asked", 2, "a person had to approve");
+  if (approval === "signed") return { ...base, ...perm, decision: "approved", action_id: 1, disposition_id: 8, disposition: "Approved", severity_id: byOutcome, status_detail: `the receipt holds a signed approval (not checked by this export); ${st.detail}` };
+  if (approval === "name_only") return { ...base, ...perm, decision: "approved_name_only", action_id: 3, disposition_id: 99, disposition: "Approver named, no signed approval", severity_id: 3, status_detail: `the receipt names an approver but holds no signed approval; ${ranWords}` };
+  return { ...base, ...perm, decision: "asked", action_id: 3, disposition_id: 15, disposition: "Detected", severity_id: 4, status_detail: `a person had to approve and the receipt names no approver, but ${ranWords}` };
 }
 
 export interface OcsfOptions {
   /** The receipt key (SPKI PEM) and, optional, the stet gateway key. */
   publicPem: string;
   gatewayPem?: string;
-  /** Only receipts with `ts` at or after this time (epoch ms) become events. The whole log is still verified. */
+  /** Where the receipt key came from: `--key` ("flag") or the folder's public.pem ("folder"). The gateway key is always a flag. Default: flag. */
+  keySource?: "flag" | "folder";
+  /** The log's end was compared with the head kept outside the folder (only possible in the folder that wrote it). Default: false. */
+  headChecked?: boolean;
+  /** Only receipts after this place in the log become events: a line's sha256 (64 hex), or a number of lines. The whole log is still verified. */
+  after?: string | number;
+  /** Only receipts with `ts` at or after this time (epoch ms) become events, plus every receipt that is out of time order. The whole log is still verified. */
   sinceMs?: number;
-  /** What happens to a `person:` id (config publish.people): a pseudonym, the id as written, or `person:redacted`. Default: redacted. */
+  /** What happens to an id that is not `agent:…` (a person). Default: `person:redacted`. */
   person?: (id: string) => string;
   /** metadata.product.version */
   productVersion?: string;
@@ -85,6 +103,7 @@ export interface OcsfOptions {
 
 export const REDACTED_PERSON = "person:redacted";
 const QUERY_HMAC = /^hmac-sha256:[0-9a-f]{64}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
 
 /** sha256 of an approval: the canonical JSON its signature covers, with `sig` (the same value as the audit-record export). */
 const approvalSha = (a: object) => createHash("sha256").update(canonical(a)).digest("hex");
@@ -96,6 +115,46 @@ function clean<T extends Record<string, unknown>>(o: T): T {
   return o;
 }
 
+/**
+ * A strict ISO 8601 time with seconds and `Z` or an offset (2026-12-01T10:00:00Z, 2026-12-01T10:00:00.123+01:00) ->
+ * epoch ms. A date that does not exist (02-30), hour 24, or a time without a zone gives undefined: no guessing.
+ */
+export function strictIsoMs(s: unknown): number | undefined {
+  if (typeof s !== "string") return undefined;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+  if (!m) return undefined;
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) return undefined;
+  const off = m[8] === "Z" ? 0 : (m[9] === "-" ? -1 : 1) * (Number(m[10]) * 60 + Number(m[11]));
+  if (Number(m[10] ?? 0) > 23 || Number(m[11] ?? 0) > 59) return undefined;
+  const d = new Date(ms + off * 60_000); // the wall clock the text names, read as UTC
+  const same = d.getUTCFullYear() === Number(m[1]) && d.getUTCMonth() + 1 === Number(m[2]) && d.getUTCDate() === Number(m[3]) && d.getUTCHours() === Number(m[4]) && d.getUTCMinutes() === Number(m[5]) && d.getUTCSeconds() === Number(m[6]);
+  return same ? ms : undefined;
+}
+
+/** `--since`: a UTC day (2026-12-01) or a strict ISO time with seconds and Z or an offset. Returns epoch ms, or undefined when it is not one. */
+export function parseSince(s: string): number | undefined {
+  return strictIsoMs(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00:00Z` : s);
+}
+
+/** `--after`: the sha256 of a receipt line (64 lowercase hex) or a number of lines (0 or more). */
+export function parseAfter(s: string): string | number | undefined {
+  if (HEX64.test(s)) return s;
+  if (/^(0|[1-9]\d{0,14})$/.test(s)) return Number(s);
+  return undefined;
+}
+
+/** The last part of a mandate reference (a path or a URL), without query or fragment: never the folders or the host path before it. */
+export function mandateName(ref: string): string {
+  const noQuery = ref.split(/[?#]/)[0]!.replace(/[/\\]+$/, "");
+  return (noQuery.split(/[/\\]/).pop() ?? "").slice(0, 128);
+}
+
+/** One event as one line for every reader: JSON, with DEL, the C1 controls, U+2028 and U+2029 escaped (some readers split lines on them). */
+export function eventLine(e: unknown): string {
+  return JSON.stringify(e).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export type OcsfEvent = Record<string, unknown> & { class_uid: number; activity_id: number; type_uid: number; severity_id: number; time: number; unmapped: { stet: Record<string, unknown> } };
 
 /** Kind -> class and activity. A kind without a fitting class is a Base Event. */
@@ -104,187 +163,279 @@ const KIND: Record<string, { class_uid: number; activity_id: number; activity_na
   read: { class_uid: CLASS_API_ACTIVITY, activity_id: 2, activity_name: "Read" },
   attest: { class_uid: CLASS_API_ACTIVITY, activity_id: 3, activity_name: "Update" },
   sign: { class_uid: CLASS_API_ACTIVITY, activity_id: 3, activity_name: "Update" },
+  deal: { class_uid: CLASS_BASE_EVENT, activity_id: 99, activity_name: "Deal" },
 };
 const ACTIVITY_CAPTION: Record<number, string> = { 2: "Read", 3: "Update", 99: "Other" };
 
-/**
- * The event for one receipt line. `ctx`: what this export run found for the whole log (it verified, else no event is made).
- * Throws OcsfExportError for a receipt that cannot be an event (signature, time, an act without decision or outcome).
- */
-export function eventFor(line: string, opts: OcsfOptions, ctx: { count: number; head: string }): OcsfEvent {
-  const r = JSON.parse(line) as Receipt;
-  const id = String(r.id);
-  const { sig, ...body } = r;
-  const byReceiptKey = verifyWith(opts.publicPem, body, sig, { allowP256: true });
-  const signedBy = byReceiptKey ? opts.publicPem : opts.gatewayPem && r.kind === "act" && r.checked_by === "gateway" && verifyWith(opts.gatewayPem, body, sig, { allowP256: true }) ? opts.gatewayPem : undefined;
-  if (!signedBy) throw new OcsfExportError(`receipt ${id}: signature does not verify with the receipt key${opts.gatewayPem ? " or the gateway key" : ""}`);
-  const ms = typeof r.ts === "string" ? Date.parse(r.ts) : NaN;
-  if (Number.isNaN(ms)) throw new OcsfExportError(`receipt ${id}: ts is not a time`);
-  const person = opts.person ?? (() => REDACTED_PERSON);
-  const who = (v: unknown) => (typeof v === "string" ? (v.startsWith("person:") ? person(v) : v) : undefined);
-  const kind = String(r.kind);
-  const k = own(KIND, kind) ?? { class_uid: CLASS_BASE_EVENT, activity_id: 99, activity_name: kind };
-  const isApi = k.class_uid === CLASS_API_ACTIVITY;
-  if (typeof r.agent !== "string" || !r.agent) throw new OcsfExportError(`receipt ${id}: no agent`);
-  const agent = who(r.agent)!;
-  const isAgent = agent.startsWith("agent:");
-
-  const stet: Record<string, unknown> = {
-    receipt_id: id,
-    kind,
-    seq: r.seq,
-    prev: r.prev ?? null,
-    receipt_sha256: sha(line),
-    signer_key_sha256: keyFingerprint(signedBy),
-    signer: byReceiptKey ? "receipt_key" : "gateway_key",
-    agent,
-    tool: str(r.tool),
-    mandate: str(r.mandate) ?? null,
-    mandate_sha256: str(r.mandate_sha256) ?? null,
-    build_sha256: str(r.build_sha256),
-    build_error: str(r.build_error),
-    verification: { signature_ok: true, chain_ok: true, key_sha256: keyFingerprint(signedBy), log_count: ctx.count, log_head_sha256: ctx.head },
-  };
-
-  let act: ActMapping | undefined;
-  if (kind === "act") {
-    act = mapAct(String(r.decision), String(r.outcome), typeof r.approved_by === "string" && r.approved_by !== "");
-    if (!act) throw new OcsfExportError(`receipt ${id}: decision ${String(r.decision)} with outcome ${String(r.outcome)} has no mapping`);
-    if (typeof r.action !== "string" || !r.action) throw new OcsfExportError(`receipt ${id}: no action`);
-    Object.assign(stet, {
-      decision: act.decision,
-      // The receipt format has no reason code for an act decision (RECEIPTS.md, Receipts in your SIEM): always null.
-      reason_code: null,
-      mandate_decision: r.decision,
-      outcome: r.outcome,
-      action: r.action,
-      amount: str(r.amount),
-      currency: str(r.currency),
-      args_sha256: str(r.args_sha256),
-      result_sha256: str(r.result_sha256),
-      approved_by: who(r.approved_by),
-      approval_signer: isObj(r.approval) ? who(r.approval.approver) : undefined,
-      approval_key_sha256: isObj(r.approval) ? str(r.approval.key_sha256) : undefined,
-      approval_sha256: isObj(r.approval) ? approvalSha(r.approval) : undefined,
-      started_at: str(r.started_at),
-      checked_by: r.checked_by === "gateway" ? "gateway" : "agent",
-      on_behalf_of: who(r.on_behalf_of),
-      on_behalf_signed: r.on_behalf_of !== undefined ? isObj(r.on_behalf_request) : undefined,
-      args_checked: Array.isArray(r.args_checked) ? r.args_checked.filter((x) => typeof x === "string") : undefined,
-      args_rules_sha256: str(r.args_rules_sha256),
-    });
-  } else {
-    // Search text never leaves in clear: only the keyed hash form is exported (RECEIPTS.md, Search text).
-    if (typeof r.query === "string") {
-      if (kind === "read" && r.tool === "search" && QUERY_HMAC.test(r.query)) stet.query_hmac = r.query;
-      else stet.query_withheld = true;
-    }
-    stet.deal_sha256 = str(r.deal_sha256);
-    stet.facts = (Array.isArray(r.facts) ? r.facts : []).filter(isObj).map((f) => clean({ file: str(f.file), sha256: str(f.sha256), valid: typeof f.valid === "boolean" ? f.valid : undefined, reason: str(f.reason), expires: str(f.expires), checked_by: who(f.checked_by) }));
-  }
-  clean(stet);
-
-  const operation = kind === "act" ? (r.action as string) : (str(r.tool) ?? kind);
-  const severity_id = act?.severity_id ?? SEVERITY.informational;
-  const status_id = act ? act.status_id : 1;
-  const profiles: string[] = [];
-  if (isApi && isAgent) profiles.push("ai_operation");
-  if (act) profiles.push("security_control");
-  const className = isApi ? "API Activity" : "Base Event";
-
-  const ev: Record<string, unknown> = {
-    activity_id: k.activity_id,
-    activity_name: k.activity_name,
-    category_uid: isApi ? 6 : 0,
-    category_name: isApi ? "Application Activity" : "Uncategorized",
-    class_uid: k.class_uid,
-    class_name: className,
-    type_uid: typeUid(k.class_uid, k.activity_id),
-    // As the OCSF 1.10.0 validator asks: the enum caption for a class that lists type 99 (API Activity: Other); the
-    // source's own value for the Base Event, whose 99 is not a named type.
-    type_name: `${className}: ${isApi ? ACTIVITY_CAPTION[k.activity_id] : k.activity_name}`,
-    time: ms,
-    severity_id,
-    severity: SEVERITY_CAPTION[severity_id],
-    status_id,
-    status: act ? STATUS[String(r.outcome)]!.caption : "Success",
-    status_code: act ? r.outcome : undefined,
-    status_detail: act ? act.status_detail : undefined,
-    message: act ? `stet act ${operation}: ${act.decision}, ${String(r.outcome)}` : `stet ${kind} ${operation}`,
-    metadata: clean({
-      version: OCSF_VERSION,
-      product: clean({ name: "Stet", vendor_name: "Vantar Group LLC", version: opts.productVersion }),
-      uid: id,
-      event_code: kind,
-      original_time: r.ts,
-      sequence: typeof r.seq === "number" && Number.isSafeInteger(r.seq) ? r.seq : undefined,
-      profiles: profiles.length ? profiles : undefined,
-    }),
-  };
-  if (isApi) {
-    // The actor is the agent (a client application) or a person. A receipt holds no network address: src_endpoint,
-    // which API Activity requires, carries the same id and no host data.
-    ev.actor = agent.startsWith("person:") ? { user: { uid: agent, type_id: 1, type: "User" } } : { application: { uid: agent } };
-    ev.api = { operation };
-    ev.src_endpoint = { uid: agent };
-    if (isAgent) {
-      ev.ai_agent = { uid: agent };
-      const tool = str(r.tool);
-      if (tool) ev.ai_capability = clean({ name: tool, type_id: 1, type: "Tool", source_id: r.checked_by === "gateway" ? 1 : undefined, source: r.checked_by === "gateway" ? "MCP" : undefined });
-    }
-  }
-  if (act) {
-    ev.action_id = act.action_id;
-    ev.action = act.action_id === 1 ? "Allowed" : "Denied";
-    ev.disposition_id = act.disposition_id;
-    ev.disposition = act.disposition;
-    if (typeof r.mandate === "string" && r.mandate) ev.policy = { uid: r.mandate, type: "stet-mandate" };
-    if (isAgent) ev.ai_status = { permission_result_id: act.permission_result_id, permission_result: act.permission_result };
-  }
-  ev.unmapped = { stet };
-  return clean(ev) as OcsfEvent;
-}
-
-export interface OcsfExportResult {
-  events: OcsfEvent[];
-  lines: string[];
-  /** Receipts in the log, and those left out by `sinceMs`. */
+export interface OcsfSummary {
+  /** Events written. */
+  count: number;
+  /** Receipts in the log (all verified), and those left out by `after` or `sinceMs`. */
   total: number;
-  before_since: number;
+  skipped: number;
+  /** Receipts that verified but could not be mapped (Base Event, severity High, `unmapped.stet.unmappable`). */
+  unmappable: number;
+  /** Receipts with a `ts` before the `ts` of an earlier line. */
+  ts_backwards: number;
   by_class: { class_uid: number; count: number }[];
+  /** For the next run: `--after <log_head_sha256>`. */
+  log_count: number;
+  log_head_sha256: string | null;
 }
 
 /**
- * Export a receipt log as OCSF events, one per receipt, in log order. The whole log must verify first (signatures
- * and hash chain), exactly as the audit-record export asks: a log that does not verify exports nothing.
+ * Export a receipt log as OCSF events, one per receipt, in log order. `emit` gets each event as it is made.
+ * The whole log must verify (signatures, hash chain, seq), with the same rules as `verifyLines` and so as the
+ * audit-record export. On the first problem no further event is emitted and the call throws: the caller must then
+ * discard what `emit` got (the CLI writes to a temporary file and removes it).
  */
-export function exportOcsf(receiptLines: string[], opts: OcsfOptions): OcsfExportResult {
-  const v = verifyLines(receiptLines, opts.publicPem, opts.gatewayPem);
-  if (!v.ok) throw new OcsfExportError(`the receipt log does not verify (${v.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`);
-  const ctx = { count: receiptLines.length, head: receiptLines.length ? sha(receiptLines[receiptLines.length - 1]!) : "" };
-  const events: OcsfEvent[] = [];
+export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (line: string, ev: OcsfEvent) => void): OcsfSummary {
+  // Chain, seq and JSON form by the log verifier. Signatures are checked below, once per line, with the verifier's own rule.
+  const problems: VerifyResult["problems"] = [...verifyLines(receiptLines, opts.publicPem, opts.gatewayPem, { signatures: false }).problems];
+  const shas = receiptLines.map((l) => sha(l));
+  const total = receiptLines.length;
+  const head = total ? shas[total - 1]! : null;
+  let start = 0;
+  if (typeof opts.after === "number") {
+    if (opts.after > total) throw new OcsfExportError(`--after ${opts.after}: the log has only ${total} receipts (was it cut?): nothing exported`);
+    start = opts.after;
+  } else if (typeof opts.after === "string") {
+    const i = shas.lastIndexOf(opts.after);
+    if (i < 0) throw new OcsfExportError(`--after ${opts.after}: no line of the log has this sha256 (was the log cut or replaced?): nothing exported`);
+    start = i + 1;
+  }
+  const receiptFp = keyFingerprint(opts.publicPem);
+  const gatewayFp = opts.gatewayPem ? keyFingerprint(opts.gatewayPem) : undefined;
+  const person = opts.person ?? (() => REDACTED_PERSON);
+  /** An actor id: `agent:…` as written; anything else is a person (or a bare name or e-mail) and goes through `person`. */
+  const who = (v: unknown) => (typeof v === "string" && v ? (v.startsWith("agent:") ? v : person(v)) : undefined);
+  const product = clean({ name: "Stet", vendor_name: "Vantar Group LLC", version: opts.productVersion });
+
   const seen = new Set<string>();
   const classes = new Map<number, number>();
-  let before = 0;
-  for (const line of receiptLines) {
-    // Every line is mapped, also one before --since: a receipt that cannot be an event stops the export either way.
-    const ev = eventFor(line, opts, ctx);
-    const id = ev.unmapped.stet.receipt_id as string;
-    if (seen.has(id)) throw new OcsfExportError(`receipt id ${id} appears twice: metadata.uid must be unique`);
-    seen.add(id);
-    if (opts.sinceMs !== undefined && ev.time < opts.sinceMs) {
-      before++;
+  let maxTs: number | undefined; // the latest valid ts of the lines before
+  let count = 0;
+  let skipped = 0;
+  let unmappableCount = 0;
+  let backwards = 0;
+
+  for (const [index, line] of receiptLines.entries()) {
+    let r: Receipt;
+    try {
+      r = JSON.parse(line) as Receipt;
+    } catch {
+      continue; // bad_json, already in `problems`
+    }
+    if (!isObj(r)) continue;
+    const { sig, ...body } = r;
+    const byReceiptKey = verifyWith(opts.publicPem, body, sig, { allowP256: true });
+    const byGateway = !byReceiptKey && opts.gatewayPem !== undefined && r.kind === "act" && r.checked_by === "gateway" && verifyWith(opts.gatewayPem, body, sig, { allowP256: true });
+    if (!byReceiptKey && !byGateway) problems.push({ id: typeof r.id === "string" ? r.id : `line ${index + 1}`, problem: "bad_signature" });
+    if (problems.length) continue; // nothing more is emitted; the rest of the log is still checked for the message
+
+    const receiptSha = shas[index]!;
+    const kind = String(r.kind);
+    const ms = strictIsoMs(r.ts);
+    const tsBackwards = ms !== undefined && maxTs !== undefined && ms < maxTs;
+    const idOk = typeof r.id === "string" && r.id !== "";
+    const agent = who(r.agent);
+
+    // A receipt that verified but cannot be mapped still becomes an event (a Base Event, High), so one odd line
+    // never stops the feed for the rest of an append-only log.
+    let why: string | undefined;
+    let act: ActMapping | undefined;
+    if (!idOk) why = "the receipt has no id (a non-empty text)";
+    else if (seen.has(r.id)) why = "the receipt id was used by an earlier line";
+    else if (ms === undefined) why = "ts is not an ISO time with seconds and Z or an offset";
+    else if (agent === undefined) why = "the receipt has no agent";
+    else if (kind === "act") {
+      const approval: ApprovalState = typeof r.approved_by === "string" && r.approved_by !== "" ? (isObj(r.approval) ? "signed" : "name_only") : "none";
+      act = mapAct(String(r.decision), String(r.outcome), approval);
+      if (!act) why = "decision or outcome is not one this export knows";
+      else if (typeof r.action !== "string" || !r.action) why = "the act receipt has no action";
+      else if ((r.amount !== undefined && typeof r.amount !== "string") || (r.currency !== undefined && typeof r.currency !== "string")) why = "amount or currency is not text";
+    }
+    if (idOk) seen.add(r.id);
+
+    const signerFp = byReceiptKey ? receiptFp : gatewayFp!;
+    const stet: Record<string, unknown> = {
+      receipt_id: idOk ? r.id : undefined,
+      kind,
+      seq: typeof r.seq === "number" ? r.seq : undefined,
+      prev: typeof r.prev === "string" ? r.prev : null,
+      receipt_sha256: receiptSha,
+      signer_key_sha256: signerFp,
+      signer: byReceiptKey ? "receipt_key" : "gateway_key",
+      agent,
+      tool: str(r.tool),
+      // The mandate reference can be a local path or a URL: only its last part and hashes leave.
+      mandate: typeof r.mandate === "string" && r.mandate ? mandateName(r.mandate) : null,
+      mandate_ref_sha256: typeof r.mandate === "string" && r.mandate ? sha(r.mandate) : undefined,
+      mandate_sha256: str(r.mandate_sha256) ?? null,
+      build_sha256: str(r.build_sha256),
+      build_error: str(r.build_error),
+      ts_backwards: tsBackwards ? true : undefined,
+      verification: {
+        signature_ok: true,
+        chain_ok: true,
+        head_checked: opts.headChecked === true,
+        key_sha256: signerFp,
+        key_source: byReceiptKey ? (opts.keySource ?? "flag") : "flag",
+        log_count: total,
+        log_head_sha256: head,
+      },
+    };
+
+    let ev: Record<string, unknown>;
+    if (why !== undefined) {
+      unmappableCount++;
+      stet.unmappable = why;
+      ev = {
+        activity_id: 99,
+        activity_name: "Unmappable receipt",
+        category_uid: 0,
+        category_name: "Uncategorized",
+        class_uid: CLASS_BASE_EVENT,
+        class_name: "Base Event",
+        type_uid: typeUid(CLASS_BASE_EVENT, 99),
+        type_name: "Base Event: Other",
+        // A required attribute: without a usable ts, the latest time of the lines before (0 when there is none).
+        time: ms ?? maxTs ?? 0,
+        severity_id: SEVERITY.high,
+        severity: SEVERITY_CAPTION[SEVERITY.high],
+        status_id: 0,
+        status: "Unknown",
+        message: `stet receipt that this export cannot map: ${why}`,
+        // metadata.uid must be unique: the line's hash where the id cannot serve.
+        metadata: clean({ version: OCSF_VERSION, product, uid: idOk && why !== "the receipt id was used by an earlier line" ? r.id : `sha256:${receiptSha}`, event_code: kind, original_time: str(r.ts) }),
+      };
+    } else {
+      const k = own(KIND, kind) ?? { class_uid: CLASS_BASE_EVENT, activity_id: 99, activity_name: kind };
+      const isApi = k.class_uid === CLASS_API_ACTIVITY;
+      const isAgent = agent!.startsWith("agent:");
+      if (act) {
+        const approved = act.decision === "approved" || act.decision === "approved_name_only";
+        Object.assign(stet, {
+          decision: act.decision,
+          // The receipt format has no reason code for an act decision (RECEIPTS.md, Receipts in your SIEM): always null.
+          reason_code: null,
+          mandate_decision: r.decision,
+          outcome: r.outcome,
+          action: r.action,
+          amount: str(r.amount),
+          currency: str(r.currency),
+          args_sha256: str(r.args_sha256),
+          result_sha256: str(r.result_sha256),
+          approved_by: who(r.approved_by),
+          // The export does not check an approval's signature or the mandate's approvers: never true here.
+          approval_verified: approved ? false : undefined,
+          approval_signer: isObj(r.approval) ? who(r.approval.approver) : undefined,
+          approval_key_sha256: isObj(r.approval) ? str(r.approval.key_sha256) : undefined,
+          approval_sha256: isObj(r.approval) ? approvalSha(r.approval) : undefined,
+          started_at: str(r.started_at),
+          checked_by: r.checked_by === "gateway" ? "gateway" : "agent",
+          on_behalf_of: who(r.on_behalf_of),
+          on_behalf_signed: r.on_behalf_of !== undefined ? isObj(r.on_behalf_request) : undefined,
+          args_checked: Array.isArray(r.args_checked) ? r.args_checked.filter((x) => typeof x === "string") : undefined,
+          args_rules_sha256: str(r.args_rules_sha256),
+        });
+      } else {
+        // Search text never leaves in clear: only the keyed hash form is exported (RECEIPTS.md, Search text).
+        if (typeof r.query === "string") {
+          if (kind === "read" && r.tool === "search" && QUERY_HMAC.test(r.query)) stet.query_hmac = r.query;
+          else stet.query_withheld = true;
+        }
+        stet.deal_sha256 = str(r.deal_sha256);
+        stet.facts = (Array.isArray(r.facts) ? r.facts : []).filter(isObj).map((f) => clean({ file: str(f.file), sha256: str(f.sha256), valid: typeof f.valid === "boolean" ? f.valid : undefined, reason: str(f.reason), expires: str(f.expires), checked_by: who(f.checked_by) }));
+      }
+      const known = own(KIND, kind) !== undefined;
+      const operation = kind === "act" ? (r.action as string) : (str(r.tool) ?? kind);
+      // A receipt out of time order is at least Medium: it may be back-dated.
+      const severity_id = Math.max(act?.severity_id ?? SEVERITY.informational, tsBackwards ? SEVERITY.medium : 0);
+      const profiles: string[] = [];
+      if (isApi && isAgent) profiles.push("ai_operation");
+      if (act) profiles.push("security_control");
+      const className = isApi ? "API Activity" : "Base Event";
+      ev = {
+        activity_id: k.activity_id,
+        activity_name: k.activity_name,
+        category_uid: isApi ? 6 : 0,
+        category_name: isApi ? "Application Activity" : "Uncategorized",
+        class_uid: k.class_uid,
+        class_name: className,
+        type_uid: typeUid(k.class_uid, k.activity_id),
+        type_name: `${className}: ${ACTIVITY_CAPTION[k.activity_id]}`,
+        time: ms!,
+        severity_id,
+        severity: SEVERITY_CAPTION[severity_id],
+        // A kind this export does not know says nothing about an outcome.
+        status_id: act ? act.status_id : known ? 1 : 0,
+        status: act ? STATUS[String(r.outcome)]!.caption : known ? "Success" : "Unknown",
+        status_code: act ? r.outcome : undefined,
+        status_detail: act ? act.status_detail : undefined,
+        message: act ? `stet act ${operation}: ${act.decision}, ${String(r.outcome)}` : `stet ${kind} ${operation}`,
+        metadata: clean({
+          version: OCSF_VERSION,
+          product,
+          uid: r.id,
+          event_code: kind,
+          original_time: r.ts,
+          sequence: typeof r.seq === "number" && Number.isSafeInteger(r.seq) ? r.seq : undefined,
+          profiles: profiles.length ? profiles : undefined,
+        }),
+      };
+      if (isApi) {
+        // The actor is the agent (a client application) or a person. A receipt holds no network address: src_endpoint,
+        // which API Activity requires, carries the same id and no host data.
+        ev.actor = isAgent ? { application: { uid: agent } } : { user: { uid: agent, type_id: 1, type: "User" } };
+        ev.api = { operation };
+        ev.src_endpoint = { uid: agent };
+        if (isAgent) {
+          ev.ai_agent = { uid: agent };
+          const tool = str(r.tool);
+          if (tool) ev.ai_capability = clean({ name: tool, type_id: 1, type: "Tool", source_id: r.checked_by === "gateway" ? 1 : undefined, source: r.checked_by === "gateway" ? "MCP" : undefined });
+        }
+      }
+      if (act) {
+        ev.action_id = act.action_id;
+        ev.action = ACTION_CAPTION[act.action_id];
+        ev.disposition_id = act.disposition_id;
+        ev.disposition = act.disposition;
+        if (typeof r.mandate === "string" && r.mandate) ev.policy = clean({ uid: str(r.mandate_sha256) ?? sha(r.mandate), name: mandateName(r.mandate) || undefined, type: "stet-mandate" });
+        if (isAgent) ev.ai_status = { permission_result_id: act.permission_result_id, permission_result: act.permission_result };
+      }
+    }
+    if (ms !== undefined && (maxTs === undefined || ms > maxTs)) maxTs = ms;
+    if (tsBackwards) backwards++;
+    ev.unmapped = { stet: clean(stet) };
+    const event = clean(ev) as OcsfEvent;
+    // --after is a place in the log. --since is the signer's own clock: a receipt that is out of time order, or
+    // has no usable ts, is always exported, else a back-dated line would never reach the SIEM.
+    const out = index >= start && (opts.sinceMs === undefined || ms === undefined || tsBackwards || ms >= opts.sinceMs);
+    if (!out) {
+      skipped++;
       continue;
     }
-    classes.set(ev.class_uid, (classes.get(ev.class_uid) ?? 0) + 1);
-    events.push(ev);
+    count++;
+    classes.set(event.class_uid, (classes.get(event.class_uid) ?? 0) + 1);
+    emit(eventLine(event), event);
   }
-  return { events, lines: events.map((e) => JSON.stringify(e)), total: receiptLines.length, before_since: before, by_class: [...classes].map(([class_uid, count]) => ({ class_uid, count })) };
+  if (problems.length) throw new OcsfExportError(`the receipt log does not verify (${problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`);
+  return { count, total, skipped, unmappable: unmappableCount, ts_backwards: backwards, by_class: [...classes].map(([class_uid, n]) => ({ class_uid, count: n })), log_count: total, log_head_sha256: head };
 }
 
-/** `--since`: a UTC day (2026-12-01) or an ISO 8601 time with Z or an offset (2026-12-01T10:00:00Z). Returns epoch ms, or undefined when it is not one. */
-export function parseSince(s: string): number | undefined {
-  if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2}))?$/.test(s)) return undefined;
-  const ms = Date.parse(s);
-  return Number.isNaN(ms) ? undefined : ms;
+export interface OcsfExportResult extends OcsfSummary {
+  events: OcsfEvent[];
+  lines: string[];
+}
+
+/** `streamOcsf` into memory: all events, or (a log that does not verify) an error and nothing. */
+export function exportOcsf(receiptLines: string[], opts: OcsfOptions): OcsfExportResult {
+  const events: OcsfEvent[] = [];
+  const lines: string[] = [];
+  const summary = streamOcsf(receiptLines, opts, (line, ev) => {
+    lines.push(line);
+    events.push(ev);
+  });
+  return { ...summary, events, lines };
 }
