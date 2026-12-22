@@ -5,7 +5,7 @@
 // by `unmapped.stet.receipt_sha256`. Nothing here signs, and nothing here changes how receipts are verified.
 // Every attribute outside `unmapped` is an attribute of the pinned OCSF version; all Stet fields are in `unmapped.stet`.
 import { createHash } from "node:crypto";
-import { approvalShapeProblems } from "./approval";
+import { approvalProblems } from "./approval";
 import { canonical, keyFingerprint, sha, verifyWith } from "./keys";
 import { verifyLines, type Receipt, type VerifyResult } from "./receipts";
 
@@ -27,21 +27,32 @@ export class OcsfExportError extends Error {}
 
 export type DecisionLabel = "allowed" | "denied" | "asked" | "approved" | "approval_malformed" | "approved_name_only";
 /**
- * What the receipt says about an approval. `well_formed`: `approved_by` and an `approval` that has the form of a
- * `stet-approval` and names the same approver. Its signature is NOT checked here (that needs the mandate's approvers).
- * `malformed`: `approved_by` and an `approval` that has not that form, or names another approver. `name_only`:
- * `approved_by` alone, a typed name. `none`: no `approved_by` (an approval object without it did not count,
- * RECEIPTS.md, Signed approvals).
+ * What the receipt says about an approval. `well_formed`: `approved_by`, and an `approval` that has the form of a
+ * `stet-approval`, names the same approver, and is bound to this call: same agent, action, amount, currency,
+ * arguments and requester, and valid at the time of the call. Its signature and the approver's right to approve
+ * are NOT checked here (that needs the mandate's approvers and their keys). `malformed`: `approved_by` and an
+ * `approval` that fails one of these checks. `name_only`: `approved_by` alone, a typed name. `none`: no
+ * `approved_by` (an approval object without it did not count, RECEIPTS.md, Signed approvals).
  */
 export type ApprovalState = "none" | "name_only" | "well_formed" | "malformed";
 
-/** The approval state of an act receipt, from its `approved_by` and `approval` fields. */
-export function approvalState(r: { approved_by?: unknown; approval?: unknown }): ApprovalState {
-  if (typeof r.approved_by !== "string" || r.approved_by === "") return "none";
-  if (r.approval === undefined) return "name_only";
-  if (approvalShapeProblems(r.approval).length) return "malformed";
-  return String((r.approval as { approver: unknown }).approver).toLowerCase() === r.approved_by.toLowerCase() ? "well_formed" : "malformed";
+/**
+ * The approval state of an act receipt, and for `malformed` the reasons. The check is `approvalProblems` without an
+ * approver list (form, binding to the call, time; no signature). A reason never carries an id of the receipt that
+ * is not exported as written elsewhere: the agent and requester reasons are fixed texts.
+ */
+export function approvalCheck(r: Record<string, unknown>): { state: ApprovalState; problems: string[] } {
+  if (typeof r.approved_by !== "string" || r.approved_by === "") return { state: "none", problems: [] };
+  if (r.approval === undefined) return { state: "name_only", problems: [] };
+  const t = (v: unknown) => (typeof v === "string" ? v : undefined);
+  // The time of the call, as the audit does: started_at when it is a usable time, else ts.
+  const at = strictIsoMs(r.started_at) !== undefined ? (r.started_at as string) : String(r.ts);
+  const raw = approvalProblems(r.approval, { agent: String(r.agent), action: String(r.action), amount: t(r.amount), currency: t(r.currency), args_sha256: t(r.args_sha256), on_behalf_of: t(r.on_behalf_of), at }, undefined);
+  const problems = raw.slice(0, 12).map((p) => (p.startsWith("agent:") ? "agent: the approval is for another agent" : p.startsWith("on_behalf_of:") ? "on_behalf_of: the approval is for another requester" : p.slice(0, 200)));
+  if (!raw.length && String((r.approval as { approver: unknown }).approver).toLowerCase() !== r.approved_by.toLowerCase()) problems.push("approver: the approval is not by the receipt's approved_by");
+  return { state: problems.length ? "malformed" : "well_formed", problems };
 }
+export const approvalState = (r: Record<string, unknown>): ApprovalState => approvalCheck(r).state;
 
 /** What one act receipt maps to. The table in RECEIPTS.md is written from this function, row for row. */
 export interface ActMapping {
@@ -89,8 +100,8 @@ export function mapAct(decision: string, outcome: string, approval: ApprovalStat
   }
   // ask: a person had to approve
   if (!ran) return blocked("asked", 2, "a person had to approve");
-  if (approval === "well_formed") return { ...base, ...perm, decision: "approved", action_id: 1, disposition_id: 99, disposition: "Approval attached, not verified by this export", severity_id: outcome === "unknown" ? 3 : 2, status_detail: `the receipt holds an approval in the right form; its signature is not verified by this export; ${st.detail}` };
-  if (approval === "malformed") return { ...base, ...perm, decision: "approval_malformed", action_id: 3, disposition_id: 99, disposition: "Approval object not valid", severity_id: 4, status_detail: `the receipt names an approver, but its approval is not a valid stet-approval for that approver; ${ranWords}` };
+  if (approval === "well_formed") return { ...base, ...perm, decision: "approved", action_id: 1, disposition_id: 99, disposition: "Approval attached, not verified by this export", severity_id: outcome === "unknown" ? 3 : 2, status_detail: `the receipt holds an approval in the right form for this call and time; its signature and the approver's right are not verified by this export; ${st.detail}` };
+  if (approval === "malformed") return { ...base, ...perm, decision: "approval_malformed", action_id: 3, disposition_id: 99, disposition: "Approval object not valid", severity_id: 4, status_detail: `the receipt names an approver, but its approval is not a valid stet-approval by that approver for this call and time; ${ranWords}` };
   if (approval === "name_only") return { ...base, ...perm, decision: "approved_name_only", action_id: 3, disposition_id: 99, disposition: "Approver named, no signed approval", severity_id: 3, status_detail: `the receipt names an approver but holds no signed approval; ${ranWords}` };
   return { ...base, ...perm, decision: "asked", action_id: 3, disposition_id: 15, disposition: "Detected", severity_id: 4, status_detail: `a person had to approve and the receipt names no approver, but ${ranWords}` };
 }
@@ -265,7 +276,9 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
     // A receipt that verified but cannot be mapped in full still becomes an event (High), so one odd line never
     // stops the feed for the rest of an append-only log. An act receipt keeps its class, action and disposition as
     // long as decision and outcome can be mapped; everything else is a Base Event.
-    const act: ActMapping | undefined = kind === "act" ? mapAct(String(r.decision), String(r.outcome), approvalState(r)) : undefined;
+    const approval = kind === "act" ? approvalCheck(r as unknown as Record<string, unknown>) : undefined;
+    const act: ActMapping | undefined = approval ? mapAct(String(r.decision), String(r.outcome), approval.state) : undefined;
+    const approvalBad = act?.decision === "approval_malformed" ? approval!.problems : undefined;
     const dupId = idOk && seen.has(r.id);
     let why: string | undefined;
     if (!idOk) why = "the receipt has no id (a non-empty text)";
@@ -353,13 +366,15 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
           mandate_decision: r.decision,
           outcome: r.outcome,
           action: asText(r.action),
-          amount: str(r.amount),
-          currency: str(r.currency),
+          // Not text: the event is marked unmappable, and the value leaves as text so the SIEM still sees it.
+          amount: why !== undefined ? asText(r.amount) : str(r.amount),
+          currency: why !== undefined ? asText(r.currency) : str(r.currency),
           args_sha256: str(r.args_sha256),
           result_sha256: str(r.result_sha256),
           approved_by: who(r.approved_by),
           // The export does not check an approval's signature or the mandate's approvers: never true here.
           approval_verified: approved ? false : undefined,
+          approval_problems: approvalBad,
           approval_signer: isObj(r.approval) ? who(r.approval.approver) : undefined,
           approval_key_sha256: isObj(r.approval) ? str(r.approval.key_sha256) : undefined,
           approval_sha256: isObj(r.approval) ? approvalSha(r.approval) : undefined,
@@ -404,7 +419,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         status_id: act ? act.status_id : known ? 1 : 0,
         status: act ? STATUS[String(r.outcome)]!.caption : known ? "Success" : "Unknown",
         status_code: act ? r.outcome : undefined,
-        status_detail: act ? act.status_detail + (why !== undefined ? `; this export cannot map the receipt in full: ${why}` : "") : undefined,
+        status_detail: act ? act.status_detail + (approvalBad ? ` (${approvalBad.join("; ")})` : "") + (why !== undefined ? `; this export cannot map the receipt in full: ${why}` : "") : undefined,
         message: act ? `stet act ${operation}: ${act.decision}, ${String(r.outcome)}${why !== undefined ? ` (not mapped in full: ${why})` : ""}` : `stet ${kind} ${operation}`,
         metadata: clean({
           version: OCSF_VERSION,

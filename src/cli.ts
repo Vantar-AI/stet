@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, sign, StetError, type AttestResult } from "./attest";
 import { check, stats, type Finding } from "./check";
@@ -323,8 +323,8 @@ function isInside(p: string, dir: string): boolean {
  * Where `stet receipts export` may write (--out). Refused: a symbolic link, a directory, the input file (--file), and
  * any place inside .stet/receipts, .stet/keys, .stet/agent or .stet/cache (of --root or of any other folder): a file
  * there would replace the signed log, a key or the agent's files, or join the log as a new day file. Elsewhere inside
- * a .stet folder a new file is fine, and an existing file only when it is an earlier export of the same format
- * (`own`: its file names, directly in .stet), so config.yml, people.yml or AGENT_RULES.md are never replaced.
+ * a .stet folder only the format's own default files (`own`, directly in .stet) may be written, new or existing:
+ * Stet reads many names there (config.yml, people.yml, STOP, approvals/, deals/, checkpoints/).
  */
 const AR_FILES = ["audit-records.jsonl", "audit-records.manifest.json"];
 function exportTarget(root: string, target: string, flags: Flags, input: string | undefined, own: string[]): string {
@@ -339,8 +339,9 @@ function exportTarget(root: string, target: string, flags: Flags, input: string 
   for (const d of ["receipts", "keys", "agent", "cache"]) {
     if (isInside(target, join(stetDir(root), d)) || real.includes(`${sep}.stet${sep}${d}${sep}`)) refuse(`is inside .stet/${d}`);
   }
+  // Stet gives a meaning to many names in .stet (STOP, people.yml, approvals/, deals/, …): only the export's own file there.
   const inStet = isInside(target, stetDir(root)) || real.includes(`${sep}.stet${sep}`);
-  if (st && inStet && !(basename(dirname(real)) === ".stet" && own.includes(basename(real)))) refuse(`is an existing file inside .stet that is not an earlier export of this format (${own.join(", ")}). Use a new file name or a place outside .stet`);
+  if (inStet && !(basename(dirname(real)) === ".stet" && own.includes(basename(real)))) refuse(`inside .stet only the default file of this format may be written (${own.join(", ")}, directly in .stet). Use a place outside .stet`);
   if (input !== undefined && real === realPath(input)) refuse("is the receipt file given with --file");
   return target;
 }
@@ -793,7 +794,24 @@ async function main() {
           // From here a failed run must not leave an earlier export in place: a forwarder could not tell it from a fresh one.
           const failRun = (code: string, message: string): never => {
             let moved = "";
-            if (existsSync(target)) {
+            // Only a file that is an OCSF export of Stet is renamed or removed: a wrong --out must never cost another file.
+            const isExport = () => {
+              try {
+                const fd = openSync(target, "r");
+                try {
+                  const buf = Buffer.alloc(1 << 20);
+                  const first = buf.toString("utf8", 0, readSync(fd, buf, 0, buf.length, 0)).split("\n")[0]!;
+                  const o = JSON.parse(first) as { metadata?: { product?: { name?: unknown } } } | null;
+                  return typeof o === "object" && o !== null && o.metadata?.product?.name === "Stet";
+                } finally {
+                  closeSync(fd);
+                }
+              } catch {
+                return false;
+              }
+            };
+            if (existsSync(target) && !isExport()) moved = ` The file at ${target} is not a Stet OCSF export: it was left as it is. It is NOT from this run.`;
+            else if (existsSync(target)) {
               const stale = `${target}.stale`;
               const had = existsSync(stale);
               try {

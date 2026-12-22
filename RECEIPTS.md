@@ -636,7 +636,14 @@ We do not use the `record_integrity` profile: its attestation is a signature ove
 
 `unmapped.stet.decision` is one word made from the receipt's `decision`, `outcome`, `approved_by` and `approval`. `mandate_decision` and `outcome` keep the receipt's own words. `status_code` is the `outcome`. "Ran" below means outcome `ok`, `error` or `unknown`.
 
-A "well-formed approval" is an `approval` object that has every field of a `stet-approval` in the right form ([Signed approvals](#signed-approvals)) and whose `approver` is the receipt's `approved_by` (letter case does not count). The export does **not** verify its signature.
+A "well-formed approval" is an `approval` object that passes these checks:
+
+- **Form:** every field of a `stet-approval` is there, in the right form ([Signed approvals](#signed-approvals)).
+- **Approver:** its `approver` is the receipt's `approved_by` (letter case does not count).
+- **Binding to this call:** its `agent`, `action`, `amount`, `currency` and `on_behalf_of` are those of the receipt, and its `args_sha256`, when it has one, is the receipt's.
+- **Time:** the call (the receipt's `started_at`, else `ts`) is not after `expires_at`, and not more than one minute before `approved_at`.
+
+The export does **not** check the approval's signature, and it does not check that the approver may approve (the mandate's `approvers` and their keys). It also does not check that the mandate asks for `args_sha256`. So a well-formed approval can still be forged by whoever holds the receipt key.
 
 | # | Receipt `decision` | `outcome` | `unmapped.stet.decision` | `status_id` | `action_id` | `disposition_id` | `ai_status.permission_result_id` | `severity_id` |
 |---|---|---|---|---|---|---|---|---|
@@ -647,7 +654,7 @@ A "well-formed approval" is an `approval` object that has every field of a `stet
 | 5 | `ask`, with `approved_by` and a well-formed `approval` | `ok` | `approved` | 1 Success | 1 Allowed | 99 Other, "Approval attached, not verified by this export" | 99 Other, `ask` | 2 Low |
 | 6 | same | `error` | `approved` | 2 Failure | 1 Allowed | 99 Other, same text | 99 Other, `ask` | 2 Low |
 | 7 | same | `unknown` | `approved` | 0 Unknown | 1 Allowed | 99 Other, same text | 99 Other, `ask` | 3 Medium |
-| 8 | `ask`, with `approved_by` and an `approval` that is not well-formed | `ok` | `approval_malformed` | 1 Success | 3 Observed | 99 Other, "Approval object not valid" | 99 Other, `ask` | 4 High |
+| 8 | `ask`, with `approved_by` and an `approval` that is not well-formed (form, approver, binding or time) | `ok` | `approval_malformed` | 1 Success | 3 Observed | 99 Other, "Approval object not valid" | 99 Other, `ask` | 4 High |
 | 9 | same | `error` | `approval_malformed` | 2 Failure | 3 Observed | 99 Other, same text | 99 Other, `ask` | 4 High |
 | 10 | same | `unknown` | `approval_malformed` | 0 Unknown | 3 Observed | 99 Other, same text | 99 Other, `ask` | 4 High |
 | 11 | `ask`, with `approved_by`, no `approval` | `ok` | `approved_name_only` | 1 Success | 3 Observed | 99 Other, "Approver named, no signed approval" | 99 Other, `ask` | 3 Medium |
@@ -667,8 +674,8 @@ A "well-formed approval" is an `approval` object that has every field of a `stet
 - `blocked` is `status_id` 2 Failure because the call did not run. `unknown` is 0 Unknown: the call was sent and may have run. `status_detail` says "may have run", never "ran", for `unknown`.
 - A call that the mandate denied is Medium, above every allowed call that ran without a problem. Rows 8 to 10, 14 to 16 and 19 to 21 are High.
 - **Approvals. No event says disposition 8 Approved.** The export does not verify an approval: that needs the mandate's approvers and their keys, and the export reads only the log. `unmapped.stet.approval_verified` is `false` on rows 5 to 13. `stet report --audit --cert` and `stet agent verify --receipts` verify approvals ([AUDITORS.md](AUDITORS.md)).
-  - `approved` (rows 5 to 7): the receipt holds `approved_by` and a well-formed approval for that approver. The signature is not verified, so the event is Low, not Informational. Treat `approved` as the receipt writer's statement.
-  - `approval_malformed` (rows 8 to 10): the receipt names an approver and holds an `approval` that is not a `stet-approval` in the right form (an empty object, missing fields, a wrong type) or that names another approver. The call ran: High.
+  - `approved` (rows 5 to 7): the receipt holds `approved_by` and a well-formed approval: right form, same approver, for this call and time. The signature and the approver's right are not verified, so the event is Low, not Informational. Treat `approved` as the receipt writer's statement.
+  - `approval_malformed` (rows 8 to 10): the receipt names an approver and holds an `approval` that fails a check: not a `stet-approval` in the right form (an empty object, missing fields, a wrong type), another approver, or an approval for another agent, action, amount, requester or arguments, or one that was expired or not yet made at the time of the call. The call ran: High. `unmapped.stet.approval_problems` and `status_detail` list the reasons.
   - `approved_name_only` (rows 11 to 13): only a typed name. `stet report --audit` counts it as `name_only`, not as valid. **Where your mandate requires approvers, alert on `unmapped.stet.decision` = `approved_name_only`** (and on `approval_malformed`).
   - An `approval` object without `approved_by` did not count when the receipt was written: rows 14 to 16.
 - `unmapped.stet.reason_code` is always `null` today. An `act` receipt holds the decision, not why: the reason code of `stet gateway` (for example `mandate_deny`) goes to the caller in the tool error and is not in the signed receipt. A reason code in the SIEM needs a new receipt field first.
@@ -681,7 +688,7 @@ A receipt can verify and still have a form the export cannot map in full: no `id
 
 The log is append-only, so such a line stays for ever. The export does not stop on it. It writes an event with `severity_id` 4 High and `unmapped.stet.unmappable` (the reason), and goes on. **Alert on `unmapped.stet.unmappable` in any class.**
 
-- An `act` receipt whose `decision` and `outcome` can be mapped stays an API Activity event (6003) with its `action_id`, `disposition_id` and `unmapped.stet.decision` from the table above, so a denied call that ran is still seen as one. Where the receipt has no action, `api.operation` is the tool name, or `unknown`. Where it has no agent, `actor.application.uid` and `src_endpoint.uid` are `unknown`. An `amount` that is not text is left out.
+- An `act` receipt whose `decision` and `outcome` can be mapped stays an API Activity event (6003) with its `action_id`, `disposition_id` and `unmapped.stet.decision` from the table above, so a denied call that ran is still seen as one. Where the receipt has no action, `api.operation` is the tool name, or `unknown`. Where it has no agent, `actor.application.uid` and `src_endpoint.uid` are `unknown`. An `amount` or `currency` that is not text is exported as text (its JSON form, at most 256 characters), on this event only.
 - Every other such receipt is a Base Event with `status_id` 0. For an `act` receipt, `unmapped.stet.mandate_decision`, `outcome` and `action` then hold what the receipt says, as text (at most 256 characters).
 - `metadata.uid` is the receipt id, or `sha256:<receipt_sha256>` when the id cannot serve.
 - Without a usable `ts`, `time` is the time of the latest receipt before it (0 when there is none), `metadata.original_time` is left out, and `--since` never leaves the event out.
@@ -706,6 +713,7 @@ The command output counts these receipts (`unmappable`). Look at each one: whoev
 | `decision`, `reason_code`, `mandate_decision`, `outcome` | `act` only, see above |
 | `action`, `amount`, `currency`, `args_sha256`, `result_sha256`, `started_at`, `checked_by`, `args_checked`, `args_rules_sha256` | `act` only, from the receipt. `checked_by` is `gateway` or `agent` |
 | `approved_by`, `approval_verified`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approver or an approval. The approval itself is not copied |
+| `approval_problems` | `approval_malformed` only: the reasons, as a list of texts. The agent and requester reasons are fixed texts without ids |
 | `on_behalf_of`, `on_behalf_signed` | `act` for another agent: its id, and if the receipt holds its signed request. The request is not copied |
 | `query_hmac` | `read` by `search`: the keyed hash of the search text |
 | `query_withheld` | `true` when the receipt has a `query` that is not a keyed hash |
@@ -729,8 +737,8 @@ The command output counts these receipts (`unmappable`). Look at each one: whoev
 Stet writes the file; your forwarder sends it.
 
 - The file is written under a temporary name in the same directory and then renamed, so a reader sees the old file or the whole new one. It has mode 0600: run the forwarder as the same user, or change the mode.
-- `--out` is refused when it is a symbolic link, the `--file` input, or a place inside `.stet/receipts`, `.stet/keys`, `.stet/agent` or `.stet/cache`. Elsewhere inside a `.stet` folder, `--out` can be a new file, but not an existing one, so `config.yml`, `people.yml` or `AGENT_RULES.md` are never replaced. The one exception is an earlier export of the same format under its default name directly in `.stet` (`ocsf-events.jsonl`; for audit records `audit-records.jsonl` and `audit-records.manifest.json`). The same holds for `--format audit-record`. For a scheduled run, write outside `.stet`.
-- When a run fails because the log does not verify, has no receipts or lost the `--after` place, and an earlier file is at `--out`, that file is renamed to `<out>.stale`, so a forwarder does not take an old export for a fresh one. The error text says so, and says when an older `.stale` file was replaced. When the rename is not possible (for example `<out>.stale` is a directory), the earlier file is removed, and the error text says that. A wrong argument leaves the earlier file alone.
+- `--out` is refused when it is a symbolic link, the `--file` input, or a place inside `.stet/receipts`, `.stet/keys`, `.stet/agent` or `.stet/cache`. Inside any `.stet` folder, `--out` can only be the format's own default file, directly in `.stet`: `ocsf-events.jsonl`, or for audit records `audit-records.jsonl` with `audit-records.manifest.json`. Every other place in `.stet` is refused, for a new file and for an existing one, because Stet reads many names there (`config.yml`, `people.yml`, `STOP`, `approvals/`, `deals/`, `checkpoints/`). The same holds for `--format audit-record`. For a scheduled run, write outside `.stet`.
+- When a run fails because the log does not verify, has no receipts or lost the `--after` place, and an earlier file is at `--out`, that file is renamed to `<out>.stale`, so a forwarder does not take an old export for a fresh one. The error text says so, and says when an older `.stale` file was replaced. When the rename is not possible (for example `<out>.stale` is a directory), the earlier file is removed, and the error text says that. A file at `--out` is renamed or removed only when its first line is a Stet OCSF event (`metadata.product.name` is `Stet`). Any other file, also an empty one, is left as it is, and the error text says that it is not from this run. A wrong argument leaves the earlier file alone.
 - Write a new file for each run (see [Scheduled runs](#scheduled-runs---after-not---since)). One event is one line: line breaks and the characters U+0080 to U+009F, U+2028 and U+2029 inside a value are written as `\u` escapes.
 
 We did not test the three setups below. They are the vendors' documented ways to read a JSON lines file.

@@ -286,8 +286,8 @@ test("an approval object that is not a valid stet-approval for the named approve
   const k = generateEd25519();
   const jane = generateEd25519();
   const ask = { action: "wire.send", amount: "990000.00", currency: "USD", decision: "ask", outcome: "ok" };
-  const good = makeApproval(privateKeyFromPem(jane.privatePem), { agent: "agent:acme.example/bot", action: "wire.send", amount: "990000.00", currency: "USD", by: "person:jane@acme.example" });
-  expect(approvalState({ approved_by: "person:jane@acme.example", approval: good })).toBe("well_formed");
+  const good = makeApproval(privateKeyFromPem(jane.privatePem), { agent: "agent:acme.example/bot", action: "wire.send", amount: "990000.00", currency: "USD", by: "person:jane@acme.example" }, new Date("2026-12-20T10:00:00.000Z"));
+  expect(approvalState({ ...ask, agent: "agent:acme.example/bot", ts: "2026-12-20T10:00:05.000Z", approved_by: "person:jane@acme.example", approval: good })).toBe("well_formed");
   const bad: [string, unknown, unknown][] = [
     ["an empty object", "CISO", {}],
     ["a few fields", "person:x", { type: "stet-approval", approver: "person:x", key_sha256: "ab".repeat(32), sig: "zz" }],
@@ -317,6 +317,51 @@ test("an approval object that is not a valid stet-approval for the named approve
   expect(ev[10]).toMatchObject({ action_id: 2, disposition_id: 2, severity_id: 2 });
   expect(x.lines.join("\n")).not.toContain('"disposition_id":8');
   expect(x.lines.join("\n")).not.toContain("jane@");
+});
+
+test("an approval in the right form for ANOTHER call, amount or time is approval_malformed, High, with the reasons (P-001)", () => {
+  const k = generateEd25519();
+  const cfo = generateEd25519();
+  const CFO = "person:CFO@acme.example";
+  const BOT = "agent:acme.example/billing-bot";
+  const wire = { agent: BOT, action: "wire.send", amount: "990000.00", currency: "USD", decision: "ask", outcome: "ok", approved_by: CFO, ts: "2026-12-20T10:00:05.000Z" };
+  const priv = privateKeyFromPem(cfo.privatePem);
+  const at = new Date("2026-12-20T10:00:00.000Z");
+  const forWire = { agent: BOT, action: "wire.send", amount: "990000.00", currency: "USD", by: CFO };
+  // The review's case: a real-looking approval for a coffee, another agent, expired 11 months before, made-up signature.
+  const coffee = { ...makeApproval(priv, { agent: "agent:acme.example/some-other-agent", action: "coffee.order", amount: "3.50", currency: "USD", by: CFO }, new Date("2026-01-20T10:00:00.000Z")), sig: "made-up" };
+  const cases: [string, Record<string, unknown>, string[]][] = [
+    ["another agent, action, amount, and expired", { approval: coffee }, ["agent: the approval is for another agent", "action: the approval is for coffee.order", "amount: the approval is for 3.50 USD", "expired"]],
+    ["another amount", { approval: makeApproval(priv, { ...forWire, amount: "9.00" }, at) }, ["amount: the approval is for 9.00 USD, the call is 990000.00 USD"]],
+    ["no amount in the approval", { approval: makeApproval(priv, { agent: BOT, action: "wire.send", by: CFO }, at) }, ["amount:"]],
+    ["expired the day before", { approval: makeApproval(priv, forWire, new Date("2026-12-19T10:00:00.000Z")) }, ["expired"]],
+    ["made after the call", { approval: makeApproval(priv, forWire, new Date("2026-12-20T11:00:00.000Z")) }, ["later than the call"]],
+    ["other arguments", { args_sha256: "aa".repeat(32), approval: makeApproval(priv, { ...forWire, argsSha256: "bb".repeat(32) }, at) }, ["args_sha256"]],
+    ["a call for a requester, approval for none", { on_behalf_of: "mary@example.com", approval: makeApproval(priv, forWire, at) }, ["on_behalf_of: the approval is for another requester"]],
+    ["valid at ts, but the call started before the approval", { started_at: "2026-12-20T09:00:00.000Z", approval: makeApproval(priv, forWire, at) }, ["later than the call"]],
+  ];
+  const lines: string[] = [];
+  for (const [, f] of cases) forge(lines, k.privatePem, { ...wire, ...f });
+  forge(lines, k.privatePem, { ...wire, approval: makeApproval(priv, forWire, at) }); // the right one
+  forge(lines, k.privatePem, { ...wire, started_at: "2026-12-20T10:00:01.000Z", args_sha256: "aa".repeat(32), approval: makeApproval(priv, { ...forWire, argsSha256: "aa".repeat(32) }, at) }); // right, with arguments
+  const x = exportOcsf(lines, { publicPem: k.publicPem });
+  const ev = x.events.map(shape);
+  for (const [i, [name, , parts]] of cases.entries()) {
+    const e = ev[i]!;
+    expect([name, e.unmapped.stet.decision, e.action_id, e.disposition, e.severity_id, e.unmapped.stet.approval_verified]).toEqual([name, "approval_malformed", 3, "Approval object not valid", 4, false]);
+    for (const part of parts) {
+      expect([name, String(e.status_detail).includes(part)]).toEqual([name, true]);
+      expect((e.unmapped.stet.approval_problems as string[]).some((p) => p.includes(part))).toBe(true);
+    }
+  }
+  for (const e of [ev[8]!, ev[9]!]) {
+    expect(e).toMatchObject({ action_id: 1, disposition: "Approval attached, not verified by this export", severity_id: 2 });
+    expect(e.unmapped.stet).toMatchObject({ decision: "approved", approval_verified: false });
+    expect("approval_problems" in e.unmapped.stet).toBe(false);
+  }
+  // The reasons never carry an id that is not agent:…
+  const text = x.lines.join("\n");
+  for (const raw of ["mary@", "CFO@", "cfo@"]) expect(text).not.toContain(raw);
 });
 
 test("vector on-behalf: the requester is in unmapped, the signed request is not copied", () => {
@@ -544,6 +589,9 @@ test("a receipt that verifies but cannot be mapped in full is High, and the expo
   forge(lines, k.privatePem, { ...ACT, decision: "deny", outcome: "blocked", agent: undefined }); // 14: an act receipt without an agent
   forge(lines, k.privatePem, { ...ACT, id: "last" }); // 15
   const x = exportOcsf(lines, { publicPem: k.publicPem });
+  // P-002: an amount or currency that is not text leaves as text, so the SIEM still sees the value.
+  const odd = exportOcsf(forge([], k.privatePem, { ...ACT, amount: "5.00", currency: { code: "USD" } }), { publicPem: k.publicPem }).events.map(shape)[0]!;
+  expect(odd.unmapped.stet).toMatchObject({ unmappable: "amount or currency is not text", amount: "5.00", currency: '{"code":"USD"}' });
   expect(x).toMatchObject({ count: 16, total: 16, unmappable: 14 });
   const ev = x.events.map(shape);
   expect(ev.map((e) => [e.class_uid, e.unmapped.stet.unmappable])).toEqual([
@@ -579,8 +627,8 @@ test("a receipt that verifies but cannot be mapped in full is High, and the expo
   expect(ev[11]).toMatchObject({ class_uid: 6003, action_id: 3, action: "Observed", disposition_id: 15, disposition: "Detected", status_id: 1, severity_id: 4, api: { operation: "wire.send" }, ai_status: { permission_result_id: 2 } });
   expect(ev[11]!.unmapped.stet).toMatchObject({ decision: "denied", mandate_decision: "deny", outcome: "ok", action: "wire.send", currency: "USD" });
   expect(String(ev[11]!.status_detail)).toContain("amount or currency is not text");
-  // The amount that was a number is not exported as if it were fine.
-  expect("amount" in ev[11]!.unmapped.stet).toBe(false);
+  // The amount that was a number is exported as text, on an event that says it is not mapped in full (P-002).
+  expect(ev[11]!.unmapped.stet.amount).toBe("990000");
   // No action: the tool name stands in as the operation. No agent: "unknown", and no AI profile.
   expect(ev[10]).toMatchObject({ api: { operation: "t" }, action_id: 1 });
   expect("action" in ev[10]!.unmapped.stet).toBe(false);
@@ -991,7 +1039,7 @@ test("CLI: an export never writes into .stet, and pseudonyms come only from a ke
   expect(existsSync(join(keys, "hmac.key"))).toBe(false);
 });
 
-test("CLI: --out inside .stet never replaces a file that is not an earlier export of the same format, and never goes into .stet/agent or .stet/cache (N-006)", () => {
+test("CLI: inside .stet, --out may only be the format's own default file; no other file is replaced or created (N-006, P-003)", () => {
   makeLog();
   const st = join(tmp, ".stet");
   const files: Record<string, string> = { "config.yml": "publish:\n  people: pseudonym\n", "people.yml": "people: []\n", "AGENT_RULES.md": "# rules\n", "notes.jsonl": "mine\n" };
@@ -1002,15 +1050,25 @@ test("CLI: --out inside .stet never replaces a file that is not an earlier expor
   writeFileSync(join(st, "agent", "certificate.json"), "{}");
   writeFileSync(join(st, "sub", "ocsf-events.jsonl"), "not ours\n");
   const before = stetTree();
+  const entriesBefore = readdirSync(st).sort();
   const cases: [string, string][] = [
-    [join(st, "config.yml"), "existing file inside .stet"],
-    [join(st, "people.yml"), "existing file inside .stet"],
-    [join(st, "AGENT_RULES.md"), "existing file inside .stet"],
-    [join(st, "notes.jsonl"), "existing file inside .stet"],
-    [join(st, "sub", "ocsf-events.jsonl"), "existing file inside .stet"], // the name alone is not enough: not directly in .stet
+    [join(st, "config.yml"), "inside .stet only"],
+    [join(st, "people.yml"), "inside .stet only"],
+    [join(st, "AGENT_RULES.md"), "inside .stet only"],
+    [join(st, "notes.jsonl"), "inside .stet only"],
+    [join(st, "sub", "ocsf-events.jsonl"), "inside .stet only"], // the name alone is not enough: not directly in .stet
     [join(st, "agent", "certificate.json"), "inside .stet/agent"],
     [join(st, "agent", "new.jsonl"), "inside .stet/agent"],
     [join(st, "cache", "new.jsonl"), "inside .stet/cache"],
+    // P-003: new files too. Stet reads these names.
+    [join(st, "STOP"), "inside .stet only"],
+    [join(st, "new-people.yml"), "inside .stet only"],
+    [join(st, "approvals", "0123456789abcdef0123456789abcdef"), "inside .stet only"],
+    [join(st, "on-behalf", "x.jsonl"), "inside .stet only"],
+    [join(st, "deals", "x.jsonl"), "inside .stet only"],
+    [join(st, "checkpoints", "x.jsonl"), "inside .stet only"],
+    [join(st, "siem", "run-1.jsonl"), "inside .stet only"],
+    [join(tmp, "other", ".stet", "STOP"), "inside .stet only"], // any .stet folder, not only the one of --root
   ];
   for (const format of ["ocsf", "audit-record"]) {
     for (const [target, part] of cases) {
@@ -1024,10 +1082,11 @@ test("CLI: --out inside .stet never replaces a file that is not an earlier expor
   writeFileSync(join(st, "x.manifest.json"), "keep\n");
   const m = run(["receipts", "export", "--format", "audit-record", "--out", join(st, "x.jsonl")]);
   expect(m.exitCode).toBe(2);
-  expect(json(m).error.message).toContain("x.manifest.json");
   expect(existsSync(join(st, "x.jsonl"))).toBe(false);
   rmSync(join(st, "x.manifest.json"));
   expect(stetTree()).toEqual(before);
+  expect(readdirSync(st).sort()).toEqual(entriesBefore); // no new folder either
+  expect(existsSync(join(tmp, "other"))).toBe(false);
   for (const [f, text] of Object.entries(files)) expect(readFileSync(join(st, f), "utf8")).toBe(text);
   // The default places work, and a second run replaces the first: an earlier export of the same format.
   for (const format of ["ocsf", "audit-record"]) for (const _ of [1, 2]) expect([format, run(["receipts", "export", "--format", format]).exitCode]).toEqual([format, 0]);
@@ -1035,11 +1094,12 @@ test("CLI: --out inside .stet never replaces a file that is not an earlier expor
   // ... but not an export of the other format.
   const cross = run(["receipts", "export", "--format", "ocsf", "--out", join(st, "audit-records.jsonl")]);
   expect(cross.exitCode).toBe(2);
-  expect(json(cross).error.message).toContain("not an earlier export of this format");
+  expect(json(cross).error.message).toContain("inside .stet only");
   const cross2 = run(["receipts", "export", "--format", "audit-record", "--out", join(st, "ocsf-events.jsonl")]);
   expect(cross2.exitCode).toBe(2);
-  // A new file elsewhere inside .stet is fine.
-  expect(run(["receipts", "export", "--format", "ocsf", "--out", join(st, "siem", "run-1.jsonl")]).exitCode).toBe(0);
+  // The default names, given by hand, are the same as the default.
+  expect(run(["receipts", "export", "--format", "ocsf", "--out", join(st, "ocsf-events.jsonl")]).exitCode).toBe(0);
+  expect(run(["receipts", "export", "--format", "audit-record", "--out", join(st, "audit-records.jsonl")]).exitCode).toBe(0);
   expect(run(["receipts", "verify"]).exitCode).toBe(0);
 });
 
@@ -1080,6 +1140,35 @@ test("CLI: when the earlier export cannot be renamed to .stale it is removed, an
   expect(json(r).error.message).toContain("so it was removed");
   expect(existsSync(out)).toBe(false);
   expect(readdirSync(`${out}.stale`)).toEqual(["x"]);
+});
+
+test("CLI: a failed run never renames or removes a file at --out that is not a Stet OCSF export (P-004)", () => {
+  makeLog();
+  const f = logFile();
+  writeFileSync(f, readFileSync(f, "utf8").replace('"amount":"150.00"', '"amount":"15.00"')); // the log does not verify
+  const notes = join(tmp, "notes.txt");
+  const cases: [string, string][] = [
+    ["plain text", "my notes, keep me\nline 2\n"],
+    ["JSON lines of another tool", '{"metadata":{"product":{"name":"Other"}},"class_uid":6003}\n'],
+    ["a JSON value that is not an object", '"Stet"\n'],
+    ["an empty file", ""],
+  ];
+  for (const withStaleDir of [false, true]) {
+    if (withStaleDir) {
+      mkdirSync(`${notes}.stale`);
+      writeFileSync(join(`${notes}.stale`, "x"), "x");
+    }
+    for (const [name, text] of cases) {
+      writeFileSync(notes, text);
+      const r = run(["receipts", "export", "--format", "ocsf", "--out", notes]);
+      expect([name, r.exitCode]).toEqual([name, 2]);
+      expect(json(r).error.message).toContain("nothing exported");
+      expect(json(r).error.message).toContain(`${notes} is not a Stet OCSF export: it was left as it is`);
+      expect([name, readFileSync(notes, "utf8")]).toEqual([name, text]);
+      expect(existsSync(`${notes}.stale`)).toBe(withStaleDir);
+    }
+  }
+  expect(readdirSync(`${notes}.stale`)).toEqual(["x"]);
 });
 
 test("CLI: --since and --after are refused everywhere else, and a flag without its value fails (F-012)", () => {
