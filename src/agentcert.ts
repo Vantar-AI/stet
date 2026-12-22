@@ -983,13 +983,13 @@ export interface CertCheck {
 export interface CertCheckFacts {
   check_ms: number; // the time the dates and next_update were judged at (VerifyOptions.now, else the end of `on`, else the clock)
   self_declared: boolean; // the certificate's level
-  signature_verified: boolean; // the certificate signature verifies: with the issuer key (Stet) or agent.receipt_key (self-declared)
+  signature_verified: boolean; // the certificate signature verifies: with the issuer key (Stet) or agent.receipt_key (self-declared). For a Stet certificate this means nothing without issuer_trusted: the key can be one that no root vouches for
   issuer_trusted: boolean; // Stet only: the issuer key is trusted under the roots for the issue date (and belongs to the auditor named)
   receipt_key_sha256?: string; // fingerprint of agent.receipt_key
   gateway_key_sha256?: string; // fingerprint of agent.gateway_key, when the certificate names one
   mandate_sha256: string; // the mandate hash the certificate carries
   receipts_given: boolean;
-  accepted: Map<string, "agent" | "gateway">; // sha256 of each receipt line whose signature verified, and with which of the certificate's keys
+  accepted: Map<string, "agent" | "gateway">; // sha256 of each receipt line whose signature verified, and with which of the certificate's keys; "gateway" only for an act receipt with checked_by gateway (the rule of checkReceipts)
   hidden_fields: number; // mandate or other fields that are hidden and were not disclosed for this check
   revocation: { given: boolean; verified: boolean; listed: boolean; updated?: string; next_update?: string }; // verified: signature, issuer and log head hold
   log: { given: boolean; verified: boolean; issue_entry: boolean; revoke_entry: boolean; renewed_on?: string }; // issue_entry: an entry for this serial and certificate hash
@@ -1344,7 +1344,15 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
   if (o.receipts) {
     receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers);
-    for (const [line, signer] of signers) if (signer) facts.accepted.set(sha(line), signer);
+    for (const [line, signer] of signers) {
+      if (!signer) continue;
+      // Not for a line that checkReceipts rejects: the gateway key signs only act receipts with checked_by gateway.
+      if (signer === "gateway") {
+        const r = JSON.parse(line) as Receipt;
+        if (r.kind !== "act" || r.checked_by !== "gateway") continue;
+      }
+      facts.accepted.set(sha(line), signer);
+    }
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
