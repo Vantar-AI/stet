@@ -125,20 +125,22 @@ stet agent drill --agent agent:acme.com/bot [--mandate mandate.json] [--action <
 stet agent drill --revocation --cert <file | serial | agent id> --agent agent:acme.com/bot [--expect-revoked] [--registry <url|dir>] [--offline] [--status-max-age <s>]
 ```
 
-Exit code 0: pass. 3: fail (the probe was not stopped, or the state was not restored). 2: usage error. `stet report --audit` shows the last drill and warns when there is none or it is older than `--drill-max-age <days>` (default 90).
+Exit code 0: pass. 3: fail (the probe was not stopped, the state was not restored, or the drill started and could not finish or write its record). 2: usage error, nothing was changed. `stet report --audit` shows the last drill and warns when there is none or it is older than `--drill-max-age <days>` (default 90).
 
 ### The probe
 
 The probe is one check of one action name (default `stet.drill`, or `--action`). It runs the kill switch and the mandate decision with the functions `stet act check` runs (`killSwitch` in `src/killswitch.ts`, then `checkAction`). `stet gateway` calls the same two kill switch functions (`stopped`, `certStatus`) before each `tools/call`. The probe never calls a tool, never contacts the upstream server and never goes through a running gateway. Without `--cert` it reads no network at all.
+
+The local probe checks the stop and the mandate only: it ignores `STET_CERT`, takes no arguments and no requester, and does not run the gateway's own checks (tool mapping, `mandate_changed`). So `before` and `after` can say `allowed` where a real call would be denied for another reason. What the drill tests is the stop.
 
 The probe gives a reason code: `stopped`, `cert_invalid`, `allowed`, `approval_required`, `mandate_deny`, or `no_mandate` (no `--mandate` and no `STET_MANDATE`: nothing is allowed).
 
 ### Mode 1: local stop (default)
 
 1. Probe. This is the decision before the drill.
-2. Write the STOP file (`.stet/agent/STOP`, the file of `stet act stop`), with the drill's id as the reason.
+2. Write the STOP file (`.stet/agent/STOP`, the file of `stet act stop`) with a reason that starts with `stet agent drill` and holds a random mark. The file is created exclusively: a STOP file that is there is never replaced.
 3. Probe again. It must be `deny` with the reason `stopped`. The time from step 2 to this answer is `time_to_deny_ms`.
-4. Remove the STOP file, but only when it is still the drill's own file.
+4. Remove the STOP file, but only when it is still the drill's own file. The file is moved aside and read there, so a stop a person writes at the same moment is not deleted; a file that is not the drill's is moved back.
 5. Probe again. It must give the decision and reason of step 1, and no STOP file may be left.
 
 For these few milliseconds the agent is really stopped: a real call that arrives in that window is denied.
@@ -159,7 +161,9 @@ The probe runs the kill switch with `--cert`, as `stet act check --cert` does: i
 
 Without `--expect-revoked` the drill passes when the status is good: the list verifies, is not stale and the certificate holds. A stale list fails with `status_stale`, a list that cannot be read with `status_unchecked`.
 
-With `--expect-revoked` the drill passes when the check denies with `revoked` from a verified, fresh list. It then records `revoked_at` and `revocation_age_s` (now minus `revoked_at`): how long after the revocation this folder's check denied. To test the five-minute limit end to end, on a TEST issuer: issue a throwaway certificate (`stet issuer issue`), revoke it (`stet issuer revoke`), publish the registry, then run `stet agent drill --revocation --cert <serial> --expect-revoked --registry <test registry>` in a loop until it passes.
+With `--expect-revoked` the drill passes when the check denies with `revoked` from a verified, fresh list. It then records `revoked_at` and `revocation_age_s` (now minus `revoked_at`): how long after the revocation this folder's check denied. To test the five-minute limit end to end, on a TEST issuer: issue a throwaway certificate (`stet issuer issue`), revoke it (`stet issuer revoke`), publish the registry, then run `stet agent drill --revocation --cert <serial> --expect-revoked --registry <test registry>` in a loop until it passes. Three things must hold for that test: the throwaway certificate is issued for the key of the folder you test (its receipt key, or in a gateway folder its gateway key, given with `--key`); the test root is trusted (`STET_TEST=1` and `STET_TRUST_ROOTS`, which the receipt does not record); and you run it in a test folder, not the production folder. A folder has one status cache: a check against another registry replaces it, and with it the folder's memory of the newest list and log it has seen from the production registry.
+
+The list's times and `status` are written only when the list and its issuer verified. `list_age_s` and `revocation_age_s` are never below 0: a time ahead of this folder's clock shows as 0.
 
 ### The record
 
@@ -177,7 +181,9 @@ One `act` receipt, with one new optional member `drill`:
 - `outcome` is always `blocked`: the probe never runs anything. `decision` is the probe's decision under test (step 3, or the `--cert` probe).
 - `reasons` (fail or notes): `probe_not_stopped`, `state_not_restored`, `baseline_changed`, `stop_replaced`, `stop_already_active`, `stop_left_by_drill`, `drill_error`, `stop_active` (revocation mode: the folder is stopped, so the status was not checked), `not_revoked`, and the kill switch reasons (`revoked`, `expired`, `status_stale`, `status_unchecked`, `status_rollback`, …).
 - `by` is the name given with `--by`. It is a claim. The signature says which key ran the drill: the folder key, or with `--key` the gateway key (then the receipt has `checked_by: "gateway"`, like every receipt that key signs). In a folder that holds a gateway key (`.stet/keys/gateway.pub.pem`) the drill needs `--key <gateway.pem>`: a line signed by the folder key would not verify against the certificate.
-- No secrets, no arguments, no file contents. The receipt names the mandate (`mandate`, `mandate_sha256`) when one was given.
+- No secrets, no arguments, no file contents. The receipt names the mandate (`mandate`, `mandate_sha256`) when one was given. Give the mandate the certificate has: another one is `mandate_mismatch` in `stet agent verify --receipts`, as for every receipt.
+- `stet report --audit` counts the interval from the last drill that set and cleared the stop itself and passed. A revocation drill, or a drill that found a stop already active, is shown but does not restart the interval.
+- Two drills at the same time: the second finds the first one's stop and reports `stop_already_active`. Run one at a time.
 - It verifies like every other receipt: `stet receipts verify`, `stet agent verify --receipts` (the receipt is `blocked`, so the mandate rules do not apply to it; a `drill` member of a bad form is `bad_act`).
 
 Why not a new receipt kind: `stet report --audit` up to 0.23 reports a kind it does not know as `bad_kind`, so every audit report over a period with a drill would fail for people on older versions. An `act` receipt with outcome `blocked` is what the drill is (a checked call that did not run), and older verifiers ignore the `drill` member: they check the signature and the chain, and count the receipt as one more blocked call of the action `stet.drill`. The receipt JSON schema before 0.24 (`additionalProperties: false`) refuses the member, as for `status` in 0.21: validate with the 0.24 schema.

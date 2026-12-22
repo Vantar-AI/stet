@@ -66,6 +66,7 @@ export interface DrillSummary {
   max_age_days: number;
   as_of: string; // YYYY-MM-DD: the end of the period, or the day of the report while the period runs
   last?: { id: string; ts: string; mode: string; result: string; reasons: string[]; time_to_deny_ms?: number; signed_by: "gateway" | "agent" };
+  last_stop_test?: string; // ts of the last drill that set and cleared the stop itself and passed: the age counts from it
   age_days?: number;
   warning?: string;
 }
@@ -222,7 +223,10 @@ function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, gen
   const as_of = generated.slice(0, 10) > i.to ? i.to : generated.slice(0, 10);
   let count = 0;
   let last: DrillSummary["last"];
+  let lastStopTest: string | undefined;
   for (const { r, day } of parsed) {
+    // With a certificate, a drill receipt for another agent says nothing about this one.
+    if (i.cert?.agent && r.agent !== i.cert.agent) continue;
     if (r.kind !== "act" || r.drill === undefined || r.outcome !== "blocked" || !day || day > as_of || typeof r.id !== "string" || drillShapeProblem(r.drill)) continue;
     const { sig, ...body } = r;
     const byAgent = verifyCanonical(body, sig, i.publicPem, { allowP256: true });
@@ -231,11 +235,22 @@ function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, gen
     count++;
     const d = r.drill;
     last = { id: r.id, ts: r.ts, mode: d.mode, result: d.result, reasons: [...d.reasons], ...(d.time_to_deny_ms !== undefined ? { time_to_deny_ms: d.time_to_deny_ms } : {}), signed_by: byGateway ? "gateway" : "agent" };
+    // Only a drill that set the stop, was denied and cleared it tested the stop. A revocation drill, or a drill that
+    // found a stop already active, does not restart the interval.
+    if (d.mode === "local_stop" && d.result === "pass" && d.probes.stopped === "stopped" && d.restored === true && !d.reasons.includes("stop_already_active")) lastStopTest = r.ts;
   }
-  if (!last) return { count, max_age_days, as_of, warning: `no kill-switch drill on record up to ${as_of}: run stet agent drill (GATEWAY.md, Kill-switch drill)` };
-  const age_days = Math.round((Date.parse(`${as_of}T00:00:00Z`) - Date.parse(`${last.ts.slice(0, 10)}T00:00:00Z`)) / 86_400_000);
-  const warning = last.result !== "pass" ? `the last kill-switch drill (${last.ts.slice(0, 10)}) failed${last.reasons.length ? `: ${last.reasons.join(", ")}` : ""}` : age_days > max_age_days ? `the last kill-switch drill was on ${last.ts.slice(0, 10)}, ${age_days} days before ${as_of}: more than ${max_age_days} days` : undefined;
-  return { count, max_age_days, as_of, last, age_days, ...(warning ? { warning } : {}) };
+  const none = `no kill-switch drill that set and cleared the stop is on record up to ${as_of}: run stet agent drill (GATEWAY.md, Kill-switch drill)`;
+  if (!last) return { count, max_age_days, as_of, warning: none };
+  const age_days = lastStopTest === undefined ? undefined : Math.round((Date.parse(`${as_of}T00:00:00Z`) - Date.parse(`${lastStopTest.slice(0, 10)}T00:00:00Z`)) / 86_400_000);
+  const warning =
+    last.result !== "pass"
+      ? `the last kill-switch drill (${last.ts.slice(0, 10)}) failed${last.reasons.length ? `: ${last.reasons.join(", ")}` : ""}`
+      : lastStopTest === undefined || age_days === undefined
+        ? none
+        : age_days > max_age_days
+          ? `the last kill-switch drill that set and cleared the stop was on ${lastStopTest.slice(0, 10)}, ${age_days} days before ${as_of}: more than ${max_age_days} days`
+          : undefined;
+  return { count, max_age_days, as_of, last, ...(lastStopTest ? { last_stop_test: lastStopTest } : {}), ...(age_days !== undefined ? { age_days } : {}), ...(warning ? { warning } : {}) };
 }
 
 export function buildAuditReport(i: AuditInput): AuditReport {
@@ -607,7 +622,7 @@ const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${
 const resultLine = (r: AuditReport) => (r.ok ? "✓ the log verifies and no problem falls in the period" : `✗ ${r.problems.length} problem${r.problems.length === 1 ? "" : "s"} in the period${r.integrity.ok ? "" : ", the log does not verify"}`);
 const drillLine = (d: DrillSummary) =>
   d.last
-    ? `${d.last.ts.slice(0, 10)} · ${d.last.mode === "local_stop" ? "local stop" : clean(d.last.mode)} · ${clean(d.last.result)}${d.last.time_to_deny_ms !== undefined ? ` · denied after ${d.last.time_to_deny_ms} ms` : ""}${d.last.reasons.length ? ` · ${d.last.reasons.map(clean).join(", ")}` : ""} · signed by ${d.last.signed_by === "gateway" ? "the gateway key" : "the receipt key"} · receipt ${clean(d.last.id)} · ${d.count} drill${d.count === 1 ? "" : "s"} on record`
+    ? `${d.last.ts.slice(0, 10)} · ${d.last.mode === "local_stop" ? "local stop" : clean(d.last.mode)} · ${clean(d.last.result)}${d.last.time_to_deny_ms !== undefined ? ` · denied after ${d.last.time_to_deny_ms} ms` : ""}${d.last.reasons.length ? ` · ${d.last.reasons.map(clean).join(", ")}` : ""} · signed by ${d.last.signed_by === "gateway" ? "the gateway key" : "the receipt key"} · receipt ${clean(d.last.id)} · ${d.count} drill${d.count === 1 ? "" : "s"} on record${d.last_stop_test ? ` · stop last set and cleared ${d.last_stop_test.slice(0, 10)}` : ""}`
     : "none on record";
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {

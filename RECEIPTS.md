@@ -63,7 +63,6 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 | `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
-
 | `drill` | no | (0.24) The record of one kill-switch drill, written by `stet agent drill` on a receipt with outcome `blocked`: mode, start and end time, result, reason codes, the reason of each probe, the time from the stop to the first denied probe, and for a revocation drill the list's times. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024). A bad form, or another outcome than `blocked`, is `bad_act`. |
 
 `facts` is `[]`. `tool` is the framework's tool name.

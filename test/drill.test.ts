@@ -1,7 +1,7 @@
 // stet agent drill (GATEWAY.md, Kill-switch drill): the kill switch is tested and one signed receipt records it.
 // Every folder, key and issuer here is a throwaway under the system temp folder.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020";
@@ -287,6 +287,10 @@ test("CLI: exit 0 with a receipt; usage errors and unknown flags are exit 2 and 
     ["agent", "drill", "--agent", AGENT, "--key", join(tmp, "nokey.pem")], // not a gateway folder
     ["agent", "drill", "extra", "--agent", AGENT],
     ["agent", "drill", "--agent", AGENT, "--action"],
+    ["agent", "drill", "--agent", "not an agent id"],
+    ["agent", "drill", "--agent", AGENT, "--amount", "5"], // a flag of another command
+    ["agent", "drill", "--agent", AGENT, "--receipts", "x.jsonl"],
+    ["agent", "drill", "--agent", AGENT, "--drill-max-age", "3"],
   ];
   for (const args of bad) {
     const r = cli(args);
@@ -327,6 +331,21 @@ test("the drill writes only inside its own folder; a home with issuer folders is
   for (const w of ["revokeCert", "revokeKey", "issueIntoState", "appendLog", "refreshRevocations", "delegate", "signRevocations", "stet-issuer", "issuer-dir"]) expect(src).not.toContain(w);
   expect(src.match(/from "\.\/issuer"/g)).toHaveLength(1);
   expect(src).toContain('import type { RevocationList } from "./issuer"');
+});
+
+test("a drill that ran but cannot write its record is exit 3, not a usage error, and the stop is cleared", () => {
+  const dir = join(root, ".stet", "receipts");
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o500);
+  try {
+    const r = cli(["agent", "drill", "--agent", AGENT, "--mandate", mandate]);
+    expect(r.code).toBe(3);
+    expect(r.json).toMatchObject({ ok: false, result: "fail", error: { code: "DRILL_ERROR" }, stopped_now: false });
+  } finally {
+    chmodSync(dir, 0o700);
+  }
+  expect(existsSync(stopPath(root))).toBe(false);
+  expect(readdirSync(join(root, ".stet", "agent"))).toEqual([]); // no STOP and no file moved aside
 });
 
 // ---------- the receipt verifies ----------
@@ -447,6 +466,18 @@ test("a gateway folder: the drill needs the gateway key, and its receipt verifie
   const c = checkReceipts(s.cert as AgentCert, lines);
   expect(c.problems).toEqual([]);
   expect(c.checked_by).toEqual({ gateway: 1, agent: 0 });
+  // The revocation drill checks the certificate as stet gateway does: it must name the gateway key.
+  const rev = cli(["agent", "drill", "--revocation", "--cert", s.certFile, "--registry", s.reg, "--agent", AGENT, "--mandate", mandate, "--key", gpem], s.testEnv);
+  expect(rev.json.why).toBeDefined();
+  expect([rev.code, rev.json.reasons]).toEqual([0, []]);
+  expect(receipts().at(-1)).toMatchObject({ checked_by: "gateway", status: { source: "registry" } });
+  expect(checkReceipts(s.cert as AgentCert, readReceiptLines(root)).problems).toEqual([]);
+  // A certificate for another key: a fail with a reason code, also with --expect-revoked.
+  const stranger = generateEd25519();
+  writeFileSync(join(root, ".stet", "keys", "gateway.pub.pem"), stranger.publicPem);
+  writeFileSync(gpem, stranger.privatePem);
+  const wrong = cli(["agent", "drill", "--revocation", "--expect-revoked", "--cert", s.certFile, "--registry", s.reg, "--agent", AGENT, "--key", gpem], s.testEnv);
+  expect([wrong.code, wrong.json.reasons]).toEqual([3, ["cert_invalid"]]);
 });
 
 // ---------- revocation: read-only ----------
@@ -519,6 +550,18 @@ test("revocation drill: a stale list, an unreadable registry and a stopped folde
   expect(gone.drill.result).toBe("fail");
   expect(gone.drill.reasons).toContain("status_unchecked");
   expect(gone.receipt.status).toBeUndefined();
+  // A list whose signature does not hold: the fail record takes no times from it.
+  const listFile = join(s.reg, "v1", "revoked.json");
+  const good = readFileSync(listFile, "utf8");
+  const forged = JSON.parse(good);
+  forged.entries = [{ serial: s.cert.serial, reason: "operator_request", revoked_at: new Date().toISOString() }];
+  writeFileSync(listFile, JSON.stringify(forged));
+  const f = await runDrill(root, { agent: AGENT, revocation: { cert: s.certFile, expectRevoked: true, status: { registry: s.reg, roots: s.roots, maxAge: 0 } } });
+  expect(f.drill.result).toBe("fail");
+  expect(f.drill.reasons).toContain("bad_revocation_list");
+  expect(f.drill.revocation).toEqual({ expect: "revoked", max_age_s: 0, fetch_age_s: 0, serial: s.cert.serial });
+  expect(f.receipt.status).toBeUndefined();
+  writeFileSync(listFile, good);
   // A stopped folder never reaches the status check: the drill says so and leaves the stop.
   stopAgent(root, "incident");
   const st = await runDrill(root, { agent: AGENT, revocation: { cert: s.certFile, status: { registry: s.reg, roots: s.roots } } });
@@ -536,8 +579,8 @@ test("report --audit shows the last drill and warns when there is none, an old o
   // None on record: a warning, not a problem.
   const none = report();
   expect(none.kill_switch_drill).toMatchObject({ count: 0, max_age_days: 90, as_of: "2026-12-31" });
-  expect(none.kill_switch_drill.warning).toContain("no kill-switch drill on record");
-  expect(none.notes.join(" ")).toContain("no kill-switch drill on record");
+  expect(none.kill_switch_drill.warning).toContain("no kill-switch drill that set and cleared the stop is on record");
+  expect(none.notes.join(" ")).toContain("no kill-switch drill that set and cleared the stop is on record");
   expect(none.ok).toBe(true);
   expect(renderAuditText(none)).toContain("Kill-switch drill (last up to 2026-12-31): none on record");
   // An old one: older than 90 days at the end of the period.
@@ -558,6 +601,22 @@ test("report --audit shows the last drill and warns when there is none, an old o
   expect(ok.problems).toEqual([]);
   // A drill after the period does not count for it; a report for an earlier period sees the earlier drill.
   expect(report({ to: "2026-11-30" }).kill_switch_drill).toMatchObject({ count: 1, as_of: "2026-11-30", last: { ts: "2026-06-01T10:00:00.000Z" } });
+  // A revocation drill, or a drill that found a stop already active, is shown but does not restart the interval.
+  const lines0 = readReceiptLines(root);
+  rmSync(join(root, ".stet", "receipts"), { recursive: true });
+  rmSync(join(tmp, ".state"), { recursive: true, force: true });
+  drillAt("2026-06-01T10:00:00.000Z");
+  drillAt("2026-12-02T10:00:00.000Z", { probes: { stopped: "stopped" }, reasons: ["stop_already_active"], time_to_deny_ms: undefined, restored: undefined });
+  drillAt("2026-12-03T10:00:00.000Z", { mode: "revocation", probes: { status: "allowed" }, time_to_deny_ms: undefined, restored: undefined, revocation: { expect: "good", max_age_s: 300 } });
+  const weak = report();
+  expect(weak.kill_switch_drill).toMatchObject({ count: 3, age_days: 213, last_stop_test: "2026-06-01T10:00:00.000Z", last: { mode: "revocation" } });
+  expect(weak.kill_switch_drill.warning).toContain("set and cleared the stop was on 2026-06-01");
+  // With a certificate, a drill receipt of another agent does not count.
+  expect(report({ cert: { agent: "agent:other.com/bot", reasons: [], details: [], warnings: [] } as unknown as Parameters<typeof buildAuditReport>[0]["cert"] }).kill_switch_drill.count).toBe(0);
+  rmSync(join(root, ".stet", "receipts"), { recursive: true });
+  rmSync(join(tmp, ".state"), { recursive: true, force: true });
+  mkdirSync(join(root, ".stet", "receipts"));
+  writeFileSync(join(root, ".stet", "receipts", "2026-12-01.jsonl"), lines0.join("\n") + "\n");
   // A failed last drill is a warning whatever its age.
   drillAt("2026-12-20T10:00:00.000Z", { result: "fail", reasons: ["probe_not_stopped"], probes: { before: "allowed", stopped: "allowed", after: "allowed" }, time_to_deny_ms: undefined });
   expect(report().kill_switch_drill.warning).toContain("failed: probe_not_stopped");

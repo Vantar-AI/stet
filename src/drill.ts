@@ -2,12 +2,12 @@
 // The probe runs the functions `stet act check` runs (killSwitch, then checkAction). It never calls a tool.
 // The drill never issues or revokes a certificate: the revocation mode only reads and verifies the signed list.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { resolve } from "node:path";
 import { checkAction, recordAction, type Decision, type RecordInput } from "./act";
 import type { RevocationList } from "./issuer";
 import { canonical, sha } from "./keys";
-import { DEFAULT_STATUS_MAX_AGE, killSwitch, resumeAgent, statusCachePath, stopAgent, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
+import { DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopAgent, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
 import type { DrillRecord, Receipt } from "./receipts";
 
 export const DRILL_ACTION = "stet.drill";
@@ -62,14 +62,40 @@ export interface DrillResult {
 /** The exit code of `stet agent drill`: 0 pass, 3 fail (as a deny of stet act check). Usage errors are 2. */
 export const drillExitCode = (r: { ok: boolean }): 0 | 3 => (r.ok ? 0 : 3);
 
-const stopReason = (root: string): string | undefined => {
+const stopReason = (root: string): string | undefined => stopText(stopPath(root));
+
+const stopText = (file: string): string | undefined => {
   try {
-    const d = JSON.parse(readFileSync(stopPath(root), "utf8")) as { reason?: unknown };
+    const d = JSON.parse(readFileSync(file, "utf8")) as { reason?: unknown };
     return typeof d.reason === "string" ? d.reason : undefined;
   } catch {
     return undefined;
   }
 };
+
+/**
+ * Remove the STOP file only when it is the drill's own. The file is moved aside first and read there, so the choice
+ * is made on the file that was moved: a stop a person writes at the same moment is never deleted. A file that is
+ * not the drill's is moved back (or, when a new STOP file is there already, dropped: the agent stays stopped).
+ * Returns true when a stop that is not the drill's is in place.
+ */
+function clearOwnStop(root: string, mark: string): boolean {
+  const file = stopPath(root);
+  if (!existsSync(file)) return false;
+  const aside = `${file}.drill-${randomUUID()}`;
+  try {
+    renameSync(file, aside);
+  } catch {
+    return existsSync(file); // it went away, or cannot be moved: never delete what was not read
+  }
+  if (stopText(aside) === mark) {
+    rmSync(aside, { force: true });
+    return existsSync(file);
+  }
+  if (existsSync(file)) rmSync(aside, { force: true });
+  else renameSync(aside, file);
+  return true;
+}
 
 const isStopped = (p: Probe) => p.decision === "deny" && p.reason === "stopped";
 
@@ -159,10 +185,7 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
     error = (e as Error).message;
   } finally {
     // 4. Clear the stop, but only the drill's own. A process killed before this line leaves the agent stopped.
-    if (existsSync(stopPath(root))) {
-      if (stopReason(root) === mark) resumeAgent(root);
-      else replaced = true;
-    }
+    replaced = clearOwnStop(root, mark);
   }
   const cleared = !existsSync(stopPath(root));
   // 5. The earlier decision must be back.
@@ -203,8 +226,12 @@ function listUsed(root: string, listSha256: string): RevocationList | undefined 
 
 const isoUtc = (v: unknown): string | undefined => {
   const t = typeof v === "string" ? Date.parse(v) : NaN;
-  return Number.isNaN(t) ? undefined : new Date(t).toISOString();
+  if (Number.isNaN(t)) return undefined;
+  const s = new Date(t).toISOString();
+  return /^\d{4}-/.test(s) ? s : undefined; // a year past 9999 is not ISO UTC (as statusAsOf)
 };
+/** Reasons that mean the list or its issuer did not verify: its times are then not written into the record. */
+const UNVERIFIED = new Set(["bad_revocation_list", "untrusted_issuer", "status_unchecked", "status_rollback", "bad_signature", "bad_format", "bad_log", "not_in_log"]);
 const ageS = (iso: string | undefined, nowMs: number) => (iso === undefined ? undefined : Math.max(0, Math.round((nowMs - Date.parse(iso)) / 1000)));
 
 async function revocationDrill(root: string, action: string, run: typeof probe, o: DrillOptions): Promise<Outcome> {
@@ -217,9 +244,10 @@ async function revocationDrill(root: string, action: string, run: typeof probe, 
   if (p.reason === "stopped") return { ...base, pass: false, reasons: ["stop_active"], revocation: { expect, max_age_s } };
   const s = p.cert;
   const now = Date.now();
-  const list = s?.status_as_of ? listUsed(root, s.status_as_of.list_sha256) : undefined;
+  const trusted = !!s && !s.reasons.some((x) => UNVERIFIED.has(x));
+  const list = trusted && s?.status_as_of ? listUsed(root, s.status_as_of.list_sha256) : undefined;
   const entry = list && s?.serial ? list.entries.find((e) => e.serial === s.serial) : undefined;
-  const list_updated = s?.status_as_of?.list_updated;
+  const list_updated = list ? s?.status_as_of?.list_updated : undefined;
   const next_update = isoUtc(list?.next_update);
   const revoked_at = isoUtc(entry?.revoked_at);
   const revocation: DrillRecord["revocation"] = {
@@ -233,14 +261,15 @@ async function revocationDrill(root: string, action: string, run: typeof probe, 
   };
   const reasons: string[] = s ? [...s.reasons] : [];
   // No verified list behind the decision (a self-declared certificate, a registry that cannot be read): not checked.
-  if (!s?.status_as_of || !list) if (!reasons.includes("status_unchecked")) reasons.push("status_unchecked");
+  if ((!s?.status_as_of || !list) && !reasons.some((x) => UNVERIFIED.has(x))) reasons.push("status_unchecked");
   let pass: boolean;
   if (expect === "revoked") {
     if (s?.ok) reasons.push("not_revoked");
     pass = !!s && !s.ok && s.reasons.length === 1 && s.reasons[0] === "revoked" && !!list;
   } else {
-    if (s && !s.ok && !s.reasons.length) reasons.push("cert_invalid");
     pass = !!s?.ok && !!list;
   }
-  return { ...base, pass, reasons, revocation, ...(s?.status_as_of ? { status: s.status_as_of } : {}) };
+  // A deny with no reason code (another key, a missing file, not in the registry): never a fail without a reason.
+  if (s && !s.ok && !s.reasons.length) reasons.push("cert_invalid");
+  return { ...base, pass, reasons, revocation, ...(list && s?.status_as_of ? { status: s.status_as_of } : {}) };
 }

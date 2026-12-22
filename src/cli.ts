@@ -1663,8 +1663,13 @@ async function drillCommand(root: string, pos: string[], flags: Flags) {
   const bad = (m: string) => fail("BAD_ARGS", m, flags);
   for (const k of ["agent", "action", "mandate", "by", "key", "cert", "registry", "status-max-age"]) if (flags[k] === true || flags[k] === "") bad(`--${k} needs a value`);
   for (const k of ["revocation", "expect-revoked", "offline"]) if (flags[k] !== undefined && flags[k] !== true) bad(`--${k} takes no value`);
+  // Only the drill's own flags: a flag of another command (--amount, --receipts, --issuer) must not look as if it counted.
+  const allowed = new Set(["agent", "action", "mandate", "by", "key", "cert", "registry", "status-max-age", "revocation", "expect-revoked", "offline", "root", "json"]);
+  const foreign = Object.keys(flags).filter((k) => !allowed.has(k));
+  if (foreign.length) bad(`stet agent drill does not take --${foreign.join(", --")}`);
   if (pos.length > 1) bad("usage: stet agent drill [--revocation --cert <file|serial|agent id>] --agent agent:<id> (see stet help)");
   const agent = str(flags, "agent") ?? (process.env.STET_AGENT?.trim() || undefined) ?? bad("--agent agent:<id> is required (or STET_AGENT): the receipt names the agent whose kill switch was tested");
+  if (!/^agent:\S{1,200}$/.test(agent!)) bad("--agent must be agent:<id>, for example agent:acme.com/bot");
   const by = str(flags, "by");
   if (by !== undefined && !/^person:.{1,200}$/.test(by)) bad("--by must be person:<email>");
   const revocation = flags.revocation === true;
@@ -1698,14 +1703,25 @@ async function drillCommand(root: string, pos: string[], flags: Flags) {
     if (!samePublicKey(publicPemOf(signer!), readFileSync(gwPub, "utf8"))) bad("--key is not this folder's gateway key (.stet/keys/gateway.pub.pem)");
   }
   const D = await import("./drill");
-  const r = await D.runDrill(root, {
-    agent: agent!,
-    action: str(flags, "action"),
-    mandateFile: mandate,
-    by,
-    signer,
-    ...(revocation ? { revocation: { cert: existsSync(certRef!) ? resolve(certRef!) : certRef!, expectRevoked: flags["expect-revoked"] === true, status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) } } } : {}),
-  });
+  let r: Awaited<ReturnType<typeof D.runDrill>>;
+  try {
+    r = await D.runDrill(root, {
+      agent: agent!,
+      action: str(flags, "action"),
+      mandateFile: mandate,
+      by,
+      signer,
+      // In a gateway folder the certificate must name the gateway key, as stet gateway checks it.
+      ...(revocation ? { revocation: { cert: existsSync(certRef!) ? resolve(certRef!) : certRef!, expectRevoked: flags["expect-revoked"] === true, status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), ...(signer ? { gatewayKey: readFileSync(gwPub, "utf8") } : {}) } } } : {}),
+    });
+  } catch (e) {
+    // The drill started and did not end with a record: a fail (exit 3), never a usage error.
+    const stoppedNow = (await import("./killswitch")).stopped(root) !== undefined;
+    const message = `the drill did not complete and left no record: ${(e as Error).message}${stoppedNow ? " (the agent is stopped now: a person clears it with stet act resume)" : ""}`;
+    if (flags.json === true || !process.stdout.isTTY) process.stdout.write(JSON.stringify({ ok: false, result: "fail", error: { code: "DRILL_ERROR", message }, stopped_now: stoppedNow }, null, 2) + "\n");
+    else process.stderr.write(`stet: ${message}\n`);
+    process.exit(3);
+  }
   const d = r.drill;
   process.exitCode = D.drillExitCode(r);
   out({ ok: r.ok, result: d.result, mode: d.mode, reasons: d.reasons, drill: d, receipt: r.receipt.id, stop_file: r.stop_file, stopped_now: r.stopped_now, why: r.why, ...(r.error ? { error: r.error } : {}) }, () => {
