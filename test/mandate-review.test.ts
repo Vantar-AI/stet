@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { checkAction, checkExitCode, decide, loadMandate, recordAction } from "../src/act";
 import { buildRequest, certShapeProblems, checkReceipts, issueCert, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { makeApproval } from "../src/approval";
-import { buildAuditReport } from "../src/audit";
+import { buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
 import { unwrapCertificate } from "../src/disclose";
 import { ARGS_UNHASHABLE, Gateway } from "../src/gateway";
 import { generateEd25519, privateKeyFromPem, sealWith, sha } from "../src/keys";
@@ -152,12 +152,14 @@ test("M-002: a near-mandate is never filed as format other: agent init fails wit
     const f = write(m, `mandate-${name.replace(/ /g, "-")}.json`);
     expect(() => request(f)).toThrow(why);
   }
-  // A misspelt type has no "stet-mandate" text: with --mandate-format stet-mandate-v1 it must parse ...
+  // A misspelt type, with or without the format flag (review round 2, Q-001).
   const typo = write(base({ type: "stet-mandat" }), "typo.json");
   expect(() => buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: typo, mandateFormat: "stet-mandate-v1" })).toThrow(/is not a stet-mandate v1/);
-  // ... and without the flag the request says that no receipt can be checked against it.
+  expect(() => request(typo)).toThrow(/is not a stet-mandate v1/);
+  // A document in another form is filed by hash only, and the request says that no receipt can be checked against it.
+  const otherDoc = write({ type: "acme-policy", text: "refunds up to 250 USD" }, "policy.json");
   const warnings: string[] = [];
-  const req = buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: typo, warnings });
+  const req = buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: otherDoc, warnings });
   expect(req.mandate).toMatchObject({ format: "other" });
   expect(req.mandate.summary).toBeUndefined();
   expect(warnings.join("\n")).toContain("act receipts cannot be checked against it");
@@ -281,11 +283,12 @@ test("M-004: report --audit with another agent's certificate that has the same k
   const otherId = "agent:acme.com/other";
   const certOther = selfDeclare(root, buildRequest(root, { id: otherId, operator: "Acme", domain: "acme.com", mandateFile: write(base({ agent: otherId, human_approval_over: "100.00 USD", approvers: [{ id: JANE, key: jane.publicPem }] }), "other.json") }));
   const period = { from: "2099-01-01", to: "2099-01-31" }; // every receipt is before the period
-  // 1. Only receipts without an approval: a note, ok stays true (old logs wrote free names).
+  // 1. Receipts without an approval, every one for another agent id: not ok (round 2, Q-004), and the note.
   act(root);
   let check = verifyCert(certOther, { roots: [], receipts: readReceiptLines(root) });
   let rep = buildAuditReport({ lines: readReceiptLines(root), publicPem, ...period, source: root, cert: check });
-  expect(rep.ok).toBe(true);
+  expect(rep.ok).toBe(false);
+  expect(rep.problems.map((p) => p.problem)).toEqual(["certificate_other_agent"]);
   expect(JSON.stringify(rep)).toContain("agent_name_differs: 1 act receipt names another agent");
   // 2. A receipt with a signed approval for the log's agent: the certificate is another agent's.
   const approval = makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "refund", amount: "150.00", currency: "USD", argsSha256: sha("{}"), by: JANE });
@@ -422,4 +425,101 @@ test("notes for people: $schema, description and comment are allowed at the top 
 test("break risks named in the release notes: a rule for an action no longer in actions, and expires as a timestamp, fail the load", () => {
   expect(() => parseMandate(JSON.stringify(base({ actions: ["answer"] })), "m.json")).toThrow(/limits\[0\]\.action: "refund" is not in actions/);
   expect(() => parseMandate(JSON.stringify(base({ expires: "2027-06-30T00:00:00Z" })), "m.json")).toThrow(/expires must be a date YYYY-MM-DD/);
+});
+
+// ---------- Review round 2 (Q-001 to Q-004) ----------
+
+test("Q-001: the near-mandate check reads the parsed top-level type: no false positive for a mention, no miss for BOM, case, escapes or UTF-16", () => {
+  const init = (f: string) => buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile: f });
+  // False positive before: a non-Stet document that mentions the word.
+  const mention = write({ type: "ap2-style-policy", note: "replaces our old stet-mandate file", nested: { type: "stet-mandate" } }, "mention.json");
+  expect(init(mention).mandate).toMatchObject({ format: "other" });
+  expect(init(write("This policy replaces the stet-mandate of 2026.", "policy.txt")).mandate).toMatchObject({ format: "other" });
+  // A binary document (a PDF) is still filed by hash only.
+  const pdf = join(tmp, "policy.pdf");
+  writeFileSync(pdf, Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0x00, 0x01, 0x02, 0xff]));
+  expect(init(pdf).mandate).toMatchObject({ format: "other" });
+  // Misses before: each of these became format other without a summary.
+  const good = JSON.stringify(base());
+  const escaped = good.replace('"type":"stet-mandate"', '"type":"stet-\\u006dandate"');
+  expect(JSON.parse(escaped).type).toBe("stet-mandate");
+  const misses: [string, string | Buffer, RegExp][] = [
+    ["bom-escaped", "\uFEFF" + escaped.replace('"v":1', '"v":2'), /is not a stet-mandate v1|not valid JSON|BOM/i],
+    ["bom-escaped-v1", "\uFEFF" + escaped, /byte order mark/],
+    ["case", JSON.stringify(base({ type: "Stet-Mandate" })), /is not a stet-mandate v1/],
+    ["underscore", JSON.stringify(base({ type: "stet_mandate" })), /is not a stet-mandate v1/],
+    ["short", JSON.stringify(base({ type: "stet-mandat" })), /is not a stet-mandate v1/],
+    ["escaped-key-twice", good.replace('"type":"stet-mandate"', '"t\\u0079pe":"stet-mandate","type":"x"'), /"type"/],
+    ["utf16le", Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(good, "utf16le")]), /UTF-16.*save it as UTF-8/],
+    ["utf16le-no-bom", Buffer.from(good, "utf16le"), /UTF-16.*save it as UTF-8/],
+    ["utf16be", Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(good, "utf16le").swap16()]), /UTF-16.*save it as UTF-8/],
+  ];
+  for (const [name, content, why] of misses) {
+    const f = join(tmp, `miss-${name}.json`);
+    writeFileSync(f, content);
+    expect(() => init(f)).toThrow(why);
+  }
+});
+
+test("Q-002: receipts.mandate_checked says whether the receipts were compared with a mandate summary (agent verify, audit block and header)", () => {
+  const publicPem = readFileSync(join(root, ".stet", "keys", "public.pem"), "utf8");
+  act(root);
+  const lines = readReceiptLines(root);
+  const withSummary = selfDeclare(root, request(write(base())));
+  expect(checkReceipts(withSummary, lines)).toMatchObject({ ok: true, mandate_checked: true });
+  const other = forge((c) => {
+    delete c.mandate.summary;
+    c.mandate.format = "other";
+  });
+  expect(checkReceipts(other, lines)).toMatchObject({ ok: true, mandate_checked: false });
+  const period = { from: "2000-01-01", to: "2099-01-31" };
+  const yes = buildAuditReport({ lines, publicPem, ...period, source: root, cert: verifyCert(withSummary, { roots: [], receipts: lines }) });
+  const no = buildAuditReport({ lines, publicPem, ...period, source: root, cert: verifyCert(other, { roots: [], receipts: lines }) });
+  expect(yes.certificate).toMatchObject({ checked: true, mandate_checked: true });
+  expect(no.certificate).toMatchObject({ checked: true, mandate_checked: false });
+  expect(renderAuditText(yes)).toContain("receipts compared with the mandate: yes");
+  expect(renderAuditText(no)).toContain("receipts compared with the mandate: NO");
+  expect(renderAuditMarkdown(no)).toContain("Receipts compared with the mandate");
+  // Through the CLI: the field is in the JSON of stet agent verify --receipts.
+  const certFile = join(tmp, "c.json");
+  writeFileSync(certFile, JSON.stringify(other));
+  const logFile = join(tmp, "log.jsonl");
+  writeFileSync(logFile, lines.join("\n") + "\n");
+  const v = cli(["agent", "verify", certFile, "--receipts", logFile]);
+  expect(v.json?.results?.[0]?.receipts).toMatchObject({ ok: true, mandate_checked: false });
+});
+
+test("Q-004: every act receipt of the log names another agent id than the certificate: certificate_other_agent; some of them: a note", () => {
+  const publicPem = readFileSync(join(root, ".stet", "keys", "public.pem"), "utf8");
+  const otherId = "agent:acme.com/other";
+  const certOther = selfDeclare(root, buildRequest(root, { id: otherId, operator: "Acme", domain: "acme.com", mandateFile: write(base({ agent: otherId }), "other.json") }));
+  const period = { from: "2099-01-01", to: "2099-01-31" }; // every receipt is before the period
+  const report = () => buildAuditReport({ lines: readReceiptLines(root), publicPem, ...period, source: root, cert: verifyCert(certOther, { roots: [], receipts: readReceiptLines(root) }) });
+  // Every act receipt (no approval on any) names agent:acme.com/bot; the certificate is for agent:acme.com/other.
+  act(root);
+  act(root);
+  let rep = report();
+  expect(rep.ok).toBe(false);
+  expect(rep.problems.map((p) => p.problem)).toEqual(["certificate_other_agent"]);
+  expect(rep.problems[0]).toMatchObject({ id: "certificate", scope: "certificate", in_period: true });
+  expect(rep.problems[0]!.detail).toContain("every act receipt in the log (2) names another agent");
+  // One receipt for the certificate's agent: a partial difference is a note, as before.
+  act(root, { agent: otherId });
+  rep = report();
+  expect(rep.ok).toBe(true);
+  expect(rep.notes.join("\n")).toContain("agent_name_differs: 2 act receipts name another agent");
+  // A log recorded with a free name (not an agent id) stays a note: older logs did that.
+  const root2 = join(tmp, "free");
+  mkdirSync(root2);
+  ensureKeys(root2);
+  const cert2 = selfDeclare(root2, request(write(base()), root2));
+  act(root2, { agent: "bot" });
+  const lines2 = readReceiptLines(root2);
+  const rep2 = buildAuditReport({ lines: lines2, publicPem: readFileSync(join(root2, ".stet", "keys", "public.pem"), "utf8"), ...period, source: root2, cert: verifyCert(cert2, { roots: [], receipts: lines2 }) });
+  expect(rep2.ok).toBe(true);
+  expect(rep2.notes.join("\n")).toContain("agent_name_differs");
+});
+
+test("Q-005: a limit with only action and currency is refused, and the message says what to write", () => {
+  expect(() => parseMandate(JSON.stringify(base({ limits: [{ action: "refund", currency: "USD" }] })), "m.json")).toThrow(/limits\[0\] sets neither max_per_action nor max_per_day/);
 });

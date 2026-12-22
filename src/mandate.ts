@@ -93,7 +93,7 @@ export function limitsProblems(v: unknown, at: string, o: LimitRules): string[] 
     for (const k of ["max_per_action", "max_per_day"]) {
       if (l[k] !== undefined && (typeof l[k] !== "string" || !MANDATE_AMOUNT_RE.test(l[k] as string))) p.push(`${here}.${k} must be a decimal string with at most 8 decimals like "250.00", not ${JSON.stringify(l[k])}`);
     }
-    if (o.needMax && l.max_per_action === undefined && l.max_per_day === undefined) p.push(`${here} sets neither max_per_action nor max_per_day: a limit without an amount limits nothing`);
+    if (o.needMax && l.max_per_action === undefined && l.max_per_day === undefined) p.push(`${here} sets neither max_per_action nor max_per_day: add one of them (0.23 read such a limit as "an amount in this currency is needed"; write the amount limit you mean)`);
   });
   return p;
 }
@@ -168,25 +168,46 @@ export interface ParsedMandate extends Partial<OnBehalfPolicy> {
   signed_by?: string;
 }
 
+const NEAR_TYPE_RE = /^stet[-_ ]?mandat/i;
+const PAIR_RE = /("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")/g;
+
 /**
- * Does this text read as a stet-mandate v1 at all (type and v)? Only to tell a Stet mandate from another format
- * (stet agent init --mandate-format other). A document that says it is one must then pass parseMandate.
+ * Does the file claim to be a Stet mandate? Then it must pass parseMandate: stet agent init never files such a
+ * document as format "other", where no summary exists and no receipt can be checked against it.
+ * The answer comes from the parsed document, not from the text: a JSON object whose top-level `type`, after JSON
+ * decoding and under a UTF-8 byte order mark, starts like "stet-mandate" in any letter case ("Stet-Mandate",
+ * "stet_mandate", "stet-mandat"). A key that appears twice is looked at in every copy. A mention of the word in
+ * another field, in a nested object or in a text file is not a claim. A UTF-16 file throws: Stet reads UTF-8, and a
+ * UTF-16 mandate would pass as an unreadable document.
  */
-export function looksLikeStetMandate(text: string): boolean {
+export function claimsStetMandate(bytes: Buffer, file: string): boolean {
+  const utf16 = (bytes[0] === 0xff && bytes[1] === 0xfe) || (bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes.length >= 4 && ((bytes[0] !== 0 && bytes[1] === 0 && bytes[2] !== 0 && bytes[3] === 0) || (bytes[0] === 0 && bytes[1] !== 0 && bytes[2] === 0 && bytes[3] !== 0)));
+  if (utf16) throw new Error(`${file} is UTF-16 text (it has NUL bytes): save it as UTF-8`);
+  const text = bytes.toString("utf8").replace(/^\uFEFF/, "");
+  let d: unknown;
   try {
-    const d = JSON.parse(text) as unknown;
-    return isObj(d) && d.type === "stet-mandate" && d.v === 1;
+    d = JSON.parse(text);
   } catch {
     return false;
   }
+  if (!isObj(d)) return false;
+  if (typeof d.type === "string" && NEAR_TYPE_RE.test(d.type.trim())) return true;
+  // `type` twice (JSON.parse kept the last one): look at every "type": "<string>" pair of a document with a
+  // duplicate key. Only then, so a nested `type` in a well-formed document of another kind is not a claim.
+  try {
+    parseStrictJson(text);
+    return false;
+  } catch {
+    for (const m of text.matchAll(PAIR_RE)) {
+      try {
+        if (JSON.parse(m[1]!) === "type" && NEAR_TYPE_RE.test(String(JSON.parse(m[2]!)).trim())) return true;
+      } catch {
+        // not a JSON string: skip
+      }
+    }
+    return false;
+  }
 }
-
-/**
- * Does the file say anywhere that it is a Stet mandate (the text "stet-mandate", also under a BOM, with another `v`,
- * or with `type` twice)? Then it must pass parseMandate: stet agent init never files such a document as format
- * "other", where no summary exists and no receipt can be checked against it.
- */
-export const claimsStetMandate = (text: string): boolean => text.includes("stet-mandate");
 
 /**
  * Parse a stet-mandate v1 strictly (schema/mandate.v1.schema.json). Throws with the file, the path and the field:
@@ -195,6 +216,7 @@ export const claimsStetMandate = (text: string): boolean => text.includes("stet-
  * `actions` does not list (each is a typo that would silently remove a restriction).
  */
 export function parseMandate(text: string, where: string): ParsedMandate {
+  if (text.charCodeAt(0) === 0xfeff) throw new Error(`${where} starts with a byte order mark (BOM): save it as UTF-8 without a BOM`);
   let d: unknown;
   try {
     d = parseStrictJson(text);

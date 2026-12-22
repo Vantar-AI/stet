@@ -6,7 +6,7 @@ import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
 import { certMandateSignature } from "./mandatesig";
-import { claimsStetMandate, looksLikeStetMandate, mandatePartProblems, parseMandate } from "./mandate";
+import { claimsStetMandate, mandatePartProblems, parseMandate } from "./mandate";
 import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
@@ -298,10 +298,10 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
   // A document that says it is a stet-mandate v1 goes through the strict parser (since 0.24): a key twice, an unknown
   // field or a value of the wrong type fails here, before a certificate names this mandate. Before, a mandate with
   // a typo got a certificate whose summary silently missed the limit.
-  // Since 0.24 also a near-mandate: the format stet-mandate-v1 was asked for, or the text says "stet-mandate" (under
-  // a BOM, with type "stet-mandat"-like slips caught by the format flag, with "v": 2 or with `type` twice). Before,
-  // such a file became format "other" with no summary and no warning, and every receipt then verified.
-  const isStet = looksLikeStetMandate(text) || format === "stet-mandate-v1" || claimsStetMandate(text);
+  // Since 0.24 also a near-mandate: the format stet-mandate-v1 was asked for, or the parsed document's top-level
+  // `type` starts like "stet-mandate" (mandate.ts claimsStetMandate: under a BOM, in another letter case, with
+  // "v": 2, with `type` twice). Before, such a file became format "other" with no summary and no warning.
+  const isStet = format === "stet-mandate-v1" || claimsStetMandate(bytes, file);
   const fmt = format ?? (isStet ? "stet-mandate-v1" : "other");
   if (!MANDATE_FORMATS.includes(fmt)) throw new Error(`--mandate-format must be one of ${MANDATE_FORMATS.join(", ")}`);
   if (isStet && fmt !== "stet-mandate-v1") throw new Error(`${file} says it is a stet-mandate: it cannot be filed as --mandate-format ${fmt}`);
@@ -975,7 +975,8 @@ export interface CertCheck {
   reasons: Reason[];
   details: string[];
   warnings: string[];
-  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number } };
+  /** mandate_checked (since 0.24): false when the receipts were not compared with a mandate summary (the certificate has none). */
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number }; mandate_checked?: boolean };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   // since 0.20: a mandate signature that verifies. key_confirmed: the issuer named this key in its mandate_signed check
   // (always false for self-declared: the operator's word only).
@@ -1198,7 +1199,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     else problems.push({ id: "certificate", problem: "mandate_not_checkable", detail: `the certificate has no mandate summary (format ${String(fmt)}): its act receipts cannot be checked against the mandate` });
   }
   if (hidden > 0) problems.push({ id: "certificate", problem: "mandate_hidden", detail: `${hidden} hidden field${hidden === 1 ? "" : "s"} not disclosed: the receipts cannot be checked against the full mandate; verify a presentation that reveals all hidden fields` });
-  return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}) };
+  return { ok: problems.length === 0, count: v.count, problems, ...(warnings.length ? { warnings } : {}), ...(by.gateway || by.agent ? { checked_by: by } : {}), mandate_checked: !!summary };
 }
 
 /** Which certificate key signed a receipt: "agent" (receipt_key), "gateway" (gateway_key, since 0.13) or undefined. */

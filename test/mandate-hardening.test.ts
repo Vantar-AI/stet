@@ -356,7 +356,8 @@ test("audit report: a certificate that names another key than the log's is a pro
   const r = buildAuditReport({ lines, publicPem, ...period, source: root, cert: check });
   expect(r.log.in_period).toBe(0);
   expect(r.ok).toBe(false);
-  expect(r.problems.map((p) => p.problem)).toEqual(["certificate_other_key"]);
+  // (review round 2, Q-004: the log's only act receipt also names another agent id than the certificate.)
+  expect(r.problems.map((p) => p.problem)).toEqual(["certificate_other_key", "certificate_other_agent"]);
   expect(r.problems[0]).toMatchObject({ id: "certificate", scope: "certificate", in_period: true });
   // The folder's own certificate, same period: a receipt problem outside the period still does not count (as before).
   const certA = selfDeclare(root, buildRequest(root, { id: AGENT, operator: "Acme", domain: "acme.com", mandateFile }));
