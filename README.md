@@ -134,6 +134,7 @@ stet receipts verify --file receipts.jsonl --key public.pem
 `stet receipts export --format scitt` writes each receipt as a SCITT signed statement (COSE_Sign1, EdDSA), so any COSE tool can check it.
 `stet receipts anchor --witness <file|url>` gives a signed checkpoint of the log to a witness; `stet receipts verify --witness … --key public.pem` then shows any history rewritten after that (`witness_mismatch`).
 `stet receipts export --format audit-record` writes each `act` receipt as an `audit-record-contract/1` record, so a verifier of the [Tamper-Evident Audit Record Contract](https://github.com/notboatanchor/audit-record-contract) can check the chain: [docs/audit-record-mapping.md](docs/audit-record-mapping.md).
+`stet receipts export --format ocsf` writes each receipt as one OCSF event line for a SIEM (Splunk, Microsoft Sentinel, Elastic). It is a file export of the signed log, not a live feed: [RECEIPTS.md](RECEIPTS.md#receipts-in-your-siem-ocsf).
 Format and the mapping to the IETF agent-evidence draft: [RECEIPTS.md](RECEIPTS.md#scitt-export-and-witness-since-013), [docs/scitt-mapping.md](docs/scitt-mapping.md).
 
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.

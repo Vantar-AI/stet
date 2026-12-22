@@ -555,3 +555,131 @@ Export writes each `act` receipt as one record of the [Tamper-Evident Audit Reco
 Verify runs the contract's procedure (every `event_hash`, every `previous_hash`) and its record checks. With `--file` it also checks that each record matches its signed receipt and that every `act` receipt has a record.
 
 The receipt log stays the source of truth: records carry no signature, and a record set can be rewritten and sealed again without a key. Only the check against the receipts (`--file`) finds that. `stet-mandate` is not a registered type id yet, so a strict contract verifier (`--strict`) rejects the records under C-REC-1. Field mapping, lossy points, gaps and the 30 conformance vectors: [docs/audit-record-mapping.md](docs/audit-record-mapping.md).
+
+## Receipts in your SIEM (OCSF)
+
+Status: draft. For security operations teams that keep their logs in Splunk, Microsoft Sentinel, Elastic or another SIEM.
+
+```bash
+stet receipts export --format ocsf [--file receipts.jsonl --key public.pem] [--gateway-key gateway.pub.pem] [--out events.jsonl] [--since 2026-12-01T00:00:00Z]
+```
+
+Export writes one JSON object per line (NDJSON), one event per receipt, in log order, to `--out` (default `.stet/ocsf-events.jsonl`). Each event follows the [Open Cybersecurity Schema Framework](https://schema.ocsf.io), version **1.10.0** (`metadata.version`). Every attribute outside `unmapped` is an attribute of that version. All Stet fields are in `unmapped.stet`.
+
+**What this is not.** It is an export of a signed log to a file. It is not a live feed: an event exists when someone runs the command. It is not a behavioural baseline: it does not say what is normal for an agent. It is not an alert rule set: `severity_id` ranks single receipts, and your SIEM rules decide what to alert on. It sends nothing over the network.
+
+### Verification
+
+The export checks the log first, in the same way as `--format audit-record`, and we copied that behaviour:
+
+- Every signature and the hash chain of the whole file are checked (and `seq`, when the log has it). For the folder's own log, also the head kept outside the folder. If one line fails, **nothing is written** and the exit code is 2 (`BAD_ARGS`, the message lists each problem). There is no event with a "failed" flag: a receipt that does not verify never becomes an event.
+- Without `--key`, the folder's `public.pem` is used, and `gateway.pub.pem` when the folder has one. Outside the folder that wrote the receipts, `--key` is required (exit 2).
+- A receipt whose `ts` is not a time, a receipt without an `agent`, an `act` receipt without a known `decision`, `outcome` or `action`, or an id that appears twice also stops the export (exit 2).
+- `--since` leaves out receipts with `ts` before the given time. It takes a UTC day (`2026-12-01`) or an ISO time with `Z` or an offset. The check still runs over the whole file. With nothing after `--since`, the file is empty and the exit code is 0.
+- So `unmapped.stet.verification` always says `signature_ok: true` and `chain_ok: true`. It also holds the fingerprint of the key that signed the receipt, the number of receipts in the log and the sha256 of its last line at the time of this run.
+
+An event carries no signature. Someone who can write to the file or to the SIEM can change it. To check an event later, take `unmapped.stet.receipt_sha256` (the sha256 of the receipt line), find that line in the signed log and run `stet receipts verify`, or ask for a proof with `stet receipts prove <receipt_id>`.
+
+### Classes
+
+| Receipt `kind` | OCSF class | `activity_id` | `type_uid` | Why |
+|---|---|---|---|---|
+| `act` | API Activity, `class_uid` 6003, category 6 | 99 Other, `activity_name` "Tool Call" | 600399 | A tool call. The receipt does not say if the tool creates, reads, updates or deletes |
+| `read` | API Activity 6003 | 2 Read | 600302 | The agent read facts through `search`, `get` or `fetch` |
+| `attest`, `sign` | API Activity 6003 | 3 Update | 600303 | The certificate of a fact was renewed or signed |
+| `deal`, any other kind | Base Event, `class_uid` 0, category 0 | 99 Other, `activity_name` is the kind | 99 | No OCSF class fits. The event has only the base attributes; the agent, the tool and the hashes are in `unmapped.stet` |
+
+`type_uid` is `class_uid * 100 + activity_id`. `time` is the receipt's `ts` in milliseconds since 1970 (`metadata.original_time` keeps the text). `metadata.uid` is the receipt id, `metadata.event_code` the kind, `metadata.sequence` the receipt's `seq` when it has one, `metadata.product` is Stet with its version.
+
+For API Activity events:
+
+- `api.operation` is the mandate action for `act`, else the tool name.
+- `actor.application.uid` is the agent id. For a person (`stet sign`), `actor.user.uid` is the person id.
+- `src_endpoint.uid` is the same id. API Activity requires `src_endpoint`, and a receipt holds no network address. Do not read it as a host.
+- When the actor is an `agent:` id, the event uses the `ai_operation` profile: `ai_agent.uid` (the agent id), `ai_capability` (`name` is the tool, `type_id` 1 Tool, and `source_id` 1 MCP for a call that `stet gateway` checked) and, for `act`, `ai_status.permission_result_id`.
+- `act` events use the `security_control` profile: `action_id`, `disposition_id` and `policy` (`uid` is the receipt's `mandate`, `type` is `stet-mandate`). `metadata.profiles` lists the profiles of each event.
+
+We do not use the `record_integrity` profile: its attestation is a signature over the OCSF event, and Stet signs the receipt, not the event.
+
+### Decision, status and severity of an `act` receipt
+
+`unmapped.stet.decision` is one word made from the receipt's `decision` and `approved_by`: `allowed`, `denied`, `asked` (a person had to approve, the receipt names no approver) or `approved` (the receipt names an approver). `mandate_decision` and `outcome` keep the receipt's own words. `status_code` is the `outcome`.
+
+| Receipt `decision` | `outcome` | `unmapped.stet.decision` | `status_id` | `action_id` | `disposition_id` | `ai_status.permission_result_id` | `severity_id` |
+|---|---|---|---|---|---|---|---|
+| `allow` | `ok` | `allowed` | 1 Success | 1 Allowed | 1 Allowed | 1 Allowed | 1 Informational |
+| `allow` | `error` | `allowed` | 2 Failure | 1 Allowed | 1 Allowed | 1 Allowed | 2 Low |
+| `allow` | `unknown` | `allowed` | 0 Unknown | 1 Allowed | 1 Allowed | 1 Allowed | 3 Medium |
+| `allow` | `blocked` | `allowed` | 2 Failure | 1 Allowed | 1 Allowed | 1 Allowed | 2 Low |
+| `ask`, with `approved_by` | `ok` | `approved` | 1 Success | 1 Allowed | 8 Approved | 99 Other, `ask` | 1 Informational |
+| `ask`, with `approved_by` | `error` | `approved` | 2 Failure | 1 Allowed | 8 Approved | 99 Other, `ask` | 2 Low |
+| `ask`, with `approved_by` | `unknown` | `approved` | 0 Unknown | 1 Allowed | 8 Approved | 99 Other, `ask` | 3 Medium |
+| `ask` | `blocked` | `asked` (`approved` with `approved_by`) | 2 Failure | 2 Denied | 2 Blocked | 99 Other, `ask` | 2 Low |
+| `ask`, no `approved_by` | `ok`, `error`, `unknown` | `asked` | as for `allow` | 2 Denied | 99 Other, "Approval required, call ran" | 99 Other, `ask` | 4 High |
+| `deny` | `blocked` | `denied` | 2 Failure | 2 Denied | 2 Blocked | 2 Denied | 3 Medium |
+| `deny` | `ok`, `error`, `unknown` | `denied` | as for `allow` | 2 Denied | 99 Other, "Denied, call ran" | 2 Denied | 4 High |
+
+- `blocked` is `status_id` 2 Failure because the call did not run. `unknown` is 0 Unknown because the call may have run.
+- A call that the mandate denied is Medium, above every allowed call that ran without a problem. A call that ran after `deny`, or after `ask` without an approver, is High. `stet gateway --observe` also writes such receipts: it records the decision and lets the call run.
+- `approved` means the receipt names an approver. The export does not check the approval against the mandate's approvers. `stet report --audit --cert` and `stet agent verify --receipts` do ([AUDITORS.md](AUDITORS.md)).
+- `unmapped.stet.reason_code` is always `null` today. An `act` receipt holds the decision, not why: the reason code of `stet gateway` (for example `mandate_deny`) goes to the caller in the tool error and is not in the signed receipt. A reason code in the SIEM needs a new receipt field first.
+- `read`, `attest`, `sign` and `deal` receipts have no decision: `status_id` 1, `severity_id` 1, and no `action_id` or `disposition_id`. A fact that was not valid shows in `unmapped.stet.facts` (`valid: false`, `reason`).
+
+### `unmapped.stet`
+
+| Field | Meaning |
+|---|---|
+| `receipt_id`, `kind`, `agent`, `tool` | From the receipt |
+| `seq` | The receipt's `seq`, when it has one |
+| `prev` | The receipt's `prev`: sha256 of the line before it, `null` for the first line |
+| `receipt_sha256` | sha256 of this receipt line, exactly as in the log |
+| `signer_key_sha256`, `signer` | Fingerprint of the key whose signature verified, and which one: `receipt_key` or `gateway_key` |
+| `mandate`, `mandate_sha256` | From the receipt, `null` when it has none |
+| `build_sha256`, `build_error` | The agent build, when the receipt has it |
+| `verification` | `signature_ok`, `chain_ok`, `key_sha256`, `log_count`, `log_head_sha256` of this export run |
+| `decision`, `reason_code`, `mandate_decision`, `outcome` | `act` only, see above |
+| `action`, `amount`, `currency`, `args_sha256`, `result_sha256`, `started_at`, `checked_by`, `args_checked`, `args_rules_sha256` | `act` only, from the receipt. `checked_by` is `gateway` or `agent` |
+| `approved_by`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approval. The approval itself is not copied |
+| `on_behalf_of`, `on_behalf_signed` | `act` for another agent: its id, and if the receipt holds its signed request. The request is not copied |
+| `query_hmac` | `read` by `search`: the keyed hash of the search text |
+| `query_withheld` | `true` when the receipt has a `query` that is not a keyed hash |
+| `facts` | Not `act`: `file`, `sha256`, `valid`, `reason`, `expires`, `checked_by` of each fact |
+| `deal_sha256` | `deal` only |
+
+### Privacy
+
+- A receipt holds hashes of arguments and results, not the data. The export adds no data.
+- Search text never leaves in clear. `query` is exported only as the keyed hash (`hmac-sha256:…`, see [Search text](#search-text)). With `receipts.query: plain`, and for `get` (a file) and `fetch` (a URL), the event has `query_withheld: true` and no text. The file of each fact is still in `facts`.
+- Person ids (`person:<email>`: the actor of `stet sign`, `approved_by`, the approval's signer, `checked_by` of a fact) follow `publish.people` in `.stet/config.yml` of `--root`. `pseudonym` (the default): the folder's keyed pseudonym `person:anon-…`, the same as in `stet.json`. Outside the folder that wrote the receipts there is no key for the pseudonym, so the id is `person:redacted`. `show`: the id as written. The command output says which one was used (`people`).
+- Agent ids, tool and action names, fact file names and the mandate id are exported as written. Check that your mandate id and tool names hold no personal data.
+
+### Ship the file
+
+Stet writes the file; your forwarder sends it. Each run writes `--out` again from the start. For a scheduled run, write a new file each time and pass the time of the last run as `--since`. `--since` includes receipts at that exact time, so an event can arrive twice: remove duplicates on `metadata.uid`. We did not test the three setups below. They are the vendors' documented ways to read a JSON lines file.
+
+Splunk Universal Forwarder, `inputs.conf`:
+
+```ini
+[monitor:///var/lib/stet/siem/*.jsonl]
+sourcetype = _json
+index = stet
+```
+
+Microsoft Sentinel with the Azure Monitor Agent: add a data collection rule with a "Custom JSON Logs" data source, the file pattern `/var/lib/stet/siem/*.jsonl` and a custom table (for example `Stet_CL`) in your Log Analytics workspace.
+
+Elastic with Filebeat, `filebeat.yml`:
+
+```yaml
+filebeat.inputs:
+  - type: filestream
+    id: stet-ocsf
+    paths: ["/var/lib/stet/siem/*.jsonl"]
+    parsers: [{ ndjson: { target: "ocsf" } }]
+```
+
+### Limits
+
+- The events were checked with the OCSF 1.10.0 validator at schema.ocsf.io (no errors, no warnings) for each receipt kind. A SIEM that reads an older OCSF version may ignore the `ai_operation` attributes.
+- A call that went around the agent's hooks or the gateway has no receipt, so it has no event.
+- A stop (`stet act stop`) is not a receipt and gives no event.
+- The export reads one receipt log. It does not check a certificate, a mandate, limits, approvals or a witness log.

@@ -138,6 +138,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "sample",
   "seed",
   "session-idle",
+  "since", // receipts export --format ocsf
   "skip-uncertified",
   "source",
   "sources",

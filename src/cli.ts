@@ -30,7 +30,7 @@ import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKe
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
 import { mandateSigStatus, signMandate } from "./mandatesig";
-import { hasFolderKey, queryHmac } from "./privacy";
+import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
 import { buildRegistry, verifyRegistry } from "./registry";
 import { trustRoots } from "./trust";
 import { processReporter, type TermStateReporter } from "./termstate";
@@ -81,6 +81,8 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
                                Each act receipt as an audit-record-contract/1 record (docs/audit-record-mapping.md)
   receipts verify --format audit-record <records.jsonl> [--manifest m.json] [--strict] [--file f.jsonl --key public.pem [--principal id]]
                                §2.6 hashes + chain, record shape; --file: each record matches its signed receipt
+  receipts export --format ocsf [--file f.jsonl] [--key public.pem] [--gateway-key pem] [--out events.jsonl] [--since <ISO time>]
+                               Each receipt as one OCSF event line for a SIEM (RECEIPTS.md, Receipts in your SIEM); a file, not a live feed
   receipts anchor --witness <file|url> [--witness-key witness.pem | --witness-pub pem] [--issuer id]   Append a signed checkpoint to a witness log
   receipts verify [--file f] --key <pem> --witness <file|url> --witness-pub <pem> [--witness-head sha256] [--witness-min-entries N] [--witness-head-max-age 3600]
                                Also check the log against witnessed checkpoints (both keys pinned)
@@ -700,8 +702,45 @@ async function main() {
           const head = x.records[x.records.length - 1]!.event_hash;
           return out({ ok: true, file: target, manifest: manifestFile, count: x.records.length, head, skipped: x.skipped, canonical_form: AR.CANONICAL_FORM }, () => `Wrote ${x.records.length} audit records (${AR.CANONICAL_FORM}, extension ${AR.STET_EXTENSION}) to ${target}\n  head ${head}${x.skipped.length ? `\n  skipped (not act): ${x.skipped.map((s) => `${s.count} ${s.kind}`).join(", ")}` : ""}\n  Manifest: ${manifestFile}\n  Check them with: stet receipts verify --format audit-record ${target} --file receipts.jsonl --key public.pem`, flags);
         }
+        if (pos[0] === "export" && str(flags, "format") === "ocsf") {
+          // One OCSF event line per receipt, for a SIEM (RECEIPTS.md, Receipts in your SIEM). Writes a file, no signature, no network.
+          // Keys, the folder head and a log that does not verify: the same as --format audit-record above.
+          const O = await import("./ocsf");
+          const file = str(flags, "file");
+          if (file && !existsSync(file)) fail("NOT_FOUND", `receipt file not found: ${file}`, flags);
+          const keyFile = str(flags, "key");
+          if (keyFile && !existsSync(keyFile)) fail("NOT_FOUND", `key not found: ${keyFile}`, flags);
+          const keyDir = join(stetDir(root), "keys");
+          const publicPem = keyFile ? readFileSync(keyFile, "utf8") : hasFolderKey(root) ? readFileSync(join(keyDir, "public.pem"), "utf8") : fail("BAD_ARGS", "--key <public.pem> is required outside the folder that wrote the receipts", flags);
+          const gwFile = str(flags, "gateway-key") ?? (!keyFile && existsSync(join(keyDir, "gateway.pub.pem")) ? join(keyDir, "gateway.pub.pem") : undefined);
+          if (gwFile && !existsSync(gwFile)) fail("NOT_FOUND", `gateway key not found: ${gwFile}`, flags);
+          if (flags.since === true) fail("BAD_ARGS", "--since needs a value", flags);
+          const since = str(flags, "since");
+          const sinceMs = since === undefined ? undefined : (O.parseSince(since) ?? fail("BAD_ARGS", "--since must be a UTC day or an ISO time with Z or an offset, like 2026-12-01 or 2026-12-01T10:00:00Z", flags));
+          if (!file) {
+            // The folder's own log: also the head kept outside the folder (truncation).
+            const folder = verifyReceipts(root);
+            if (!folder.ok) fail("BAD_ARGS", `the receipt log does not verify (${folder.problems.map((p) => `${p.id} ${p.problem}`).join(", ")}): nothing exported`, flags);
+          }
+          const lines = file ? readFileSync(file, "utf8").split("\n").filter(Boolean) : readReceipts(root).map((r) => r.line);
+          // Person ids (config publish.people): as written only with `show`; else this folder's keyed pseudonym, or
+          // person:redacted where there is no folder key to make one.
+          const people = loadConfig(root).publish.people === "show" ? "show" : hasFolderKey(root) ? "pseudonym" : "redacted";
+          const person = people === "show" ? (id: string) => id : people === "pseudonym" ? (id: string) => pseudonym(root, id) : undefined;
+          let x: ReturnType<typeof O.exportOcsf>;
+          try {
+            x = O.exportOcsf(lines, { publicPem: publicPem!, gatewayPem: gwFile ? readFileSync(gwFile, "utf8") : undefined, sinceMs, person, productVersion: VERSION });
+          } catch (e) {
+            return fail("BAD_ARGS", (e as Error).message, flags);
+          }
+          if (!lines.length) fail("NOT_FOUND", "no receipts to export", flags);
+          const target = resolve(str(flags, "out") ?? join(stetDir(root), "ocsf-events.jsonl"));
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, x.lines.map((l) => l + "\n").join(""));
+          return out({ ok: true, file: target, count: x.events.length, receipts: x.total, before_since: x.before_since, since: sinceMs === undefined ? undefined : new Date(sinceMs).toISOString(), ocsf_version: O.OCSF_VERSION, by_class: x.by_class, people }, () => `Wrote ${x.events.length} OCSF ${O.OCSF_VERSION} events (${x.total} receipts verified${sinceMs === undefined ? "" : `, ${x.before_since} before --since`}) to ${target}\n  person ids: ${people}\n  An export of the signed log, not a live feed. Check an event later: unmapped.stet.receipt_sha256 is the sha256 of its receipt line.`, flags);
+        }
         if (pos[0] === "export") {
-          if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt or --format audit-record", flags);
+          if (str(flags, "format") !== "scitt") fail("BAD_ARGS", "--format scitt, --format audit-record or --format ocsf", flags);
           const { defaultIssuer, exportStatements, statementFile } = await import("./scitt");
           const { folderPrivateKey } = await import("./receipts");
           if (!hasFolderKey(root)) fail("NOT_FOUND", "no folder key in .stet/keys: only the folder that wrote the receipts can sign statements", flags);

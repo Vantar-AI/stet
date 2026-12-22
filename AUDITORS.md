@@ -91,3 +91,4 @@ For one call, the operator runs `stet receipts prove <id>`. This gives a Merkle 
 - One certificate per report. After a renewal the old certificate is `superseded` (a note): run one report for each certificate's dates.
 - A receipt without an id, or with an id that is not text or not unique, is a problem (`bad_id`, `duplicate_id`): the certificate's findings cannot be tied to it, so its approval never counts as valid.
 - The report does not check a witness log. Use `stet receipts verify --witness`.
+- The report is for a period. For the security team's SIEM there is a file export of the same receipts as OCSF events: [RECEIPTS.md](RECEIPTS.md#receipts-in-your-siem-ocsf). It is not a live feed and not an alert rule set.
