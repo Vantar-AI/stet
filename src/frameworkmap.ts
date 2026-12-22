@@ -246,6 +246,7 @@ export interface EvidenceFacts {
   ctx_gateway_named: boolean;
   ctx_gateway_claims: number; // whole log: act lines that say checked_by gateway
   ctx_gateway_accepted: number; // whole log: of those claims, lines accepted with the certificate's gateway key
+  ctx_check_day: string; // the day the certificate check judged dates and next_update on (the last day of the period, or today)
   ctx_hidden_fields: number;
   ctx_list: { given: boolean; updated?: string; next_update?: string };
   ctx_log_given: boolean;
@@ -389,6 +390,7 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     ctx_gateway_named: cf?.gateway_key_sha256 !== undefined,
     ctx_gateway_claims: claims,
     ctx_gateway_accepted: accepted,
+    ctx_check_day: day,
     ctx_hidden_fields: cf?.hidden_fields ?? 0,
     ctx_list: { given: cf?.revocation.given === true, updated: up, next_update: nu },
     ctx_log_given: cf?.log.given === true,
@@ -479,7 +481,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
       : [
           `${certName}: ${cert.label ?? (self ? "self-declared" : cert.status)}${F.ctx_reasons.length ? ` (${F.ctx_reasons.join(", ")})` : ""}`,
           F.lines === 1 ? "tied to this log: the 1 receipt of the whole log names its agent and verifies with a key it names" : `tied to this log: all ${F.lines} receipts of the whole log name its agent and verify with a key it names`,
-          ...(self ? [] : ["its signature, its issuer key, its entry in the issuer's log and the revocation list verified; the list is fresh on the check date"]),
+          ...(self ? [] : [`its signature, its issuer key, its entry in the issuer's log and the revocation list verified; the list is fresh on the check date ${F.ctx_check_day}; a revocation after that day does not show with these files`]),
           ...renewalLine,
           ...periodNote,
           ...(F.ctx_receipt_problems.length ? [`the certificate's receipt check found problems in the whole log (${F.ctx_receipt_problems.join(", ")}): see Problems in the period, and run a report for the days outside it`] : []),

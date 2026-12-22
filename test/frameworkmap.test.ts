@@ -314,6 +314,7 @@ test("J-001: a revocation list one day past its next_update makes nothing in the
   expect(c.text("IAM-AG-02")).not.toContain("mandate in the certificate");
   expect(cli(["--framework", "nydfs-rfi-2026", ...s.args("reg-dayold")], s.env).found).toEqual(["Q11", "Q17"]);
   // a list whose next_update is just after the check time, and the newest list: evidence again
+  expect(cli(["--framework", "csa-agentic", ...s.args("reg-edge")], s.env).text("IAM-AG-01")).toContain("the list is fresh on the check date 2026-11-30; a revocation after that day does not show with these files");
   expect(cli(["--framework", "csa-agentic", ...s.args("reg-edge")], s.env).found).toEqual(["IAM-AG-01", "IAM-AG-02", "IAM-AG-04", "GRC-AG-01"]);
   expect(cli(["--framework", "csa-agentic", ...s.args("reg-fresh")], s.env).found).toEqual(["IAM-AG-01", "IAM-AG-02", "IAM-AG-04", "GRC-AG-01"]);
 });
