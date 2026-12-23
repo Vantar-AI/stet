@@ -1,19 +1,20 @@
 // 0.13 part D: stet gateway (GATEWAY.md). A real MCP client talks to `stet gateway` (stdio), which talks to a
 // fake MCP server (examples/gateway/fake-upstream.ts). FAKE_UPSTREAM_LOG shows which calls reached the server.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { actedAfterRevocation, buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
 import { statusShapeProblem, actProblemsAll } from "../src/act";
 import { argsHash, looseMethod, mapTool, moneyArg, nameParts, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
-import { certStatus, statusAsOf, stopAgent } from "../src/killswitch";
+import { certStatus, clearingPath, resumeAgent, statusAsOf, stopAgent, stopPath } from "../src/killswitch";
 import { readReceipts, verifyReceipts, writeReceipt, type Receipt } from "../src/receipts";
 import { buildRegistry } from "../src/registry";
 
@@ -277,6 +278,21 @@ test("kill switch: a STOP file and STET_STOP deny every call, also in observe mo
   expect(reached().length).toBe(1);
   const c2 = await start([], { STET_STOP: "1" });
   expect(detailOf(await c2.callTool({ name: "answer", arguments: { question: "x" } }))).toMatchObject({ reason: "stopped" });
+}, 30_000);
+
+test("X-001: a running gateway counts a STOP that a drill has moved to STOP.clearing: calls and other methods are refused until resume", async () => {
+  const c = await start([]);
+  const call = () => c.callTool({ name: "answer", arguments: { question: "x" } });
+  const other = () => c.request({ method: "resources/list" }, ResultSchema).then(() => "sent", (e: Error) => e.message);
+  expect((await call()).isError).toBeFalsy(); // the certificate and mandate state of the running gateway is warm now
+  expect(await other()).not.toContain("Blocked by stet gateway");
+  stopAgent(gw, "incident 42");
+  renameSync(stopPath(gw), clearingPath(gw));
+  expect(detailOf(await call())).toMatchObject({ decision: "deny", reason: "stopped" });
+  expect(await other()).toContain("Blocked by stet gateway (stopped): stopped by the operator (STOP.clearing file");
+  expect(reached().length).toBe(1);
+  resumeAgent(gw);
+  expect((await call()).isError).toBeFalsy();
 }, 30_000);
 
 test("kill switch: a revoked certificate denies; a certificate without this gateway key denies", async () => {

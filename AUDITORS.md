@@ -85,7 +85,7 @@ For one call, the operator runs `stet receipts prove <id>`. This gives a Merkle 
 
 ## Limits of the report
 
-- A stop (`stet act stop`) is not a receipt. Calls blocked while the agent was stopped show as blocked. The stop itself does not show.
+- A stop (`stet act stop`) is not a receipt, and the stop itself does not show. Through `stet gateway`, a tool call blocked while the agent was stopped shows as blocked. With hooks, `stet act check` writes no receipt: a call it stopped shows only when the hook records it (`stet act record --decision deny --outcome blocked`). A resume (`stet act resume`) is not recorded either.
 - A kill-switch drill (`stet agent drill`, since 0.24) is one `act` receipt with outcome `blocked`. A drill record is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. `time_to_deny_ms` is measured inside the drill process. A drill record signed with the gateway key was written by `stet agent drill` in its own process: no running gateway checked it. A drill says nothing about tool calls that do not go through Stet.
 - Daily limits and approval nonces are checked over the whole log, so a problem in the period can depend on receipts before it.
 - A receipt with a `ts` that is not an ISO time in UTC cannot be placed in a period. It shows as a problem (`undated`) in every period. A `ts` earlier than the one before it is `ts_backwards`.

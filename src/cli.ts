@@ -1149,6 +1149,9 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
   if (keyPath === "-" && listen === "stdio") die("--key - reads stdin, which is the MCP channel in stdio mode: pass a file");
   const maxAge = str(flags, "status-max-age");
   if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) die("--status-max-age must be a number of seconds");
+  // More than the default 300 s is allowed, with a warning; more than 31 days is capped (killswitch.ts, statusMaxAge).
+  const ageWarning = maxAge === undefined ? undefined : (await import("./killswitch")).statusMaxAge(Number(maxAge)).warning;
+  if (ageWarning) process.stderr.write(`stet gateway: warning: ${ageWarning}\n`);
   const int = (k: string, min: number) => {
     const v = str(flags, k);
     if (v === undefined) return undefined;
@@ -1309,11 +1312,15 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
-    return out({ ok: true, stopped: true, ...r }, () => `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, flags);
+    const notes = r.not_recorded ? [`The agent is stopped, but this time and reason are not in the STOP file (${r.not_recorded}): write them down elsewhere.`] : [];
+    if (r.reason_cut) notes.push(`The reason has ${r.reason_cut} characters: the STOP file has the first 1000.`);
+    if (r.kept_file) notes.push(`The STOP file that was there is damaged, unreadable or too large: it is kept as ${r.kept_file}`);
+    if (r.not_kept) notes.push(`The STOP file that was there is damaged, unreadable or too large, and it could not be kept: its text is lost.`);
+    return out({ ok: true, stopped: true, ...r }, () => [r.already_stopped ? `Already stopped since ${r.stopped_at}: the first time and reason are kept${r.not_recorded ? "" : ", this one is added"}. Undo with stet act resume. (${r.file})` : `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, ...notes].join("\n"), flags);
   }
   if (pos[0] === "resume") {
     const r = K.resumeAgent(root);
-    return out({ ok: true, stopped: false, ...r }, () => (r.was_stopped ? "Resumed: stet act check decides again." : "Not stopped: nothing to resume."), flags);
+    return out({ ok: true, stopped: false, ...r }, () => (r.was_stopped ? `Resumed: stet act check decides again.${r.also_removed ? ` Also removed ${r.also_removed}: a STOP file that a drill was moving when it ended.` : ""}` : "Not stopped: nothing to resume."), flags);
   }
   const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
   const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
@@ -1333,18 +1340,24 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       };
       // K.killSwitch (since 0.24): the stop, then the certificate status. stet agent drill probes the same function.
       const stop = await K.killSwitch(root);
-      if (stop.halt !== undefined) return halt(stop.halt);
+      if (stop.halt !== undefined) return halt(stop.halt, { reason: stop.code, ...(stop.later_stops ? { later_stops: stop.later_stops } : {}), ...(stop.later_dropped ? { later_dropped: stop.later_dropped } : {}) }); // reason: "stopped" or "stop_unreadable"
       const certRef = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined);
       let cert: Awaited<ReturnType<typeof K.certStatus>> | undefined;
       if (certRef) {
         const maxAge = str(flags, "status-max-age");
         if (maxAge !== undefined && !/^\d{1,9}$/.test(maxAge)) fail("BAD_ARGS", "--status-max-age must be a number of seconds", flags);
+        // More than the default 300 s is allowed, with a warning; more than 31 days is capped (killswitch.ts, statusMaxAge).
+        const ageWarning = maxAge === undefined ? undefined : K.statusMaxAge(Number(maxAge)).warning;
+        if (ageWarning) process.stderr.write(`stet: warning: ${ageWarning}\n`);
         let ks: Awaited<ReturnType<typeof K.killSwitch>>;
         try {
           ks = await K.killSwitch(root, { ref: certRef, options: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts") } });
         } catch (e) {
           return halt(`status check failed: ${(e as Error).message}`); // fail closed, also in observe mode
         }
+        // How to recover is for the operator: stderr, never the JSON that a hook may hand to the agent.
+        if (ks.cert?.operator_hint) process.stderr.write(`stet: ${ks.cert.operator_hint}\n`);
+        if (ks.cert) delete ks.cert.operator_hint;
         if (ks.halt !== undefined) return halt(ks.halt, ks.cert ? { cert: ks.cert } : {});
         cert = ks.cert;
       }
@@ -1385,6 +1398,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         // The executor: this folder's key signs the receipt (stet act record), so a request names it.
         const executor = request !== undefined ? keyFingerprint(publicKeyPem(root)) : undefined;
         obo = await OB.checkOnBehalf(root, A.loadMandate(str(flags, "mandate")).doc, { agent: agent!, requester: forAgent, request, forCert: forCert && existsSync(forCert) ? resolve(forCert) : forCert, ...input, args: parsedArgs, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), executor_key_sha256: executor }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) });
+        if (obo.operator_hint) process.stderr.write(`stet: ${obo.operator_hint}\n`);
+        delete obo.operator_hint;
         r.on_behalf = { for: forAgent, ...obo };
         if (!obo.ok && r.decision !== "deny") Object.assign(r, { decision: "deny", why: obo.why });
       }

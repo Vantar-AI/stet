@@ -11,9 +11,10 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
 import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateBytes, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
+import { clean } from "./audit";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, stopped, type CertStatusOptions, type StatusAsOf } from "./killswitch";
+import { certStatus, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
@@ -266,7 +267,7 @@ export class Gateway {
   private gatewayPub?: string;
   private peerCerts = new Map<string, string>(); // requester agent id -> certificate file
   private lock = new RwLock();
-  private log: (line: string) => void;
+  log: (line: string) => void; // also used by ProxySession
 
   private constructor(readonly o: GatewayOptions) {
     this.root = resolve(o.root);
@@ -290,7 +291,8 @@ export class Gateway {
       }
     }
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
-    this.log = o.log ?? ((l) => process.stderr.write(`stet gateway: ${l}\n`));
+    const write = o.log ?? ((l: string) => process.stderr.write(`stet gateway: ${l}\n`));
+    this.log = (l) => void write(clean(l)); // one event is one line, whatever text a client or a file puts in it
     if (o.key) this.gatewayPub = publicPemOf(o.key);
     for (const f of o.peerCerts ?? []) {
       let id: unknown;
@@ -317,11 +319,57 @@ export class Gateway {
     const agent = o.agent ?? s.agent ?? (AGENT_ID_RE.test(o.cert) ? o.cert : undefined);
     if (!agent || !AGENT_ID_RE.test(agent)) throw new Error("cannot tell the agent id from the certificate: pass --agent agent:<domain>/<name>");
     g.agent = agent;
+    g.settle(s, false);
     if (!s.ok) g.log(`warning: every call will be denied until this is fixed: ${s.why}`);
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
     if (g.mandate.human_approval_over !== undefined && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
     if (o.observe) g.log("observe mode: calls run whatever the mandate says (the kill switch still stops them); receipts keep the real decision");
     return g;
+  }
+
+  /**
+   * Why the last certificate check was not good, as "(reason): why", or undefined. Set by every tools/call, at
+   * start and by recheck(); while it is set, a session forwards only what a stopped gateway forwards (ProxySession).
+   */
+  certBlock?: string;
+  private rechecking = false;
+  private lastRecheck = 0;
+
+  /** What blocks, in the order of call(): the status, a certificate for another agent, another or a changed mandate. */
+  private blockOf(s: CertStatus): string | undefined {
+    if (!s.ok) return `(cert_invalid): ${s.why}`;
+    if (s.agent !== undefined && this.agent && s.agent !== this.agent) return `(cert_invalid): the certificate is for ${s.agent}, this gateway acts for ${this.agent}`;
+    if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return "(mandate_changed): --mandate is not the certificate's mandate (sha256 differs)";
+    let now = "";
+    try {
+      now = sha(readFileSync(resolve(this.o.mandateFile)));
+    } catch {}
+    return now !== this.mandateSha ? "(mandate_changed): the mandate file changed since the gateway started: restart the gateway" : undefined;
+  }
+
+  /**
+   * Take a status as the gateway's state. One read that only failed (status_unchecked: the registry did not answer)
+   * after a good one does not block the other methods at once: it is read once more, and that answer decides.
+   * The tools/call that saw the failed read is denied either way.
+   */
+  private settle(s: CertStatus, retry = true): void {
+    if (s.operator_hint) this.log(`for the operator: ${s.operator_hint}`);
+    const transient = !s.ok && s.reasons.length === 1 && s.reasons[0] === "status_unchecked";
+    if (retry && transient && this.certBlock === undefined) {
+      void this.status().then((again) => this.settle(again, false));
+      return;
+    }
+    this.certBlock = this.blockOf(s);
+  }
+
+  /** Read the certificate status again, in the background and at most every 5 s (the status cache makes it cheap). */
+  recheck(): void {
+    if (this.rechecking || Date.now() - this.lastRecheck < 5000) return;
+    this.rechecking = true;
+    this.lastRecheck = Date.now();
+    void this.status()
+      .then((s) => this.settle(s))
+      .finally(() => void (this.rechecking = false));
   }
 
   private status() {
@@ -367,13 +415,14 @@ export class Gateway {
       const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
         this.receipt({ ...base, ...money, outcome: "blocked", decision });
-        this.log(`${decision.toUpperCase()} ${tool} (${mapped.action}): ${reason}: ${why}`);
+        this.log(`${decision.toUpperCase()} ${shownName(tool)} (${shownName(mapped.action)}): ${reason}: ${why}`);
         return toolError(id, reason, decision, why, extra);
       };
       // 1. Kill switch: also in observe mode.
-      const stop = stopped(this.root);
-      if (stop) return block("deny", "stopped", stop);
+      const stop = stopState(this.root);
+      if (stop) return block("deny", "stopped", stop.why, { code: stop.code });
       const s = await this.status();
+      this.settle(s);
       if (s.status_as_of) base.status = s.status_as_of; // since 0.21: every receipt after this point names the list
       if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
@@ -424,6 +473,7 @@ export class Gateway {
           return "why" in ra ? {} : { args: ra.args, allowed: [...ra.allowed] };
         })();
         obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, at: started_at }, this.o.status ?? {});
+        if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
         if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
       // A signed request is good for one call: reserve its nonce only when the call runs.
@@ -514,6 +564,13 @@ export class Gateway {
 
   /** Forward the call, then write its receipt. */
   private async run(id: string | number, r: ReceiptBase, decision: Decision, forward: () => Promise<Response>, approval?: unknown): Promise<Response> {
+    // The stop is read again just before the call goes out: the status fetch above may have taken seconds.
+    const stop = stopState(this.root);
+    if (stop) {
+      this.receipt({ ...r, outcome: "blocked", decision: "deny" });
+      this.log(`DENY ${shownName(r.tool)} (${shownName(r.action)}): stopped: ${stop.why}`);
+      return toolError(id, "stopped", "deny", stop.why, { code: stop.code });
+    }
     let res: Response;
     try {
       res = await forward();
@@ -524,7 +581,7 @@ export class Gateway {
     const outcome: Outcome = UNKNOWN.has(res) ? "unknown" : res.error || res.result?.isError === true ? "error" : "ok";
     const result_sha256 = sha(canonical(res.error ? { error: res.error } : res.result ?? null));
     this.receipt({ ...r, outcome, decision, result_sha256, approval });
-    this.log(`${decision.toUpperCase()} ${r.tool} (${r.action}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${(approval as { approver: string }).approver}` : ""}`);
+    this.log(`${decision.toUpperCase()} ${shownName(r.tool)} (${shownName(r.action)}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${shownName((approval as { approver: string }).approver)}` : ""}`);
     return res;
   }
 
@@ -583,6 +640,9 @@ function preview(v: unknown): string {
   return t.length > PREVIEW_CHARS ? `${t.slice(0, PREVIEW_CHARS)}… (${t.length} characters; the sha256 covers all of it)` : t;
 }
 
+/** A name in a log line: plain names as they are, any other text cleaned, cut and in quotes. */
+const shownName = (s: string) => (/^[\w@+:./-]{1,200}$/.test(s) ? s : shownText(s));
+
 const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 // ---------- the proxy ----------
@@ -601,6 +661,14 @@ export function looseMethod(m: string): string {
     .toLowerCase();
 }
 
+/**
+ * What a stopped gateway still sends upstream: what MCP needs to connect and stay connected, the tool list (no
+ * effect), and the cancel of a running call. tools/call has its own check with a receipt. Answers to the server's
+ * own requests (no method) always pass.
+ */
+const MAX_SERVER_OPEN = 1000;
+const PASS_WHEN_STOPPED = new Set(["initialize", "notifications/initialized", "ping", "tools/list", "notifications/cancelled"]);
+
 /** How long a cancelled call waits for the upstream's answer before it ends as an error (the lock is held meanwhile). */
 export const CANCEL_GRACE_MS = 30_000;
 
@@ -613,6 +681,7 @@ export class ProxySession {
   private byUp = new Map<string, { client: Id; done: (m: Response) => void; cancelled?: ReturnType<typeof setTimeout> }>();
   private calls = new Map<Id, string | undefined>(); // client id of a running tools/call -> its upstream id once sent
   private lists = new Set<Id>();
+  private serverOpen = new Set<Id>(); // ids of requests the server sent and the client has not answered yet
   private forwarded = new Set<string>(); // client request ids in the gateway's id form (a chained gateway), answered raw
   private closed = false;
   lastSeen = Date.now();
@@ -659,7 +728,23 @@ export class ProxySession {
     if (validId(id)) this.send(this.down, { jsonrpc: "2.0", id, error: { code, message } });
   }
 
+  /**
+   * The local stop (STOP file, STET_STOP) also holds for what is not a tools/call: while stopped, only the methods in
+   * PASS_WHEN_STOPPED reach the upstream. Returns why this message is stopped, or undefined.
+   */
+  private stoppedFor(method: string | undefined): string | undefined {
+    if (method !== undefined && PASS_WHEN_STOPPED.has(method)) return undefined;
+    const stop = stopped(this.g.root);
+    // Not stopped: the last certificate status decides (it is read again in the background, so a revocation is
+    // seen without a tools/call, and a registry that is back lifts the block).
+    if (!stop) this.g.recheck?.();
+    const why = stop ? `(stopped): ${stop}` : this.g.certBlock;
+    if (why) this.g.log(`DENY ${method === undefined ? "a response nobody asked for" : JSON.stringify(method.slice(0, 80))} ${why}`);
+    return why;
+  }
+
   private fromDown(m: Record<string, unknown>) {
+    if (Array.isArray(m)) return; // a batch: MCP has none since 2025-06-18, and its members would pass unchecked
     const method = typeof m.method === "string" ? m.method : undefined;
     // Never let anything that may read as tools/call reach the server unchecked (review F-7).
     if (method !== undefined && looseMethod(method) === "tools/call" && !(isRequest(m) && method === "tools/call")) {
@@ -673,8 +758,18 @@ export class ProxySession {
         if (!validId(m.id)) return; // not a request the gateway can answer: never forward it
         return void this.toolCall(m);
       }
+      const stop = this.stoppedFor(method);
+      if (stop) return this.refuse(m.id, -32000, `Blocked by stet gateway ${stop}`);
       if (method === "tools/list" && this.g.o.hideUnmapped) this.lists.add(m.id as Id);
       if (typeof m.id === "string" && m.id.startsWith("stet-gw-")) this.forwarded.add(m.id);
+    }
+    if (isNotification(m) && this.stoppedFor(method)) return; // a notification has no answer: dropped
+    // Not a request and not a notification: an answer to a request the server sent (sampling, elicitation, ping).
+    // While stopped only an answer the server waits for passes, once.
+    if (method === undefined) {
+      const id = m.id as Id | undefined;
+      const asked = id !== undefined && this.serverOpen.delete(id);
+      if (!asked && this.stoppedFor(undefined)) return;
     }
     if (isNotification(m) && method === "notifications/cancelled") {
       const params = (m.params ?? {}) as { requestId?: Id };
@@ -699,6 +794,10 @@ export class ProxySession {
 
   private fromUp(m: Record<string, unknown>) {
     const id = m.id as Id | undefined;
+    if (isRequest(m) && validId(id)) {
+      this.serverOpen.add(id);
+      if (this.serverOpen.size > MAX_SERVER_OPEN) this.serverOpen.delete(this.serverOpen.values().next().value as Id); // the oldest
+    }
     if (!isRequest(m) && !isNotification(m) && id !== undefined) {
       if (typeof id === "string" && id.startsWith("stet-gw-") && !this.forwarded.has(id)) {
         const p = this.byUp.get(id);

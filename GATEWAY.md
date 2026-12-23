@@ -33,7 +33,7 @@ stet gateway --root /srv/stet-gateway \
 | `--listen stdio \| http://127.0.0.1:PORT` | How the agent connects. HTTP binds to loopback only and refuses other `Host` and `Origin` headers |
 | `--observe` | Record what enforcing would do, but let calls run. The kill switch still stops calls |
 | `--hide-unmapped` | Remove tools whose action is not in the mandate from `tools/list` |
-| `--agent <id>`, `--registry`, `--offline`, `--status-max-age` | As for `stet act check` |
+| `--agent <id>`, `--registry`, `--offline`, `--status-max-age` | As for `stet act check`. `--status-max-age` over 300 logs a warning at start, and is capped at 2678400 (31 days) (since 0.24) |
 | `--cancel-grace <s>` | After the client cancels a call, wait this long for the upstream's answer (default 30). The call keeps its lock meanwhile |
 | `--max-sessions <n>`, `--session-idle <s>` | HTTP: at most this many sessions (default 8), each with its own upstream; a session without messages for this long ends with its upstream (default 1800) |
 | `--root <dir>` | The gateway's folder: receipts, approval reservations, the STOP file, the status cache |
@@ -49,11 +49,16 @@ Every message goes through unchanged, both ways, except:
 - a request or notification whose method reads as `tools/call` after NFKC, removing spaces and invisible characters, slash lookalikes and lowercase, but is not exactly `tools/call`, or a `tools/call` notification, or one with an id that is not a string or an integer: refused or dropped, never forwarded;
 - any request with the id of a `tools/call` that still runs: refused. A checked call goes upstream under its own id (`stet-gw-<uuid>`); the answer goes back under the client's id, and an answer for a call that already ended is dropped;
 - `notifications/cancelled` for a checked call: forwarded with the upstream id. The call stays open (and holds its lock) until the upstream answers or `--cancel-grace` ends; its receipt then says `unknown`, which counts toward the daily limit;
-- with `--hide-unmapped`, the `tools/list` result.
+- with `--hide-unmapped`, the `tools/list` result;
+- while the gateway is stopped (STOP file or `STET_STOP`), or while its last certificate check was not good (since 0.24): every request and notification from the client except `initialize`, `notifications/initialized`, `ping`, `tools/list` and `notifications/cancelled`. A request gets the JSON-RPC error `-32000` with a message that starts with `Blocked by stet gateway (stopped): `, `Blocked by stet gateway (cert_invalid): ` or `Blocked by stet gateway (mandate_changed): `; a notification is dropped. This covers `resources/*`, `prompts/*`, `completion/complete`, `logging/setLevel`, any method the gateway does not know. A batch array from the client is never forwarded, stopped or not (MCP has no batches since 2025-06-18). A response from the client passes only when it answers a request the server sent and that is still open (the gateway keeps the ids of the last 1000), once; any other response is dropped. Each one is a line in the gateway's log (stderr), not a receipt: receipts are for tool calls. Everything from the server to the client still passes.
+  - The certificate check is read at start, on every `tools/call`, and in the background at most every 5 seconds while other messages arrive. It is not read per message: messages that arrive before the status is read can still pass. A certificate for another agent, a `--mandate` that is not the certificate's, and a mandate file that changed since the start block the same way.
+  - A registry that does not answer: the cached status decides while it is inside `--status-max-age`. After that, one failed read (`status_unchecked`) does not block the other methods at once: the gateway reads once more, and blocks when that read fails too. The `tools/call` that saw the failed read is denied either way. A revocation, a rollback or an expired certificate blocks without a second read. Measured on one machine with a local registry and one message per second: the first blocked message came about 4 seconds after the registry went down, and the first passing message about 5 seconds after it was back. Plan with: up to `--status-max-age` plus 5 seconds to block, up to 5 seconds to recover (a `tools/call` recovers at once).
+  - The deny text the agent sees does not say how to clear a cache. That hint is a line in the gateway's log (`for the operator: ...`).
+- The certificate status for this rule is the one of the last `tools/call`, of the start, or of a background check: each blocked or forwarded message that is not on the list above starts one, at most every 5 seconds (it uses the status cache, `--status-max-age`). So a revocation is seen without a tool call, one message late, and a registry that is back lifts the block the same way.
 
 For each `tools/call`:
 
-1. Kill switch: `.stet/agent/STOP` in the gateway's folder (`stet act stop --root <dir>`), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
+1. Kill switch: `.stet/agent/STOP` or `.stet/agent/STOP.clearing` in the gateway's folder (`stet act stop --root <dir>` writes the first), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The stop is read again just before the call is forwarded (since 0.24), so a stop that arrives while the status is fetched stops that call (receipt `blocked`; an approval or a signed request reserved for it stays used). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
 2. Tool name -> action (below).
 3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 7), including the mandate's `arg_rules` (since 0.15) on the call's `arguments`. The daily sum counts the `ok` and `unknown` receipts in the gateway's folder. Then the money-name rule (see [Mapping](#mapping)): under a mandate with `human_approval_over` or limits, a call to a tool that is not in `tool_map` with a money-looking argument name, at any depth, is `bad_arguments`.
 3b. On behalf of another agent (0.15): when the call names a requester in `params._meta`, the on-behalf check of `stet act check --for` runs ([below](#on-behalf-of-another-agent-since-015)). It can only turn the decision into `deny`.
@@ -67,7 +72,7 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 
 | Reason | Decision | When |
 |---|---|---|
-| `stopped` | deny | STOP file or `STET_STOP` |
+| `stopped` | deny | STOP file, `STOP.clearing` file or `STET_STOP`, or (since 0.24) a STOP path that cannot be checked ([RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)). Since 0.24 the detail has `code`: `stopped` or `stop_unreadable` |
 | `cert_invalid` | deny | The certificate status is not good, or it is for another agent (`cert.reasons` lists why) |
 | `mandate_changed` | deny | `--mandate` is not the certificate's mandate, or the file changed after the start |
 | `bad_arguments` | deny | `arguments` is not an object; a mapped amount or currency argument is missing or not valid; an argument outside `allowed_args` with `strict_args`; a money-looking argument name on a tool that is not in `tool_map` (or arguments too deep or too large to check) |
@@ -230,7 +235,8 @@ Why not a new receipt kind: `stet report --audit` up to 0.23 reports a kind it d
 
 ## Limits
 
-- The gateway checks `tools/call` only. Resources, prompts, completions and requests from the server to the client (sampling, elicitation) pass through unchecked.
+- The mandate, the approval and the certificate status are checked for `tools/call` only. Resources, prompts, completions and requests from the server to the client (sampling, elicitation) pass through without that check. Since 0.24 the local stop (STOP file, `STET_STOP`) and a certificate status that is not good (revoked, expired, stale or unknown status) block them too ([What it does](#what-it-does)). The certificate status is not read for each of these messages: the gateway uses the last one it has, so the first such message after a revocation can still pass. A server that changes state in `resources/read` or `prompts/get` is outside the mandate either way.
+- While stopped, the client's answer to a request the server sent before (a sampling result, an elicitation answer) still goes upstream, once, and server notifications and server requests still reach the client. A tool call that was already forwarded when the stop came is not ended: its answer comes back and gets its receipt.
 - It protects only the tools the agent reaches through it. An agent with other ways out (a shell, the network, the real server's credentials) can go around it. Give the agent the gateway, not the real server.
 - Run one gateway process per folder: the lock that orders calls is in memory. Several sessions of one `--listen http` gateway share it.
 - Calls with an amount run one at a time (so the daily sum and the order of approved calls hold); calls without one run in parallel. A slow tool with an amount holds up the others.

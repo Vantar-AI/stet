@@ -38,6 +38,8 @@ export interface ActContext {
   revokedListSha?: string;
   /** The list verified but does not fit the log (log_head), so it may be a replay. */
   revokedHeadProblem?: boolean;
+  /** The list verified but its `updated` is later than the verifier's clock (plus skew). */
+  revokedFuture?: boolean;
   /** The log entries, only when the log verified. */
   logEntries?: LogEntry[];
   logGiven: boolean;
@@ -158,7 +160,7 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   const logHit = c.logEntries?.find((e) => e.event === "revoke" && e.serial === cert.serial);
   if (logHit) hits.push({ at: logHit.ts, reason: (logHit as { reason?: string }).reason });
   const listStale = !!c.revoked && typeof c.revoked.next_update === "string" && !le(c.nowMs, ms(c.revoked.next_update));
-  const gap = c.revokedGiven && !c.revoked ? "the revocation list did not verify" : c.logGiven && !c.logEntries ? "the log did not verify" : c.revokedHeadProblem ? "the revocation list does not fit the log (log_head)" : listStale ? "the revocation list is stale: a newer revocation may be missing" : !c.revoked && !c.logEntries ? "revocation not checked" : undefined;
+  const gap = c.revokedGiven && !c.revoked ? "the revocation list did not verify" : c.logGiven && !c.logEntries ? "the log did not verify" : c.revokedHeadProblem ? "the revocation list does not fit the log (log_head)" : c.revokedFuture ? "the revocation list is dated in the future" : listStale ? "the revocation list is stale: a newer revocation may be missing" : !c.revoked && !c.logEntries ? "revocation not checked" : undefined;
   const badHit = hits.find((h) => Number.isNaN(ms(h.at)));
   if (badHit) app.push({ id: "not_revoked_at_act", result: "fail", detail: `revoked at a time that is not valid (${String(badHit.at)})` });
   else if (hits.length) {

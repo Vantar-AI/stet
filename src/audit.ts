@@ -167,7 +167,7 @@ export const AUDIT_LIMITS = [
   "A receipt signed by the agent's own key is the agent's own statement. Only a receipt whose signature verifies with the gateway key was checked outside the agent.",
   "Without --cert, the mandate, limits, approvals and builds are not checked: the report only counts what the receipts say.",
   "Without --head (a head you kept) or the folder's own head, lines deleted at the end of the log cannot be found. Without --head, a receipt written later with a time inside an earlier period cannot be found either.",
-  "A stop (stet act stop) is not a receipt. Calls blocked while the agent was stopped show as blocked; the stop itself does not show.",
+  "A stop (stet act stop) is not a receipt, and the stop itself does not show. Through stet gateway, a tool call blocked while the agent was stopped shows as blocked. With hooks, stet act check writes no receipt: a call it stopped shows only when the hook records it (stet act record --decision deny --outcome blocked).",
   "A kill-switch drill record (stet agent drill) is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. time_to_deny_ms is measured inside the drill process. A drill record signed with the gateway key was written by stet agent drill in its own process: no running gateway checked it. A drill says nothing about tool calls that do not go through Stet.",
   "Daily limits and approvals are checked over the whole log, so a problem can depend on receipts outside the period.",
   "The report does not check a witness log. Run stet receipts verify --witness for that.",

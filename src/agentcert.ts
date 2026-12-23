@@ -27,6 +27,7 @@ import {
   logHeadProblem,
   loadIssuer,
   loadRevocations,
+  NEXT_UPDATE_SKEW_MS,
   appendLog,
   withStateLock,
   nowIso,
@@ -1329,6 +1330,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Set below by the revocation and log steps (declared here: the self-declared return calls actsOf first).
   let revokedOk: RevocationList | undefined;
   let revokedHeadProblem = false;
+  let revokedFuture = false;
   let logOk: LogEntry[] | undefined;
   const actsOf = (): { acts?: ActCheck[] } => {
     if (!o.act) return {};
@@ -1343,6 +1345,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       revoked: revokedOk,
       revokedListSha: revokedOk ? sha(canonical(revokedOk)) : undefined,
       revokedHeadProblem,
+      revokedFuture,
       nowMs: o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now(),
       logEntries: logOk,
       logGiven: !!o.log,
@@ -1395,6 +1398,13 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       const nu = o.revoked.next_update;
       const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
       if (typeof nu === "string" && nowMs > Date.parse(nu)) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
+      // A list of an issuer before 0.13: nothing says when a newer one was due, so its age is not known.
+      if (nu === undefined) warnings.push("status_stale: the revocation list names no next_update: its age is not known, a newer revocation may be missing");
+      // Against the real clock only: with --on (a past day) a list signed later is what a verifier should hold.
+      if ((o.now || !o.on) && Date.parse(String(o.revoked.updated)) > nowMs + NEXT_UPDATE_SKEW_MS) {
+        revokedFuture = true;
+        warnings.push(`status_stale: the revocation list is dated in the future (updated ${String(o.revoked.updated)}); check this machine's clock, else do not rely on the list`);
+      }
     }
   } else warnings.push("revocation not checked");
 
