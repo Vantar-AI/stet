@@ -1,7 +1,7 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { clean } from "./audit";
@@ -124,77 +124,14 @@ const lst = (file: string) => {
 type Entry = ReturnType<typeof lst>;
 const sameEntry = (a: Entry, b: Entry) => a?.ino === b?.ino && a?.mtimeNs === b?.mtimeNs && a?.size === b?.size;
 
-/**
- * Write the STOP file as a new file that takes the name STOP in one step (rename), never into the file that is
- * there (since 0.24). So a STOP file is never half written, and a FIFO at STOP cannot make a stop wait.
- * When that fails but something has the name STOP, the agent is stopped all the same: then the error code comes
- * back (the text is not in STOP). It throws only when nothing has the name STOP.
- * With `seen` (the entry STOP was when `text` was made; `entry` undefined: there was none) it writes nothing and
- * gives CHANGED back when another stop came in the meantime. Then the caller reads STOP again.
- */
-const CHANGED = "changed";
-const versionName = (file: string, e: NonNullable<Entry>) => `${file}.new-${e.ino}-${e.mtimeNs}`;
-function writeStop(file: string, text: string, seen?: { entry: Entry }): string | undefined {
-  // One name per version of STOP that is replaced: of two stops that read the same version only one can make it.
-  const tmp = seen?.entry ? versionName(file, seen.entry) : `${file}.new-${randomUUID()}`;
-  try {
-    writeFileSync(tmp, text, { flag: "wx" });
-    if (seen && !seen.entry) {
-      try {
-        linkSync(tmp, file); // unlike a rename, a link never takes the place of a STOP that came in the meantime
-        rmSync(tmp, { force: true });
-        return undefined;
-      } catch {} // STOP is there now, or no hard links on this disk
-    }
-    if (seen && !sameEntry(seen.entry, lst(file))) {
-      rmSync(tmp, { force: true });
-      return CHANGED;
-    }
-    renameSync(tmp, file);
-    return undefined;
-  } catch (e) {
-    if (seen?.entry && ["EEXIST", "ENOENT"].includes(errCode(e))) return CHANGED; // the other stop's file, or taken away by its last try
-    rmSync(tmp, { force: true });
-    const there = lst(file);
-    try {
-      // No STOP: even a cut or empty file with this name stops. `wx` leaves a STOP that came in the meantime alone.
-      if (!there) writeFileSync(file, text, { flag: "wx" });
-      // The folder takes no new file: write into STOP, only when it is a regular file (a FIFO would wait), and never
-      // after another error (a full disk would cut the record that is there).
-      else if (there.isFile() && ["EACCES", "EPERM"].includes(errCode(e))) writeFileSync(file, text);
-      else return errCode(e);
-      return undefined;
-    } catch (e2) {
-      if (!lst(file)) throw e2;
-      return errCode(e2);
-    }
-  }
-}
-
 export interface StopResult {
   file: string;
   stopped_at: string;
   already_stopped?: true;
-  not_recorded?: string; // the agent is stopped, but this time and reason are not in the STOP file: the error code
+  not_recorded?: string; // the agent is stopped, but this time and reason are not in the STOP file: why
   reason_cut?: number; // the reason had this many characters: the STOP file has the first MAX_STORED_REASON
   kept_file?: string; // the STOP file that was there and is not a stop record (damaged, unreadable, too large), under its new name
-  not_kept?: string; // that file could not be kept: the error code
-}
-
-/**
- * A STOP file that is not a stop record may still be the only trace of the first stop. Before a new STOP takes its
- * name it gets a second name (a hard link), so there is no moment without a STOP. Never makes a stop fail.
- */
-function keepOld(file: string): { kept_file?: string; not_kept?: string } {
-  const st = lst(file);
-  if (!st?.isFile() || st.size === 0n) return {}; // a FIFO, a folder, a link, `touch STOP`: no record
-  const kept = `${file}.replaced-${randomUUID()}`;
-  try {
-    linkSync(file, kept);
-    return { kept_file: kept };
-  } catch (e) {
-    return { not_kept: errCode(e) };
-  }
+  not_kept?: true; // that file could not be kept
 }
 
 interface StopDoc {
@@ -202,6 +139,30 @@ interface StopDoc {
   reason?: unknown;
   later?: unknown;
   later_dropped?: unknown; // how many later stops the cap left out
+  temporary?: unknown; // true: whoever set this stop takes it away again (a drill), so it is no person's stop
+}
+
+/** The stop record in the STOP file, or undefined (no file, or not a record). */
+function stopDoc(file: string): StopDoc | undefined {
+  const cur = readStop(file);
+  if (!("text" in cur)) return undefined;
+  try {
+    const d = JSON.parse(cur.text);
+    return d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * STOP is there and nobody takes it away without a person. A drill clears only a small regular file with its own
+ * record. So a file that cannot be read may be a drill's: false. A folder, a FIFO or a damaged file cannot: true.
+ */
+function stopHolds(file: string): boolean {
+  const st = lst(file);
+  if (!st) return false;
+  if (!st.isFile() || st.size > BigInt(MAX_STOP_BYTES)) return true;
+  return "text" in readStop(file) && stopDoc(file)?.temporary !== true;
 }
 
 /** At most MAX_LATER_STOPS: the oldest half and the newest half, and how many are left out in between. */
@@ -212,63 +173,105 @@ function capLater<T>(all: T[], dropped: unknown): { later: T[]; later_dropped?: 
   return { later: all.length > MAX_LATER_STOPS ? [...all.slice(0, half), ...all.slice(-half)] : all, ...(n ? { later_dropped: n } : {}) };
 }
 
-/** The stop record in the STOP file, or undefined (no file, or not a record). */
-function stopDoc(cur: ReturnType<typeof readStop>): StopDoc | undefined {
-  if (!("text" in cur)) return undefined;
+/** The record `d` with one more later stop, or undefined when it cannot be written so that it can be read again. */
+function addLater(d: StopDoc, own: object): string | undefined {
   try {
-    const d = JSON.parse(cur.text);
-    return d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string" ? d : undefined;
+    const text = JSON.stringify({ ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) }, null, 2) + "\n";
+    return Buffer.byteLength(text) <= MAX_STOP_BYTES ? text : undefined;
   } catch {
-    return undefined;
+    return undefined; // nested too deep
   }
 }
 
-const STOP_TRIES = 50; // about 2 ms in all; the agent is stopped from the first one that finds or makes a STOP
+/**
+ * Write a new file and give it the name STOP in one step, never into the file that is there (since 0.24): STOP is
+ * never half written, and a FIFO at STOP cannot make a stop wait. `seen` is what STOP was when `text` was made. False
+ * when another stop came since: read STOP again. Any other failure throws.
+ */
+function placeStop(file: string, text: string, seen: Entry, last: boolean, keepAs?: string): boolean {
+  // One name per version of STOP: of two stops that read the same version only one can make it. A name that a killed
+  // stop left behind must not block for ever, so the last try has a name of its own.
+  const tmp = `${file}.new-${last ? randomUUID() : seen ? `${seen.ino}-${seen.mtimeNs}` : "first"}`;
+  try {
+    writeFileSync(tmp, text, { flag: "wx" });
+  } catch (e) {
+    if (errCode(e) === "EEXIST") return false; // not ours to remove
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+  try {
+    if (!sameEntry(seen, lst(file))) return false;
+    try {
+      if (keepAs) linkSync(file, keepAs); // a second name first, so there is no moment without a STOP
+    } catch {}
+    renameSync(tmp, file);
+    return true;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
 
 /**
- * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason (the file
- * stays the same stop for every reader) and adds its own under `later`.
- * Two people may stop at the same moment. Nobody waits and there is no lock: after the write the file is read again,
- * and when this stop is not in it (another one took its place), it is added again, at most STOP_TRIES times in all.
+ * No new file can be made (a full disk, no right in the folder): write into STOP itself, but only when there is none
+ * or when it is a drill's. An empty or cut file stops too, and the drill then leaves it alone. Never throws.
+ */
+function writeInPlace(file: string, text: string): void {
+  try {
+    const st = lst(file);
+    if (st && stopDoc(file)?.temporary !== true) return;
+    const fd = openSync(file, st ? "r+" : "wx");
+    try {
+      if (st && fstatSync(fd, { bigint: true }).ino !== st.ino) return; // a person's stop took its place
+      ftruncateSync(fd);
+      writeSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
+  } catch {}
+}
+
+const STOP_TRIES = 50; // a few milliseconds in all
+
+/**
+ * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason and adds its
+ * own under `later`; a drill's stop is replaced. It returns only when, after its last write, STOP holds without a
+ * drill (stopHolds, or this stop is in it). Else it throws. No lock and no wait: when two people stop at the same
+ * moment, each reads STOP again and adds a reason that is missing.
  */
 export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): StopResult {
   const file = stopPath(root);
-  mkdirSync(dirname(file), { recursive: true });
   const cut = reason !== undefined && reason.length > MAX_STORED_REASON;
   const own = { stopped_at: at, reason: cut ? `${reason.slice(0, MAX_STORED_REASON)}… (cut, ${reason.length} characters)` : reason };
   const isOwn = (x: unknown) => !!x && typeof x === "object" && (x as LaterStop).stopped_at === at && (x as LaterStop).reason === own.reason;
-  let old: ReturnType<typeof keepOld> = {};
-  for (let i = 1; ; i++) {
-    const entry = lst(file);
-    const cur = readStop(file);
-    let d = stopDoc(cur);
-    let text = "";
-    if (d) {
-      try {
-        text = JSON.stringify({ ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) }, null, 2) + "\n";
-      } catch {} // nested too deep
-      if (!text || Buffer.byteLength(text) > MAX_STOP_BYTES) d = undefined; // it would be too large to read: a new record, the old one is kept
+  const first = () => {
+    const d = stopDoc(file);
+    return { file, ...(d && !isOwn(d) ? { stopped_at: shownText(d.stopped_at, false), already_stopped: true as const } : { stopped_at: at }) };
+  };
+  const keepAs = `${file}.replaced-${randomUUID()}`;
+  let replaced = false; // a STOP that is not a stop record
+  let failed = "";
+  for (let i = 1; i <= STOP_TRIES; i++) {
+    const seen = lst(file);
+    const d = stopDoc(file);
+    const more = d && d.temporary !== true ? addLater(d, own) : undefined;
+    const text = more ?? JSON.stringify({ v: 1, type: "stet-stop", ...own }, null, 2) + "\n";
+    const damaged = !more && d?.temporary !== true && !!seen?.isFile() && seen.size > 0n;
+    try {
+      failed = "";
+      mkdirSync(dirname(file), { recursive: true });
+      if (placeStop(file, text, seen, i === STOP_TRIES, damaged ? keepAs : undefined)) replaced ||= damaged;
+    } catch (e) {
+      failed = errCode(e);
+      writeInPlace(file, text);
     }
-    if (!d) text = JSON.stringify({ v: 1, type: "stet-stop", ...own }, null, 2) + "\n";
-    if (!sameEntry(entry, lst(file)) && i < STOP_TRIES) continue; // it changed while it was read
-    if (!d && !("absent" in cur) && !(old.kept_file && lst(old.kept_file)?.ino === entry?.ino)) old = { ...old, ...keepOld(file) };
-    if (i === STOP_TRIES && entry) rmSync(versionName(file, entry), { force: true }); // left by a stop that was killed
-    let failed = writeStop(file, text, i < STOP_TRIES ? { entry } : undefined); // the last try always writes
-    if (failed === CHANGED) continue;
-    if (!failed) {
-      const now = stopDoc(readStop(file));
-      if (!isOwn(now) && !(Array.isArray(now?.later) && now.later.some(isOwn))) {
-        if (i < STOP_TRIES) continue;
-        failed = "other stops at the same moment";
-      }
-    }
-    if (old.kept_file && lst(old.kept_file)?.ino === lst(file)?.ino) {
-      // Still one file: STOP was not replaced, or it was written in place. The second name keeps nothing.
-      rmSync(old.kept_file, { force: true });
-      old = { not_kept: "written in place" };
-    }
-    return { file, stopped_at: d ? shownText(d.stopped_at, false) : at, ...(d ? { already_stopped: true as const } : {}), ...(failed ? { not_recorded: failed } : { ...(cut ? { reason_cut: reason.length } : {}), ...old }) };
+    const now = stopDoc(file);
+    if (isOwn(now) || (now?.temporary !== true && Array.isArray(now?.later) && now.later.some(isOwn)))
+      return { ...first(), ...(cut ? { reason_cut: reason.length } : {}), ...(!replaced ? {} : lst(keepAs) ? { kept_file: keepAs } : { not_kept: true as const }) };
+    if (failed && stopHolds(file)) break;
   }
+  if (!replaced) rmSync(keepAs, { force: true }); // STOP itself still has that text
+  if (!stopHolds(file)) throw new Error(`the agent may NOT be stopped (${failed || "STOP was deleted at the same moment"}): ${file} ${lst(file) ? "is the stop of a drill that takes it away again, or cannot be read" : "is not there"}. Run stet act stop again, or set STET_STOP=1 for the agent, and check with stet act check`);
+  return { ...first(), not_recorded: failed || "STOP changed at the same moment" };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {

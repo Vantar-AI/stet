@@ -1,6 +1,6 @@
 // Kill switch and revocation status hardening (K1 to K7): every unknown state denies.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, issueIntoState, verifyCert } from "../src/agentcert";
@@ -388,7 +388,7 @@ test("V-006: a FIFO at STOP in a folder that takes no new file does not make ste
   expect(r.code).toBe(0); // a hang is killed after 4 s: null
   expect(r.json).toMatchObject({ ok: true, stopped: true, not_recorded: "EACCES" });
   expect(stopped(tmp, undefined)).toContain("it is not a regular file");
-  // A regular STOP file in such a folder still takes the later stop.
+  // A person's record in such a folder is left as it is: the agent is stopped, the output says what is not recorded.
   const b = join(tmp, "b");
   mkdirSync(b);
   stopAgent(b, "first");
@@ -396,18 +396,19 @@ test("V-006: a FIFO at STOP in a folder that takes no new file does not make ste
   chmodSync(agentDir(b), 0o555);
   const s = actStop(b, "second");
   chmodSync(agentDir(b), 0o755);
-  expect(s.json).toMatchObject({ already_stopped: true });
-  expect(s.json).not.toHaveProperty("not_recorded");
-  expect(JSON.parse(readFileSync(stopPath(b), "utf8"))).toMatchObject({ reason: "first", later: [{ reason: "second" }] });
+  expect(s.json).toMatchObject({ already_stopped: true, not_recorded: "EACCES" });
+  expect(JSON.parse(readFileSync(stopPath(b), "utf8")).later).toBeUndefined();
+  expect(stopped(b, undefined)).toContain("first");
 }, 20_000);
 
+// `ulimit -f` cuts a write like a full disk does (EFBIG instead of ENOSPC). XFSZ ignored: the write gives the error.
+const cut = (root: string) => {
+  const code = `const K = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "killswitch.ts"))}); try { console.log(JSON.stringify(K.stopAgent(${JSON.stringify(root)}, "SECOND " + "\\u00ff".repeat(900)))); } catch (e) { console.log("THROW " + e.message); }`;
+  const r = Bun.spawnSync(["bash", "-c", `trap '' XFSZ; ulimit -f 1; exec bun -e "$0"`, code], { cwd: tmp, env: { ...(process.env as Record<string, string>), STET_TEST: "1" }, stdin: "ignore", timeout: 5000 });
+  return r.stdout.toString() + r.stderr.toString();
+};
+
 test("V-007: a write that is cut short (full disk) never cuts the STOP file that is there; without one, the cut file still stops", () => {
-  // `ulimit -f` cuts a write like a full disk does (EFBIG instead of ENOSPC). XFSZ ignored: the write gives the error.
-  const cut = (root: string) => {
-    const code = `const K = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "killswitch.ts"))}); try { console.log(JSON.stringify(K.stopAgent(${JSON.stringify(root)}, "SECOND " + "y".repeat(900)))); } catch (e) { console.log("THROW " + e.message); }`;
-    const r = Bun.spawnSync(["bash", "-c", `trap '' XFSZ; ulimit -f 1; exec bun -e "$0"`, code], { cwd: tmp, env: { ...(process.env as Record<string, string>), STET_TEST: "1" }, stdin: "ignore", timeout: 5000 });
-    return r.stdout.toString() + r.stderr.toString();
-  };
   const a = join(tmp, "a");
   stopAgent(a, "FIRST INCIDENT");
   for (let i = 0; i < 3; i++) stopAgent(a, "z".repeat(900));
@@ -448,7 +449,7 @@ test("V-003: a STOP file that is not a stop record (damaged, unreadable, too lar
     expect(resumeAgent(root).was_stopped).toBe(true);
     expect(stopped(root, undefined)).toBeUndefined();
   }
-  // It cannot be kept (the folder takes no new name): still stopped, and the output says so.
+  // The folder takes no new file: the old text stays in STOP, the agent is stopped, and the output says so.
   if (!isRoot) {
     const root = join(tmp, "shut");
     mkdirSync(agentDir(root), { recursive: true });
@@ -457,8 +458,9 @@ test("V-003: a STOP file that is not a stop record (damaged, unreadable, too lar
     chmodSync(agentDir(root), 0o555);
     const r = actStop(root, "SECOND");
     chmodSync(agentDir(root), 0o755);
-    expect(r.json).toMatchObject({ ok: true, stopped: true, not_kept: "EACCES" });
-    expect(stopped(root, undefined)).toContain("SECOND");
+    expect(r.json).toMatchObject({ ok: true, stopped: true, not_recorded: "EACCES" });
+    expect(readFileSync(stopPath(root), "utf8")).toBe("FIRST, by hand");
+    expect(stopped(root, undefined)).toBeDefined();
   }
   // An empty file (touch STOP) has no record to keep.
   const empty = join(tmp, "empty");
@@ -495,7 +497,14 @@ test("V-004: two people who stop at the same moment: no reason is lost, and ther
   expect({ lost, gone }).toEqual({ lost: [], gone: 0 });
 }, 20_000);
 
-test("V-004: what a killed stop left behind does not hold up the next stop, and goes away", () => {
+test("V-004: what a killed stop left behind does not hold up the next stop", () => {
+  const fresh = join(tmp, "fresh");
+  mkdirSync(agentDir(fresh), { recursive: true });
+  writeFileSync(`${stopPath(fresh)}.new-first`, "cut");
+  const f0 = performance.now();
+  expect(stopAgent(fresh, "ONE")).not.toHaveProperty("not_recorded");
+  expect(performance.now() - f0).toBeLessThan(500);
+  expect(stopped(fresh, undefined)).toContain("ONE");
   for (const damaged of [false, true]) {
     const root = join(tmp, String(damaged));
     if (damaged) {
@@ -509,7 +518,7 @@ test("V-004: what a killed stop left behind does not hold up the next stop, and 
     expect(performance.now() - t0).toBeLessThan(500);
     expect(r).not.toHaveProperty("not_recorded");
     expect(stopped(root, undefined)).toContain("SECOND");
-    expect(readdirSync(agentDir(root)).sort()).toEqual(["STOP", ...(damaged ? [r.kept_file!.split("/").at(-1)!] : [])]);
+    expect(readdirSync(agentDir(root)).filter((f) => f.includes("replaced"))).toEqual(damaged ? [r.kept_file!.split("/").at(-1)!] : []);
   }
 });
 
@@ -592,3 +601,90 @@ test("V-003: a stop record that cannot be written again (nested too deep) is kep
   expect(readFileSync(r.kept_file!, "utf8")).toContain("FIRST");
   expect(stopped(tmp, undefined)).toContain("SECOND");
 });
+
+// ---------- confirmation round (W-001 to W-003) ----------
+
+/** What a drill (PR #87) does: a stop that it takes away again, and only when the file is still exactly its own. */
+function drillStop(root: string): () => void {
+  mkdirSync(agentDir(root), { recursive: true });
+  const [file, mine] = [stopPath(root), `${stopPath(root)}.drill-x`];
+  const text = JSON.stringify({ v: 1, type: "stet-stop", stopped_at: new Date().toISOString(), reason: "a drill", temporary: true });
+  writeFileSync(mine, text);
+  linkSync(mine, file);
+  return () => {
+    const own = existsSync(file) && lstatSync(file).ino === lstatSync(mine).ino && readFileSync(mine, "utf8") === text;
+    if (own) rmSync(file);
+    rmSync(mine);
+  };
+}
+const NOT_STOPPED = /the agent may NOT be stopped/;
+
+test("W-001: act stop during a drill: ok only when the stop outlives the drill", () => {
+  // The write works: the person's stop takes the place of the drill's, as the first stop.
+  const a = join(tmp, "a");
+  let clear = drillStop(a);
+  expect(actStop(a, "PERSON").json).toMatchObject({ ok: true, stopped: true });
+  clear();
+  expect(JSON.parse(readFileSync(stopPath(a), "utf8"))).toEqual({ v: 1, type: "stet-stop", stopped_at: expect.any(String), reason: "PERSON" });
+  // A full disk: the drill's STOP is emptied in place, so it is no longer the drill's.
+  const b = join(tmp, "b");
+  clear = drillStop(b);
+  expect(cut(b)).toContain('"not_recorded":"EFBIG"');
+  clear();
+  expect(stopped(b, undefined)).toBeDefined();
+  if (isRoot) return;
+  // Neither a new file nor a write into STOP: the drill will clear it, so this is not a stop.
+  const c = join(tmp, "c");
+  clear = drillStop(c);
+  restore.push(agentDir(c));
+  chmodSync(stopPath(c), 0o444);
+  chmodSync(agentDir(c), 0o555);
+  const r = actStop(c, "PERSON");
+  expect([r.code, r.err]).toEqual([2, expect.stringMatching(NOT_STOPPED)]);
+  expect(r.err).toContain("EACCES");
+  // A STOP this user cannot read may be a drill's: not a stop either.
+  chmodSync(stopPath(c), 0o000);
+  expect(actStop(c, "PERSON").code).toBe(2);
+  chmodSync(agentDir(c), 0o755);
+  // No STOP and no way to make one.
+  const d = join(tmp, "d");
+  mkdirSync(agentDir(d), { recursive: true });
+  restore.push(agentDir(d));
+  chmodSync(agentDir(d), 0o555);
+  const n = actStop(d, "PERSON");
+  chmodSync(agentDir(d), 0o755);
+  expect([n.code, n.err]).toEqual([2, expect.stringMatching(NOT_STOPPED)]);
+}, 20_000);
+
+test("W-002: a folder planted at the next temp name does not stop act stop", () => {
+  for (const full of [false, true]) {
+    const root = join(tmp, String(full));
+    stopAgent(root, "FIRST");
+    const st = lstatSync(stopPath(root), { bigint: true });
+    const planted = `${stopPath(root)}.new-${st.ino}-${st.mtimeNs}`;
+    mkdirSync(planted);
+    if (full) writeFileSync(join(planted, "a"), "");
+    const r = stopAgent(root, "SECOND");
+    expect(r).toMatchObject({ already_stopped: true });
+    expect(r).not.toHaveProperty("not_recorded");
+    expect(stopped(root, undefined)).toContain("SECOND");
+  }
+});
+
+test("W-003: a STOP that somebody deletes at the same moment is never reported as stopped, and the error says what happened", async () => {
+  mkdirSync(agentDir(tmp), { recursive: true });
+  const code = `const { rmSync, existsSync } = require("node:fs"); console.log("ready"); while (!existsSync(${JSON.stringify(join(tmp, "done"))})) rmSync(${JSON.stringify(stopPath(tmp))}, { force: true });`;
+  const ps = [1, 2].map(() => Bun.spawn(["bun", "-e", code], { stdin: "ignore", stdout: "pipe", stderr: "inherit" }));
+  for (const p of ps) await p.stdout.getReader().read();
+  const said = new Set<string>();
+  for (let i = 0; i < 300; i++) {
+    try {
+      said.add(stopAgent(tmp, "r").not_recorded ?? "recorded");
+    } catch (e) {
+      said.add((e as Error).message);
+    }
+  }
+  writeFileSync(join(tmp, "done"), "");
+  await Promise.all(ps.map((p) => p.exited));
+  for (const x of said) if (x !== "recorded") expect(x).toMatch(/the agent may NOT be stopped.*STOP was deleted/);
+}, 20_000);
