@@ -150,6 +150,11 @@ export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string
   return { ...parseMandate(bytes, path), bytes };
 }
 
+/** The mandate from bytes the caller already holds (no file read): the same parser as loadMandateBytes (delegation.ts). */
+export function mandateFromBytes(bytes: Buffer, where: string): MandateDoc {
+  return parseMandate(bytes, where).doc;
+}
+
 /**
  * Since 0.24 the strict parser (mandate.ts) reads every mandate: a key twice, an unknown field at any level or a value
  * of the wrong type throws with the file, the path and the field. Before, such a typo silently removed a limit.

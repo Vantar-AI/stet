@@ -36,8 +36,8 @@ test.skipIf(!node)("key forms and vectors under Node: the same results as under 
   try {
     const built = await Bun.build({ entrypoints: [join(import.meta.dir, "helpers", "delegation-crosscheck.ts")], target: "node", format: "esm", outdir: dir, naming: "crosscheck.mjs" });
     expect(built.success).toBe(true);
-    // STET_TEST=1: the key checks use a root view built by hand (unverifiedRootForTestsOnly); the vectors do not.
-    const p = Bun.spawnSync([node!, join(dir, "crosscheck.mjs"), "--delegation-crosscheck", VEC], { env: { PATH: process.env.PATH ?? "", STET_TEST: "1" }, stdout: "pipe", stderr: "pipe" });
+    // No test variable in the environment: nothing in the code reads one.
+    const p = Bun.spawnSync([node!, join(dir, "crosscheck.mjs"), "--delegation-crosscheck", VEC], { env: { PATH: process.env.PATH ?? "" }, stdout: "pipe", stderr: "pipe" });
     if (p.exitCode !== 0) throw new Error(`node failed: ${p.stderr.toString().slice(0, 2000)}`);
     const r = JSON.parse(p.stdout.toString()) as CrossCheck;
     expectKeys(r.keys);

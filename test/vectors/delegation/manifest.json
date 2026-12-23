@@ -1,6 +1,6 @@
 {
   "note": "Delegation chain vectors (draft). Check each file at `now` against root_certificate with policy.json and the executor key gateway.pub.pem. TEST root: root.pub.pem.",
-  "executor_key_sha256": "98c556972c0d8ecdcda80f4cbe2ff8a871f26d598ac1916c300f8a58b89026c5",
+  "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1",
   "vectors": [
     {
       "file": "valid-1-link.json",

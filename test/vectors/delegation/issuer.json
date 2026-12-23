@@ -2,18 +2,18 @@
   "v": 1,
   "type": "stet-issuer",
   "name": "TEST issuer, not Stet",
-  "root": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAK6WKm/cTuZsYPZTO9eD7C05YNIhDjOe9qs9pS4mGrh4=\n-----END PUBLIC KEY-----\n",
+  "root": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAQEKV/pDoQn+aToKG5fiOtjF2uCwn9pV7wz5y4prInj0=\n-----END PUBLIC KEY-----\n",
   "keys": [
     {
       "v": 1,
       "type": "stet-key",
       "key_id": "test-issuing-1",
       "role": "issuing",
-      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA7OFPqIiDvbcdDxM9q3lwVFRJWosRV9jNDY8N61gR+wE=\n-----END PUBLIC KEY-----\n",
+      "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3d8LKZ5hZe6skynWi58p5SLsthGFfHtPVLg5SaAhNoM=\n-----END PUBLIC KEY-----\n",
       "not_before": "2026-01-01",
       "not_after": "2027-12-31",
-      "root_sha256": "0931252e41025b3f057a5df0df308a1da7031da0c9cd4cad91f6566962b6c62b",
-      "sig": "cfLZx7+TYR6qWhInbSMOMk8TDrkwQrIlSMp74ionFCElcjzyM6sLac0eeF83TiLQUcirMmcM0eSAPWiE/LBqAA=="
+      "root_sha256": "8c78b99b57aee31b2e7d79ce472f6d4f890f54642e3024e29093435ba01c837f",
+      "sig": "JpVL7eC8Z12MLLy4/ViPs/ViZ/t7IBO1zjstwlYAMoudiBliQQmfuAB0At9KQRQrAlzVcMzQ4g85cUekSqJzBQ=="
     }
   ],
   "revoked_keys": []

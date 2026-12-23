@@ -8,8 +8,8 @@
     "level": "verified",
     "agent": {
       "id": "agent:acme.example/buyer",
-      "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWp9QhIVkybU3YkE7zxtHEBwXsWWCGvwL7MsV39QZNwk=\n-----END PUBLIC KEY-----\n",
-      "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8uJWIJ5Z8/hOcXqt9o+A6Ja7UvTxq0revPsxxJFCLQg=\n-----END PUBLIC KEY-----\n",
+      "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAS+GtLepj2MVpqVMKH0yP2Cya8JWrDFVQZdyrgV2Q+m0=\n-----END PUBLIC KEY-----\n",
+      "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA0U3YPlfj170a6NP2QMLDq/6sYIFRQpHnrPQR5/qsTKQ=\n-----END PUBLIC KEY-----\n",
       "autonomy": "human_approves_over_limit"
     },
     "operator": {
@@ -64,16 +64,16 @@
       "signed_by": "person:jane@acme.example",
       "signature": {
         "signed_at": "2026-11-30T08:00:00Z",
-        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEApvA4R/CRNDLzWaqa5f6886DMz5YXuOsXt1hYf/9Ljl0=\n-----END PUBLIC KEY-----\n",
-        "sig": "/+lfF7MAW98oD9oOa1qDEOe5oSREZC1wCad8C0xAm+3dHAmu1yop5ILplwdqSNp696B/7DRoyV+GIfGF4IhNCw=="
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAVid0nW6MIook42gbPh1+W0Uzn5Vakf3hFNqg3bC3z/Y=\n-----END PUBLIC KEY-----\n",
+        "sig": "vtLrDzRpTkkYEv+3KMdySxrtDmH9y0LQCJWu4N/XcHQZHJllxiKwkOp+y5xjUE4nKf9WFChJvwfPPlvsZQHJCA=="
       }
     },
     "facts": {
       "origin": "acme.example",
-      "key_sha256": "f5e82b706d189ebff27f7aaf61e01be47d5b23fc2a587a84b07394706de85e08"
+      "key_sha256": "d4ba9a0ac522ee1e4ea54ef63be9ce86147e792ba5f666c5dc23a95b3efa0445"
     },
     "receipts": {
-      "head_sha256": "46db3f5bdecba5140c64cd61c99e81b36a4100746307e0ed4bd7f6eec48b30c2"
+      "head_sha256": "882d5069677a083c1efa6ef09e3d5441cb3ab856581133cbf24fd49c0e0b8a68"
     },
     "checks": [
       {
@@ -105,7 +105,7 @@
         "result": "pass",
         "on": "2026-11-30",
         "by": "auditor:stet",
-        "key_sha256": "390261753bc65aa62978139a05bd2a1a88c98dbdd26df45c44e6e58d8634811e"
+        "key_sha256": "ca6e96d18d5fd8c699522814dcfb556d8ac0fe9b4bb6a2d561b9a0b8d275e32c"
       },
       {
         "id": "receipts_chain",
@@ -125,29 +125,29 @@
       "name": "TEST issuer, not Stet",
       "key_id": "test-issuing-1"
     },
-    "sig": "peDUHpexJrrTf+2yNzyEulNl/Aud6ktdtPRb9pKcZUhio5tRKy3jOb8v5UlOZFFyqlNPJgJiPROJwzuo7TeNCA=="
+    "sig": "GEvBVdygiHLsoIPDJrISg5OPBWFbmwqGP2xz2a+gtfM9PuGuUvp6r169yZzaxX7+9Ep2VScZ9Bc/okDiYeZiCw=="
   },
   "links": [
     {
       "type": "stet-delegation",
       "v": 1,
-      "id": "24ff9f2fa50e8c11928396cb1601fe3b",
+      "id": "77da17fa5a43bda730d41242e078f359",
       "root": {
         "serial": "sac_2026_000001",
-        "cert_sha256": "4da9bd3387b10caa8f420118334b426d41621c76741a29cadced7acbe9ac5b22",
+        "cert_sha256": "aa25047a70a79a7f7599518802a28ce44ee9481863b5b8423746c82098eb9912",
         "mandate_sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c"
       },
       "depth": 1,
       "delegator": {
         "agent": "agent:acme.example/buyer",
-        "key_sha256": "f5e82b706d189ebff27f7aaf61e01be47d5b23fc2a587a84b07394706de85e08"
+        "key_sha256": "d4ba9a0ac522ee1e4ea54ef63be9ce86147e792ba5f666c5dc23a95b3efa0445"
       },
       "delegate": {
         "agent": "agent:acme.example/buyer.s1",
-        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3UXLoLdsLXbY4PUtSFwERoqNcRrRN1H+/a8BYm3YxsM=\n-----END PUBLIC KEY-----\n"
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAATwyqW4kQZkXPQeabFdB6Kh3da7yoQKJo/p93YoFvLY=\n-----END PUBLIC KEY-----\n"
       },
       "audience": {
-        "executor_key_sha256": "98c556972c0d8ecdcda80f4cbe2ff8a871f26d598ac1916c300f8a58b89026c5"
+        "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1"
       },
       "issued_at": "2026-12-23T10:00:00Z",
       "not_before": "2026-12-23T10:00:00Z",
@@ -181,29 +181,29 @@
           }
         }
       },
-      "sig": "OS6ZmZkR6LmtMKXeeHIKbQ9dwVtzvrBc/JPJpof8ZYECtMwGAdsKqCY7JEpG3l7EfHdECM0i/bwFoOhLErbCDQ=="
+      "sig": "C7oorGZdYEv+ckcmMJ7AKaOXWc3c99m56floHHe7TTfxQkr843QnW28eTjaCJFhWiJ207RQfDyFB0DNzWEJvCQ=="
     },
     {
       "type": "stet-delegation",
       "v": 1,
-      "id": "0d429f9b66518751b12bb0057a4f516f",
+      "id": "47af446a8dbb0aee663b374b0fae6a2b",
       "root": {
         "serial": "sac_2026_000001",
-        "cert_sha256": "4da9bd3387b10caa8f420118334b426d41621c76741a29cadced7acbe9ac5b22",
+        "cert_sha256": "aa25047a70a79a7f7599518802a28ce44ee9481863b5b8423746c82098eb9912",
         "mandate_sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c"
       },
       "depth": 2,
-      "parent_sha256": "af8e750273f25c449913dce5d492da78528700fe9439b9b7298773bc846dbb75",
+      "parent_sha256": "6ee445736be813b3332a1424561c7221ec72972a6652bcafe983444822129dbf",
       "delegator": {
         "agent": "agent:acme.example/buyer.s1",
-        "key_sha256": "de50470c31185bd331b1fd780a33a8a5c9fea974ae1a73bf82663a529b7df5a9"
+        "key_sha256": "313d6d1fdfe0fed3a7da0fae1ccd9df11779170befdb74c6ab0c2582bb382115"
       },
       "delegate": {
         "agent": "agent:acme.example/buyer.s9",
-        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA5kLvn8Pc+AkJOVzQZ3CJFd+bJHmVle/PkB809ce9RGg=\n-----END PUBLIC KEY-----\n"
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAhM6+/+Bob6HHGW+ia57s5W8sPMcB5zqTSePMHv3FiJA=\n-----END PUBLIC KEY-----\n"
       },
       "audience": {
-        "executor_key_sha256": "98c556972c0d8ecdcda80f4cbe2ff8a871f26d598ac1916c300f8a58b89026c5"
+        "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1"
       },
       "issued_at": "2026-12-23T10:00:00Z",
       "not_before": "2026-12-23T10:00:00Z",
@@ -223,7 +223,7 @@
         ],
         "human_approval_over": "10.00 USD"
       },
-      "sig": "KZCPmiaoT/WUIjlpE3X/psDB5v9lN5TSZkSNHRPDKbsDTdbeYdbqej4ECpsCTCxiJ1g0Kc8vtda4Fetx+KDfCg=="
+      "sig": "NXm1Ar6mgorYzI41EAuWoxY5kWBtKKtikqQx6c82JBM9e7w6R28xjfn/L+diY1L3in0qgHrIqZXB0cB8KMkMAg=="
     }
   ]
 }

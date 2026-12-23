@@ -2,7 +2,9 @@
 // grants, narrowing steps, widening steps and calls. No dependency; every random choice comes from `rng(seed)`.
 import type { KeyObject } from "node:crypto";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../../src/keys";
-import { signLink, uncheckedChainForTestsOnly, unverifiedRootForTestsOnly, type ChainResult, type ChainRoot, type DelegationLink, type DelegationPolicy, type Grant, type LinkInput, type VerifiedRoot } from "../../src/delegation";
+import { signLink, type ChainResult, type ChainRoot, type DelegationLink, type DelegationPolicy, type Grant, type LinkInput, type VerifiedRoot } from "../../src/delegation";
+import { markChain, markMandate, markRoot } from "../../src/delegation-internal";
+import type { MandateDoc } from "../../src/act";
 import { addDecimal, type ActInput } from "../../src/act";
 
 // ---------- seeded random (mulberry32) ----------
@@ -53,7 +55,7 @@ export const BASE_GRANT: Grant = {
 };
 
 export interface World {
-  root: ChainRoot;
+  root: RootView;
   agent: Party; // the root agent (its receipt key signs link 1)
   gateway: Party; // the root agent's gateway (the audience)
   subs: Party[]; // three delegates; subs[1] has a P-256 key
@@ -65,7 +67,7 @@ export function world(o: { summary?: unknown; policy?: DelegationPolicy | null; 
   const gateway = party("agent:acme.com/gateway");
   // Each delegate id is its delegator's id, a dot and one label.
   const subs = [party("agent:acme.com/buyer.s1"), party("agent:acme.com/buyer.s1.s2", "p256"), party("agent:acme.com/buyer.s1.s2.s3")];
-  const root: ChainRoot = {
+  const root: RootView = {
     serial: "sac_2026_000123",
     cert_sha256: sha("test certificate A"),
     mandate_sha256: sha("test mandate A"),
@@ -81,10 +83,20 @@ export function world(o: { summary?: unknown; policy?: DelegationPolicy | null; 
   return { root, agent, gateway, subs };
 }
 
-/** TESTS ONLY: a root that verifyChain accepts, with no certificate check behind it. */
-export const vr = (root: unknown): VerifiedRoot => unverifiedRootForTestsOnly(root as ChainRoot);
-/** TESTS ONLY: a chain result for decideChain from loose grants. */
-export const cr = (grants: unknown): ChainResult => uncheckedChainForTestsOnly(grants as Grant[]);
+/** The view of a root without the time of its check (the tests' `vr` adds it). */
+export type RootView = Omit<ChainRoot, "checked_at"> & { checked_at?: string };
+export const TEST_MANDATE_SHA = sha("test mandate A");
+/**
+ * TESTS ONLY: a root that verifyChain accepts, with NO certificate check behind it, checked "at" the time of the
+ * test's chain check (default T0 + 60 s). The marks come from src/delegation-internal.ts, which only src/delegation.ts
+ * and this helper import.
+ */
+export const vr = (root: unknown, checkedAt: Date = at(60)): VerifiedRoot => markRoot({ checked_at: Number.isNaN(checkedAt.getTime()) ? at(60).toISOString() : checkedAt.toISOString(), ...(root as object) }) as unknown as VerifiedRoot;
+/** TESTS ONLY: a chain result for decideChain from loose grants (no chain check behind it), good for a long time. */
+export const cr = (grants: unknown, mandateSha = TEST_MANDATE_SHA): ChainResult =>
+  markChain<ChainResult>({ valid: true, problems: [], links: [], grants: JSON.parse(JSON.stringify(grants)) as Grant[], valid_until: "2099-01-01T00:00:00Z", root_fresh_until: "2099-01-01T00:00:00.000Z", mandate_sha256: mandateSha });
+/** TESTS ONLY: a mandate document for decideChain that no file was parsed for. */
+export const md = <T>(doc: T, mandateSha = TEST_MANDATE_SHA): MandateDoc => (doc && typeof doc === "object" ? (markMandate({ ...(doc as object) }, mandateSha) as MandateDoc) : (doc as unknown as MandateDoc));
 
 export const audienceOf = (w: World) => keyFingerprint(w.root.gateway_key ?? w.root.receipt_key);
 

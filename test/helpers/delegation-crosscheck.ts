@@ -4,8 +4,9 @@
 import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { verifyCert, type AgentCert, type CertCheck } from "../../src/agentcert";
-import { DelegationError, linkShapeProblems, parseChain, unverifiedRootForTestsOnly, verifiedRoot, verifyChain, type ChainRoot, type VerifiedRoot } from "../../src/delegation";
+import type { AgentCert } from "../../src/agentcert";
+import { DelegationError, linkShapeProblems, parseChain, verifiedRoot, verifyChain, type ChainRoot, type RootCheck, type VerifiedRoot } from "../../src/delegation";
+import { markRoot } from "../../src/delegation-internal";
 import type { IssuerDoc, RevocationList } from "../../src/issuer";
 import { keyFingerprint, sha } from "../../src/keys";
 
@@ -23,17 +24,17 @@ export function compressedP256(pem: string): string {
   return pemOf(Buffer.concat([Buffer.from("3039301306072a8648ce3d020106082a8648ce3d030107032200", "hex"), point]));
 }
 
-/** The certificate check of a verifier, with the documents of the vector folder (a TEST root). */
-export function vectorCertCheck(dir: string, cert: AgentCert): CertCheck {
+/** The documents a verifier holds for the certificate check, from the vector folder (a TEST root), and the time. */
+export function vectorRootCheck(dir: string, cert: AgentCert, now: string): RootCheck {
   const text = (name: string) => readFileSync(join(dir, name), "utf8");
-  return verifyCert(cert, {
+  return {
     roots: [text("root.pub.pem")],
     issuer: JSON.parse(text("issuer.json")) as IssuerDoc,
     revoked: JSON.parse(text("revoked-list.json")) as RevocationList,
     log: text("log.jsonl").split("\n").filter(Boolean),
     domainSerials: [cert.serial],
-    on: "2026-12-23",
-  });
+    now: new Date(now),
+  };
 }
 
 /** One vector file from the bytes to the reason codes, the way a verifier goes: parse, certificate check, chain check. */
@@ -41,7 +42,7 @@ export function vectorCodes(dir: string, file: string, now: string, policy: unkn
   try {
     const chain = parseChain(readFileSync(join(dir, file), "utf8"));
     const cert = chain.root_certificate as unknown as AgentCert;
-    const root = verifiedRoot(cert, vectorCertCheck(dir, cert), policy);
+    const root = verifiedRoot(cert, vectorRootCheck(dir, cert, now), policy);
     return [...new Set<string>(verifyChain(root, chain.links, { now: new Date(now), executorKeySha256 }).problems.map((p) => p.code))].sort();
   } catch (e) {
     if (!(e instanceof DelegationError)) throw e;
@@ -54,8 +55,9 @@ export function crossCheck(dir: string): CrossCheck {
   const ed = () => generateKeyPairSync("ed25519").publicKey.export({ format: "pem", type: "spki" }) as string;
   const receipt = ec();
   const gateway = ec();
+  // A root view built by hand (no certificate check): the marks module is for src/delegation.ts and the tests only.
   const view = (over: Partial<ChainRoot>): VerifiedRoot =>
-    unverifiedRootForTestsOnly({
+    markRoot<ChainRoot>({
       serial: "sac_2026_000123",
       cert_sha256: sha("c"),
       mandate_sha256: sha("m"),
@@ -67,8 +69,9 @@ export function crossCheck(dir: string): CrossCheck {
       expires: "2027-03-01",
       summary: { actions: ["search"] },
       policy: { max_depth: 1, max_ttl: "1h" },
+      checked_at: "2026-12-23T10:01:00.000Z",
       ...over,
-    });
+    }) as VerifiedRoot;
   // A link of the right shape (its signature is not reached: the root view is checked first, the shape before).
   const link = (key: string) => ({
     v: 1,

@@ -162,8 +162,7 @@ describe("Y-003: the root and the result hold a time, and the result is bound to
     expect(codes(at(61, 60))).toEqual(["delegation_root_invalid"]);
     expect(at(300, 9999).valid).toBe(true);
     expect(codes(at(301, 9999))).toEqual(["delegation_root_invalid"]);
-    expect(codes(at(301, Infinity))).toEqual(["delegation_root_invalid"]);
-    for (const bad of [0, -1, NaN, "300", null, 1.5]) expect([String(bad), at(1, bad).valid]).toEqual([String(bad), false]);
+    for (const bad of [0, -1, NaN, Infinity, "300", null, 1.5]) expect([String(bad), at(1, bad).valid]).toEqual([String(bad), false]);
   });
 
   test("a valid result holds valid_until (the lowest not_after), root_fresh_until and the mandate hash", () => {

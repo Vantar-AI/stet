@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { decide, type ActInput } from "../src/act";
 import { decideChain, grantAsMandate, grantFromSummary, grantSubset, verifyChain, type Grant } from "../src/delegation";
-import { RANK, WIDENINGS, at, chain, chance, cr, genCall, genCallFor, genGrant, narrow, pick, rng, widen, vr, world, type Rng, type Widening } from "./helpers/delegation";
+import { RANK, WIDENINGS, at, chain, chance, cr, md, genCall, genCallFor, genGrant, narrow, pick, rng, widen, vr, world, type Rng, type Widening } from "./helpers/delegation";
 
 const ok = (child: unknown, parent: unknown) => grantSubset(child, parent).result;
 const pathOf = (child: unknown, parent: unknown) => {
@@ -236,6 +236,11 @@ describe("grantSubset: every rule of the table", () => {
   });
 });
 
+// decideChain takes the time of the call and a mandate that rootMandate made. These tests give it a mandate object
+// built from a grant, marked by the test helper (md), and results marked by the helper (cr) unless a test says else.
+const DAY = at(60);
+const dc = (m: unknown, chain: Parameters<typeof decideChain>[1], a: ActInput, now: Date, spent: Parameters<typeof decideChain>[4]) => decideChain(md(m), chain, a, now, spent);
+
 describe("decideChain: the run-time intersection", () => {
   const root = grantAsMandate({ actions: ["refund", "search"], limits: [{ action: "refund", currency: "USD", max_per_action: "50.00", max_per_day: "100.00" }], human_approval_over: "25.00 USD" });
   const g1: Grant = { actions: ["refund"], limits: [{ action: "refund", currency: "USD", max_per_action: "20.00", max_per_day: "40.00" }], human_approval_over: "10.00 USD" };
@@ -243,57 +248,57 @@ describe("decideChain: the run-time intersection", () => {
   const zero = { root: "0", links: ["0"] };
 
   test("intersection: the root mandate and every link must allow the call; the strictest decision wins", () => {
-    expect(decideChain(root, cr([g1]), call("5.00"), "2026-12-23", zero)).toMatchObject({ decision: "allow", decisions: ["allow", "allow"] });
-    expect(decideChain(root, cr([g1]), call("15.00"), "2026-12-23", zero)).toMatchObject({ decision: "ask", layer: 1, decisions: ["allow", "ask"] });
-    expect(decideChain(root, cr([g1]), call("30.00"), "2026-12-23", zero)).toMatchObject({ decision: "deny", layer: 1, code: "delegation_denied", decisions: ["ask", "deny"] });
-    expect(decideChain(root, cr([g1]), call("60.00"), "2026-12-23", zero)).toMatchObject({ decision: "deny", layer: "root", code: "mandate_deny" });
-    expect(decideChain(root, cr([g1]), { action: "search" }, "2026-12-23", zero)).toMatchObject({ decision: "deny", layer: 1, code: "delegation_denied" });
+    expect(dc(root, cr([g1]), call("5.00"), DAY, zero)).toMatchObject({ decision: "allow", decisions: ["allow", "allow"] });
+    expect(dc(root, cr([g1]), call("15.00"), DAY, zero)).toMatchObject({ decision: "ask", layer: 1, decisions: ["allow", "ask"] });
+    expect(dc(root, cr([g1]), call("30.00"), DAY, zero)).toMatchObject({ decision: "deny", layer: 1, code: "delegation_denied", decisions: ["ask", "deny"] });
+    expect(dc(root, cr([g1]), call("60.00"), DAY, zero)).toMatchObject({ decision: "deny", layer: "root", code: "mandate_deny" });
+    expect(dc(root, cr([g1]), { action: "search" }, DAY, zero)).toMatchObject({ decision: "deny", layer: 1, code: "delegation_denied" });
   });
 
   test("intersection: each link has its own daily sum, and the root's sum counts every call", () => {
     // The link spent 30 of its 40: 15 more is over the link's limit, though the root has room.
-    expect(decideChain(root, cr([g1]), call("15.00"), "2026-12-23", { root: "30", links: ["30"] })).toMatchObject({ decision: "deny", layer: 1 });
+    expect(dc(root, cr([g1]), call("15.00"), DAY, { root: "30", links: ["30"] })).toMatchObject({ decision: "deny", layer: 1 });
     // Other delegates spent 95 of the root's 100: the link has room, the root has not.
-    expect(decideChain(root, cr([g1]), call("9.00"), "2026-12-23", { root: "95", links: ["0"] })).toMatchObject({ decision: "deny", layer: "root" });
-    expect(decideChain(root, cr([g1]), call("5.00"), "2026-12-23", { root: "95", links: ["0"] })).toMatchObject({ decision: "allow" });
+    expect(dc(root, cr([g1]), call("9.00"), DAY, { root: "95", links: ["0"] })).toMatchObject({ decision: "deny", layer: "root" });
+    expect(dc(root, cr([g1]), call("5.00"), DAY, { root: "95", links: ["0"] })).toMatchObject({ decision: "allow" });
   });
 
   test("intersection: a wider link below a narrow one changes nothing (every link is checked)", () => {
     const wide: Grant = { actions: ["refund", "search"], limits: [{ action: "refund", currency: "USD", max_per_action: "5000" }] };
-    expect(decideChain(root, cr([g1, wide]), call("30.00"), "2026-12-23", { root: "0", links: ["0", "0"] })).toMatchObject({ decision: "deny", layer: 1 });
-    expect(decideChain(root, cr([wide, g1]), call("30.00"), "2026-12-23", { root: "0", links: ["0", "0"] })).toMatchObject({ decision: "deny", layer: 2 });
-    expect(decideChain(root, cr([wide]), call("60.00"), "2026-12-23", zero)).toMatchObject({ decision: "deny", layer: "root" });
+    expect(dc(root, cr([g1, wide]), call("30.00"), DAY, { root: "0", links: ["0", "0"] })).toMatchObject({ decision: "deny", layer: 1 });
+    expect(dc(root, cr([wide, g1]), call("30.00"), DAY, { root: "0", links: ["0", "0"] })).toMatchObject({ decision: "deny", layer: 2 });
+    expect(dc(root, cr([wide]), call("60.00"), DAY, zero)).toMatchObject({ decision: "deny", layer: "root" });
   });
 
   test("intersection: fails closed on no link, more than 3 links, a malformed grant or missing sums", () => {
-    expect(decideChain(root, cr([]), call("1"), "2026-12-23", { root: "0", links: [] })).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(root, cr([g1, g1, g1, g1]), call("1"), "2026-12-23", { root: "0", links: ["0", "0", "0", "0"] })).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(root, cr([g1]), call("1"), "2026-12-23", { root: "0", links: [] })).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(root, cr([g1]), call("1"), "2026-12-23", { root: "0", links: ["many"] })).toMatchObject({ decision: "deny" });
-    expect(decideChain(root, cr([{ actions: ["refund"], limit: [] }]), call("1"), "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(root, cr([{ actions: ["refund"], limits: [{ action: "refund", currency: "USD", max_per_day: "1.123456789" }] }]), call("1"), "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(undefined as any, cr([g1]), call("1"), "2026-12-23", zero)).toMatchObject({ decision: "deny" });
-    expect(decideChain(root, cr("x" as any), call("1"), "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(root, cr([]), call("1"), DAY, { root: "0", links: [] })).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(root, cr([g1, g1, g1, g1]), call("1"), DAY, { root: "0", links: ["0", "0", "0", "0"] })).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(root, cr([g1]), call("1"), DAY, { root: "0", links: [] })).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(root, cr([g1]), call("1"), DAY, { root: "0", links: ["many"] })).toMatchObject({ decision: "deny" });
+    expect(dc(root, cr([{ actions: ["refund"], limit: [] }]), call("1"), DAY, zero)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(root, cr([{ actions: ["refund"], limits: [{ action: "refund", currency: "USD", max_per_day: "1.123456789" }] }]), call("1"), DAY, zero)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(dc(undefined as any, cr([g1]), call("1"), DAY, zero)).toMatchObject({ decision: "deny" });
+    expect(dc(root, cr("x" as any), call("1"), DAY, zero)).toMatchObject({ decision: "deny", code: "internal_error" });
   });
 
   test("intersection: a sum that is not a plain decimal is refused (an empty string or a minus sign would read as less spent)", () => {
     const r = grantAsMandate({ actions: ["pay"], limits: [{ action: "pay", currency: "USD", max_per_day: "100" }] });
     const g: Grant = { actions: ["pay"], limits: [{ action: "pay", currency: "USD", max_per_day: "100" }] };
     const pay: ActInput = { action: "pay", amount: "60", currency: "USD" };
-    expect(decideChain(r, cr([g]), pay, "2026-12-23", { root: "60", links: ["0"] })).toMatchObject({ decision: "deny", layer: "root" });
+    expect(dc(r, cr([g]), pay, DAY, { root: "60", links: ["0"] })).toMatchObject({ decision: "deny", layer: "root" });
     for (const s of ["", " ", "\n", "-5", "1e3", "60.", ".5"]) {
-      expect([s, decideChain(r, cr([g]), pay, "2026-12-23", { root: s, links: ["0"] }).code]).toEqual([s, "internal_error"]);
-      expect([s, decideChain(r, cr([g]), pay, "2026-12-23", { root: "0", links: [s] }).decision]).toEqual([s, "deny"]);
+      expect([s, dc(r, cr([g]), pay, DAY, { root: s, links: ["0"] }).code]).toEqual([s, "internal_error"]);
+      expect([s, dc(r, cr([g]), pay, DAY, { root: "0", links: [s] }).decision]).toEqual([s, "deny"]);
     }
   });
 
   test("intersection: an action the root marks signed_only is denied for a delegate", () => {
     const so = { ...grantAsMandate({ actions: ["refund"] }), on_behalf: "deny" as const, on_behalf_actions: { refund: "signed_only" as const } };
-    expect(decideChain(so, cr([{ actions: ["refund"] }]), { action: "refund" }, "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "delegation_denied" });
+    expect(dc(so, cr([{ actions: ["refund"] }]), { action: "refund" }, DAY, zero)).toMatchObject({ decision: "deny", code: "delegation_denied" });
   });
 
   test("intersection: an expired root mandate denies every delegated call", () => {
-    expect(decideChain({ ...root, expires: "2026-12-22" }, cr([g1]), call("5.00"), "2026-12-23", zero)).toMatchObject({ decision: "deny", layer: "root" });
+    expect(dc({ ...root, expires: "2026-12-22" }, cr([g1]), call("5.00"), DAY, zero)).toMatchObject({ decision: "deny", layer: "root" });
   });
 
   test("grantAsMandate refuses a malformed grant", () => {
@@ -432,7 +437,7 @@ describe("property tests (seeded, no dependency)", () => {
         for (let k = 0; k < 40; k++) {
           const c = k % 2 ? genCallFor(r, pick(r, [root, ...grants])) : genCall(r);
           const spent = { root: c.spent, links: grants.map(() => pick(r, ["0", "10", "49.99", "100"])) };
-          const d = decideChain(rootMandate, cr(grants), c.input, "2026-12-23", spent);
+          const d = dc(rootMandate, cr(grants), c.input, DAY, spent);
           const each = [decide(rootMandate, c.input, "2026-12-23", spent.root).decision, ...mandates.map((m, j) => decide(m, c.input, "2026-12-23", spent.links[j]).decision)];
           cases++;
           if (d.decision === "allow") allow++;
@@ -479,7 +484,7 @@ describe("property tests (seeded, no dependency)", () => {
           const ranks = layers.map((g) => RANK[decideGrant(g, c)]);
           for (let a = 1; a < ranks.length; a++) if (ranks[a]! < ranks[a - 1]!) throw new Error(`seed ${seed} chain ${i}: layer ${a} is less strict than layer ${a - 1}\ncall ${JSON.stringify(c)}\nlayers ${JSON.stringify(layers)}`);
           // res is the checked result of verifyChain itself, not a test stand-in
-          const d = decideChain(grantAsMandate(rootGrant), res, c.input, "2026-12-23", { root: c.spent, links: grants.map(() => c.spent) });
+          const d = dc(grantAsMandate(rootGrant), res, c.input, DAY, { root: c.spent, links: grants.map(() => c.spent) });
           // With equal sums the leaf alone decides: the chain result is the leaf's decision.
           expect(RANK[d.decision]).toBe(ranks[ranks.length - 1]!);
           if (RANK[d.decision] < ranks[0]!) throw new Error("the chain allows what the root mandate denies");

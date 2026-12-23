@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certSha, issueIntoState, verifyCert, type AgentCert, type Check } from "../src/agentcert";
+import { buildRequest, certSha, issueIntoState, type AgentCert, type Check } from "../src/agentcert";
 import { CHAIN_TYPE, DelegationError, linkSha, signLink, verifiedRoot, verifyChain, type DelegationLink, type Grant, type LinkInput } from "../src/delegation";
 import { delegate, refreshRevocations, statePaths, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sealWith, type SigningKey } from "../src/keys";
@@ -86,17 +86,16 @@ const sub3 = mk("buyer.s1.s2.s3");
 const gw: Party = { agent: "agent:acme.example/gateway", pub: gateway.publicPem, priv: privateKeyFromPem(gateway.privatePem) };
 const foreign: Party = { ...mk("x"), agent: "agent:other.example/buyer.s1" };
 
-// The certificate check that a verifier runs first (verify.ts does the same with the registry's documents).
-const certCheck = (c: AgentCert) =>
-  verifyCert(c, {
-    roots: [root.publicPem],
-    issuer: JSON.parse(readFileSync(statePaths(state).issuer, "utf8")) as IssuerDoc,
-    revoked: JSON.parse(readFileSync(statePaths(state).revoked, "utf8")) as RevocationList,
-    log: readFileSync(statePaths(state).log, "utf8").split("\n").filter(Boolean),
-    domainSerials: [c.serial],
-    on: "2026-12-23",
-  });
-const view = verifiedRoot(cert, certCheck(cert), policy);
+// The documents a verifier holds: verifiedRoot runs the certificate check on them itself.
+const rootCheck = (c: AgentCert, now: string) => ({
+  roots: [root.publicPem],
+  issuer: JSON.parse(readFileSync(statePaths(state).issuer, "utf8")) as IssuerDoc,
+  revoked: JSON.parse(readFileSync(statePaths(state).revoked, "utf8")) as RevocationList,
+  log: readFileSync(statePaths(state).log, "utf8").split("\n").filter(Boolean),
+  domainSerials: [c.serial],
+  now: new Date(now),
+});
+const view = verifiedRoot(cert, rootCheck(cert, "2026-12-23T10:01:00Z"), policy);
 const audience = keyFingerprint(gateway.publicPem);
 const T0 = new Date("2026-12-23T10:00:00Z");
 const NOW = "2026-12-23T10:01:00Z";
@@ -134,7 +133,7 @@ function add(file: string, links: DelegationLink[], note: string, o: { now?: str
   w(file, chainFile(links, o.cert));
   let rootOk: ReturnType<typeof verifiedRoot>;
   try {
-    rootOk = verifiedRoot(o.cert ?? cert, certCheck(o.cert ?? cert), policy);
+    rootOk = verifiedRoot(o.cert ?? cert, rootCheck(o.cert ?? cert, o.now ?? NOW), policy);
   } catch (e) {
     if (!(e instanceof DelegationError)) throw e;
     manifest.push({ file, now: o.now ?? NOW, valid: false, codes: [e.code], stage: "root", note });

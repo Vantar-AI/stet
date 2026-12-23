@@ -20,20 +20,17 @@ import {
   decideChain,
   grantAsMandate,
   grantFromSummary,
-  uncheckedChainForTestsOnly,
-  unverifiedRootForTestsOnly,
-  verifiedRoot,
   signLink,
   verifyChain,
   type DelegationLink,
   type Grant,
 } from "../src/delegation";
-import type { CertCheck } from "../src/agentcert";
 import { compressedP256 } from "./helpers/delegation-crosscheck";
-import { BASE_GRANT, HOUR, T0, at, audienceOf, chain, cr, link, party, resign, vr, world } from "./helpers/delegation";
+import { BASE_GRANT, HOUR, T0, at, audienceOf, chain, cr, link, md, party, resign, vr, world } from "./helpers/delegation";
 
 const codes = (r: { problems: { code: string }[] }) => [...new Set(r.problems.map((p) => p.code))];
 const ctx = { now: at(60) };
+const DAY = at(60);
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 const code = (f: () => unknown): string => {
   try {
@@ -407,8 +404,8 @@ describe("chain verification", () => {
   test("expiry: a link is good until not_after and not one millisecond longer (no grace)", () => {
     const w = world();
     const links = chain(w, 1);
-    expect(verifyChain(vr(w.root), links, { now: new Date(T0.getTime() + HOUR) }).valid).toBe(true);
-    const r = verifyChain(vr(w.root), links, { now: new Date(T0.getTime() + HOUR + 1) });
+    expect(verifyChain(vr(w.root, new Date(T0.getTime() + HOUR)), links, { now: new Date(T0.getTime() + HOUR) }).valid).toBe(true);
+    const r = verifyChain(vr(w.root, new Date(T0.getTime() + HOUR + 1)), links, { now: new Date(T0.getTime() + HOUR + 1) });
     expect(codes(r)).toEqual(["delegation_expired"]);
     expect(r.valid).toBe(false);
   });
@@ -417,8 +414,8 @@ describe("chain verification", () => {
     const w = world();
     const l1 = link(w, w.agent, w.subs[0]!, undefined, { ttlMs: 600_000 });
     const l2 = link(w, w.subs[0]!, w.subs[1]!, l1, { ttlMs: 300_000 });
-    expect(verifyChain(vr(w.root), [l1, l2], { now: at(200) }).valid).toBe(true);
-    const r = verifyChain(vr(w.root), [l1, l2], { now: at(700) });
+    expect(verifyChain(vr(w.root, at(200)), [l1, l2], { now: at(200) }).valid).toBe(true);
+    const r = verifyChain(vr(w.root, at(700)), [l1, l2], { now: at(700) });
     expect(codes(r)).toEqual(["delegation_expired"]);
     expect(r.problems.map((p) => p.link)).toEqual([1, 2]);
   });
@@ -426,8 +423,8 @@ describe("chain verification", () => {
   test("clock: a link is not used before not_before, with 60 seconds of allowed clock difference", () => {
     const w = world();
     const l = link(w, w.agent, w.subs[0]!, undefined, { notBefore: at(600) });
-    expect(codes(verifyChain(vr(w.root), [l], { now: at(539) }))).toEqual(["delegation_not_yet_valid"]);
-    expect(verifyChain(vr(w.root), [l], { now: at(540) }).valid).toBe(true);
+    expect(codes(verifyChain(vr(w.root, at(539)), [l], { now: at(539) }))).toEqual(["delegation_not_yet_valid"]);
+    expect(verifyChain(vr(w.root, at(540)), [l], { now: at(540) }).valid).toBe(true);
   });
 
   test("clock: verifyChain needs the time of the check", () => {
@@ -454,9 +451,9 @@ describe("chain verification", () => {
     const w = world();
     const l = link(w, w.agent, w.subs[0]!, undefined);
     const empty = resign(w.agent, l, (x) => (x.not_after = x.not_before));
-    expect(codes(verifyChain(vr(w.root), [empty], { now: T0 }))).toEqual(["delegation_window"]);
+    expect(codes(verifyChain(vr(w.root, T0), [empty], { now: T0 }))).toEqual(["delegation_window"]);
     const backwards = resign(w.agent, l, (x) => (x.not_after = "2026-12-23T09:00:00Z"));
-    expect(codes(verifyChain(vr(w.root), [backwards], { now: T0 }))).toContain("delegation_window");
+    expect(codes(verifyChain(vr(w.root, T0), [backwards], { now: T0 }))).toContain("delegation_window");
     const backdated = resign(w.agent, l, (x) => (x.not_before = "2026-12-23T09:59:59Z"));
     expect(codes(verifyChain(vr(w.root), [backdated], ctx))).toEqual(["delegation_window"]);
   });
@@ -470,19 +467,19 @@ describe("chain verification", () => {
     expect(codes(verifyChain(vr(w.root), [l1, late], ctx))).toEqual(["delegation_window"]);
     const l1b = link(w, w.agent, w.subs[0]!, undefined, { notBefore: at(120) });
     const early = link(w, w.subs[0]!, w.subs[1]!, l1b, { notBefore: at(60), ttlMs: 600_000 });
-    expect(codes(verifyChain(vr(w.root), [l1b, early], { now: at(130) }))).toEqual(["delegation_window"]);
+    expect(codes(verifyChain(vr(w.root, at(130)), [l1b, early], { now: at(130) }))).toEqual(["delegation_window"]);
   });
 
   test("window: a link must lie inside the root certificate's not_before to expires days", () => {
     const w = world();
     const lastDay = new Date("2027-03-01T23:30:00Z");
     const inside = link(w, w.agent, w.subs[0]!, undefined, { ttlMs: 29 * 60_000 }, lastDay);
-    expect(verifyChain(vr(w.root), [inside], { now: lastDay }).valid).toBe(true);
+    expect(verifyChain(vr(w.root, lastDay), [inside], { now: lastDay }).valid).toBe(true);
     const past = link(w, w.agent, w.subs[0]!, undefined, { ttlMs: 30 * 60_000 }, lastDay);
     expect(past.not_after).toBe("2027-03-02T00:00:00Z");
-    expect(codes(verifyChain(vr(w.root), [past], { now: lastDay }))).toEqual(["delegation_window"]);
+    expect(codes(verifyChain(vr(w.root, lastDay), [past], { now: lastDay }))).toEqual(["delegation_window"]);
     const before = link(w, w.agent, w.subs[0]!, undefined, {}, new Date("2026-11-30T23:30:00Z"));
-    expect(codes(verifyChain(vr(w.root), [before], { now: new Date("2026-11-30T23:40:00Z") }))).toEqual(["delegation_window"]);
+    expect(codes(verifyChain(vr(w.root, new Date("2026-11-30T23:40:00Z")), [before], { now: new Date("2026-11-30T23:40:00Z") }))).toEqual(["delegation_window"]);
   });
 
   test("links: more than 3 links, or none, is refused", () => {
@@ -800,86 +797,10 @@ describe("review findings (independent review of PR 1)", () => {
   });
 });
 
-describe("verifiedRoot (review X-003)", () => {
+// verifiedRoot itself (the certificate check, the documents, the times) is tested in test/delegation-root.test.ts
+// with a real test issuer. Here: what verifyChain does with a root.
+describe("the root of a chain (review X-003, Y-002)", () => {
   const w = world();
-  const cert: any = {
-    v: 1,
-    type: "stet-agent-cert",
-    serial: "sac_2026_000123",
-    level: "verified",
-    agent: { id: w.agent.agent, receipt_key: w.agent.pub, gateway_key: w.gateway.pub, autonomy: "acts_alone" },
-    operator: { name: "Acme", domain: "acme.com" },
-    mandate: { summary: { actions: ["refund", "search"], limits: BASE_GRANT.limits, human_approval_over: "25.00 USD" }, sha256: sha("m"), format: "stet-mandate-v1" },
-    checks: [],
-    auditor: { id: "auditor:stet", license: null },
-    issued: "2026-12-01T12:00:00.000Z",
-    not_before: "2026-12-01",
-    expires: "2027-03-01",
-    issuer: { name: "Stet", key_id: "k" },
-    sig: "AAAA", // made up: this code never checks it, the certificate check does
-  };
-  // What verifyCert returns for a certificate that is valid, with the revocation list read and fresh.
-  const good: CertCheck = { valid: true, status: "certified", label: "Stet Verified", serial: cert.serial, level: "verified", agent: cert.agent.id, reasons: [], details: [], warnings: [] } as unknown as CertCheck;
-
-  test("root: the view takes the certificate hash, the mandate hash, the keys and the days from the certificate", () => {
-    const r = verifiedRoot(cert, good, { max_ttl: "1h" });
-    expect(r).toEqual({ serial: cert.serial, cert_sha256: sha(canonical(cert)), mandate_sha256: sha("m"), agent: w.agent.agent, operator_domain: "acme.com", receipt_key: w.agent.pub, gateway_key: w.gateway.pub, not_before: "2026-12-01", expires: "2027-03-01", summary: cert.mandate.summary, policy: { max_depth: 1, max_ttl: "1h" } } as any);
-    expect(verifiedRoot(cert, good).policy).toBeUndefined();
-    expect(keyFingerprint(r.gateway_key!)).toBe(w.gateway.fp);
-  });
-
-  test("root: a certificate with hidden fields, or without a mandate summary, cannot be a root", () => {
-    expect(code(() => verifiedRoot({ ...cert, _sd: ["abc"], sd_alg: "sha-256" }, good))).toBe("delegation_parent_hidden");
-    expect(code(() => verifiedRoot({ ...cert, mandate: { sha256: sha("m"), format: "other" } }, good))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(null as any, good))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, good, { max_ttl: "99h" }))).toBe("delegation_not_allowed");
-  });
-
-  test("root: no root without the result of the certificate check", () => {
-    expect(code(() => verifiedRoot(cert, undefined as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, null as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, {} as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, true as any))).toBe("delegation_root_invalid");
-  });
-
-  test("root: refused when the certificate check did not say valid", () => {
-    expect(code(() => verifiedRoot(cert, { ...good, valid: false, status: "invalid", reasons: ["bad_signature"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, valid: false, status: "invalid", reasons: ["revoked"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, valid: false, status: "invalid", reasons: ["superseded"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, valid: false, status: "invalid", reasons: ["expired"] } as any))).toBe("delegation_root_invalid");
-    // every field alone is not enough
-    expect(code(() => verifiedRoot(cert, { ...good, valid: false } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, status: "invalid" } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, reasons: ["status_unchecked"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, valid: "yes" } as any))).toBe("delegation_root_invalid");
-  });
-
-  test("root: a self-declared certificate (made-up signature, the caller's own policy) cannot carry a chain", () => {
-    const self = { ...cert, level: "self_declared" };
-    // what verifyCert says for a self-declared certificate whose mandate signature holds
-    const selfCheck = { ...good, valid: false, status: "self_declared", level: "self_declared", reasons: ["self_declared"] };
-    expect(code(() => verifiedRoot(self, selfCheck as any, { max_depth: 3, max_ttl: "24h" }))).toBe("delegation_root_invalid");
-    // also when a caller's check result claims valid
-    expect(code(() => verifiedRoot(self, { ...good, level: "self_declared" } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(self, good))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, status: "self_declared" } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot({ ...cert, level: "gold" }, { ...good, level: "gold" } as any))).toBe("delegation_root_invalid");
-  });
-
-  test("root: refused when the revocation status was not checked or is stale", () => {
-    expect(code(() => verifiedRoot(cert, { ...good, warnings: ["revocation not checked"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, warnings: ["status_stale: the revocation list was due for an update at 2026-12-02T12:00:00.000Z; a newer revocation may be missing"] } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, warnings: undefined } as any))).toBe("delegation_root_invalid");
-    // another warning does not stop a chain
-    expect(verifiedRoot(cert, { ...good, warnings: ["trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root"] } as any).serial).toBe(cert.serial);
-  });
-
-  test("root: the check result must be for this certificate", () => {
-    expect(code(() => verifiedRoot(cert, { ...good, serial: "sac_2026_000999" } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, serial: undefined } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, agent: "agent:acme.com/treasury" } as any))).toBe("delegation_root_invalid");
-    expect(code(() => verifiedRoot(cert, { ...good, level: "audited" } as any))).toBe("delegation_root_invalid");
-  });
 
   test("verifyChain takes only a root that verifiedRoot made: a plain object, also a copy of a verified root, is refused", () => {
     const links = chain(w, 1);
@@ -888,35 +809,48 @@ describe("verifiedRoot (review X-003)", () => {
     expect(codes(verifyChain(w.root as any, links, ctx))).toEqual(["delegation_root_invalid"]);
     expect(codes(verifyChain({ ...ok } as any, links, ctx))).toEqual(["delegation_root_invalid"]);
     expect(codes(verifyChain(JSON.parse(JSON.stringify(ok)), links, ctx))).toEqual(["delegation_root_invalid"]);
+    expect(codes(verifyChain(structuredClone(ok), links, ctx))).toEqual(["delegation_root_invalid"]);
     expect(codes(verifyChain(Object.create(ok), links, ctx))).toEqual(["delegation_root_invalid"]);
     expect(codes(verifyChain(new Proxy(ok, {}) as any, links, ctx))).toEqual(["delegation_root_invalid"]);
     for (const x of [null, undefined, "root", 7, []]) expect(codes(verifyChain(x as any, links, ctx))).toEqual(["delegation_root_invalid"]);
   });
 
-  test("a verified root cannot be changed after it was made", () => {
-    const r = verifiedRoot(cert, good, { max_depth: 1, max_ttl: "1h" });
+  test("a root cannot be changed after it was made", () => {
+    const r = vr({ ...w.root, policy: { max_depth: 1, max_ttl: "1h" } });
     expect(Object.isFrozen(r) && Object.isFrozen(r.summary) && Object.isFrozen(r.summary.actions) && Object.isFrozen(r.policy)).toBe(true);
     expect(() => ((r as any).policy = { max_depth: 3, max_ttl: "24h" })).toThrow();
+    expect(() => ((r as any).checked_at = "2099-01-01T00:00:00.000Z")).toThrow();
     expect(() => (r.summary.actions as string[]).push("wire")).toThrow();
-    // and it is a copy: a later change of the certificate object does not reach it
-    const c2 = clone(cert);
-    const r2 = verifiedRoot(c2, good);
-    c2.mandate.summary.actions.push("wire");
-    expect(r2.summary.actions).toEqual(["refund", "search"]);
   });
 
-  test("the test-only makers refuse outside test mode", () => {
-    const env = { n: process.env.NODE_ENV, s: process.env.STET_TEST };
-    try {
-      process.env.NODE_ENV = "production";
-      delete process.env.STET_TEST;
-      expect(code(() => unverifiedRootForTestsOnly(w.root))).toBe("delegation_root_invalid");
-      expect(code(() => uncheckedChainForTestsOnly([BASE_GRANT]))).toBe("delegation_bad_format");
-    } finally {
-      process.env.NODE_ENV = env.n;
-      if (env.s !== undefined) process.env.STET_TEST = env.s;
-    }
-    expect(unverifiedRootForTestsOnly(w.root).serial).toBe(w.root.serial);
+  test("a root whose check time cannot be read is refused", () => {
+    const links = chain(w, 1);
+    for (const t of ["", "yesterday", "2026-12-23", "2026-12-23T10:01:00Z", 5, null]) expect([String(t), codes(verifyChain(vr({ ...w.root, checked_at: t }), links, ctx))]).toEqual([String(t), ["delegation_root_invalid"]]);
+  });
+
+  test("the label rule and the 64 character limit: a root name of 63 or 64 characters cannot delegate, 3 links need at most 58", () => {
+    const run = (len: number, n: 1 | 2 | 3) => {
+      const name = "b".repeat(len);
+      const w2 = world();
+      const agent = { ...w2.agent, agent: `agent:acme.com/${name}` };
+      const ids = [`${agent.agent}.a`, `${agent.agent}.a.b`, `${agent.agent}.a.b.c`];
+      const root = { ...w2.root, agent: agent.agent };
+      const out: DelegationLink[] = [];
+      const signers = [agent, { ...w2.subs[0]!, agent: ids[0]! }, { ...w2.subs[1]!, agent: ids[1]! }];
+      try {
+        for (let i = 0; i < n; i++) out.push(link({ ...w2, root }, signers[i]!, { ...w2.subs[i]!, agent: ids[i]! }, out[i - 1]));
+      } catch (e) {
+        return e instanceof DelegationError ? e.code : "other";
+      }
+      return verifyChain(vr(root), out, ctx).valid ? "valid" : codes(verifyChain(vr(root), out, ctx)).join();
+    };
+    expect(run(62, 1)).toBe("valid");
+    expect(run(63, 1)).not.toBe("valid");
+    expect(run(64, 1)).not.toBe("valid");
+    expect(run(60, 2)).toBe("valid");
+    expect(run(61, 2)).not.toBe("valid");
+    expect(run(58, 3)).toBe("valid");
+    expect(run(59, 3)).not.toBe("valid");
   });
 });
 
@@ -1051,19 +985,19 @@ describe("review round 2 (X-004 to X-007)", () => {
 
   test("X-007: decideChain takes only a valid result of verifyChain", () => {
     const w = world();
-    const mandate = grantAsMandate(grantFromSummary(w.root.summary));
+    const mandate = md(grantAsMandate(grantFromSummary(w.root.summary)));
     const call = { action: "refund", amount: "5.00", currency: "USD" };
     const spent = { root: "0", links: ["0"] };
     const r = verifyChain(vr(w.root), chain(w, 1), ctx);
-    expect(decideChain(mandate, r, call, "2026-12-23", spent)).toMatchObject({ decision: "allow", decisions: ["allow", "allow"] });
+    expect(decideChain(mandate, r, call, DAY, spent)).toMatchObject({ decision: "allow", decisions: ["allow", "allow"] });
     // loose grants, a copy of a result, a hand-made result, and an invalid result are all refused
-    expect(decideChain(mandate, [BASE_GRANT] as any, call, "2026-12-23", spent)).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(mandate, { ...r } as any, call, "2026-12-23", spent)).toMatchObject({ decision: "deny", code: "internal_error" });
-    expect(decideChain(mandate, { valid: true, problems: [], links: [], grants: [BASE_GRANT], effective: BASE_GRANT }, call, "2026-12-23", spent)).toMatchObject({ decision: "deny", code: "internal_error" });
-    const expired = verifyChain(vr(w.root), chain(w, 1), { now: at(2 * 3600) });
+    expect(decideChain(mandate, [BASE_GRANT] as any, call, DAY, spent)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(decideChain(mandate, { ...r } as any, call, DAY, spent)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(decideChain(mandate, { valid: true, problems: [], links: [], grants: [BASE_GRANT], effective: BASE_GRANT }, call, DAY, spent)).toMatchObject({ decision: "deny", code: "internal_error" });
+    const expired = verifyChain(vr(w.root, at(2 * 3600)), chain(w, 1), { now: at(2 * 3600) });
     expect(expired.valid).toBe(false);
-    expect(decideChain(mandate, expired, call, "2026-12-23", spent)).toMatchObject({ decision: "deny", code: "internal_error" });
-    for (const x of [null, undefined, "x", 1]) expect(decideChain(mandate, x as any, call, "2026-12-23", spent)).toMatchObject({ decision: "deny", code: "internal_error" });
+    expect(decideChain(mandate, expired, call, DAY, spent)).toMatchObject({ decision: "deny", code: "internal_error" });
+    for (const x of [null, undefined, "x", 1]) expect(decideChain(mandate, x as any, call, DAY, spent)).toMatchObject({ decision: "deny", code: "internal_error" });
   });
 });
 

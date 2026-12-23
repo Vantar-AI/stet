@@ -6,15 +6,16 @@
 // SECURITY CODE (rope 1): these checks will decide whether a sub-agent's call may run. Everything fails closed:
 // what the code cannot read or cannot decide is refused. No file access, no network, no new crypto.
 import { createPublicKey, randomBytes } from "node:crypto";
-import { decide, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
-import { certSha, type AgentCert, type CertCheck, type MandateLimit, type MandateSummary } from "./agentcert";
+import { decide, mandateFromBytes, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
+import { certSha, verifyCert, type AgentCert, type MandateLimit, type MandateSummary } from "./agentcert";
 import { parseTtl } from "./approval";
 import { checkArgs, parseArgRules, type ArgRule, type ArgRules } from "./argrules";
 import { compareDecimal } from "./deal";
+import { deepFreeze, isMarkedChain, isMarkedRoot, markChain, markMandate, markRoot, markedMandateSha } from "./delegation-internal";
+import { logHeadProblem, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { limitsProblems, parseApproval } from "./mandate";
 import { AGENT_RE, isSignedOnly } from "./onbehalf";
-import { testMode } from "./spec";
 import { parseStrictJson } from "./strict-json";
 
 export const LINK_TYPE = "stet-delegation";
@@ -25,6 +26,8 @@ export const MAX_WINDOW_MS = 24 * 3600 * 1000;
 export const MAX_LINK_BYTES = 64 * 1024; // the canonical JSON of one link
 export const MAX_CHAIN_BYTES = 256 * 1024; // a chain file
 /** A link may be used this long before its not_before (clocks differ). There is no grace after not_after. */
+/** How old the certificate check of a root may be when a chain is checked or used: the status max age (killswitch.ts). */
+export const MAX_ROOT_AGE_S = 300;
 export const CLOCK_SKEW_MS = 60 * 1000;
 const MIN_TTL_MS = 30 * 1000;
 const MAX_ACTIONS = 1000;
@@ -150,14 +153,6 @@ function keyIdentity(pem: string): string {
 function delegateIdProblem(delegator: string, delegate: string): string | undefined {
   if (typeof delegator !== "string" || typeof delegate !== "string" || !delegate.startsWith(`${delegator}.`) || !LABEL_RE.test(delegate.slice(delegator.length + 1)) || !AGENT_RE.test(delegate)) return `the delegate id must be the delegator's id, a dot and one label (${delegator}.<label>, the label 1 to 32 characters of a-z, 0-9, _ and -, and the whole name at most 64 characters)`;
   return undefined;
-}
-
-function deepFreeze<T>(v: T): T {
-  if (v && typeof v === "object" && !Object.isFrozen(v)) {
-    Object.freeze(v);
-    for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k]);
-  }
-  return v;
 }
 
 // ---------- the grant ----------
@@ -435,7 +430,7 @@ export interface ChainSpent {
 }
 
 export type ChainDecided = Omit<Decided, "code"> & {
-  code?: "internal_error" | "mandate_deny" | "delegation_denied";
+  code?: "internal_error" | "mandate_deny" | "delegation_denied" | "delegation_expired";
   /** Which layer gave the strictest decision: the root mandate, or the link at this position (1-based). */
   layer?: "root" | number;
   /** The decision of each layer: the root mandate first, then every link. */
@@ -444,16 +439,29 @@ export type ChainDecided = Omit<Decided, "code"> & {
 
 /**
  * The decision for one call of a delegate: the root mandate and every link's grant must allow it (DELEGATION.md,
- * "Run-time intersection"). `chain` is the valid result of verifyChain for this call's chain (its `grants`). Each layer is asked with its own sum; the strictest answer wins, the earliest layer on a
+ * "Run-time intersection"). `root` is the mandate that rootMandate made from the mandate bytes; `chain` is the valid
+ * result of verifyChain for this call's chain (its `grants`); `now` is the time of the call. A result is refused for
+ * another mandate than its root's, after its first link ends, and when the root's certificate check is too old. Each layer is asked with its own sum; the strictest answer wins, the earliest layer on a
  * tie. Every layer is asked, so a subset rule that missed a widening would not let a call through.
  * NOT checked here (PR 3 must): that a link's sum is at most the sum of the layer above (sums over the whole
  * subtree), and the call request. Never throws; any failure is deny.
  */
-export function decideChain(root: MandateDoc, chain: ChainResult, a: ActInput, on: string, spent: ChainSpent): ChainDecided {
+export function decideChain(root: MandateDoc, chain: ChainResult, a: ActInput, now: Date, spent: ChainSpent): ChainDecided {
   const fail = (why: string): ChainDecided => ({ decision: "deny", code: "internal_error", why: `the delegation check failed (${why}): denied`, decisions: [] });
   try {
     // Only the result of verifyChain, and only a valid one: the grants are the checked copy, not a caller's list.
-    if (!isObj(chain) || !VALID_CHAINS.has(chain) || chain.valid !== true || chain.problems.length !== 0) return fail("the chain is not a valid result of verifyChain");
+    if (!isObj(chain) || !isMarkedChain(chain) || chain.valid !== true || chain.problems.length !== 0) return fail("the chain is not a valid result of verifyChain");
+    // Only the mandate that the chain hangs on: the document rootMandate made from the bytes with the root's mandate hash.
+    const mandateSha = markedMandateSha(root);
+    if (mandateSha === undefined) return fail("the root mandate was not made by rootMandate");
+    if (typeof chain.mandate_sha256 !== "string" || mandateSha !== chain.mandate_sha256) return fail("the root mandate is not the mandate of the chain's root certificate (another sha256)");
+    // The result holds for a time only: until the first link ends, and while the root's certificate check is fresh.
+    const t = now instanceof Date ? now.getTime() : NaN;
+    if (Number.isNaN(t)) return fail("the time of the call is missing (now)");
+    const until = Math.min(timeMs(chain.valid_until) ?? NaN, timeMs(chain.root_fresh_until) ?? NaN);
+    if (Number.isNaN(until)) return fail("the chain result holds no time");
+    if (t > until) return { decision: "deny", code: "delegation_expired", why: `the chain result is no longer good (links until ${chain.valid_until}, root check fresh until ${chain.root_fresh_until}): check the chain again`, decisions: [] };
+    const on = new Date(t).toISOString().slice(0, 10); // UTC day, as today() in spec.ts
     const grants = chain.grants;
     if (!Array.isArray(grants) || grants.length < 1 || grants.length > MAX_LINKS) return fail(`a chain has 1 to ${MAX_LINKS} links`);
     const isSum = (x: unknown) => typeof x === "string" && SUM_RE.test(x);
@@ -737,76 +745,115 @@ export interface ChainRoot {
   expires: string; // YYYY-MM-DD, the last valid day
   summary: MandateSummary; // the root mandate summary, with every field disclosed
   policy?: DelegationPolicy; // the root mandate's opt-in. Absent: no delegation
+  checked_at: string; // ISO time of the certificate check that made this root (RootCheck.now)
 }
 
-const VERIFIED_ROOTS = new WeakSet<object>();
-const VALID_CHAINS = new WeakSet<object>();
 declare const verifiedRootBrand: unique symbol;
 /** A ChainRoot that verifiedRoot made. verifyChain accepts nothing else. */
 export type VerifiedRoot = ChainRoot & { readonly [verifiedRootBrand]: true };
 
-function brandRoot(view: ChainRoot): VerifiedRoot {
-  const copy = deepFreeze(JSON.parse(JSON.stringify(view)) as ChainRoot);
-  VERIFIED_ROOTS.add(copy);
-  return copy as VerifiedRoot;
+/**
+ * The documents for the certificate check of a root, all required: the trust roots, the issuer document, the signed
+ * revocation list, the issuance log, and the time of the check. The caller reads them (registry, cache, files); this
+ * module reads no file and no network.
+ */
+export interface RootCheck {
+  roots: string[];
+  rootsSource?: "pinned" | "override";
+  issuer: IssuerDoc;
+  revoked: RevocationList;
+  log: string[];
+  domainSerials?: string[]; // serials listed at the operator's domain, when the caller has them
+  now: Date;
 }
 
 /**
- * The only way to a root that verifyChain accepts. `check` is the result of the certificate check for exactly this
- * certificate (verifyCert, with the issuer document, the revocation list and the log; at an enforcement point the
- * status check on top). It is refused unless: the check says valid and "certified"; the certificate is not
- * self-declared; the check names this serial and agent; the revocation list was read and is not stale. Revocation and
- * supersession (a renewed certificate) come from that check result: this code does not read a registry.
+ * The only way to a root that verifyChain accepts. It runs the certificate check ITSELF (verifyCert) on the documents
+ * it is given, and takes no result from its caller. It decides from facts it has established, never from the absence
+ * of a warning:
+ *   1. status checked: the revocation list is signed by a trusted key and matches the log head;
+ *   2. status fresh: the list was signed before `now`, and `now` is not after its next_update (a list without
+ *      next_update: signed at most 300 s before `now`);
+ *   3. log checked: the log verifies line by line, and it holds the issue or renew entry of exactly this certificate
+ *      (its hash). Supersession, log revocation and "not in the log" come only from the log;
+ *   4. the certificate check on these documents says valid and "certified" with no reason;
+ *   5. the level is verified or audited (never self_declared), and no field is hidden.
+ * The root holds `checked_at` (= now): verifyChain refuses it when it is older than 300 s.
  * `policy`: the mandate's `delegation` opt-in (until PR 2 puts it into the mandate and the certificate summary, the
- * caller passes it). Throws DelegationError.
+ * caller passes it). Throws DelegationError; never another error.
  */
-export function verifiedRoot(cert: AgentCert, check: CertCheck, policy?: unknown): VerifiedRoot {
+export function verifiedRoot(cert: AgentCert, o: RootCheck, policy?: unknown): VerifiedRoot {
   const no = (why: string): never => {
     throw new DelegationError("delegation_root_invalid", `the root certificate cannot carry a chain: ${why}`);
   };
-  if (!isObj(cert) || !isObj(cert.agent) || !isObj(cert.operator) || !isObj(cert.mandate)) return no("not an agent certificate");
-  if (!isObj(check) || !Array.isArray(check.reasons) || !Array.isArray(check.warnings)) return no("the result of the certificate check is missing");
-  if (check.valid !== true || check.status !== "certified" || check.reasons.length !== 0) no(`the certificate check did not say valid (${check.reasons.join(", ") || String(check.status)})`);
-  if (cert.level === "self_declared" || check.level === "self_declared" || (cert.level !== "verified" && cert.level !== "audited")) no("a self-declared certificate is not checked by an issuer");
-  if (check.serial !== cert.serial || check.agent !== cert.agent.id || check.level !== cert.level) no("the check result is for another certificate");
-  const unchecked = check.warnings.find((w) => typeof w !== "string" || w === "revocation not checked" || w.startsWith("status_stale") || w.startsWith("status_unchecked"));
-  if (unchecked !== undefined) no(`the revocation status was not checked (${String(unchecked).slice(0, 80)})`);
-  // With hidden fields the summary shown is not the whole mandate: a limit may be among the hidden ones.
-  if (own(cert, "_sd") || own(cert, "sd_alg")) throw new DelegationError("delegation_parent_hidden", "the root certificate has hidden fields: a chain needs the whole mandate summary");
-  if (!isObj(cert.mandate.summary)) return no("it has no mandate summary");
-  return brandRoot({
-    serial: cert.serial,
-    cert_sha256: certSha(cert),
-    mandate_sha256: cert.mandate.sha256,
-    agent: cert.agent.id,
-    operator_domain: cert.operator.domain,
-    receipt_key: cert.agent.receipt_key,
-    ...(cert.agent.gateway_key !== undefined ? { gateway_key: cert.agent.gateway_key } : {}),
-    not_before: cert.not_before,
-    expires: cert.expires,
-    summary: cert.mandate.summary,
-    ...(policy !== undefined ? { policy: parseDelegationPolicy(policy) } : {}),
-  });
+  try {
+    if (!isObj(cert) || !isObj(cert.agent) || !isObj(cert.operator) || !isObj(cert.mandate)) return no("not an agent certificate");
+    if (!isObj(o)) return no("the documents for the certificate check are missing");
+    const now = o.now instanceof Date ? o.now.getTime() : NaN;
+    if (Number.isNaN(now)) return no("the time of the check is missing (now)");
+    if (!Array.isArray(o.roots) || o.roots.length < 1 || !o.roots.every((r) => typeof r === "string")) return no("no trust root");
+    if (!isObj(o.issuer)) return no("no issuer document");
+    if (!isObj(o.revoked)) return no("no revocation list: the status cannot be checked");
+    if (!Array.isArray(o.log) || o.log.length < 1 || !o.log.every((l) => typeof l === "string")) return no("no issuance log: supersession and log revocation cannot be checked");
+    if (cert.level !== "verified" && cert.level !== "audited") return no("only a verified or audited certificate can be a root (a self-declared one is not checked by an issuer)");
+    // 1. status checked
+    const list = verifyRevocations(o.revoked, o.issuer, o.roots);
+    if (list.ok !== true) return no(`the revocation list does not verify (${list.why ?? "invalid"})`);
+    const head = logHeadProblem(o.revoked, o.log);
+    if (head !== undefined) return no(`the revocation list and the log do not match (${head})`);
+    // 2. status fresh
+    const signed = typeof o.revoked.updated === "string" ? Date.parse(o.revoked.updated) : NaN;
+    if (Number.isNaN(signed)) return no("the revocation list has no signing time");
+    if (signed > now + CLOCK_SKEW_MS) return no("the revocation list was signed after the time of the check");
+    if (o.revoked.next_update !== undefined) {
+      const due = typeof o.revoked.next_update === "string" ? Date.parse(o.revoked.next_update) : NaN;
+      if (Number.isNaN(due) || due <= signed) return no("the revocation list has a bad next_update");
+      if (now > due) return no(`the revocation list is stale (due for an update at ${o.revoked.next_update})`);
+    } else if (now - signed > MAX_ROOT_AGE_S * 1000) return no(`the revocation list has no next_update and is older than ${MAX_ROOT_AGE_S} s`);
+    // 3. log checked, and this certificate is in it
+    const log = verifyLog(o.log, o.issuer, o.roots);
+    if (log.ok !== true) return no("the issuance log does not verify");
+    const hash = certSha(cert);
+    if (!log.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === hash)) return no("the issuance log has no entry for this certificate");
+    // 4. the certificate check itself, on the same documents
+    const check = verifyCert(cert, { roots: o.roots, ...(o.rootsSource !== undefined ? { rootsSource: o.rootsSource } : {}), issuer: o.issuer, revoked: o.revoked, log: o.log, ...(o.domainSerials !== undefined ? { domainSerials: o.domainSerials } : {}), now: new Date(now), on: new Date(now).toISOString().slice(0, 10) });
+    if (check.valid !== true || check.status !== "certified" || check.reasons.length !== 0) return no(`the certificate check did not say valid (${check.reasons.join(", ") || String(check.status)})`);
+    // 5. With hidden fields the summary shown is not the whole mandate: a limit may be among the hidden ones.
+    if (own(cert, "_sd") || own(cert, "sd_alg")) throw new DelegationError("delegation_parent_hidden", "the root certificate has hidden fields: a chain needs the whole mandate summary");
+    if (!isObj(cert.mandate.summary)) return no("it has no mandate summary");
+    return markRoot<ChainRoot>({
+      serial: cert.serial,
+      cert_sha256: hash,
+      mandate_sha256: cert.mandate.sha256,
+      agent: cert.agent.id,
+      operator_domain: cert.operator.domain,
+      receipt_key: cert.agent.receipt_key,
+      ...(cert.agent.gateway_key !== undefined ? { gateway_key: cert.agent.gateway_key } : {}),
+      not_before: cert.not_before,
+      expires: cert.expires,
+      summary: cert.mandate.summary,
+      ...(policy !== undefined ? { policy: parseDelegationPolicy(policy) } : {}),
+      checked_at: new Date(now).toISOString(),
+    }) as VerifiedRoot;
+  } catch (e) {
+    if (e instanceof DelegationError) throw e;
+    return no(`the check failed (${errText(e)})`);
+  }
 }
 
 /**
- * TESTS ONLY. A root view built by hand, with NO certificate check behind it. Throws outside test mode (`bun test`
- * or STET_TEST=1). Never call it from a command, the gateway or a verifier.
+ * The root mandate for decideChain, parsed from the mandate's bytes (the same strict parser as `stet act check`). The
+ * document remembers the sha256 of those bytes: decideChain uses it only for a chain whose root certificate names
+ * that hash. Throws DelegationError.
  */
-export function unverifiedRootForTestsOnly(view: ChainRoot): VerifiedRoot {
-  if (!testMode()) throw new DelegationError("delegation_root_invalid", "unverifiedRootForTestsOnly works in test mode only");
-  return brandRoot(view);
-}
-
-/**
- * TESTS ONLY. A chain result for grants that no chain check has seen, to test decideChain alone. Throws outside test
- * mode. Never call it from a command, the gateway or a verifier.
- */
-export function uncheckedChainForTestsOnly(grants: Grant[]): ChainResult {
-  if (!testMode()) throw new DelegationError("delegation_bad_format", "uncheckedChainForTestsOnly works in test mode only");
-  const r: ChainResult = { valid: true, problems: [], links: [], grants: JSON.parse(JSON.stringify(grants)) as Grant[] };
-  VALID_CHAINS.add(r);
-  return r;
+export function rootMandate(bytes: Buffer | string): MandateDoc {
+  try {
+    const buf = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : bytes;
+    if (!Buffer.isBuffer(buf)) throw new Error("the mandate bytes are missing");
+    return markMandate(mandateFromBytes(buf, "the root mandate"), sha(buf));
+  } catch (e) {
+    throw new DelegationError("delegation_root_invalid", `the root mandate cannot be read: ${errText(e)}`);
+  }
 }
 
 // The fields of a certificate's mandate summary that this check knows (mandate.ts SUMMARY_KEYS). A summary with
@@ -827,6 +874,7 @@ function rootProblems(r: unknown): string[] {
   if (r.gateway_key !== undefined && (keyProblem(r.gateway_key) !== undefined || (!receiptBad && keyIdentity(r.gateway_key as string) === keyIdentity(r.receipt_key as string)))) p.push("gateway_key (the one normal SPKI form, and another key than the receipt key)");
   if (!isRealDate(r.not_before)) p.push("not_before");
   if (!isRealDate(r.expires)) p.push("expires");
+  if (typeof r.checked_at !== "string" || Number.isNaN(Date.parse(r.checked_at)) || new Date(Date.parse(r.checked_at)).toISOString() !== r.checked_at) p.push("checked_at");
   if (!isObj(r.summary) || !Array.isArray(r.summary.actions) || !r.summary.actions.every((a) => typeof a === "string")) p.push("summary (with every field disclosed)");
   return p;
 }
@@ -842,6 +890,8 @@ export interface VerifyContext {
   now: Date; // the time of the check (at an enforcement point: the call's started_at)
   /** At an enforcement point: the fingerprint of its own key. A chain for another point is refused. */
   executorKeySha256?: string;
+  /** Seconds the root's certificate check may be old. Default and maximum: 300 (MAX_ROOT_AGE_S). A caller may only lower it. */
+  maxRootAgeS?: number;
 }
 
 export interface ChainResult {
@@ -852,6 +902,12 @@ export interface ChainResult {
   effective?: Grant; // only when valid: the leaf link's grant
   /** Only when valid: the grant of every link in chain order, from the checked copy. decideChain reads these. */
   grants?: Grant[];
+  /** Only when valid: the lowest not_after of the links. After it decideChain refuses the result. */
+  valid_until?: string;
+  /** Only when valid: the root's checked_at plus the maximum root age. After it decideChain refuses the result. */
+  root_fresh_until?: string;
+  /** Only when valid: the mandate hash of the root certificate. decideChain takes only that mandate. */
+  mandate_sha256?: string;
 }
 
 /**
@@ -867,12 +923,14 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
   const problems: Problem[] = [];
   const infos: ChainResult["links"] = [];
   const bad = (code: DelegationCode, detail: string, link?: number, path?: string) => void problems.push({ code, ...(link !== undefined ? { link } : {}), ...(path !== undefined ? { path } : {}), detail });
-  const done = (grants?: Grant[]): ChainResult => {
-    const ok = problems.length === 0 && grants !== undefined && grants.length > 0;
+  let freshUntil: string | undefined;
+  const done = (checked?: DelegationLink[]): ChainResult => {
+    const ok = problems.length === 0 && checked !== undefined && checked.length > 0 && freshUntil !== undefined;
     if (!ok && problems.length === 0) problems.push({ code: "delegation_bad_format", detail: "the check ended without a result" });
-    const r: ChainResult = deepFreeze({ valid: ok, problems, links: infos, ...(ok ? { effective: grants![grants!.length - 1]!, grants } : {}) });
-    if (ok) VALID_CHAINS.add(r);
-    return r;
+    if (!ok) return deepFreeze<ChainResult>({ valid: false, problems, links: infos });
+    const grants = checked!.map((l) => l.grant);
+    const validUntil = checked!.reduce((a, l) => (Date.parse(l.not_after) < Date.parse(a) ? l.not_after : a), checked![0]!.not_after);
+    return markChain<ChainResult>({ valid: true, problems, links: infos, effective: grants[grants.length - 1]!, grants, valid_until: validUntil, root_fresh_until: freshUntil!, mandate_sha256: root.mandate_sha256 });
   };
   try {
     const now = ctx?.now instanceof Date ? ctx.now.getTime() : NaN;
@@ -916,8 +974,8 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
       return done();
     }
     // the root view: only one that verifiedRoot made
-    if (!isObj(root) || !VERIFIED_ROOTS.has(root)) {
-      bad("delegation_root_invalid", "the root was not made by verifiedRoot (the certificate check result is needed)");
+    if (!isObj(root) || !isMarkedRoot(root)) {
+      bad("delegation_root_invalid", "the root was not made by verifiedRoot (it runs the certificate check)");
       return done();
     }
     const rp = rootProblems(root);
@@ -925,6 +983,23 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
       bad("delegation_root_invalid", `the root view cannot be used: ${rp.join(", ")}`);
       return done();
     }
+    // the age of the root's certificate check: revocation is known only as of checked_at
+    const maxAge = ctx.maxRootAgeS === undefined ? MAX_ROOT_AGE_S : ctx.maxRootAgeS;
+    if (typeof maxAge !== "number" || !Number.isSafeInteger(maxAge) || maxAge < 1) {
+      bad("delegation_bad_format", "maxRootAgeS must be a whole number of seconds, at least 1");
+      return done();
+    }
+    const checkedAt = Date.parse(root.checked_at);
+    const ageLimit = Math.min(MAX_ROOT_AGE_S, maxAge) * 1000;
+    if (now - checkedAt > ageLimit) {
+      bad("delegation_root_invalid", `the certificate check of the root is older than ${ageLimit / 1000} s (${root.checked_at}): run verifiedRoot again`);
+      return done();
+    }
+    if (checkedAt - now > CLOCK_SKEW_MS) {
+      bad("delegation_root_invalid", `the certificate check of the root (${root.checked_at}) is later than the time of this check`);
+      return done();
+    }
+    freshUntil = new Date(checkedAt + ageLimit).toISOString();
     const extra = Object.keys(root.summary).filter((k) => !SUMMARY_KEYS.includes(k));
     if (extra.length) {
       bad("delegation_undecidable", `the root mandate summary has fields this check does not know: ${extra.join(", ")}`, undefined, "parent");
@@ -1029,7 +1104,7 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
       parentMaxDepth = l.max_depth;
       parent = l;
     }
-    return done(chain.map((l) => l.grant));
+    return done(chain);
   } catch (e) {
     bad("delegation_bad_format", `the check failed: ${errText(e)}`);
     return done();
