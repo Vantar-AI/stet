@@ -715,6 +715,7 @@ The command output counts these receipts (`unmappable`). Look at each one: whoev
 | `approved_by`, `approval_verified`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approver or an approval. The approval itself is not copied |
 | `approval_problems` | `approval_malformed` only: the reasons, as a list of texts. Each reason is a fixed text, or holds only amounts, currency codes and times that passed a form check: no field name, action or id from the approval is copied |
 | `on_behalf_of`, `on_behalf_signed` | `act` for another agent: its id, and if the receipt holds its signed request. The request is not copied |
+| `drill` | `act` with a `drill` member (a kill-switch drill of `stet agent drill`): `mode`, `result`, times, reason codes and probes from the receipt; `by` follows the rule for a person's id ([Privacy](#privacy)). A passed drill (`result` `pass`, `outcome` `blocked`) has `severity_id` 1 Informational instead of the row above; a failed drill keeps its severity |
 | `query_hmac` | `read` by `search`: the keyed hash of the search text |
 | `query_withheld` | `true` when the receipt has a `query` that is not a keyed hash |
 | `facts` | Not `act`: `file`, `sha256`, `valid`, `reason`, `expires`, `checked_by` of each fact |

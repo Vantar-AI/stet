@@ -200,6 +200,24 @@ export function mandateName(ref: string): string {
   return (noQuery.split(/[/\\]/).pop() ?? "").slice(0, 128);
 }
 
+/** A text of a drill record that may leave: a reason code, a time or a serial, never free text. */
+const DRILL_TEXT = /^[A-Za-z0-9_.:+-]{1,64}$/;
+/**
+ * The `drill` member of an act receipt (GATEWAY.md, Kill-switch drill) for `unmapped.stet.drill`: its known members
+ * only. `by` is a person and goes through `who`.
+ */
+function drillCopy(d: Record<string, unknown>, who: (v: unknown) => string | undefined): Record<string, unknown> {
+  const plain = (v: unknown) => (typeof v === "string" ? DRILL_TEXT.test(v) : typeof v === "number" || typeof v === "boolean");
+  const pick = (o: unknown, keys: string[]) => (isObj(o) ? Object.fromEntries(keys.filter((k) => plain(o[k])).map((k) => [k, o[k]])) : undefined);
+  return clean({
+    ...pick(d, ["mode", "started_at", "ended_at", "result", "time_to_deny_ms", "restored"]),
+    reasons: Array.isArray(d.reasons) ? d.reasons.filter(plain).slice(0, 32) : undefined,
+    probes: pick(d.probes, ["before", "stopped", "after", "status"]),
+    by: who(d.by),
+    revocation: pick(d.revocation, ["expect", "max_age_s", "list_updated", "next_update", "list_age_s", "fetch_age_s", "serial", "revoked_at", "revocation_age_s"]),
+  });
+}
+
 /** One event as one line for every reader: JSON, with DEL, the C1 controls, U+2028 and U+2029 escaped (some readers split lines on them). */
 export function eventLine(e: unknown): string {
   return JSON.stringify(e).replace(/[\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -316,6 +334,12 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
     // Signer-written text: only a strict ISO time leaves as metadata.original_time.
     const originalTime = ms !== undefined ? (r.ts as string) : undefined;
 
+    // The record of a kill-switch drill. A passed one is Informational: the probe was blocked as it should be. Only
+    // for a receipt of stet agent drill that ran nothing: the member never lowers the severity of another call.
+    const rawDrill = (r as { drill?: unknown }).drill;
+    const drill = kind === "act" && isObj(rawDrill) ? drillCopy(rawDrill, who) : undefined;
+    const drillPassed = drill?.result === "pass" && r.tool === "stet agent drill" && r.outcome === "blocked";
+
     const signerFp = byReceiptKey ? receiptFp : gatewayFp!;
     const stet: Record<string, unknown> = {
       receipt_id: idOk ? r.id : undefined,
@@ -333,6 +357,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
       mandate_sha256: str(r.mandate_sha256) ?? null,
       build_sha256: str(r.build_sha256),
       build_error: str(r.build_error),
+      drill,
       ts_backwards: tsBackwards ? true : undefined,
       ts_future: tsFuture ? true : undefined,
       verification: {
@@ -417,7 +442,7 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
       const known = own(KIND, kind) !== undefined;
       const operation = (kind === "act" ? str(r.action) || str(r.tool) || UNKNOWN : str(r.tool)) ?? kind;
       // A receipt out of time order, or with a ts in the future, is at least Medium: its time may be false.
-      const severity_id = Math.max(act?.severity_id ?? SEVERITY.informational, tsBackwards || tsFuture ? SEVERITY.medium : 0, why !== undefined ? SEVERITY.high : 0);
+      const severity_id = Math.max(act && !drillPassed ? act.severity_id : SEVERITY.informational, tsBackwards || tsFuture ? SEVERITY.medium : 0, why !== undefined ? SEVERITY.high : 0);
       const profiles: string[] = [];
       if (isApi && isAgent) profiles.push("ai_operation");
       if (act) profiles.push("security_control");

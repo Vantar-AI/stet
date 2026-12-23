@@ -249,6 +249,46 @@ test("vector args: a denied call gets a higher severity than an allowed one, and
   expect(denied.severity_id).toBeGreaterThan(ok.severity_id);
 });
 
+test("a kill-switch drill: the record is in unmapped.stet.drill, a passed drill is Informational, a failed one keeps its severity (D-004)", () => {
+  const k = generateEd25519();
+  const key = privateKeyFromPem(k.privatePem);
+  const lines: string[] = [];
+  const add = (x: object) => {
+    const body = { v: 1, id: `r${lines.length}`, ts: `2026-12-01T10:00:0${lines.length}Z`, kind: "act", agent: "agent:acme.com/bot", tool: "stet agent drill", action: "stet.drill", outcome: "blocked", decision: "deny", facts: [], prev: lines.length ? sha(lines.at(-1)!) : null, ...x };
+    lines.push(JSON.stringify({ ...body, sig: signWith(key, body) }));
+  };
+  const drill = { mode: "local_stop", started_at: "2026-12-01T09:59:59.000Z", ended_at: "2026-12-01T10:00:00.000Z", result: "pass", reasons: [], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, time_to_deny_ms: 2, restored: true };
+  const revocation = { expect: "good", max_age_s: 300, list_updated: "2026-12-01T09:00:00.000Z", serial: "sac_2026_000001" };
+  add({ drill });
+  add({ drill: { ...drill, result: "fail", reasons: ["probe_not_stopped"] } });
+  add({ drill: { ...drill, mode: "revocation", by: "person:jane@acme.com", revocation } });
+  add({ drill, tool: "refund", outcome: "ok" }); // a call that ran against a deny: the member does not lower it
+  add({ drill, tool: "refund" }); // a blocked call of another tool: not a drill of stet agent drill
+  add({ drill: { ...drill, note: "jane@acme.com", reasons: ["ok_code", "free text of the signer"], probes: { before: "a b", other: "x" }, by: 7, revocation: { serial: "x y", extra: 1 } } });
+  add({ drill: "pass" });
+  add({});
+  const ev = exportOcsf(lines, { publicPem: k.publicPem }).events.map(shape);
+  const got = (i: number) => ev[i]!.unmapped.stet.drill;
+  expect(got(0)).toEqual(drill);
+  expect(ev[0]).toMatchObject({ severity_id: 1, severity: "Informational", action_id: 2, disposition_id: 2 });
+  expect(got(1)).toEqual({ ...drill, result: "fail", reasons: ["probe_not_stopped"] });
+  expect(ev[1]).toMatchObject({ severity_id: 3, severity: "Medium" });
+  // A person's id leaves only through the same rule as every other person id.
+  expect(got(2)).toEqual({ ...drill, mode: "revocation", by: REDACTED_PERSON, revocation });
+  expect(ev[2]!.severity_id).toBe(1);
+  expect(ev[3]!.severity_id).toBe(4);
+  expect(ev[4]!.severity_id).toBe(3);
+  // Only the members of a drill record, and only codes, times, numbers and serials: no free text of the signer.
+  expect(got(5)).toEqual({ ...drill, reasons: ["ok_code"], probes: {}, revocation: {} });
+  expect(JSON.stringify(ev)).not.toContain("jane");
+  expect(JSON.stringify(ev)).not.toContain("free text");
+  // Not an object, or no member: no field, and the severity of the table.
+  for (const i of [6, 7]) {
+    expect("drill" in ev[i]!.unmapped.stet).toBe(false);
+    expect(ev[i]!.severity_id).toBe(3);
+  }
+});
+
 test("vector approval: ask with a well-formed approval is 'attached, not verified', never Approved, without the approver's e-mail (F-001, N-001)", () => {
   const lines = vecLines("approval/act-approval.jsonl");
   const x = exportOcsf(lines, { publicPem: read("approval/public.pem") });
