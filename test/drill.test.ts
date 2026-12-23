@@ -808,6 +808,27 @@ test("the drill's own stop is its own file linked as STOP; a STOP that is there 
   expect(agentDir()).toBe(p.dir);
 });
 
+test("W-001: a drill's stop says that it is temporary, and the clear step keeps every STOP that is not byte for byte its own", () => {
+  let own = setOwnStop(root, DRILL_MARK())!;
+  const text = readFileSync(stopPath(root), "utf8");
+  expect(JSON.parse(text)).toMatchObject({ type: "stet-stop", reason: DRILL_MARK(), temporary: true }); // stet act stop (#89) never counts it
+  expect(clearOwnStop(root, own)).toBe("cleared");
+  // Written into the drill's own file: emptied (stet act stop on a full disk), cut, one more space, another time.
+  for (const change of [() => "", (t: string) => t.slice(0, 40), (t: string) => t + " ", (t: string) => t.replace(/"stopped_at": "\d/, '"stopped_at": "1')]) {
+    for (const when of ["before", "afterCheck"] as const) {
+      own = setOwnStop(root, DRILL_MARK())!;
+      const now = change(readFileSync(stopPath(root), "utf8"));
+      const write = () => writeFileSync(stopPath(root), now);
+      if (when === "before") write();
+      expect(clearOwnStop(root, own, when === "before" ? {} : { afterCheck: write })).toBe("not_own");
+      expect(readFileSync(stopPath(root), "utf8")).toBe(now);
+      expect(stopped(root, undefined)).toBeDefined();
+      expect(agentFiles()).toEqual(["STOP"]);
+      resumeAgent(root);
+    }
+  }
+});
+
 test("D-001/E-001: a person's stop at each step of the clear step is in force at the end, with no help from that person", () => {
   const never = () => expect.unreachable();
   const oldStop = (reason: string) => writeFileSync(stopPath(root), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T00:00:00.000Z", reason }, null, 2) + "\n"); // 0.23: writes into the file that is there

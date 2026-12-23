@@ -91,19 +91,21 @@ const stopInfo = (file: string): { reason?: string; at?: number; later?: true } 
 /** The drill's own stop: a file with a name only this drill knows, and the same file under the name STOP. */
 export interface OwnStop {
   path: string; // .stet/agent/STOP.drill-<id>
-  mark: string; // its reason text
+  text: string; // what the drill wrote into it
 }
 
 /**
  * Set the drill's stop: write the own file, then give it the name STOP with a hard link. A link never replaces a
  * name that is there (EEXIST): then nothing is set and undefined comes back. STOP and the own file are one file
- * (one inode), which is how the clear step knows its own stop without trusting what the file says.
+ * (one inode), which is how the clear step knows its own stop without trusting what the file says. `temporary` tells
+ * stet act stop that this stop goes away again: a person's stop never relies on it (killswitch.ts, stopHolds).
  */
 export function setOwnStop(root: string, mark: string, at = new Date().toISOString()): OwnStop | undefined {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
   const path = `${file}.drill-${randomUUID()}`;
-  writeFileSync(path, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason: mark }, null, 2) + "\n", { flag: "wx" });
+  const text = JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason: mark, temporary: true }, null, 2) + "\n";
+  writeFileSync(path, text, { flag: "wx" });
   try {
     linkSync(path, file);
   } catch (e) {
@@ -111,7 +113,7 @@ export function setOwnStop(root: string, mark: string, at = new Date().toISOStri
     if ((e as NodeJS.ErrnoException).code === "EEXIST") return undefined;
     throw e;
   }
-  return { path, mark };
+  return { path, text };
 }
 
 /** Tests only: the points between the steps of the clear step (a kill, or a stop a person sets at that moment). */
@@ -125,8 +127,8 @@ export interface ClearHooks {
  * this step must be safe without that person's help.
  *
  * "Own" means: the file named STOP is the very file the drill made (same device and inode as the own file), it is
- * a regular file, and it still says what the drill wrote (its mark, no `later` entries). stet act stop since 0.24
- * puts a new file in place (another inode); 0.23 writes into the file (another text): both are "not own".
+ * a regular file, and it still has the bytes the drill wrote. stet act stop since 0.24 puts a new file in place
+ * (another inode), or empties this one on a full disk; 0.23 writes into the file: all are "not own".
  *
  * 1. Check STOP in place. Not own: touch nothing of it (`not_own`), or `absent` when the name is free.
  * 2. Own: move STOP to STOP.cleared-<id>. The move takes whatever has the name at that instant.
@@ -141,8 +143,11 @@ export function clearOwnStop(root: string, own: OwnStop, hooks: ClearHooks = {})
     const a = lst(name);
     const b = lst(own.path);
     if (!a?.isFile() || !b?.isFile() || a.dev !== b.dev || a.ino !== b.ino) return false;
-    const said = stopInfo(own.path); // the same file as `name`, under the name only this drill knows
-    return said.reason === own.mark && !said.later;
+    try {
+      return b.size === BigInt(Buffer.byteLength(own.text)) && readFileSync(own.path, "utf8") === own.text; // the same file as `name`, under the name only this drill knows
+    } catch {
+      return false;
+    }
   };
   const dropOwnName = () => rmSync(own.path, { force: true });
   if (!isOwn(file)) {
