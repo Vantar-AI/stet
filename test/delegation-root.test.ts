@@ -209,6 +209,89 @@ describe("Y-003: the root and the result hold a time, and the result is bound to
   });
 });
 
+describe("round 4: Z-001 the mandate the caller holds is not the one that decides, Z-002 a lower time limit", () => {
+  const W3 = issuerWorld();
+  afterAll(() => W3.cleanup());
+  const root = () => any.verifiedRoot(W3.cert, { ...W3.docs(), now: NOW }, POLICY);
+  const mk = (over: Record<string, unknown> = {}, at = T0) =>
+    D.signLink(W3.buyer.priv, { root: { serial: W3.cert.serial, cert_sha256: certSha(W3.cert), mandate_sha256: W3.cert.mandate.sha256 }, delegatorAgent: W3.cert.agent.id, delegate: { agent: `${W3.cert.agent.id}.s1`, key: sub.publicPem }, audience: keyFingerprint(W3.cert.agent.gateway_key!), ttlMs: 3600_000, maxDepth: 0, grant: GRANT, ...over } as any, at);
+  const spent = { root: "0", links: ["0"] };
+
+  test("Z-001: a caller that changes the mandate object after rootMandate does not change the decision", () => {
+    // the link is as wide as it may be; the root's limit of 50.00 per action is what denies 60.00
+    const wideLink = mk({ grant: { actions: ["refund"], limits: [{ action: "refund", currency: "USD", max_per_action: "50.00", max_per_day: "100.00" }], human_approval_over: "25.00 USD" } });
+    const r = D.verifyChain(root(), [wideLink], { now: NOW });
+    expect(r.valid).toBe(true);
+    const big = { action: "refund", amount: "60.00", currency: "USD" };
+    const m = any.rootMandate(W3.mandateBytes);
+    expect(any.decideChain(m, r, big, NOW, spent)).toMatchObject({ decision: "deny", decisions: ["deny", "deny"] });
+    // the review case: empty the limits and add an action, through every door the object has
+    const tryIt = (f: () => void) => {
+      try {
+        f();
+      } catch {
+        /* a frozen part throws: fine */
+      }
+    };
+    tryIt(() => (m.limits.length = 0));
+    tryIt(() => m.limits.splice(0));
+    tryIt(() => (m.limits[0].max_per_action = "9999.00"));
+    tryIt(() => m.actions.push("wire_money"));
+    tryIt(() => (m.human_approval_over = "9999.00 USD"));
+    tryIt(() => m.arg_rules?.clear?.());
+    tryIt(() => (m.expires = "2099-01-01"));
+    const after = any.decideChain(m, r, big, NOW, spent);
+    expect(after.decisions[0]).toBe("deny"); // the root layer still denies 60.00
+    expect(after.decision).toBe("deny");
+    expect(any.decideChain(m, r, { action: "wire_money" }, NOW, spent).decisions[0]).toBe("deny");
+    // and a fresh rootMandate of the same bytes is not touched by the changes above
+    expect(any.decideChain(any.rootMandate(W3.mandateBytes), r, big, NOW, spent).decisions[0]).toBe("deny");
+    // an argument rule removed from the caller's object still holds
+    const mail = D.verifyChain(any.verifiedRoot(W3.cert, { ...W3.docs(), now: NOW }, POLICY), [mk({ grant: { actions: ["send_email"], human_approval_over: "25.00 USD", arg_rules: { send_email: { to: { email_domain: ["acme.example", "*.acme.example"] } } } } })], { now: NOW });
+    expect(mail.valid).toBe(true);
+    const m2 = any.rootMandate(W3.mandateBytes);
+    tryIt(() => m2.arg_rules.delete("send_email"));
+    tryIt(() => delete m2.arg_rules_raw.send_email);
+    expect(any.decideChain(m2, mail, { action: "send_email", args: { to: "x@evil.example" } }, NOW, spent).decisions[0]).toBe("deny");
+  });
+
+  test("Z-002: the result holds the time of the chain check and the highest not_before", () => {
+    const r = D.verifyChain(root(), [mk()], { now: NOW }) as any;
+    expect(r.checked_at).toBe("2026-12-23T10:01:00.000Z");
+    expect(r.valid_from).toBe("2026-12-23T10:00:00Z");
+    const bad = D.verifyChain(root(), [mk()], { now: plus(4000) }) as any;
+    expect([bad.checked_at, bad.valid_from]).toEqual([undefined, undefined]);
+  });
+
+  test("Z-002: decideChain refuses a time of the call before the chain check (60 s of clock difference)", () => {
+    const m = any.rootMandate(W3.mandateBytes);
+    const r = D.verifyChain(root(), [mk()], { now: NOW });
+    const call = { action: "refund", amount: "5.00", currency: "USD" };
+    expect(any.decideChain(m, r, call, NOW, spent)).toMatchObject({ decision: "allow" });
+    expect(any.decideChain(m, r, call, plus(-60), spent)).toMatchObject({ decision: "allow" });
+    expect(any.decideChain(m, r, call, plus(-61), spent)).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+    // the review cases: 1990 (it would also pass the mandate's expires and move the day of the daily sum)
+    expect(any.decideChain(m, r, call, new Date("1990-01-01T00:00:00Z"), spent)).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+    expect(any.decideChain(m, r, call, new Date("2026-12-22T23:59:59Z"), { root: "100", links: ["40"] })).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+    expect(any.decideChain(m, r, call, new Date(0), spent)).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+  });
+
+  test("Z-002: decideChain refuses a time of the call before the highest not_before of the links", () => {
+    const m = any.rootMandate(W3.mandateBytes);
+    // the link starts at 10:02:30; the chain check at 10:01:35 passes (60 s before not_before are allowed)
+    const later = mk({ notBefore: new Date("2026-12-23T10:02:30Z") });
+    const checkAt = new Date("2026-12-23T10:01:35Z");
+    const r = D.verifyChain(any.verifiedRoot(W3.cert, { ...W3.docs(), now: checkAt }, POLICY), [later], { now: checkAt }) as any;
+    expect(r.valid).toBe(true);
+    expect(r.valid_from).toBe("2026-12-23T10:02:30Z");
+    const call = { action: "refund", amount: "5.00", currency: "USD" };
+    // 10:01:00 is inside 60 s of the chain check, and 90 s before not_before: refused
+    expect(any.decideChain(m, r, call, new Date("2026-12-23T10:01:00Z"), spent)).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+    expect(any.decideChain(m, r, call, new Date("2026-12-23T10:01:29Z"), spent)).toMatchObject({ decision: "deny", code: "delegation_not_yet_valid" });
+    expect(any.decideChain(m, r, call, new Date("2026-12-23T10:01:30Z"), spent)).toMatchObject({ decision: "allow" });
+  });
+});
+
 describe("Y-004: no test door in the shipped code", () => {
   const names = Object.keys(D);
 
