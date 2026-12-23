@@ -182,9 +182,11 @@ test("no overclaim: the coverage values, and what each reason must say (F-009, F
   for (const part of ["next_update", "only with --cert", "300 seconds", "--status-max-age"]) expect(c["IAM-AG-04"]!.reason).toContain(part);
   // the control objective asks for a baseline, drift detection and alerts: Stet supplies none of them, only the raw log
   expect(c["LOG-AG-01"]!.coverage).toBe("none");
-  for (const part of ["no behavioural baseline", "no SIEM export", "raw material", "hooks or stet gateway", "with --cert"]) expect(c["LOG-AG-01"]!.reason).toContain(part);
+  for (const part of ["no behavioural baseline", "no drift detection", "no alerts", "raw material", "hooks or stet gateway", "with --cert"]) expect(c["LOG-AG-01"]!.reason).toContain(part);
   expect(c["SEF-AG-01"]!.coverage).toBe("partial");
-  expect(c["SEF-AG-01"]!.reason).toContain("no kill-switch test");
+  expect(c["SEF-AG-01"]!.reason).toContain("this map reads no record of a kill-switch test");
+  // D-003: the text says what this map reads, not what Stet can or cannot write.
+  for (const id of ["LOG-AG-01", "SEF-AG-01"]) expect(c[id]!.reason).not.toMatch(/SIEM|Stet records no/);
   expect(c["GRC-AG-01"]!.reason).not.toContain("amount only");
   for (const part of ["on_fail ask", "signed-only", "not a risk class"]) expect(c["GRC-AG-01"]!.reason).toContain(part);
   const q = Object.fromEntries(FRAMEWORKS["nydfs-rfi-2026"]!.requirements.map((x) => [x.id, x]));
@@ -799,4 +801,55 @@ test("J-003: the check facts record no accepted line for a gateway signature on 
   // through the report: nothing in the certificate is used
   writeFileSync(join(tmp, "gw.pem"), gw.publicPem);
   expect(cli(["--framework", "csa-agentic", ...s.args("reg-fresh"), "--gateway-key", join(tmp, "gw.pem")], s.env).found).toEqual([]);
+});
+
+// ---------- integration test finding D-003: a kill-switch drill record is not a call ----------
+
+test("D-003: verified receipts with a drill member are left out of every count, and the text says how many", () => {
+  const gw = generateEd25519();
+  const s = issued({ gatewayKey: gw.publicPem });
+  writeFileSync(join(tmp, "gw.pem"), gw.publicPem);
+  const m = s.cert.mandate.sha256;
+  const drill = { mode: "local_stop", started_at: "2026-11-15T09:59:59Z", ended_at: "2026-11-15T10:00:00Z", result: "pass", reasons: [], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, restored: true };
+  const status = { source: "registry", fetched_at: "2026-11-15T09:59:59Z", list_key: "t-issuing-1", list_updated: "2026-11-15T09:59:30Z", list_sha256: "a".repeat(64) };
+  const rec = (day: string, x: object, key?: string) => writeReceipt(tmp, { kind: "act", agent: AGENT, facts: [], ts: `2026-11-${day}T10:00:00Z`, action: "answer", mandate_sha256: m, ...x } as unknown as Parameters<typeof writeReceipt>[1], key ? privateKeyFromPem(key) : undefined);
+  const probe = { tool: "stet agent drill", outcome: "blocked", decision: "deny", drill, args_sha256: "b".repeat(64), build_sha256: "c".repeat(64) };
+  rec("15", probe);
+  rec("16", { ...probe, checked_by: "gateway", status }, gw.privatePem);
+  const args = [...s.args("reg-fresh"), "--gateway-key", join(tmp, "gw.pem")];
+  // Only drill records: no blocked call, no act, no gateway that checked a call, no hash, no build.
+  const q = cli(["--framework", "nydfs-rfi-2026", ...args], s.env);
+  expect(q.r.certificate.valid).toBe(true);
+  expect(q.found).toEqual([]);
+  expect(q.text("Q17")).toContain("0 denied or blocked calls in the period");
+  expect(q.text("Q17")).toContain("2 kill-switch drill records in the period (receipts with a drill member): not calls, not counted");
+  expect(q.text("Q11")).toContain("no act receipts of calls in the period");
+  expect(q.text("Q11")).not.toContain("signed by no known key");
+  expect(q.text("Q12")).toContain("0 act receipts of 0 hold");
+  expect(q.text("Q12")).toContain("0 build hashes seen");
+  expect(q.text("Q20")).toContain("no calls in the period");
+  const c = cli(["--framework", "csa-agentic", ...args], s.env);
+  expect(c.text("SEF-AG-01")).toContain("0 denied or blocked calls in the period");
+  expect(c.text("SEF-AG-01")).toContain("2 kill-switch drill records in the period");
+  expect(c.text("SEF-AG-01")).toContain("this map reads no record of a kill-switch test");
+  for (const id of ["SEF-AG-01", "LOG-AG-01"]) expect(c.text(id)).not.toMatch(/SIEM|Stet writes none/);
+  expect(c.text("IAM-AG-04")).toContain("no act receipt of a call names the revocation list");
+  // A real blocked call beside them counts, alone.
+  rec("17", { tool: "t", outcome: "blocked", decision: "deny" });
+  const one = cli(["--framework", "nydfs-rfi-2026", ...args], s.env);
+  expect(one.rows.Q17!.in_folder).toBe(true);
+  expect(one.text("Q17")).toContain("1 denied or blocked call in the period, signed 1 with the certificate's receipt key");
+  expect(one.text("Q11")).toContain("1 act receipt in the period verifies");
+  // The member cannot hide a call that ran against the mandate's deny.
+  rec("18", { tool: "t", outcome: "ok", decision: "deny", drill });
+  expect(cli(["--framework", "nydfs-rfi-2026", ...args], s.env).text("Q17")).toContain("1 denied but ran");
+});
+
+test("D-003: a drill member in a line that no known key signed changes nothing: the line is not evidence and not a drill", () => {
+  seed();
+  // The one blocked call gets a drill member after it was signed.
+  const lines = readReceiptLines(tmp).map((l) => (JSON.parse(l).outcome === "blocked" ? JSON.stringify({ ...JSON.parse(l), drill: { result: "pass" } }) : l));
+  const q = Object.fromEntries(base({ lines, framework: "nydfs-rfi-2026" }).framework!.rows.map((x) => [x.id, x]));
+  expect(q.Q17!.in_folder).toBe(false);
+  expect(q.Q17!.evidence.join(" ")).not.toContain("drill record");
 });

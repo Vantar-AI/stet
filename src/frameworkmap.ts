@@ -94,7 +94,7 @@ export const FRAMEWORKS: Record<string, Framework> = {
         title: "Agent Behavioral Baseline and Drift Detection",
         asks: "A versioned baseline of the expected tool use, resource use, data access and plans of each agent, constant monitoring for drift from it, and alerts (the guidance sends them to a SIEM).",
         coverage: "none",
-        reason: "Stet keeps no behavioural baseline, runs no drift detection, sends no alerts and has no SIEM export format; it supplies only raw material for one, the signed act receipts of the calls that go through the agent's hooks or stet gateway, and with --cert this report flags calls outside the mandate and build changes after the fact.",
+        reason: "Stet keeps no behavioural baseline, runs no drift detection and sends no alerts; it supplies only raw material for one, the signed act receipts of the calls that go through the agent's hooks or stet gateway, and with --cert this report flags calls outside the mandate and build changes after the fact.",
         source: CSA,
       },
       {
@@ -102,7 +102,7 @@ export const FRAMEWORKS: Record<string, Framework> = {
         title: "Agent Kill-Switch and Emergency Interruption",
         asks: "A kill switch that stops all activity of an agent at once, revokes its credentials, keeps the session artifacts for forensic review, can be used without technical access, and is tested at set intervals.",
         coverage: "partial",
-        reason: "stet act stop and a certificate revocation make stet act check and stet gateway deny every later call, but only for calls that go through them, a stop is not a receipt, and Stet records no kill-switch test.",
+        reason: "stet act stop and a certificate revocation make stet act check and stet gateway deny every later call, but only for calls that go through them, a stop is not a receipt, and this map reads no record of a kill-switch test.",
         source: CSA,
       },
       {
@@ -200,14 +200,14 @@ export interface EvidenceFacts {
   // ----- the log, checked with the keys given to the report -----
   log_verified: boolean; // receipts.verifyLines over the whole log: every signature and the hash chain hold
   lines: number; // lines in the whole log
-  acts: number; // period act receipts whose own signature verified (audit.ts verifyCanonical); 0 unless log_verified
+  acts: number; // period act receipts whose own signature verified (audit.ts verifyCanonical), without those that carry a `drill` member (a kill-switch drill is not a call); 0 unless log_verified
   blocked: number; // of `acts`: outcome blocked or decision deny
-  denied_ran: number; // of `acts`: decision deny, outcome not blocked
+  denied_ran: number; // like `acts`, but WITH receipts that carry a `drill` member (the member must not hide a call that ran): decision deny, outcome not blocked
   asks: number; // of `acts`: decision ask
   hashed_acts: number; // of `acts`: holds args_sha256 or result_sha256
   reads: number; // period read receipts; 0 unless log_verified (verifyLines checked their signatures)
   fact_reads: number; // of `reads`: names at least one fact with a sha256
-  builds: number; // distinct build hashes in period receipts; 0 unless log_verified
+  builds: number; // distinct build hashes in period receipts without the drill receipts; 0 unless log_verified
   // ----- the certificate, from the steps of stet agent verify (agentcert.ts CertCheckFacts) -----
   cert_checked: boolean; // a certificate check ran and returned its facts
   cert_self_declared: boolean; // the certificate's level is self_declared
@@ -236,7 +236,8 @@ export interface EvidenceFacts {
   gateway_status: number; // of `gateway_acts`, with gateway_proven: receipts that name the revocation list their decision used
   // ----- context only (never decides in_folder) -----
   ctx_period_receipts: number;
-  ctx_act_lines: number; // act lines in the period, verified or not
+  ctx_drills: number; // period act receipts whose signature verified and that carry a `drill` member: in no count above
+  ctx_act_lines: number; // act lines in the period, verified or not, without ctx_drills
   ctx_cert_agent_acts: number; // with cert_tied: period acts accepted with the certificate's receipt key
   ctx_cert_gateway_acts: number; // with cert_tied: period acts accepted with the certificate's gateway key
   ctx_report_gateway_acts: number; // period acts that verified with the key passed as gateway key to the report
@@ -267,9 +268,12 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const c = i.cert;
   const cf = c ? certCheckFacts(c) : undefined;
   const log_verified = r.integrity.signatures_and_chain === true;
-  const signedRows = log_verified ? r.acts.filter((x) => x.signed_by === "agent" || x.signed_by === "gateway") : [];
-  const rowSha = new Set(signedRows.map((x) => x.line_sha256));
   const raw = new Map(i.period.map((p) => [sha(p.line), p.r]));
+  const verifiedRows = log_verified ? r.acts.filter((x) => x.signed_by === "agent" || x.signed_by === "gateway") : [];
+  // A receipt with a `drill` member records a kill-switch drill: no call was made, so it is in no count of calls.
+  const drillSha = new Set(verifiedRows.filter((x) => (raw.get(x.line_sha256) as { drill?: unknown } | undefined)?.drill !== undefined).map((x) => x.line_sha256));
+  const signedRows = verifiedRows.filter((x) => !drillSha.has(x.line_sha256));
+  const rowSha = new Set(signedRows.map((x) => x.line_sha256));
   const isBlocked = (x: (typeof signedRows)[number]) => x.outcome === "blocked" || x.decision === "deny";
   const reads = log_verified ? i.period.filter((p) => p.r.kind === "read") : [];
 
@@ -346,12 +350,12 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     lines: i.totalLines,
     acts: signedRows.length,
     blocked: signedRows.filter(isBlocked).length,
-    denied_ran: signedRows.filter((x) => x.decision === "deny" && x.outcome !== "blocked").length,
+    denied_ran: verifiedRows.filter((x) => x.decision === "deny" && x.outcome !== "blocked").length,
     asks: signedRows.filter((x) => x.decision === "ask").length,
     hashed_acts: [...rowSha].filter((h) => typeof raw.get(h)?.args_sha256 === "string" || typeof raw.get(h)?.result_sha256 === "string").length,
     reads: reads.length,
     fact_reads: reads.filter((p) => Array.isArray(p.r.facts) && p.r.facts.some((x) => !!x && typeof x === "object" && typeof x.sha256 === "string" && x.sha256 !== "")).length,
-    builds: log_verified ? r.builds.length : 0,
+    builds: log_verified ? new Set(i.period.filter((p) => typeof p.r.build_sha256 === "string" && p.r.build_sha256 !== "" && !drillSha.has(sha(p.line))).map((p) => p.r.build_sha256)).size : 0,
     cert_checked: !!c && !!cf,
     cert_self_declared: self,
     cert_signature,
@@ -376,7 +380,8 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     gateway_proven,
     gateway_status: ctx_status.by_cert_gateway,
     ctx_period_receipts: i.period.length,
-    ctx_act_lines: r.acts.length,
+    ctx_drills: drillSha.size,
+    ctx_act_lines: r.acts.length - drillSha.size,
     ctx_cert_agent_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "agent").length,
     ctx_cert_gateway_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "gateway").length,
     ctx_report_gateway_acts: signedRows.filter((x) => x.signed_by === "gateway").length,
@@ -510,9 +515,10 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
       ? `${c.agent} with the certificate's receipt key (the agent's own statement), ${c.gateway} with the gateway key the certificate names`
       : `with the keys given to this report; no certificate that holds says whose keys they are${c.report_gateway ? ` (${c.report_gateway} with the key passed as gateway key)` : ""}`;
   const signers = signersOf({ agent: F.ctx_cert_agent_acts, gateway: F.ctx_cert_gateway_acts, report_gateway: F.ctx_report_gateway_acts });
+  const drillNote = F.ctx_drills ? [`${n(F.ctx_drills, "kill-switch drill record")} in the period (${F.ctx_drills === 1 ? "a receipt" : "receipts"} with a drill member): ${F.ctx_drills === 1 ? "not a call" : "not calls"}, not counted`] : [];
   const logLines = !F.log_verified
     ? [brokenLog, ...(F.ctx_act_lines ? [`${n(F.ctx_act_lines, "act line")} present in the period, not counted`] : [])]
-    : [F.acts ? `${n(F.acts, "act receipt")} in the period ${F.acts === 1 ? "verifies" : "verify"}: ${signers}` : F.ctx_period_receipts ? "no act receipts in the period" : "no receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : [])];
+    : [F.acts ? `${n(F.acts, "act receipt")} in the period ${F.acts === 1 ? "verifies" : "verify"}: ${signers}` : F.ctx_drills ? "no act receipts of calls in the period" : F.ctx_period_receipts ? "no act receipts in the period" : "no receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : []), ...drillNote];
   const approvalLines = [
     `${n(F.asks, "call")} needed a person: ${n(F.valid_approvals, "signed approval")} checked and valid`,
     ...(F.ctx_approval_objects ? [`${n(F.ctx_approval_objects, "approval object")} in the receipts, not checked${F.stet_cert ? " or not valid" : ""}: not counted${F.stet_cert ? "" : " (a check needs a Stet certificate that holds, is tied to this log and lists the approvers)"}`] : []),
@@ -533,7 +539,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
     : [
         st.claims
           ? `${n(st.claims, "act receipt")} ${st.claims === 1 ? "names" : "name"} the revocation list ${st.claims === 1 ? "its" : "their"} decision used: ${F.gateway_status} signed by the gateway key the Stet certificate names, ${st.claims - F.gateway_status} not${F.gateway_status === st.claims ? "" : " (the signer's own claim: context, not evidence)"}${st.oldest_seconds !== undefined ? `; the oldest list was ${age(st.oldest_seconds)} old at the decision, as the receipts say` : ""}`
-          : "no act receipt names the revocation list its decision used: the age of the list is not known",
+          : `no act receipt ${F.ctx_drills ? "of a call " : ""}names the revocation list its decision used: the age of the list is not known`,
         ...(st.future ? [`${n(st.future, "act receipt")} ${st.future === 1 ? "names" : "name"} a list dated after the decision: not used for the age`] : []),
       ];
   const revUnused = because(true);
@@ -578,11 +584,11 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
     }),
     "LOG-AG-01": () => ({
       in_folder: false,
-      evidence: ["no baseline, drift check, alert or SIEM record in this folder: Stet writes none", `raw material only: ${logLines.join("; ")}`],
+      evidence: ["no record of a baseline, a drift check or an alert in this folder", `raw material only: ${logLines.join("; ")}`],
     }),
     "SEF-AG-01": () => ({
       in_folder: F.revoked,
-      evidence: [...revokedLine, stopLine, blockedLine, "no record of a kill-switch test in this folder: Stet writes none"],
+      evidence: [...revokedLine, stopLine, blockedLine, ...drillNote, "this map reads no record of a kill-switch test"],
     }),
     "GRC-AG-01": () => ({
       in_folder: F.gates > 0 || F.valid_approvals > 0,
@@ -602,7 +608,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
     Q15: () => ({ in_folder: F.mandate_signed || F.valid_approvals > 0, evidence: [...mandateLines, sigLine, ...(F.log_verified ? approvalLines : [brokenLog])] }),
     Q17: () => ({
       in_folder: F.blocked > 0 || F.gateway_proven || F.revoked,
-      evidence: [blockedLine, ...(F.log_verified ? [gatewayLine] : []), stopLine, ...revokedLine],
+      evidence: [blockedLine, ...drillNote, ...(F.log_verified ? [gatewayLine] : []), stopLine, ...revokedLine],
     }),
     Q20: () => ({
       in_folder: F.acts > 0 && F.stet_cert,
