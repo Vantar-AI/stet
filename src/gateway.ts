@@ -9,10 +9,12 @@ import { randomUUID, type KeyObject } from "node:crypto";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
+import { parseToolMap, type ToolMapEntry } from "./mandate";
 import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateBytes, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
 import { clean } from "./audit";
 import { stetDir } from "./config";
+import { unwrapCertificate } from "./disclose";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
 import { certStatus, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys } from "./receipts";
@@ -86,61 +88,14 @@ export function moneyArg(args: Record<string, unknown>): string | undefined {
 }
 
 /** Reason codes of a blocked call (GATEWAY.md). */
-export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed" | OnBehalfCode;
+export type GatewayReason = "stopped" | "cert_invalid" | "mandate_changed" | "bad_arguments" | "mapped_action" | "mandate_deny" | "approval_required" | "upstream_closed" | "internal_error" | OnBehalfCode;
 
 /** The tools/call params._meta keys a client sets for a call made on behalf of another agent (since 0.15). */
 export const META_ON_BEHALF_OF = "stet/on_behalf_of";
 export const META_ON_BEHALF_REQUEST = "stet/on_behalf_request";
 
-export interface ToolMapEntry {
-  action: string;
-  amount_arg?: string;
-  currency_arg?: string;
-  strict_args?: boolean; // only allowed_args (plus amount_arg and currency_arg) may be passed (review F-5)
-  allowed_args?: string[];
-  arg_names?: Record<string, string>; // since 0.15: argument name in the mandate's arg_rules -> the tool's argument name
-}
-
-const ENTRY_KEYS = ["action", "amount_arg", "currency_arg", "strict_args", "allowed_args", "arg_names"];
-
-/** The mandate's optional tool_map. undefined when absent; throws when it is malformed (never a silent fallback). */
-export function parseToolMap(v: unknown, where = "mandate"): Map<string, ToolMapEntry> | undefined {
-  if (v === undefined) return undefined;
-  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error(`${where}: tool_map must be an object { "<tool>": { "action": "..." } }`);
-  const out = new Map<string, ToolMapEntry>();
-  for (const [tool, e] of Object.entries(v as Record<string, unknown>)) {
-    if (!e || typeof e !== "object" || Array.isArray(e)) throw new Error(`${where}: tool_map.${tool} must be an object`);
-    const x = e as Record<string, unknown>;
-    for (const k of Object.keys(x)) if (!ENTRY_KEYS.includes(k)) throw new Error(`${where}: tool_map.${tool}: unknown field ${k}`);
-    if (typeof x.action !== "string" || !x.action) throw new Error(`${where}: tool_map.${tool}.action must be a non-empty string`);
-    for (const k of ["amount_arg", "currency_arg"]) if (x[k] !== undefined && (typeof x[k] !== "string" || !x[k])) throw new Error(`${where}: tool_map.${tool}.${k} must be a non-empty string`);
-    if ((x.amount_arg === undefined) !== (x.currency_arg === undefined)) throw new Error(`${where}: tool_map.${tool}: amount_arg and currency_arg go together`);
-    if (x.strict_args !== undefined && x.strict_args !== true) throw new Error(`${where}: tool_map.${tool}.strict_args must be true or left out`);
-    if (x.allowed_args !== undefined && (!Array.isArray(x.allowed_args) || !x.allowed_args.every((a) => typeof a === "string" && a))) throw new Error(`${where}: tool_map.${tool}.allowed_args must be a list of argument names`);
-    if ((x.strict_args === true) !== (x.allowed_args !== undefined)) throw new Error(`${where}: tool_map.${tool}: strict_args and allowed_args go together`);
-    let arg_names: Record<string, string> | undefined;
-    if (x.arg_names !== undefined) {
-      const n = x.arg_names;
-      if (!n || typeof n !== "object" || Array.isArray(n) || !Object.entries(n).every(([k, v]) => k && typeof v === "string" && v)) throw new Error(`${where}: tool_map.${tool}.arg_names must be an object { "<rule argument>": "<tool argument>" }`);
-      arg_names = Object.fromEntries(Object.entries(n as Record<string, string>));
-      // A target that is another mapped rule name, or an allowed_args entry that is a rule name mapped elsewhere,
-      // would let the tool read an argument that no rule checked (review F-4).
-      for (const [k, v] of Object.entries(arg_names)) {
-        if (v !== k && Object.prototype.hasOwnProperty.call(arg_names, v) && arg_names[v] !== v) throw new Error(`${where}: tool_map.${tool}.arg_names: ${JSON.stringify(v)} is both a target and a mapped rule name`);
-        if (v !== k && (x.allowed_args as string[] | undefined)?.includes(k)) throw new Error(`${where}: tool_map.${tool}: allowed_args lists ${JSON.stringify(k)}, which arg_names maps to ${JSON.stringify(v)}: list ${JSON.stringify(v)} instead`);
-      }
-    }
-    out.set(tool, { action: x.action, amount_arg: x.amount_arg as string | undefined, currency_arg: x.currency_arg as string | undefined, ...(x.strict_args ? { strict_args: true, allowed_args: x.allowed_args as string[] } : {}), ...(arg_names ? { arg_names } : {}) });
-  }
-  // One action, two tools, one with an amount and one without: the second would skip the amount check (review F-4).
-  const withAmount = new Map<string, boolean>();
-  for (const [tool, e] of out) {
-    const has = e.amount_arg !== undefined;
-    if (withAmount.has(e.action) && withAmount.get(e.action) !== has) throw new Error(`${where}: tool_map maps ${e.action} with and without amount_arg (${tool}): every tool of a money action needs amount_arg and currency_arg`);
-    withAmount.set(e.action, has);
-  }
-  return out;
-}
+// The tool_map parser lives in mandate.ts since 0.24 (the strict mandate parser checks it for every reader).
+export { parseToolMap, type ToolMapEntry };
 
 export type Mapped = { ok: true; action: string; amount?: string; currency?: string } | { ok: false; reason: GatewayReason; why: string; action: string };
 
@@ -199,6 +154,12 @@ export function mapTool(toolMap: Map<string, ToolMapEntry> | undefined, tool: st
 
 /** sha256 of the canonical JSON of the tool arguments (RECEIPTS.md, Signature). The approval binds this hash. */
 export const argsHash = (args: Record<string, unknown>) => sha(canonical(args));
+
+/**
+ * Since 0.24: the args_sha256 of a blocked receipt whose arguments could not be hashed (nested too deep). It is the
+ * sha256 of this fixed text, so a reader can tell it from the hash of real arguments (GATEWAY.md, Receipts).
+ */
+export const ARGS_UNHASHABLE = sha("stet-gateway:arguments-not-hashable");
 
 /** A readers-writer lock: calls without an amount share it; calls with an amount (limits, approvals) run alone. */
 class RwLock {
@@ -272,13 +233,14 @@ export class Gateway {
   private constructor(readonly o: GatewayOptions) {
     this.root = resolve(o.root);
     // One read: the doc, the tool map, the hash and the signature check all use the same bytes (review M-003).
-    const { doc, bytes } = loadMandateBytes(o.mandateFile);
+    // Since 0.24: the strict parser (mandate.ts) read it: no key twice, no unknown field, every field type-checked.
+    const { doc, bytes, toolMap } = loadMandateBytes(o.mandateFile);
     this.mandate = doc;
     // Since 0.20: refuse to start on a mandate with a broken signature, or an unsigned one when signatures are required.
     const sigProblem = mandateSigProblem(this.root, o.mandateFile, bytes);
     if (sigProblem) throw new Error(`${sigProblem.why}: ${sigProblem.detail}`);
     this.mandateSha = sha(bytes);
-    this.toolMap = parseToolMap((JSON.parse(bytes.toString("utf8")) as Record<string, unknown>).tool_map, o.mandateFile);
+    this.toolMap = toolMap;
     // An allowed_args entry without a rule, for an action with arg_rules, would be denied on every call: say so at
     // start instead (review N-1). Free arguments are { "any": true } in arg_rules.
     for (const [tool, e] of this.toolMap ?? []) {
@@ -297,8 +259,8 @@ export class Gateway {
     for (const f of o.peerCerts ?? []) {
       let id: unknown;
       try {
-        const d = JSON.parse(readFileSync(resolve(f), "utf8")) as { agent?: { id?: unknown }; certificate?: { agent?: { id?: unknown } } };
-        id = (d.certificate ?? d).agent?.id;
+        // The same wrapper rule as stet agent verify (since 0.24): a presentation or a registry entry, nothing else.
+        id = (unwrapCertificate(JSON.parse(readFileSync(resolve(f), "utf8"))) as { agent?: { id?: unknown } } | null)?.agent?.id;
       } catch (e) {
         throw new Error(`--peer-certs: cannot read ${f}: ${(e as Error).message}`);
       }
@@ -399,8 +361,18 @@ export class Gateway {
     const rawArgs = p.arguments === undefined ? {} : p.arguments;
     const argsOk = !!rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs);
     const args = (argsOk ? rawArgs : {}) as Record<string, unknown>;
-    const args_sha256 = sha(canonical(rawArgs ?? null));
-    const mapped = argsOk ? mapTool(this.toolMap, tool, args) : ({ ok: false, reason: "bad_arguments", action: this.toolMap?.get(tool)?.action ?? tool, why: "params.arguments must be an object" } as Mapped);
+    // Hashing and mapping read the client's arguments: arguments nested too deep throw (RangeError). Since 0.24 that
+    // is a blocked call with its receipt like every other failed check; the receipt then carries ARGS_UNHASHABLE.
+    let args_sha256 = ARGS_UNHASHABLE;
+    let mapped: Mapped;
+    let early: unknown;
+    try {
+      args_sha256 = sha(canonical(rawArgs ?? null));
+      mapped = argsOk ? mapTool(this.toolMap, tool, args) : ({ ok: false, reason: "bad_arguments", action: this.toolMap?.get(tool)?.action ?? tool, why: "params.arguments must be an object" } as Mapped);
+    } catch (e) {
+      early = e ?? new Error("unknown error");
+      mapped = { ok: false, reason: "internal_error", action: this.toolMap?.get(tool)?.action ?? tool, why: "the arguments could not be read" };
+    }
     // On behalf of another agent (since 0.15): the client names the requester in params._meta. A claim unless signed.
     const meta = p._meta && typeof p._meta === "object" && !Array.isArray(p._meta) ? (p._meta as Record<string, unknown>) : {};
     const forRaw = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_OF) ? meta[META_ON_BEHALF_OF] : undefined;
@@ -409,7 +381,33 @@ export class Gateway {
     const metaBad = (forRaw !== undefined && forAgent === undefined) || (forReq !== undefined && forRaw === undefined) ? `params._meta["${META_ON_BEHALF_OF}"] must be another agent's id agent:<domain>/<name>${forReq !== undefined && forRaw === undefined ? `, and is needed with "${META_ON_BEHALF_REQUEST}"` : ""}` : undefined;
     // Calls with an amount run one at a time: the daily sum and the approval order need it (GATEWAY.md, Limits).
     const alone = mapped.ok && mapped.amount !== undefined;
+    // Since 0.24: an exception before the call was sent upstream is a deny with its receipt (internal_error), never a
+    // bare JSON-RPC error without a receipt. Once the call was sent, run() writes its receipt whatever happens.
+    let sent = false;
+    const forwardOnce = () => {
+      sent = true;
+      return forward();
+    };
+    // What the receipt of a failed check keeps: the requester, and the revocation list once the status was read.
+    const known: { status?: StatusAsOf } = {};
     return this.lock.run(alone, async () => {
+      try {
+        if (early !== undefined) throw early;
+        return await this.checked(id, tool, rawArgs, args, args_sha256, mapped, { forAgent, forReq, metaBad }, forwardOnce, known);
+      } catch (e) {
+        if (sent) throw e;
+        const why = `the gateway's check failed (${(e as Error)?.message ?? String(e)}): denied`;
+        this.receipt({ tool, action: mapped.action, args_sha256, started_at: new Date().toISOString(), ...(mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {}), ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}), ...(known.status ? { status: known.status } : {}), outcome: "blocked", decision: "deny" });
+        this.log(`DENY ${tool} (${mapped.action}): internal_error: ${why}`);
+        return toolError(id, "internal_error", "deny", why, {});
+      }
+    });
+  }
+
+  /** The checks of one tools/call, in order (GATEWAY.md). Runs under the lock. */
+  private async checked(id: string | number, tool: string, rawArgs: unknown, args: Record<string, unknown>, args_sha256: string, mapped: Mapped, ob: { forAgent?: string; forReq?: unknown; metaBad?: string }, forward: () => Promise<Response>, known: { status?: StatusAsOf } = {}): Promise<Response> {
+    const { forAgent, forReq, metaBad } = ob;
+    {
       const started_at = new Date().toISOString();
       const base: Omit<ReceiptBase, "amount" | "currency"> = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
       const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
@@ -423,7 +421,7 @@ export class Gateway {
       if (stop) return block("deny", "stopped", stop.why, { code: stop.code });
       const s = await this.status();
       this.settle(s);
-      if (s.status_as_of) base.status = s.status_as_of; // since 0.21: every receipt after this point names the list
+      if (s.status_as_of) base.status = known.status = s.status_as_of; // since 0.21: every receipt after this point names the list
       if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
       if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return block("deny", "mandate_changed", "--mandate is not the certificate's mandate (sha256 differs)");
@@ -460,6 +458,8 @@ export class Gateway {
       }
       const d = decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent, forAgent !== undefined);
       const full = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
+      // A check that failed inside decide is never "observed": the call is blocked (internal_error).
+      if (d.code === "internal_error") return block("deny", "internal_error", d.why);
       if (d.decision === "deny") {
         const why = /has a limit: pass --amount/.test(d.why) ? `${input.action} has a limit: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
         return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", why);
@@ -508,7 +508,7 @@ export class Gateway {
       ].join(" ");
       const none = this.mandate.approvers ? "" : " The mandate lists no approvers, so no approval can count: add approvers to the mandate first.";
       return block("ask", "approval_required", `${d.why}. Nothing ran.${none} An approver runs: ${cmd} Then call the tool again with the same arguments.`, { approval_request: request, command: cmd, ...(found.problems.length ? { approvals_rejected: found.problems } : {}) });
-    });
+    }
   }
 
   /** The first approval in the folder that approves this call and could be reserved. Problems of near misses. */
@@ -578,8 +578,15 @@ export class Gateway {
       res = unknownAnswer(id, -32603, `stet gateway: upstream failed: ${(e as Error).message}`);
     }
     // The gateway trusts the upstream's own error answer (error); without an answer the call may have run (unknown).
-    const outcome: Outcome = UNKNOWN.has(res) ? "unknown" : res.error || res.result?.isError === true ? "error" : "ok";
-    const result_sha256 = sha(canonical(res.error ? { error: res.error } : res.result ?? null));
+    let outcome: Outcome = "unknown";
+    let result_sha256: string | undefined;
+    try {
+      outcome = UNKNOWN.has(res) ? "unknown" : res.error || res.result?.isError === true ? "error" : "ok";
+      result_sha256 = sha(canonical(res.error ? { error: res.error } : res.result ?? null));
+    } catch {
+      // An answer the gateway cannot read (since 0.24): the call was sent, so its receipt is written with outcome unknown.
+      outcome = "unknown";
+    }
     this.receipt({ ...r, outcome, decision, result_sha256, approval });
     this.log(`${decision.toUpperCase()} ${shownName(r.tool)} (${shownName(r.action)}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${shownName((approval as { approver: string }).approver)}` : ""}`);
     return res;

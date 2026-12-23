@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { clean } from "./audit";
 import { stetDir } from "./config";
-import { isPresentation } from "./disclose";
+import { unwrapCertificate } from "./disclose";
 import { MAX_NEXT_UPDATE_HOURS, NEXT_UPDATE_SKEW_MS, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
 import { canonical, keyFingerprint, samePublicKey, sha, verifySealed } from "./keys";
 import { PATHS, readRegistryFile, type RegistryIndex } from "./registry";
@@ -630,11 +630,10 @@ export interface CertStatus {
   operator_hint?: string;
 }
 
-function unwrap(v: unknown): AgentCert {
-  if (isPresentation(v)) return v.certificate as AgentCert;
-  const x = v as { certificate?: AgentCert };
-  return (x && typeof x === "object" && x.certificate ? x.certificate : v) as AgentCert;
-}
+// Since 0.24: only the known wrappers (disclose.ts unwrapCertificate), never any object with a `certificate` member.
+// A registry entry's own serial and agent are not compared here: `bound` below checks the certificate against the
+// serial or agent id that was looked up, and says which one it got instead.
+const unwrap = (v: unknown) => unwrapCertificate(v, { entryFields: false });
 
 /** Reasons that stop the agent. bad_receipts (a past call broke the mandate) is a warning here: verify reports it. */
 const WARN_ONLY: Reason[] = ["bad_receipts", "self_declared", "domain_mismatch"];

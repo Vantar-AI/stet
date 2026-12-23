@@ -33,7 +33,7 @@ const cli = (args: string[]) => {
   return { code: r.exitCode, json, err: r.stderr.toString() };
 };
 
-const MANDATE = { v: 1, type: "stet-mandate", agent: "agent:acme.example/bot", actions: ["refund"], limits: [{ action: "refund", currency: "USD", per_call: "100.00" }], signed_by: "person:anna@example.com" };
+const MANDATE = { v: 1, type: "stet-mandate", agent: "agent:acme.example/bot", actions: ["refund"], limits: [{ action: "refund", currency: "USD", max_per_action: "100.00" }], signed_by: "person:anna@example.com" };
 const mandate = (m: object = MANDATE) => writeFileSync(join(tmp, "mandate.json"), JSON.stringify(m, null, 2));
 
 /** init + Anna listed in people.yml; returns Anna's private key file. */
@@ -62,7 +62,7 @@ test("sign, verify, and act check allows a signed mandate", () => {
 test("a mandate changed after signing is denied, and the gateway refuses to start", () => {
   const key = setup();
   expect(cli(["mandate", "sign", "mandate.json", "--by", "person:anna@example.com", "--key", key]).code).toBe(0);
-  mandate({ ...MANDATE, limits: [{ action: "refund", currency: "USD", per_call: "100000.00" }] });
+  mandate({ ...MANDATE, limits: [{ action: "refund", currency: "USD", max_per_action: "100000.00" }] });
   expect(cli(["mandate", "verify", "mandate.json"]).json.status).toBe("bad");
   const r = check();
   expect(r.code).toBe(3);
