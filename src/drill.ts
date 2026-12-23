@@ -7,7 +7,7 @@ import { dirname, resolve } from "node:path";
 import { checkAction, DRILL_NOTES, DRILL_TOOL, recordAction, type Decision, type RecordInput } from "./act";
 import type { RevocationList } from "./issuer";
 import { canonical, sha } from "./keys";
-import { DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
+import { clearingPath, DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
 import type { DrillRecord, Receipt } from "./receipts";
 
 export const DRILL_ACTION = "stet.drill";
@@ -120,6 +120,7 @@ export function setOwnStop(root: string, mark: string, at = new Date().toISOStri
 export interface ClearHooks {
   afterCheck?: () => void;
   afterMove?: () => void;
+  afterLink?: () => void;
 }
 
 /**
@@ -131,9 +132,14 @@ export interface ClearHooks {
  * (another inode), or empties this one on a full disk; 0.23 writes into the file: all are "not own".
  *
  * 1. Check STOP in place. Not own: touch nothing of it (`not_own`), or `absent` when the name is free.
- * 2. Own: move STOP to STOP.cleared-<id>. The move takes whatever has the name at that instant.
- * 3. Check what was moved. Own: delete it (`cleared`). Not own (a stop that took the name between 1 and 2): give
- *    it the name STOP back at once with a hard link, so its bytes always have a name, and report `not_own`.
+ * 2. Own: move STOP to STOP.clearing, one fixed name that counts as a stop for every reader (killswitch.ts,
+ *    readStops). The move takes whatever has the name STOP at that instant. When a STOP.clearing is there already,
+ *    nothing is moved: it may hold a person's stop.
+ * 3. Check what was moved. Own: delete it (`cleared`). Not own (a stop that took the name between 1 and 2): link it
+ *    back to STOP, and only then delete STOP.clearing (`not_own`). When the link fails, STOP.clearing stays.
+ *
+ * So a person's stop has the name STOP or STOP.clearing at every instant: a drill killed at any step leaves the
+ * agent stopped until stet act resume.
  *
  * What remains is in GATEWAY.md (Kill-switch drill, the clear step).
  */
@@ -155,12 +161,15 @@ export function clearOwnStop(root: string, own: OwnStop, hooks: ClearHooks = {})
     return present(file) ? "not_own" : "absent";
   }
   hooks.afterCheck?.();
-  const moved = `${file}.cleared-${randomUUID()}`;
+  const moved = clearingPath(root);
+  const left = () => (present(file) || present(moved) ? "not_own" : "absent");
+  let done = false;
   try {
-    renameSync(file, moved);
-  } catch {
+    if (!present(moved)) (renameSync(file, moved), (done = true));
+  } catch {}
+  if (!done) {
     dropOwnName();
-    return present(file) ? "not_own" : "absent"; // it went away, or cannot be moved: nothing was changed
+    return left(); // STOP went away, or was not moved: nothing was changed
   }
   hooks.afterMove?.();
   if (isOwn(moved)) {
@@ -168,21 +177,15 @@ export function clearOwnStop(root: string, own: OwnStop, hooks: ClearHooks = {})
     dropOwnName();
     return "cleared";
   }
+  done = false;
   try {
     linkSync(moved, file);
-  } catch (e) {
-    // EEXIST: a newer stop has the name already, the agent is stopped. Else (no hard links here): move it back.
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
-      try {
-        renameSync(moved, file);
-      } catch {}
-      dropOwnName();
-      return "not_own"; // when the move back failed too, the file stays beside STOP: never delete a stop that is not own
-    }
-  }
-  rmSync(moved, { force: true });
+    done = true;
+  } catch {} // STOP is taken again, or no link is possible: the stop stays as STOP.clearing
+  hooks.afterLink?.();
+  if (done) rmSync(moved, { force: true });
   dropOwnName();
-  return "not_own";
+  return left();
 }
 
 const isStopped = (p: Probe) => p.decision === "deny" && p.reason === "stopped";
@@ -238,7 +241,7 @@ interface Outcome {
 /** A stop that the drill did not set: probe once, never clear it. */
 async function alreadyStopped(root: string, action: string, run: typeof probe, o: DrillOptions, first?: Probe): Promise<Outcome> {
   const reasons = ["stop_already_active"];
-  const stop = stopInfo(stopPath(root));
+  const stop = stopInfo(present(stopPath(root)) ? stopPath(root) : clearingPath(root));
   // With `later` entries a person stopped the agent on top of the drill: that is a person's stop, not a drill's.
   if (stop.reason?.startsWith(STOP_MARK) && !stop.later) {
     // Another drill's stop. Fresh: that drill runs now and will clear it (run one drill at a time): a fail, nothing
@@ -252,7 +255,7 @@ async function alreadyStopped(root: string, action: string, run: typeof probe, o
 }
 
 async function localDrill(root: string, action: string, run: typeof probe, o: DrillOptions): Promise<Outcome> {
-  if (stopped(root) !== undefined) return alreadyStopped(root, action, run, o);
+  if (stopped(root) !== undefined || present(clearingPath(root))) return alreadyStopped(root, action, run, o);
   // 1. The decision before the drill. An error here (a mandate that cannot be read) changes nothing.
   const before = await run(root, action, { mandateFile: o.mandateFile });
   if (isStopped(before)) return alreadyStopped(root, action, run, o, before);
@@ -279,7 +282,7 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
     // create that failed). A process killed before this line leaves the agent stopped.
     if (own) replaced = clearOwnStop(root, own) === "not_own";
   }
-  const cleared = !present(stopPath(root));
+  const cleared = !present(stopPath(root)) && !present(clearingPath(root));
   // 5. The earlier decision must be back.
   if (cleared && !error) {
     try {

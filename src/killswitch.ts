@@ -15,6 +15,8 @@ import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 export const DEFAULT_STATUS_MAX_AGE = 300; // seconds
 
 export const stopPath = (root: string) => join(stetDir(root), "agent", "STOP");
+/** Where a drill moves STOP for a moment before it deletes its own stop or puts another one back. It stops the agent too. */
+export const clearingPath = (root: string) => `${stopPath(root)}.clearing`;
 export const statusCachePath = (root: string) => join(stetDir(root), "cache", "status.json");
 /**
  * Since 0.15: requesters' certificates have their own cache, one file per registry, so a requester from another

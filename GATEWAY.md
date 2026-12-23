@@ -143,7 +143,7 @@ The probe gives a reason code: `stopped`, `cert_invalid`, `allowed`, `approval_r
 2. Set the stop: write the drill's own file `.stet/agent/STOP.drill-<id>` (the form of a STOP file, with a reason that starts with `stet agent drill` and holds a random mark), then give it the name `STOP` with a hard link. A link never replaces a name that is there: a STOP file that is there stays. STOP and the own file are one file (one inode).
 3. Probe again. It must be `deny` with the reason `stopped`. The time from step 2 to this answer is `time_to_deny_ms`.
 4. Clear the stop, but only the drill's own (the clear step, below).
-5. Probe again. It must give the decision and reason of step 1, and no STOP file may be left.
+5. Probe again. It must give the decision and reason of step 1, and neither STOP nor `STOP.clearing` may be left.
 
 For these few milliseconds the agent is really stopped: a real call that arrives in that window is denied.
 
@@ -152,16 +152,17 @@ A person's stop never waits. `stet act stop` takes no lock, reads no other file 
 The clear step (step 4) runs only when step 2 set the drill's own stop. It needs no help from the person who stops the agent:
 
 1. Check STOP in place, without opening anything but the drill's own file. STOP is "own" only when it is a regular file, it is the very file the drill made (same device and inode as `STOP.drill-<id>`), and it still has the bytes the drill wrote. A stop from `stet act stop` since 0.24 is another file; on a full disk it empties the drill's file, and an empty STOP stops the agent and is not the drill's. A stop from 0.23 is the same file with another text. A folder, a link or a FIFO is not a regular file. All of these are "not own": the drill touches nothing of them, removes its own second name and reports `stop_replaced`.
-2. Own: move STOP to `STOP.cleared-<id>`. The move takes whatever has the name at that instant.
-3. Check what was moved, in the same way. Own: delete it. Not own (a stop that took the name between 1 and 2): give it the name STOP back at once with a hard link, so its bytes always have a name, and report `stop_replaced`.
+2. Own: move STOP to `STOP.clearing`, one fixed name that stops the agent like STOP: `stet act check`, the gateway and the audit report read STOP, then `STOP.clearing`, then STOP again. The move takes whatever has the name STOP at that instant. When a `STOP.clearing` is there already, nothing is moved (it may hold a person's stop): STOP stays and the drill reports `stop_replaced`.
+3. Check what was moved, in the same way. Own: delete it. Not own (a stop that took the name between 1 and 2): give it the name STOP back with a hard link, only then delete `STOP.clearing`, and report `stop_replaced`. When the link fails (a newer STOP is there, or a folder), `STOP.clearing` stays.
 
-What remains, exactly, after this:
+What follows from this:
 
-- **The window** is from the check in 1 to the move in 2: two `lstat` calls, one small read and one `rename`, microseconds, once per drill. A person's stop that takes the name STOP in that window (a rename since 0.24, or a write into the file by 0.23) is moved with it. From the move until the link in 3 (again two `lstat`, one read, one `link`) no file is named STOP, so a check in that time allows. After 3 the stop is in force again, byte for byte.
-- **The loss:** when the drill process is killed, or the machine stops, between the move in 2 and the link in 3 while it holds a person's stop, that stop stays in `.stet/agent/STOP.cleared-<id>`. Nothing reads that file. `stet act stop` has printed "Stopped", and the agent runs. Both must happen: a stop in the first window and a kill in the second.
-- `stet act stop` of 0.23 writes into the file that is there: it empties the file when it opens it. When that file is the drill's, the check in 1 or in 3 reads a text that is not the drill's and treats the file as "not own". So a 0.23 stop has the same window and the same loss as above, and no other.
+- **No loss and no gap.** A person's stop is named STOP or `STOP.clearing` at every instant, and both stop the agent. A drill that is killed at any step, or a machine that stops, leaves the agent stopped (fail closed) until `stet act resume`, which removes both files and says so when `STOP.clearing` was there.
+- **What remains** is on the safe side. A drill killed in the clear step leaves the agent stopped although no person stopped it: run `stet act resume`. When a person's stop was moved and a newer STOP has the name, both files stay, and the drill reports `stop_replaced`.
+- **The versions must match.** Only a reader since 0.24 knows `STOP.clearing`. A gateway or a `stet act check` of 0.23 on the same folder reads STOP alone: for it a person's stop that is moved is gone for the microseconds until the link in 3, and for good when the drill is killed there. Update every reader of the folder before you run a drill.
+- `stet act stop` of 0.23 writes into the file that is there. When that file is the drill's, the check in 1 or in 3 reads a text that is not the drill's and treats the file as "not own".
 - A stop that takes the name before 1 or after 2 is never touched. A stop written by hand follows the same rules as its way of writing (new file, or into the file).
-- Leftovers: a drill killed between 2 and its delete leaves `STOP.cleared-<id>` and `STOP.drill-<id>` with the drill's mark. A drill killed while the stop is set leaves STOP and `STOP.drill-<id>` (the agent is stopped; `stet act resume` clears STOP). Files named `STOP.drill-…` or `STOP.cleared-…` stop nothing; look at a `STOP.cleared-…` file before you delete it (see "The loss").
+- Leftovers: a drill killed while the stop is set leaves STOP, one killed in the clear step leaves `STOP.clearing`, each with `STOP.drill-<id>`. STOP and `STOP.clearing` stop the agent and `stet act resume` clears them. `STOP.drill-<id>` stops nothing and can be deleted. The next drill does not start while one of the first two is there (`stop_already_active`).
 - A file system without hard links: step 2 of the drill fails, nothing is set, the drill fails with `drill_error`.
 
 A person's stop during a drill is a new file. It can keep the drill's entry as its first one and hold the person's stop in its `later` list. It is then another inode and has `later` entries, so it is "not own" twice over and stays. A later drill that finds such a file reports `stop_already_active` only: it is a person's stop, not a drill in progress and not a leftover.
