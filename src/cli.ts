@@ -29,7 +29,7 @@ import { isPinnedArk } from "./tee-roots";
 import { generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, sha, type SigningKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { KNOWN_FLAGS, suggestFlag } from "./flags";
-import { mandateSigStatus, signMandate } from "./mandatesig";
+import { mandateFileProblem, mandateSigStatus, signMandate } from "./mandatesig";
 import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
 import { hardwarePath } from "./hwkeys";
 import { buildRegistry, verifyRegistry } from "./registry";
@@ -1068,8 +1068,10 @@ async function main() {
           return out({ ok: true, file: r.file, mandate_sha256: r.sig.mandate_sha256, signed_by: r.sig.signed_by }, () => `Signed ${file} as ${r.sig.signed_by}: wrote ${r.file} (mandate sha256 ${r.sig.mandate_sha256.slice(0, 16)}…)`, flags);
         }
         const pubFile = str(flags, "pub");
-        const st = mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
-        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : `✗ bad signature: ${st.why}`), flags);
+        // Since 0.24: the mandate itself is checked first (strict parser), also when it has no signature file.
+        const fileProblem = mandateFileProblem(file!);
+        const st: ReturnType<typeof mandateSigStatus> = fileProblem ? { status: "bad", why: fileProblem } : mandateSigStatus(root, file!, pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined);
+        out({ file, ...st, key_from: pubFile ? "--pub (given by the caller)" : ".stet/people.yml" }, () => (st.status === "signed" ? `✓ signed by ${st.signed_by} on ${st.signed_at}${pubFile ? " (with the key you gave in --pub; not checked against .stet/people.yml)" : ""}` : st.status === "unsigned" ? `• not signed: the responsible person runs stet mandate sign ${file} --by <person> --key <private.pem>` : fileProblem ? `✗ bad mandate: ${st.why}` : `✗ bad signature: ${st.why}`), flags);
         process.exitCode = st.status === "signed" ? 0 : 1;
         return;
       }
@@ -1580,7 +1582,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         }
       }
       // --observe: report the decision but never block (shadow mode before you enforce).
-      if (!observe) process.exitCode = r.decision === "allow" || (r.decision === "ask" && approval?.approved_by) ? 0 : r.decision === "ask" ? 4 : 3;
+      // internal_error (since 0.24): the check itself failed. Never exit 0 for it, also in observe mode (as the gateway).
+      process.exitCode = A.checkExitCode(r, !!approval?.approved_by, observe);
       const said = approval?.approved_by ? `, signed approval by ${approval.approved_by}` : approval?.problems ? `, approval not valid: ${approval.problems.join("; ")}` : "";
       return out({ ...r, action, ...(approval ? { approval } : {}), ...(cert ? { cert } : {}), ...(observe ? { mode: "observe" } : {}) }, () => `${r.decision.toUpperCase()} ${action}: ${r.why}${said}${cert ? ` (${cert.why})` : ""}${observe ? " (observe mode: not blocked)" : ""}`, flags);
     }
@@ -1638,8 +1641,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       try {
         const text = readFileSync(resolve(exFile!), "utf8");
         if (text.trimStart().startsWith("{")) {
-          const d = JSON.parse(text) as { certificate?: { agent?: Record<string, unknown> }; agent?: Record<string, unknown> };
-          const ag = (d.certificate ?? d).agent ?? {};
+          // The same wrapper rule as stet agent verify (since 0.24): a presentation or a registry entry, nothing else.
+          const { unwrapCertificate } = await import("./disclose");
+          const ag = ((unwrapCertificate(JSON.parse(text)) as unknown as { agent?: unknown } | null)?.agent ?? {}) as Record<string, unknown>;
           exPem = String(ag.gateway_key ?? ag.receipt_key ?? "");
         } else exPem = text;
         exPem = keyFingerprint(exPem);
@@ -1679,6 +1683,10 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           forRequest = null; // the call ran: still write its receipt; the request is not kept (exit 1)
         }
       }
+      // Since 0.24: a warning, not a refusal, when --agent is not this folder's agent id (the call ran already; its
+      // receipt must exist). A certificate check then reports agent_name_differs, or agent_mismatch with an approval.
+      const ownAgent = (await import("./scitt")).defaultIssuer(root, undefined);
+      if (ownAgent && str(flags, "agent") && str(flags, "agent") !== ownAgent) console.error(`warning: --agent ${str(flags, "agent")} is not this folder's agent id ${ownAgent} (.stet/agent/request.json): the receipt will not match the certificate's agent`);
       let r: import("./receipts").Receipt;
       try {
         r = A.recordAction(root, {

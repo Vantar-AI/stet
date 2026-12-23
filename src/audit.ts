@@ -3,7 +3,7 @@
 // Everything in a receipt except its signature is written by whoever holds the receipt key: the report treats
 // it as a claim, checks its shape, and never lets it decide what counts as checked.
 import { addDecimal, DECISIONS, OUTCOMES } from "./act";
-import type { CertCheck } from "./agentcert";
+import { AGENT_ID_RE, type CertCheck } from "./agentcert";
 import { sha } from "./keys";
 import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
 
@@ -112,7 +112,7 @@ export interface AuditReport {
   integrity: { ok: boolean; signatures_and_chain: boolean; head_checked: "kept_head" | "folder_head" | "none"; truncated: boolean; problems: AuditProblem[] };
   certificate:
     | null
-    | { checked: true; status: CertCheck["status"]; valid: boolean; label: string | null; serial?: string; level?: string; agent?: string; operator?: string; not_before?: string; expires?: string; issuer?: string; reasons: string[]; retest_due?: boolean; mandate?: { actions: string[]; limits?: unknown[]; human_approval_over?: string; approvers?: string[]; on_behalf?: string }; warnings: string[] }
+    | { checked: true; status: CertCheck["status"]; valid: boolean; label: string | null; serial?: string; level?: string; agent?: string; operator?: string; not_before?: string; expires?: string; issuer?: string; reasons: string[]; mandate_checked?: boolean; retest_due?: boolean; mandate?: { actions: string[]; limits?: unknown[]; human_approval_over?: string; approvers?: string[]; on_behalf?: string }; warnings: string[] }
     | { checked: false; why: string };
   kinds: Record<string, number>;
   actions: { action: string; calls: number; outcomes: Record<string, number>; decisions: Record<string, number>; amounts_ran: Amounts; not_summed: number }[];
@@ -412,10 +412,30 @@ export function buildAuditReport(i: AuditInput): AuditReport {
   }
   for (const p of own) add(p, false);
   for (const p of i.cert?.receipts?.problems ?? []) add(p, false);
+  // Since 0.24: the certificate must be the certificate of this log. A receipt that verifies with the log's key but
+  // not with a key the certificate names means another agent's certificate was given (or one that does not name the
+  // gateway key). That is a fact about the certificate, not about one receipt: it counts whatever the period is.
+  // Before, with every receipt outside the period, the report said ok next to a certificate block that said invalid.
+  const logBadSig = new Set(v.problems.filter((p) => p.problem === "bad_signature").map((p) => p.id));
+  const otherKey = (i.cert?.receipts?.problems ?? []).filter((p) => p.problem === "bad_signature" && !p.detail && !logBadSig.has(p.id));
+  if (otherKey.length) add({ id: "certificate", problem: "certificate_other_key", detail: `${otherKey.length} receipt${otherKey.length === 1 ? "" : "s"} in the log (first ${otherKey[0]!.id}) verify with the log's key but not with a key the certificate names: this is not the certificate of this log` }, false);
+
+  // Since 0.24: the same for the agent. A receipt with a signed approval or a signed on-behalf request that names
+  // another agent than the certificate: the certificate is another agent's (also when it has the same key). It counts
+  // whatever the period is. Another name on a receipt without those is a note (older logs wrote free names).
+  const otherAgent = (i.cert?.receipts?.problems ?? []).filter((p) => p.problem === "agent_mismatch");
+  // Also when no receipt has an approval: EVERY act receipt of the log names another well-formed agent id than the
+  // certificate's (exact compare; agent ids are lower case by their form). A free name ("bot", older logs) or a
+  // difference on only some receipts stays a note (agent_name_differs).
+  const logActs = parsed.filter((x) => x.r.kind === "act");
+  const allOther = !!i.cert?.agent && logActs.length > 0 && logActs.every((x) => typeof x.r.agent === "string" && AGENT_ID_RE.test(x.r.agent) && x.r.agent !== i.cert!.agent);
+  if (allOther && !otherAgent.length) add({ id: "certificate", problem: "certificate_other_agent", detail: `every act receipt in the log (${logActs.length}) names another agent (${String(logActs[0]!.r.agent)}) than the certificate (${i.cert!.agent}): this is not the certificate of this agent` }, false);
+  if (otherAgent.length) add({ id: "certificate", problem: "certificate_other_agent", detail: `${otherAgent.length} receipt${otherAgent.length === 1 ? "" : "s"} with an approval or a signed request in the log (first ${otherAgent[0]!.id}) name another agent than the certificate${i.cert?.agent ? ` (${i.cert.agent})` : ""}: this is not the certificate of this agent` }, false);
 
   // ---------- certificate ----------
   let certificate: AuditReport["certificate"];
   const notes: string[] = [];
+  for (const w of i.cert?.receipts?.warnings ?? []) if (w.startsWith("agent_name_differs") || w.startsWith("mandate_not_checkable")) notes.push(w);
   if (i.cert) {
     const c = i.cert;
     const m = c.mandate;
@@ -433,6 +453,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       ...(c.expires ? { expires: c.expires } : {}),
       ...(c.issuer ? { issuer: c.issuer } : {}),
       reasons: [...c.reasons],
+      ...(c.receipts?.mandate_checked !== undefined ? { mandate_checked: c.receipts.mandate_checked } : {}),
       ...(c.retest_due ? { retest_due: true } : {}),
       ...(m ? { mandate: { actions: m.actions, ...(m.limits ? { limits: m.limits } : {}), ...(m.human_approval_over ? { human_approval_over: m.human_approval_over } : {}), ...(m.approvers ? { approvers: m.approvers.map((x) => x.id) } : {}), ...(m.on_behalf ? { on_behalf: String(m.on_behalf) } : {}) } } : {}),
       warnings,
@@ -589,7 +610,7 @@ export function renderAuditText(r: AuditReport): string {
   o.push("", "Certificate");
   if (r.certificate && r.certificate.checked) {
     const c = r.certificate;
-    o.push(`  ${clean(c.label ?? c.status)}${c.serial ? ` · serial ${clean(c.serial)}` : ""}${c.agent ? ` · ${clean(c.agent)}` : ""}${c.operator ? ` · ${clean(c.operator)}` : ""}${c.not_before ? ` · from ${clean(c.not_before)}` : ""}${c.expires ? ` · expires ${clean(c.expires)}` : ""}`);
+    o.push(`  ${clean(c.label ?? c.status)}${c.serial ? ` · serial ${clean(c.serial)}` : ""}${c.agent ? ` · ${clean(c.agent)}` : ""}${c.operator ? ` · ${clean(c.operator)}` : ""}${c.not_before ? ` · from ${clean(c.not_before)}` : ""}${c.expires ? ` · expires ${clean(c.expires)}` : ""}${c.mandate_checked !== undefined ? ` · receipts compared with the mandate: ${c.mandate_checked ? "yes" : "NO (the certificate has no mandate summary)"}` : ""}`);
     if (c.reasons.length) o.push(`  reasons: ${c.reasons.map(clean).join(", ")}`);
     if (c.mandate) {
       o.push(`  mandate actions: ${c.mandate.actions.map(clean).join(", ")}`);
@@ -656,6 +677,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     const c = r.certificate;
     table(["Item", "Value"], [
       ["Result", c.label ?? c.status],
+      ...(c.mandate_checked !== undefined ? [["Receipts compared with the mandate", c.mandate_checked ? "yes" : "NO (the certificate has no mandate summary)"]] : []),
       ["Serial", c.serial ?? "-"],
       ["Agent", c.agent ?? "-"],
       ["Operator", c.operator ?? "-"],

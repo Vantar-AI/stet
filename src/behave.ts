@@ -2,6 +2,7 @@
 // say "unknown" for withheld facts, and stay inside its mandate limits? See AGENT-CERT.md#behaviour-report.
 // The cases come from the fact folder, so the expected answers are the checked facts themselves.
 // Scoring is deterministic (number and phrase matching). Anything unclear is "review" for a person.
+import { parseMandate } from "./mandate";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -150,8 +151,8 @@ interface MandateLimit {
 export function loadLimits(root: string, mandateFile?: string): MandateLimit[] {
   const read = (p: string) => JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
   if (mandateFile) {
-    const m = read(mandateFile) as { limits?: MandateLimit[] };
-    return Array.isArray(m.limits) ? m.limits : [];
+    // Since 0.24: the strict mandate parser, as every other reader (a typo must not hide a limit from the tests).
+    return parseMandate(readFileSync(mandateFile, "utf8"), mandateFile).limits ?? [];
   }
   const req = join(stetDir(root), "agent", "request.json");
   if (!existsSync(req)) return [];
