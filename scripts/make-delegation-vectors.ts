@@ -5,9 +5,9 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, issueIntoState, type AgentCert, type Check } from "../src/agentcert";
-import { CHAIN_TYPE, linkSha, rootFromCert, signLink, verifyChain, type DelegationLink, type Grant, type LinkInput } from "../src/delegation";
-import { delegate, statePaths } from "../src/issuer";
+import { buildRequest, certSha, issueIntoState, verifyCert, type AgentCert, type Check } from "../src/agentcert";
+import { CHAIN_TYPE, DelegationError, linkSha, signLink, verifiedRoot, verifyChain, type DelegationLink, type Grant, type LinkInput } from "../src/delegation";
+import { delegate, refreshRevocations, statePaths, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sealWith, type SigningKey } from "../src/keys";
 import { signMandate } from "../src/mandatesig";
 import { addPerson } from "../src/people";
@@ -61,6 +61,8 @@ delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicP
 const checks = ["entity", "responsible_person", "domain", "key_possession", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, on: "2026-11-30", by: "auditor:stet" }) as Check);
 checks.find((c) => c.id === "mandate_signed")!.key_sha256 = keyFingerprint(jane.publicPem);
 const cert = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z" });
+// The issuer signs the revocation list again on the day of the vectors: a chain needs a status that is not stale.
+refreshRevocations(state, issuingKey, "2026-12-23T09:00:00.000Z");
 // Another certificate of the same agent with the same serial and another hash (what a link sees after a change).
 const { sig: _drop, ...certBody } = JSON.parse(JSON.stringify(cert)) as AgentCert;
 const otherCert = sealWith(issuingKey, { ...certBody, expires: "2027-02-27" }) as AgentCert;
@@ -77,13 +79,24 @@ const mk = (name: string, alg: "ed25519" | "p256" = "ed25519"): Party => {
   const k = alg === "p256" ? generateP256() : generateEd25519();
   return { agent: `agent:acme.example/${name}`, pub: k.publicPem, priv: privateKeyFromPem(k.privatePem, { allowP256: true }) };
 };
-const sub1 = mk("buyer.sub-1");
-const sub2 = mk("buyer.sub-2", "p256");
-const sub3 = mk("buyer.sub-3");
+// A delegate id is its delegator's id, a dot and one label.
+const sub1 = mk("buyer.s1");
+const sub2 = mk("buyer.s1.s2", "p256");
+const sub3 = mk("buyer.s1.s2.s3");
 const gw: Party = { agent: "agent:acme.example/gateway", pub: gateway.publicPem, priv: privateKeyFromPem(gateway.privatePem) };
-const foreign: Party = { ...mk("x"), agent: "agent:other.example/buyer.sub-1" };
+const foreign: Party = { ...mk("x"), agent: "agent:other.example/buyer.s1" };
 
-const view = rootFromCert(cert, policy);
+// The certificate check that a verifier runs first (verify.ts does the same with the registry's documents).
+const certCheck = (c: AgentCert) =>
+  verifyCert(c, {
+    roots: [root.publicPem],
+    issuer: JSON.parse(readFileSync(statePaths(state).issuer, "utf8")) as IssuerDoc,
+    revoked: JSON.parse(readFileSync(statePaths(state).revoked, "utf8")) as RevocationList,
+    log: readFileSync(statePaths(state).log, "utf8").split("\n").filter(Boolean),
+    domainSerials: [c.serial],
+    on: "2026-12-23",
+  });
+const view = verifiedRoot(cert, certCheck(cert), policy);
 const audience = keyFingerprint(gateway.publicPem);
 const T0 = new Date("2026-12-23T10:00:00Z");
 const NOW = "2026-12-23T10:01:00Z";
@@ -109,7 +122,7 @@ interface Entry {
   now: string;
   valid: boolean;
   codes: string[]; // the reason codes, sorted; empty when valid
-  stage: "parse" | "verify"; // where a negative vector fails: reading the file, or the chain check
+  stage: "parse" | "root" | "verify"; // where a negative vector fails: reading the file, the certificate check, or the chain check
   narrowed?: boolean[];
   note: string;
 }
@@ -119,7 +132,15 @@ const chainFile = (links: unknown[], rootCert: AgentCert = cert) => ({ v: 1, typ
 
 function add(file: string, links: DelegationLink[], note: string, o: { now?: string; cert?: AgentCert } = {}): void {
   w(file, chainFile(links, o.cert));
-  const r = verifyChain(rootFromCert(o.cert ?? cert, policy), links, { now: new Date(o.now ?? NOW), executorKeySha256: audience });
+  let rootOk: ReturnType<typeof verifiedRoot>;
+  try {
+    rootOk = verifiedRoot(o.cert ?? cert, certCheck(o.cert ?? cert), policy);
+  } catch (e) {
+    if (!(e instanceof DelegationError)) throw e;
+    manifest.push({ file, now: o.now ?? NOW, valid: false, codes: [e.code], stage: "root", note });
+    return;
+  }
+  const r = verifyChain(rootOk, links, { now: new Date(o.now ?? NOW), executorKeySha256: audience });
   manifest.push({ file, now: o.now ?? NOW, valid: r.valid, codes: [...new Set(r.problems.map((p) => p.code))].sort(), stage: "verify", ...(r.valid ? { narrowed: r.links.map((l) => l.narrowed) } : {}), note });
 }
 function addRaw(file: string, text: string, code: string, note: string): void {
@@ -145,7 +166,7 @@ addRaw("bad-format-certificate-member.json", JSON.stringify({ v: 1, type: CHAIN_
 addRaw("bad-format-unknown-field.json", JSON.stringify(chainFile([reseal(buyer, l1, (x) => (x.grant.counterparties = "anyone"))]), null, 2) + "\n", "delegation_bad_format", "A grant with `counterparties` (a field a link cannot set), correctly signed.");
 addRaw("bad-format-9-decimals.json", JSON.stringify(chainFile([reseal(buyer, l1, (x) => (x.grant.limits[0].max_per_action = "20.123456789"))]), null, 2) + "\n", "delegation_bad_format", "A limit with 9 decimals, correctly signed.");
 addRaw("bad-format-unlisted-limit.json", JSON.stringify(chainFile([reseal(buyer, l1, (x) => x.grant.limits.push({ action: "search", currency: "USD", max_per_day: "1.00" }))]), null, 2) + "\n", "delegation_bad_format", "A limit for an action the grant does not list, correctly signed.");
-const s4 = mk("buyer.sub-4");
+const s4 = mk("buyer.s1.s2.s3.s4");
 const l4 = reseal(sub3, l3, (x) => {
   x.parent_sha256 = linkSha(l3);
   x.delegator = { agent: sub3.agent, key_sha256: keyFingerprint(sub3.pub) };
@@ -154,13 +175,20 @@ const l4 = reseal(sub3, l3, (x) => {
 addRaw("too-long-4-links.json", JSON.stringify(chainFile([l1, l2, l3, l4]), null, 2) + "\n", "delegation_too_long", "Four links: over the limit of 3.");
 
 // negative: the chain check
-add("root-mismatch-other-certificate.json", [l1], "The links were made for another certificate with the same serial (root.cert_sha256 differs).", { cert: otherCert });
+add("root-invalid-unlogged-certificate.json", [reseal(buyer, l1, (x) => (x.root.cert_sha256 = certSha(otherCert)))], "The file carries a certificate that the issuer signed but that is not in the public log: the certificate check fails, so no chain can hang on it. The link itself is signed for this certificate.", { cert: otherCert });
+add("root-mismatch-other-certificate.json", [reseal(buyer, l1, (x) => (x.root.cert_sha256 = certSha(otherCert)))], "The link was made for another certificate with the same serial (root.cert_sha256 differs from the certificate of the file).");
 add("broken-chain-reordered.json", [l2, l1, l3], "Links 1 and 2 swapped.");
 add("broken-chain-dropped-link.json", [l1, l3], "The middle link is left out.");
 add("bad-signature-gateway-key.json", [reseal(gw, l1, () => undefined)], "Link 1 signed by the gateway key. The delegator's agent key (the root's receipt key) must sign.");
 add("bad-signature-wrong-delegate.json", [l1, reseal(buyer, l2, () => undefined)], "Link 2 signed by the root agent, not by the delegate key that link 1 names.");
 add("key-reuse-gateway-key.json", [reseal(buyer, l1, (x) => (x.delegate.key = gateway.publicPem))], "The delegate key is the root's gateway key.");
-add("cross-operator.json", [sign(buyer, foreign, undefined)], "The delegate id is in another domain than the root operator's.");
+add("cross-operator.json", [reseal(buyer, l1, (x) => (x.delegate = { agent: foreign.agent, key: foreign.pub }))], "The delegate id is in another domain than the root operator's.");
+const treasury = mk("treasury");
+add("delegate-id-other-agent.json", [reseal(buyer, l1, (x) => (x.delegate = { agent: treasury.agent, key: treasury.pub }))], "The delegate is named agent:acme.example/treasury, an id outside the delegator's name space (it could be another certified agent of the operator). A delegate id is the delegator's id, a dot and one label.");
+const skip = mk("buyer.s1.x.y");
+add("delegate-id-two-labels.json", [l1, reseal(sub1, l2, (x) => (x.delegate = { agent: skip.agent, key: skip.pub }))], "Link 2 names buyer.s1.x.y below buyer.s1: two labels. One link adds exactly one label.");
+const sibling = mk("buyer.s9");
+add("delegate-id-sibling.json", [l1, reseal(sub1, l2, (x) => (x.delegate = { agent: sibling.agent, key: sibling.pub }))], "Link 2 names buyer.s9, a name below the root agent and not below its own delegator buyer.s1.");
 add("audience-other-gateway.json", [sign(buyer, sub1, undefined, { audience: keyFingerprint(sub3.pub) })], "The link names another enforcement key than the root certificate's gateway key.");
 add("window-over-24h.json", [reseal(buyer, sign(buyer, sub1, undefined, { ttlMs: 24 * HOUR }), (x) => (x.not_after = "2026-12-24T10:00:01Z"))], "A window of 24 hours and 1 second.");
 add("window-1s-past-parent.json", [l1, sign(sub1, sub2, l1, { grant: G2, ttlMs: HOUR + 1000 })], "Link 2 ends 1 second after link 1.");

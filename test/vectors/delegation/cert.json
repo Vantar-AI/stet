@@ -5,8 +5,8 @@
   "level": "verified",
   "agent": {
     "id": "agent:acme.example/buyer",
-    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA5pvF6MYLxKfVFc+e3phe/TLXCg12vHkXnSvC+/5boP8=\n-----END PUBLIC KEY-----\n",
-    "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1jgVmzBUagaQuonTKY/T55BRfTn+mEC2gPOTE3ynbaU=\n-----END PUBLIC KEY-----\n",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWp9QhIVkybU3YkE7zxtHEBwXsWWCGvwL7MsV39QZNwk=\n-----END PUBLIC KEY-----\n",
+    "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8uJWIJ5Z8/hOcXqt9o+A6Ja7UvTxq0revPsxxJFCLQg=\n-----END PUBLIC KEY-----\n",
     "autonomy": "human_approves_over_limit"
   },
   "operator": {
@@ -61,16 +61,16 @@
     "signed_by": "person:jane@acme.example",
     "signature": {
       "signed_at": "2026-11-30T08:00:00Z",
-      "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAu6OzHbt5iRCotFfenpTBXEYZOKHoO/m0GLs+dmQdsdY=\n-----END PUBLIC KEY-----\n",
-      "sig": "eGwKuDjuGnGFt4YTi3d3cMSAeuuWqs5RRgXGMHzid38Z8j9qit/adFa97F0Wu9oPjtWnw/CFjn1JDZXoJn3fAg=="
+      "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEApvA4R/CRNDLzWaqa5f6886DMz5YXuOsXt1hYf/9Ljl0=\n-----END PUBLIC KEY-----\n",
+      "sig": "/+lfF7MAW98oD9oOa1qDEOe5oSREZC1wCad8C0xAm+3dHAmu1yop5ILplwdqSNp696B/7DRoyV+GIfGF4IhNCw=="
     }
   },
   "facts": {
     "origin": "acme.example",
-    "key_sha256": "967ba3240d08e19b06e6ab535f1daaa486196b35910482858186a50ee4116fc8"
+    "key_sha256": "f5e82b706d189ebff27f7aaf61e01be47d5b23fc2a587a84b07394706de85e08"
   },
   "receipts": {
-    "head_sha256": "9d637ff3c8c96403907a32a8833d43225aed6c795f4beee51ec05b47aad80f69"
+    "head_sha256": "46db3f5bdecba5140c64cd61c99e81b36a4100746307e0ed4bd7f6eec48b30c2"
   },
   "checks": [
     {
@@ -102,7 +102,7 @@
       "result": "pass",
       "on": "2026-11-30",
       "by": "auditor:stet",
-      "key_sha256": "8be117a078a16a0d2525a8599b85736046554b17fe2ea6235ab6e556036d8ef2"
+      "key_sha256": "390261753bc65aa62978139a05bd2a1a88c98dbdd26df45c44e6e58d8634811e"
     },
     {
       "id": "receipts_chain",
@@ -122,5 +122,5 @@
     "name": "TEST issuer, not Stet",
     "key_id": "test-issuing-1"
   },
-  "sig": "LWd7CxUlTqXgGHX7rKHqLLOJz/WDZguec8cSiB6+yQMj0D4r6M1wUAKxOa1LPNoMps5pKMCxvF3TQ3udcXnwDQ=="
+  "sig": "peDUHpexJrrTf+2yNzyEulNl/Aud6ktdtPRb9pKcZUhio5tRKy3jOb8v5UlOZFFyqlNPJgJiPROJwzuo7TeNCA=="
 }

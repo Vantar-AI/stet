@@ -2,7 +2,7 @@
 // grants, narrowing steps, widening steps and calls. No dependency; every random choice comes from `rng(seed)`.
 import type { KeyObject } from "node:crypto";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../../src/keys";
-import { signLink, type ChainRoot, type DelegationLink, type DelegationPolicy, type Grant, type LinkInput } from "../../src/delegation";
+import { signLink, uncheckedChainForTestsOnly, unverifiedRootForTestsOnly, type ChainResult, type ChainRoot, type DelegationLink, type DelegationPolicy, type Grant, type LinkInput, type VerifiedRoot } from "../../src/delegation";
 import { addDecimal, type ActInput } from "../../src/act";
 
 // ---------- seeded random (mulberry32) ----------
@@ -63,7 +63,8 @@ export interface World {
 export function world(o: { summary?: unknown; policy?: DelegationPolicy | null; gateway?: boolean } = {}): World {
   const agent = party("agent:acme.com/buyer");
   const gateway = party("agent:acme.com/gateway");
-  const subs = [party("agent:acme.com/buyer.sub-1"), party("agent:acme.com/buyer.sub-2", "p256"), party("agent:acme.com/buyer.sub-3")];
+  // Each delegate id is its delegator's id, a dot and one label.
+  const subs = [party("agent:acme.com/buyer.s1"), party("agent:acme.com/buyer.s1.s2", "p256"), party("agent:acme.com/buyer.s1.s2.s3")];
   const root: ChainRoot = {
     serial: "sac_2026_000123",
     cert_sha256: sha("test certificate A"),
@@ -79,6 +80,11 @@ export function world(o: { summary?: unknown; policy?: DelegationPolicy | null; 
   };
   return { root, agent, gateway, subs };
 }
+
+/** TESTS ONLY: a root that verifyChain accepts, with no certificate check behind it. */
+export const vr = (root: unknown): VerifiedRoot => unverifiedRootForTestsOnly(root as ChainRoot);
+/** TESTS ONLY: a chain result for decideChain from loose grants. */
+export const cr = (grants: unknown): ChainResult => uncheckedChainForTestsOnly(grants as Grant[]);
 
 export const audienceOf = (w: World) => keyFingerprint(w.root.gateway_key ?? w.root.receipt_key);
 
@@ -101,7 +107,7 @@ export function link(w: World, signer: Party, to: Party, parent: DelegationLink 
   );
 }
 
-/** A valid chain of `n` links: buyer -> sub-1 -> sub-2 (P-256) -> sub-3. */
+/** A valid chain of `n` links: buyer -> buyer.s1 -> buyer.s1.s2 (P-256) -> buyer.s1.s2.s3. */
 export function chain(w: World, n: 1 | 2 | 3, grants: Grant[] = []): DelegationLink[] {
   const out: DelegationLink[] = [];
   const signers = [w.agent, w.subs[0]!, w.subs[1]!];

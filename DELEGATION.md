@@ -12,7 +12,8 @@ Built (PR 1 of 4, `src/delegation.ts`, no caller):
 
 - the link format `stet-delegation` v1: shape check, canonical form, signature, hash
 - the chain file format `stet-delegation-chain` v1: shape check only
-- the chain rules: root binding, order, signatures, keys, operator, audience, window, clock, depth
+- `verifiedRoot`: the one way to a root for a chain. It takes the result of the certificate check and refuses without a good one
+- the chain rules: root binding, order, signatures, keys, operator, delegate id, audience, window, clock, depth
 - the subset rule `grantSubset`: is a grant a subset of the grant above it
 - the run-time intersection `decideChain`: the root mandate and every link must allow a call
 
@@ -24,7 +25,7 @@ Built (PR 1 of 4, `src/delegation.ts`, no caller):
 | 3 | Enforcement: the signed call request of the sub-agent (proof that it holds its key), the nonce store, `stet act check` and `stet gateway` support, daily sums per link, the receipt fields, the receipt kind for create and revoke, revocation of a single link, `--signed-calls-only`. |
 | 4 | The audit side: receipt checks after the fact, `--act`, the audit report, the audit record export. |
 
-So today there is no proof of possession, no revocation of a link, no receipt, and no check of the root certificate inside this code. `verifyChain` trusts the root view its caller gives it.
+So today there is no proof of possession, no revocation of a link and no receipt. This code does not check the root certificate itself: `verifiedRoot` takes the result of that check from its caller and refuses when the result is not good, and `verifyChain` accepts only a root that `verifiedRoot` made.
 
 ## The link
 
@@ -36,7 +37,7 @@ So today there is no proof of possession, no revocation of a link, no receipt, a
   "root": { "serial": "sac_2026_000123", "cert_sha256": "<sha256 of the canonical root certificate>", "mandate_sha256": "<the certificate's mandate.sha256>" },
   "depth": 1,
   "delegator": { "agent": "agent:acme.com/buyer", "key_sha256": "<fingerprint of the key that signs this link>" },
-  "delegate": { "agent": "agent:acme.com/buyer.sub-1", "key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n" },
+  "delegate": { "agent": "agent:acme.com/buyer.s1", "key": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n" },
   "audience": { "executor_key_sha256": "<fingerprint of the root agent's enforcement key>" },
   "issued_at": "2026-12-23T10:00:00Z",
   "not_before": "2026-12-23T10:00:00Z",
@@ -60,7 +61,7 @@ So today there is no proof of possession, no revocation of a link, no receipt, a
 | `depth` | The position in the chain: 1, 2 or 3. |
 | `parent_sha256` | Only when `depth` is over 1: the link hash of the link above. Absent on link 1. |
 | `delegator` | Who hands on: the agent id, and the fingerprint (sha256 of the SPKI DER bytes) of the key that signs. |
-| `delegate` | Who receives: an agent id and a public key. The key is an Ed25519 or P-256 SPKI PEM in the normal form (64 characters per line, one final newline), not of small order. One encoding only: 44 bytes of DER for Ed25519, 91 bytes with the uncompressed point for P-256. |
+| `delegate` | Who receives: an agent id and a public key. The id is the delegator's id, a dot and one label: `agent:acme.com/buyer` hands to `agent:acme.com/buyer.s1`, and that to `agent:acme.com/buyer.s1.x`. The label is 1 to 32 characters of `a-z`, `0-9`, `_` and `-`, starts with a letter or a digit, and holds no dot. The whole name after the slash is at most 64 characters, as for every agent id. See "The delegate id". The key is an Ed25519 or P-256 SPKI PEM in the normal form (64 characters per line, one final newline), not of small order. One encoding only: 44 bytes of DER for Ed25519, 91 bytes with the uncompressed point for P-256. |
 | `audience` | The fingerprint of the one enforcement key where the link counts. |
 | `issued_at`, `not_before`, `not_after` | UTC with `Z`, whole seconds or milliseconds (`2026-12-23T10:00:00Z`, `2026-12-23T10:00:00.000Z`). No other form. |
 | `max_depth` | How many more links the delegate may hang below this one. 0 to 2, and `depth + max_depth` at most 3. |
@@ -98,7 +99,19 @@ The gateway key does not sign links. A link signed by it is refused.
 
 The root certificate is in `root_certificate`, never in `certificate`. Reason: Stet before this feature reads any object with a `certificate` member as a certificate wrapper. It would verify the parent, say `valid`, and ignore the links. A chain file with a `certificate` member is refused.
 
-Limits: 3 links, 64 KiB of canonical JSON per link, 256 KiB per file.
+Limits: 3 links, 64 KiB of canonical JSON per link, 256 KiB per file. `verifyChain` counts the links and measures them (256 KiB as JSON) before it copies or reads them.
+
+## The delegate id
+
+**Owner must confirm this rule.** A sub-agent has no certificate, so the delegator picks its name. Without a rule the delegator could pick the id of another certified agent of the same operator (`buyer` hands to `buyer.s1`, and `buyer.s1` names its delegate `agent:acme.com/treasury`). So at every link:
+
+`delegate.agent` = `delegator.agent` + `.` + label
+
+A delegator can name delegates only below its own name. `signLink` refuses any other id, and `verifyChain` gives `delegation_delegate_id`.
+
+This rule does not make a delegate id unique. A certified agent id may hold dots itself, so an operator can also hold a certificate for `agent:acme.com/buyer.s1`. And two links from one delegator can use one label.
+
+**Requirement for PR 3.** An approval, and a signed "on behalf of" request, for a delegated call must be bound to the hash of the leaf link (or to the root serial plus that link hash). It must never be bound to the agent id alone. Else an approval made for the certified agent `agent:acme.com/buyer.s1` counts for a delegate with the same name. The same holds for every later place that looks up a right by agent id: a delegate is known by its link hash and its key, and its id is a label for people.
 
 ## Limits
 
@@ -125,20 +138,30 @@ Without a policy every chain is refused (`delegation_not_allowed`). **The mandat
 
 ## What a verifier must check
 
-First, outside this code (PR 2 wires it): the root certificate verifies, is Stet issued, is not revoked, is not expired, and has no hidden fields. A certificate with hidden fields cannot be a root, because the summary shown may miss a limit (`delegation_parent_hidden`).
+First the root certificate. The verifier runs the certificate check (`verifyCert` with the issuer document, the revocation list and the log; at an enforcement point the status check on top) and hands the result to `verifiedRoot(cert, check, policy)`. That is the only way to a root for `verifyChain`. It refuses (`delegation_root_invalid`) unless all of these hold:
+
+- the check says `valid: true` and `status: "certified"`, with no reason
+- the certificate's level is `verified` or `audited`. A `self_declared` certificate never carries a chain: no issuer checked it
+- the check result is for this certificate (serial, agent id, level)
+- the revocation list was read and is not stale (no `revocation not checked`, no `status_stale`, no `status_unchecked`)
+- the certificate has no hidden fields, because the summary shown may miss a limit (`delegation_parent_hidden`)
+
+**Revocation and supersession (a renewed certificate) come from that check result.** This code reads no registry. A caller that runs the certificate check without the revocation list and the log gets no root. The root that `verifiedRoot` returns is a frozen copy; a plain object, or a copy of a verified root, is refused by `verifyChain`. A test may use `unverifiedRootForTestsOnly`, which works in test mode only.
 
 Then `verifyChain(root, links, { now, executorKeySha256 })` checks, in this order. Every step fails closed.
 
 | # | Check | Code |
 |---|---|---|
-| 0 | 1 to 3 links; each link at most 64 KiB; shape of every link | `delegation_bad_format`, `delegation_too_long` |
-| 1 | The root view can be used (keys, ids, days, a mandate summary) | `delegation_root_invalid` |
+| 0 | 1 to 3 links (counted before anything is copied); all links together at most 256 KiB; each link at most 64 KiB; shape of every link | `delegation_bad_format`, `delegation_too_long` |
+| 1 | The root was made by `verifiedRoot`. Its view can be used: ids, days, a mandate summary, and the receipt key and the gateway key each in the one normal SPKI form (as for `delegate.key`; Bun and Node read a compressed P-256 point differently) | `delegation_root_invalid` |
+| 1a | The root's mandate summary has only fields this check knows (`actions`, `limits`, `counterparties`, `human_approval_over`, `approvers`, `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature`). Another field may be a restriction that no link could be compared with | `delegation_undecidable` (path `parent`) |
 | 2 | The root has a delegation policy, and it can be read | `delegation_not_allowed` |
 | 3 | Per link: `root.serial`, `root.cert_sha256` and `root.mandate_sha256` are the root certificate's | `delegation_root_mismatch` |
 | 4 | Per link: `depth` is the position; `parent_sha256` is the hash of the link above (absent on link 1); `delegator` is the root agent with its receipt key (link 1) or the delegate of the link above | `delegation_broken_chain` |
 | 5 | Per link: the signature holds for the key that the root certificate (link 1) or the link above names | `delegation_bad_signature` |
 | 6 | Per link: the delegate key is not the root's receipt key, not its gateway key and not a key higher in the chain (compared as keys, by their public numbers, not as PEM or DER bytes: one P-256 key has more than one encoding in some libraries); the delegate id is not the root agent's id and not an id higher in the chain | `delegation_key_reuse` |
 | 7 | Per link: the delegate id is in the root operator's domain (the same domain, not a subdomain) | `delegation_cross_operator` |
+| 7a | Per link: the delegate id is the delegator's id, a dot and one label ("The delegate id") | `delegation_delegate_id` |
 | 8 | Per link: `audience` is the fingerprint of the root's `agent.gateway_key` when the certificate names one, else of `agent.receipt_key`. At an enforcement point it is also that point's own key | `delegation_audience` |
 | 9 | Per link: `not_before` is before `not_after`; the window is at most 24 hours and at most `max_ttl`; `not_before` is not before `issued_at`; the window is inside the window of the link above; it is inside the root certificate's `not_before` to `expires` days | `delegation_window` |
 | 10 | Per link: now is at least `not_before` minus 60 seconds, and at most `not_after` | `delegation_not_yet_valid`, `delegation_expired` |
@@ -146,7 +169,7 @@ Then `verifyChain(root, links, { now, executorKeySha256 })` checks, in this orde
 | 12 | Link 1: no action that the root marks `signed_only`, and no root action outside the policy's `actions` | `delegation_not_allowed` |
 | 13 | Per link: the grant is a subset of the grant above (for link 1: of the root mandate summary) | `delegation_widened`, `delegation_undecidable` |
 
-The check stops at the first link that fails step 3, 4 or 5: nothing below an unbound or unsigned link is looked at. For steps 6 to 13 it reports every problem. A result is `valid` only with no problem. It then carries the hash of each link, `narrowed` per link, and the leaf grant as `effective`.
+The check stops at the first link that fails step 3, 4 or 5: nothing below an unbound or unsigned link is looked at. For steps 6 to 13 it reports every problem. A result is `valid` only with no problem. It then carries the hash of each link, `narrowed` per link, the grant of every link in chain order as `grants`, and the leaf grant as `effective`. The grants are from the copy that was checked, and the result is frozen: a later change of the caller's link objects does not reach it.
 
 Not checked by any code yet: revocation of a single link, and that the sub-agent holds its key (PR 3).
 
@@ -184,19 +207,25 @@ The time window and `expires` are not part of the grant: the window rules above 
 
 The subset rule is a static check. It is the second line. The first line is the decision at the time of the call:
 
-`decideChain(rootMandate, grants, call, day, spent)` asks `decide()` (the mandate check of [RECEIPTS.md](RECEIPTS.md)) for the root mandate and for every link's grant, each with its own daily sum. The strictest answer wins. So a call runs only when the root mandate and every link allow it, also when a link is wider than it should be. An action that the root marks `signed_only` is denied for every delegate. Any failure inside the check is a deny.
+`decideChain(rootMandate, chain, call, day, spent)` takes the valid result of `verifyChain` (`chain`) and reads its `grants`. Loose grants, a copy of a result, or an invalid result are a deny. It asks `decide()` (the mandate check of [RECEIPTS.md](RECEIPTS.md)) for the root mandate and for every link's grant, each with its own daily sum. The strictest answer wins. So a call runs only when the root mandate and every link allow it, also when a link is wider than it should be. An action that the root marks `signed_only` is denied for every delegate. Any failure inside the check is a deny.
 
 The sums are the caller's job (PR 3): the root's sum counts every call of the folder, each link's sum counts the calls made under that link and under every link below it (its whole subtree). A sum that is not a plain decimal is a deny. Three delegates with 100 per day under a root with 100 per day can spend 100 together, not 300.
 
+What the intersection does not do:
+
+- **No "on behalf of" rights for a delegate.** A grant cannot hold `on_behalf`, so a delegated call cannot use the root's `on_behalf` rights. PR 3 must refuse a delegated call that names a principal.
+- **A link's daily sum is per link hash.** A delegator that signs the same grant again makes a new link with a new hash, and its sum starts at 0. So a link's `max_per_day` does not bind a delegator that re-issues. Only the limit of the layer above binds it, and in the end only the root's own `max_per_day` (the root's sum counts every call of the folder).
+- **`decideChain` does not compare the sums of two layers.** It does not check that a link's sum is at most the sum of the layer above. PR 3 must keep sums over the whole subtree of every link, so that the calls under a re-issued or a lower link also count for every link above it.
+
 ## Reason codes
 
-`delegation_bad_format`, `delegation_too_long`, `delegation_root_invalid`, `delegation_parent_hidden`, `delegation_not_allowed`, `delegation_root_mismatch`, `delegation_broken_chain`, `delegation_bad_signature`, `delegation_key_reuse`, `delegation_cross_operator`, `delegation_audience`, `delegation_window`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_depth`, `delegation_widened`, `delegation_undecidable`.
+`delegation_bad_format`, `delegation_too_long`, `delegation_root_invalid`, `delegation_parent_hidden`, `delegation_not_allowed`, `delegation_root_mismatch`, `delegation_broken_chain`, `delegation_bad_signature`, `delegation_key_reuse`, `delegation_cross_operator`, `delegation_delegate_id`, `delegation_audience`, `delegation_window`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_depth`, `delegation_widened`, `delegation_undecidable`.
 
 Reserved for later PRs: `delegation_revoked`, `delegation_status_unknown`, `delegation_unsigned`, `delegation_replayed`, `delegation_denied` (already used by `decideChain`), `delegation_unknown`, `delegation_invalid`.
 
 ## Test vectors
 
-[`test/vectors/delegation/`](test/vectors/delegation/), made by `bun scripts/make-delegation-vectors.ts` with a test root (never the real one). `manifest.json` lists every chain file with the time of the check, whether it is valid, and the one reason code a negative file must give. `cert.json` is the root certificate (it verifies against `root.pub.pem`, `issuer.json`, `log.jsonl`, `revoked-list.json`), `policy.json` the root policy, `gateway.pub.pem` the enforcement key. The vectors will be made again when PR 2 moves the policy into the mandate.
+[`test/vectors/delegation/`](test/vectors/delegation/), made by `bun scripts/make-delegation-vectors.ts` with a test root (never the real one). `manifest.json` lists every chain file with the time of the check, whether it is valid, the one reason code a negative file must give, and the stage where it fails (`parse`: reading the file; `root`: the certificate check of the certificate in the file; `verify`: the chain check). `cert.json` is the root certificate (it verifies against `root.pub.pem`, `issuer.json`, `log.jsonl`, `revoked-list.json`), `policy.json` the root policy, `gateway.pub.pem` the enforcement key. The revocation list of the folder is signed on 2026-12-23, the day of the checks: with an older list the root is refused as stale. `test/delegation-node.test.ts` runs the key-form checks and every vector under Node as well as under Bun (it is skipped with a message when `node` is not installed). The vectors will be made again when PR 2 moves the policy into the mandate.
 
 ## Limits of this design
 
@@ -206,4 +235,5 @@ Reserved for later PRs: `delegation_revoked`, `delegation_status_unknown`, `dele
 - A stolen receipt key of the root agent can sign links inside the root mandate until the certificate is revoked.
 - `issued_at` is the delegator's word. The only rule is that `not_before` is not before it; a link can be back-dated. The evidence of when a link existed will be its create receipt (PR 3).
 - A link may be used 60 seconds before `not_before`, also when that is 60 seconds before the root certificate's first day. The caller's certificate check has no such allowance and decides.
-- A delegate id is any agent id in the operator's domain. The chain does not prove that no other certificate uses the same id.
+- A delegate id is a name below its delegator's id. The chain does not prove that no certificate uses the same id (a certified id may hold dots). So nothing may be bound to a delegate's id alone: see "The delegate id", requirement for PR 3.
+- A link's `max_per_day` binds only that link hash. A delegator can sign the grant again; then only the layer above, and in the end the root's `max_per_day`, bounds the spend ("Run-time intersection").

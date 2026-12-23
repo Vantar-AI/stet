@@ -1,6 +1,6 @@
 {
   "note": "Delegation chain vectors (draft). Check each file at `now` against root_certificate with policy.json and the executor key gateway.pub.pem. TEST root: root.pub.pem.",
-  "executor_key_sha256": "ebe92eeb4422b809dfdfa389c963c8c59fcdd5f6065918800edab0d129517fea",
+  "executor_key_sha256": "98c556972c0d8ecdcda80f4cbe2ff8a871f26d598ac1916c300f8a58b89026c5",
   "vectors": [
     {
       "file": "valid-1-link.json",
@@ -122,6 +122,16 @@
       "note": "Four links: over the limit of 3."
     },
     {
+      "file": "root-invalid-unlogged-certificate.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_root_invalid"
+      ],
+      "stage": "root",
+      "note": "The file carries a certificate that the issuer signed but that is not in the public log: the certificate check fails, so no chain can hang on it. The link itself is signed for this certificate."
+    },
+    {
       "file": "root-mismatch-other-certificate.json",
       "now": "2026-12-23T10:01:00Z",
       "valid": false,
@@ -129,7 +139,7 @@
         "delegation_root_mismatch"
       ],
       "stage": "verify",
-      "note": "The links were made for another certificate with the same serial (root.cert_sha256 differs)."
+      "note": "The link was made for another certificate with the same serial (root.cert_sha256 differs from the certificate of the file)."
     },
     {
       "file": "broken-chain-reordered.json",
@@ -190,6 +200,36 @@
       ],
       "stage": "verify",
       "note": "The delegate id is in another domain than the root operator's."
+    },
+    {
+      "file": "delegate-id-other-agent.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "The delegate is named agent:acme.example/treasury, an id outside the delegator's name space (it could be another certified agent of the operator). A delegate id is the delegator's id, a dot and one label."
+    },
+    {
+      "file": "delegate-id-two-labels.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "Link 2 names buyer.s1.x.y below buyer.s1: two labels. One link adds exactly one label."
+    },
+    {
+      "file": "delegate-id-sibling.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "Link 2 names buyer.s9, a name below the root agent and not below its own delegator buyer.s1."
     },
     {
       "file": "audience-other-gateway.json",

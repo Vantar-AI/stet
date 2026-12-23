@@ -7,13 +7,14 @@
 // what the code cannot read or cannot decide is refused. No file access, no network, no new crypto.
 import { createPublicKey, randomBytes } from "node:crypto";
 import { decide, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
-import { certSha, type AgentCert, type MandateLimit, type MandateSummary } from "./agentcert";
+import { certSha, type AgentCert, type CertCheck, type MandateLimit, type MandateSummary } from "./agentcert";
 import { parseTtl } from "./approval";
 import { checkArgs, parseArgRules, type ArgRule, type ArgRules } from "./argrules";
 import { compareDecimal } from "./deal";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { limitsProblems, parseApproval } from "./mandate";
 import { AGENT_RE, isSignedOnly } from "./onbehalf";
+import { testMode } from "./spec";
 import { parseStrictJson } from "./strict-json";
 
 export const LINK_TYPE = "stet-delegation";
@@ -39,6 +40,7 @@ export type DelegationCode =
   | "delegation_bad_signature"
   | "delegation_key_reuse"
   | "delegation_cross_operator"
+  | "delegation_delegate_id"
   | "delegation_audience"
   | "delegation_window"
   | "delegation_not_yet_valid"
@@ -61,6 +63,8 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const ID_RE = /^[0-9a-f]{32}$/;
 const SIG_RE = /^[A-Za-z0-9+/]{86}==$/;
 const ACTION_RE = /^[^\s]{1,128}$/; // the rule of on_behalf_actions (onbehalf.ts)
+/** The last part of a delegate id: the delegator's id, a dot, and this label (no dot inside). */
+const LABEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SERIAL_RE = /^[^\s]{1,128}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // One form per time: UTC with Z, whole seconds or milliseconds.
@@ -135,6 +139,25 @@ function keyProblem(pem: unknown): string | undefined {
  */
 function keyIdentity(pem: string): string {
   return canonical(createPublicKey(pem).export({ format: "jwk" }));
+}
+
+/**
+ * A delegate's id is its delegator's id, a dot and one label: agent:acme.com/buyer -> agent:acme.com/buyer.s1 ->
+ * agent:acme.com/buyer.s1.x. So a delegator cannot give a delegate the name of an agent outside its own name space
+ * (for example another certified agent of the same operator). Certified ids may hold dots themselves, so this rule
+ * alone does not make a delegate id unique: see DELEGATION.md, "Requirement for PR 3".
+ */
+function delegateIdProblem(delegator: string, delegate: string): string | undefined {
+  if (typeof delegator !== "string" || typeof delegate !== "string" || !delegate.startsWith(`${delegator}.`) || !LABEL_RE.test(delegate.slice(delegator.length + 1)) || !AGENT_RE.test(delegate)) return `the delegate id must be the delegator's id, a dot and one label (${delegator}.<label>, the label 1 to 32 characters of a-z, 0-9, _ and -, and the whole name at most 64 characters)`;
+  return undefined;
+}
+
+function deepFreeze<T>(v: T): T {
+  if (v && typeof v === "object" && !Object.isFrozen(v)) {
+    Object.freeze(v);
+    for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k]);
+  }
+  return v;
 }
 
 // ---------- the grant ----------
@@ -421,13 +444,17 @@ export type ChainDecided = Omit<Decided, "code"> & {
 
 /**
  * The decision for one call of a delegate: the root mandate and every link's grant must allow it (DELEGATION.md,
- * "Run-time intersection"). Each layer is asked with its own sum; the strictest answer wins, the earliest layer on a
- * tie. This holds also when a link widens: the static check (grantSubset) is a second line, not a precondition.
- * The caller has verified the chain (verifyChain) and the call request before. Never throws; any failure is deny.
+ * "Run-time intersection"). `chain` is the valid result of verifyChain for this call's chain (its `grants`). Each layer is asked with its own sum; the strictest answer wins, the earliest layer on a
+ * tie. Every layer is asked, so a subset rule that missed a widening would not let a call through.
+ * NOT checked here (PR 3 must): that a link's sum is at most the sum of the layer above (sums over the whole
+ * subtree), and the call request. Never throws; any failure is deny.
  */
-export function decideChain(root: MandateDoc, grants: Grant[], a: ActInput, on: string, spent: ChainSpent): ChainDecided {
+export function decideChain(root: MandateDoc, chain: ChainResult, a: ActInput, on: string, spent: ChainSpent): ChainDecided {
   const fail = (why: string): ChainDecided => ({ decision: "deny", code: "internal_error", why: `the delegation check failed (${why}): denied`, decisions: [] });
   try {
+    // Only the result of verifyChain, and only a valid one: the grants are the checked copy, not a caller's list.
+    if (!isObj(chain) || !VALID_CHAINS.has(chain) || chain.valid !== true || chain.problems.length !== 0) return fail("the chain is not a valid result of verifyChain");
+    const grants = chain.grants;
     if (!Array.isArray(grants) || grants.length < 1 || grants.length > MAX_LINKS) return fail(`a chain has 1 to ${MAX_LINKS} links`);
     const isSum = (x: unknown) => typeof x === "string" && SUM_RE.test(x);
     if (!spent || !isSum(spent.root) || !Array.isArray(spent.links) || spent.links.length !== grants.length || !spent.links.every(isSum)) return fail("one sum (a plain decimal) for the root and one for each link is needed");
@@ -629,6 +656,8 @@ export function signLink(priv: SigningKey, i: LinkInput, now = new Date()): Dele
   const kp = keyProblem(i.delegate?.key);
   if (kp) throw new DelegationError("delegation_bad_format", `delegate.key ${kp}`);
   if (i.delegate.agent === i.delegatorAgent || keyIdentity(i.delegate.key) === keyIdentity(key)) throw new DelegationError("delegation_key_reuse", "an agent does not delegate to itself or to its own key");
+  const idBad = delegateIdProblem(i.delegatorAgent, i.delegate.agent);
+  if (idBad) throw new DelegationError("delegation_delegate_id", idBad);
   const start = Math.floor((i.notBefore ?? now).getTime() / 1000) * 1000;
   const body: Omit<DelegationLink, "sig"> = {
     type: LINK_TYPE,
@@ -693,8 +722,8 @@ export function parseChain(text: string): ChainFile {
 // ---------- chain verification ----------
 
 /**
- * What verifyChain needs from the root certificate. The caller has ALREADY verified the certificate (signature,
- * issuer, revocation, expiry: verifyCert and certStatus); verifyChain does not and cannot do that.
+ * What verifyChain needs from the root certificate. Only verifiedRoot makes one that verifyChain accepts: it takes
+ * the result of the certificate check (signature, issuer, revocation, expiry) and refuses without a good one.
  */
 export interface ChainRoot {
   serial: string;
@@ -710,16 +739,42 @@ export interface ChainRoot {
   policy?: DelegationPolicy; // the root mandate's opt-in. Absent: no delegation
 }
 
+const VERIFIED_ROOTS = new WeakSet<object>();
+const VALID_CHAINS = new WeakSet<object>();
+declare const verifiedRootBrand: unique symbol;
+/** A ChainRoot that verifiedRoot made. verifyChain accepts nothing else. */
+export type VerifiedRoot = ChainRoot & { readonly [verifiedRootBrand]: true };
+
+function brandRoot(view: ChainRoot): VerifiedRoot {
+  const copy = deepFreeze(JSON.parse(JSON.stringify(view)) as ChainRoot);
+  VERIFIED_ROOTS.add(copy);
+  return copy as VerifiedRoot;
+}
+
 /**
- * The root view of a certificate that the caller has verified. `policy`: the mandate's `delegation` opt-in (until
- * PR 2 puts it into the mandate and the certificate summary, the caller passes it). Throws DelegationError.
+ * The only way to a root that verifyChain accepts. `check` is the result of the certificate check for exactly this
+ * certificate (verifyCert, with the issuer document, the revocation list and the log; at an enforcement point the
+ * status check on top). It is refused unless: the check says valid and "certified"; the certificate is not
+ * self-declared; the check names this serial and agent; the revocation list was read and is not stale. Revocation and
+ * supersession (a renewed certificate) come from that check result: this code does not read a registry.
+ * `policy`: the mandate's `delegation` opt-in (until PR 2 puts it into the mandate and the certificate summary, the
+ * caller passes it). Throws DelegationError.
  */
-export function rootFromCert(cert: AgentCert, policy?: unknown): ChainRoot {
-  if (!isObj(cert) || !isObj(cert.agent) || !isObj(cert.operator) || !isObj(cert.mandate)) throw new DelegationError("delegation_root_invalid", "not an agent certificate");
+export function verifiedRoot(cert: AgentCert, check: CertCheck, policy?: unknown): VerifiedRoot {
+  const no = (why: string): never => {
+    throw new DelegationError("delegation_root_invalid", `the root certificate cannot carry a chain: ${why}`);
+  };
+  if (!isObj(cert) || !isObj(cert.agent) || !isObj(cert.operator) || !isObj(cert.mandate)) return no("not an agent certificate");
+  if (!isObj(check) || !Array.isArray(check.reasons) || !Array.isArray(check.warnings)) return no("the result of the certificate check is missing");
+  if (check.valid !== true || check.status !== "certified" || check.reasons.length !== 0) no(`the certificate check did not say valid (${check.reasons.join(", ") || String(check.status)})`);
+  if (cert.level === "self_declared" || check.level === "self_declared" || (cert.level !== "verified" && cert.level !== "audited")) no("a self-declared certificate is not checked by an issuer");
+  if (check.serial !== cert.serial || check.agent !== cert.agent.id || check.level !== cert.level) no("the check result is for another certificate");
+  const unchecked = check.warnings.find((w) => typeof w !== "string" || w === "revocation not checked" || w.startsWith("status_stale") || w.startsWith("status_unchecked"));
+  if (unchecked !== undefined) no(`the revocation status was not checked (${String(unchecked).slice(0, 80)})`);
   // With hidden fields the summary shown is not the whole mandate: a limit may be among the hidden ones.
   if (own(cert, "_sd") || own(cert, "sd_alg")) throw new DelegationError("delegation_parent_hidden", "the root certificate has hidden fields: a chain needs the whole mandate summary");
-  if (!isObj(cert.mandate.summary)) throw new DelegationError("delegation_root_invalid", "the root certificate has no mandate summary");
-  return {
+  if (!isObj(cert.mandate.summary)) return no("it has no mandate summary");
+  return brandRoot({
     serial: cert.serial,
     cert_sha256: certSha(cert),
     mandate_sha256: cert.mandate.sha256,
@@ -731,8 +786,32 @@ export function rootFromCert(cert: AgentCert, policy?: unknown): ChainRoot {
     expires: cert.expires,
     summary: cert.mandate.summary,
     ...(policy !== undefined ? { policy: parseDelegationPolicy(policy) } : {}),
-  };
+  });
 }
+
+/**
+ * TESTS ONLY. A root view built by hand, with NO certificate check behind it. Throws outside test mode (`bun test`
+ * or STET_TEST=1). Never call it from a command, the gateway or a verifier.
+ */
+export function unverifiedRootForTestsOnly(view: ChainRoot): VerifiedRoot {
+  if (!testMode()) throw new DelegationError("delegation_root_invalid", "unverifiedRootForTestsOnly works in test mode only");
+  return brandRoot(view);
+}
+
+/**
+ * TESTS ONLY. A chain result for grants that no chain check has seen, to test decideChain alone. Throws outside test
+ * mode. Never call it from a command, the gateway or a verifier.
+ */
+export function uncheckedChainForTestsOnly(grants: Grant[]): ChainResult {
+  if (!testMode()) throw new DelegationError("delegation_bad_format", "uncheckedChainForTestsOnly works in test mode only");
+  const r: ChainResult = { valid: true, problems: [], links: [], grants: JSON.parse(JSON.stringify(grants)) as Grant[] };
+  VALID_CHAINS.add(r);
+  return r;
+}
+
+// The fields of a certificate's mandate summary that this check knows (mandate.ts SUMMARY_KEYS). A summary with
+// another field may carry a restriction this code would not see: not decided.
+const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature"];
 
 function rootProblems(r: unknown): string[] {
   if (!isObj(r)) return ["the root view is not an object"];
@@ -742,8 +821,10 @@ function rootProblems(r: unknown): string[] {
   const m = typeof r.agent === "string" ? AGENT_RE.exec(r.agent) : null;
   if (!m) p.push("agent");
   if (typeof r.operator_domain !== "string" || !m || m[1] !== r.operator_domain) p.push("operator_domain (must be the domain of the agent id)");
-  if (typeof r.receipt_key !== "string" || !publicKeyAlg(r.receipt_key)) p.push("receipt_key");
-  if (r.gateway_key !== undefined && (typeof r.gateway_key !== "string" || !publicKeyAlg(r.gateway_key) || (typeof r.receipt_key === "string" && publicKeyAlg(r.receipt_key) !== undefined && keyIdentity(r.gateway_key) === keyIdentity(r.receipt_key)))) p.push("gateway_key");
+  // The one normal SPKI form, as for delegate.key: Bun and Node read other forms of one key differently.
+  const receiptBad = keyProblem(r.receipt_key);
+  if (receiptBad) p.push(`receipt_key (${receiptBad})`);
+  if (r.gateway_key !== undefined && (keyProblem(r.gateway_key) !== undefined || (!receiptBad && keyIdentity(r.gateway_key as string) === keyIdentity(r.receipt_key as string)))) p.push("gateway_key (the one normal SPKI form, and another key than the receipt key)");
   if (!isRealDate(r.not_before)) p.push("not_before");
   if (!isRealDate(r.expires)) p.push("expires");
   if (!isObj(r.summary) || !Array.isArray(r.summary.actions) || !r.summary.actions.every((a) => typeof a === "string")) p.push("summary (with every field disclosed)");
@@ -769,21 +850,30 @@ export interface ChainResult {
   /** The links whose binding, order and signature hold, in chain order. */
   links: { sha256: string; delegate: string; not_after: string; narrowed: boolean }[];
   effective?: Grant; // only when valid: the leaf link's grant
+  /** Only when valid: the grant of every link in chain order, from the checked copy. decideChain reads these. */
+  grants?: Grant[];
 }
 
 /**
- * Check the links of a chain against a root that the caller has verified (DELEGATION.md, "What a verifier must
- * check"). Pure: no file, no network, no clock but ctx.now. Order: size and shape, then the opt-in, then per link
+ * Check the links of a chain against a root that verifiedRoot made (DELEGATION.md, "What a verifier must
+ * check"). Any other root object is refused. Pure: no file, no network, no clock but ctx.now. Order: size and shape, then the opt-in, then per link
  * root binding, chain order, signature (the check stops at the first link that fails one of these three), then
- * keys, operator, audience, window, clock, depth and the subset rule. NOT checked here, and required before a
- * chain may be trusted: the root certificate itself, its revocation status, and revocation of single links.
+ * keys, operator, delegate id, audience, window, clock, depth and the subset rule. NOT checked here: revocation of
+ * single links, and that the delegate holds its key (PR 3). The root certificate and its revocation status are
+ * checked by the caller, and verifiedRoot takes that result.
  * Never throws.
  */
-export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext): ChainResult {
+export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyContext): ChainResult {
   const problems: Problem[] = [];
   const infos: ChainResult["links"] = [];
   const bad = (code: DelegationCode, detail: string, link?: number, path?: string) => void problems.push({ code, ...(link !== undefined ? { link } : {}), ...(path !== undefined ? { path } : {}), detail });
-  const done = (effective?: Grant): ChainResult => ({ valid: problems.length === 0, problems, links: infos, ...(problems.length === 0 && effective ? { effective } : {}) });
+  const done = (grants?: Grant[]): ChainResult => {
+    const ok = problems.length === 0 && grants !== undefined && grants.length > 0;
+    if (!ok && problems.length === 0) problems.push({ code: "delegation_bad_format", detail: "the check ended without a result" });
+    const r: ChainResult = deepFreeze({ valid: ok, problems, links: infos, ...(ok ? { effective: grants![grants!.length - 1]!, grants } : {}) });
+    if (ok) VALID_CHAINS.add(r);
+    return r;
+  };
   try {
     const now = ctx?.now instanceof Date ? ctx.now.getTime() : NaN;
     if (Number.isNaN(now)) {
@@ -795,8 +885,18 @@ export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext)
       bad("delegation_bad_format", `a chain has 1 to ${MAX_LINKS} links`);
       return done();
     }
+    if (links.length > MAX_LINKS) {
+      bad("delegation_too_long", `a chain has at most ${MAX_LINKS} links, this one has ${links.length}`);
+      return done();
+    }
     // One plain copy: every later step reads the same data (a caller's object with getters could answer two ways).
-    links = JSON.parse(JSON.stringify(links)) as unknown[];
+    // The count is checked before, the total size on the way: nothing over the limit is parsed again.
+    const text = JSON.stringify(links);
+    if (typeof text !== "string" || Buffer.byteLength(text) > MAX_CHAIN_BYTES) {
+      bad("delegation_too_long", `the links of a chain are at most ${MAX_CHAIN_BYTES} bytes`);
+      return done();
+    }
+    links = JSON.parse(text) as unknown[];
     if (!Array.isArray(links) || links.length < 1) {
       bad("delegation_bad_format", `a chain has 1 to ${MAX_LINKS} links`);
       return done();
@@ -815,10 +915,19 @@ export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext)
       bad("delegation_bad_format", "two links of the chain have the same id");
       return done();
     }
-    // the root view
+    // the root view: only one that verifiedRoot made
+    if (!isObj(root) || !VERIFIED_ROOTS.has(root)) {
+      bad("delegation_root_invalid", "the root was not made by verifiedRoot (the certificate check result is needed)");
+      return done();
+    }
     const rp = rootProblems(root);
     if (rp.length) {
       bad("delegation_root_invalid", `the root view cannot be used: ${rp.join(", ")}`);
+      return done();
+    }
+    const extra = Object.keys(root.summary).filter((k) => !SUMMARY_KEYS.includes(k));
+    if (extra.length) {
+      bad("delegation_undecidable", `the root mandate summary has fields this check does not know: ${extra.join(", ")}`, undefined, "parent");
       return done();
     }
     // 4. the opt-in
@@ -877,6 +986,11 @@ export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext)
       if (seenIds.includes(l.delegate.agent)) bad("delegation_key_reuse", "the delegate id is the root agent's id or an id higher in the chain", n);
       // 9. same operator
       if (AGENT_RE.exec(l.delegate.agent)?.[1] !== root.operator_domain) bad("delegation_cross_operator", `the delegate id is not in the operator's domain ${root.operator_domain}`, n);
+      else {
+        // the delegate's name hangs below the delegator's name
+        const idBad = delegateIdProblem(l.delegator.agent, l.delegate.agent);
+        if (idBad) bad("delegation_delegate_id", idBad, n);
+      }
       // 10. audience
       if (l.audience.executor_key_sha256 !== audience) bad("delegation_audience", "the audience is not the root agent's enforcement key (its gateway key, else its receipt key)", n);
       else if (ctx.executorKeySha256 !== undefined && ctx.executorKeySha256 !== audience) bad("delegation_audience", "the link is for another enforcement point than this one", n);
@@ -915,7 +1029,7 @@ export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext)
       parentMaxDepth = l.max_depth;
       parent = l;
     }
-    return done(chain[chain.length - 1]!.grant);
+    return done(chain.map((l) => l.grant));
   } catch (e) {
     bad("delegation_bad_format", `the check failed: ${errText(e)}`);
     return done();

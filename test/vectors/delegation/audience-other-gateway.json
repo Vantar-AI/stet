@@ -8,8 +8,8 @@
     "level": "verified",
     "agent": {
       "id": "agent:acme.example/buyer",
-      "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA5pvF6MYLxKfVFc+e3phe/TLXCg12vHkXnSvC+/5boP8=\n-----END PUBLIC KEY-----\n",
-      "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1jgVmzBUagaQuonTKY/T55BRfTn+mEC2gPOTE3ynbaU=\n-----END PUBLIC KEY-----\n",
+      "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAWp9QhIVkybU3YkE7zxtHEBwXsWWCGvwL7MsV39QZNwk=\n-----END PUBLIC KEY-----\n",
+      "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA8uJWIJ5Z8/hOcXqt9o+A6Ja7UvTxq0revPsxxJFCLQg=\n-----END PUBLIC KEY-----\n",
       "autonomy": "human_approves_over_limit"
     },
     "operator": {
@@ -64,16 +64,16 @@
       "signed_by": "person:jane@acme.example",
       "signature": {
         "signed_at": "2026-11-30T08:00:00Z",
-        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAu6OzHbt5iRCotFfenpTBXEYZOKHoO/m0GLs+dmQdsdY=\n-----END PUBLIC KEY-----\n",
-        "sig": "eGwKuDjuGnGFt4YTi3d3cMSAeuuWqs5RRgXGMHzid38Z8j9qit/adFa97F0Wu9oPjtWnw/CFjn1JDZXoJn3fAg=="
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEApvA4R/CRNDLzWaqa5f6886DMz5YXuOsXt1hYf/9Ljl0=\n-----END PUBLIC KEY-----\n",
+        "sig": "/+lfF7MAW98oD9oOa1qDEOe5oSREZC1wCad8C0xAm+3dHAmu1yop5ILplwdqSNp696B/7DRoyV+GIfGF4IhNCw=="
       }
     },
     "facts": {
       "origin": "acme.example",
-      "key_sha256": "967ba3240d08e19b06e6ab535f1daaa486196b35910482858186a50ee4116fc8"
+      "key_sha256": "f5e82b706d189ebff27f7aaf61e01be47d5b23fc2a587a84b07394706de85e08"
     },
     "receipts": {
-      "head_sha256": "9d637ff3c8c96403907a32a8833d43225aed6c795f4beee51ec05b47aad80f69"
+      "head_sha256": "46db3f5bdecba5140c64cd61c99e81b36a4100746307e0ed4bd7f6eec48b30c2"
     },
     "checks": [
       {
@@ -105,7 +105,7 @@
         "result": "pass",
         "on": "2026-11-30",
         "by": "auditor:stet",
-        "key_sha256": "8be117a078a16a0d2525a8599b85736046554b17fe2ea6235ab6e556036d8ef2"
+        "key_sha256": "390261753bc65aa62978139a05bd2a1a88c98dbdd26df45c44e6e58d8634811e"
       },
       {
         "id": "receipts_chain",
@@ -125,29 +125,29 @@
       "name": "TEST issuer, not Stet",
       "key_id": "test-issuing-1"
     },
-    "sig": "LWd7CxUlTqXgGHX7rKHqLLOJz/WDZguec8cSiB6+yQMj0D4r6M1wUAKxOa1LPNoMps5pKMCxvF3TQ3udcXnwDQ=="
+    "sig": "peDUHpexJrrTf+2yNzyEulNl/Aud6ktdtPRb9pKcZUhio5tRKy3jOb8v5UlOZFFyqlNPJgJiPROJwzuo7TeNCA=="
   },
   "links": [
     {
       "type": "stet-delegation",
       "v": 1,
-      "id": "7d796585ec0dd31f813264a2291feeea",
+      "id": "6a3f553315240d65db995c953348f44d",
       "root": {
         "serial": "sac_2026_000001",
-        "cert_sha256": "f8c59a29fcb39968f34be3bd884760101f7348e8c993d3ef15c294dee85ba151",
+        "cert_sha256": "4da9bd3387b10caa8f420118334b426d41621c76741a29cadced7acbe9ac5b22",
         "mandate_sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c"
       },
       "depth": 1,
       "delegator": {
         "agent": "agent:acme.example/buyer",
-        "key_sha256": "967ba3240d08e19b06e6ab535f1daaa486196b35910482858186a50ee4116fc8"
+        "key_sha256": "f5e82b706d189ebff27f7aaf61e01be47d5b23fc2a587a84b07394706de85e08"
       },
       "delegate": {
-        "agent": "agent:acme.example/buyer.sub-1",
-        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAoAgoV7MQybQCbWigye3ej35TSt2Dqk/6hJaL3Vfw00U=\n-----END PUBLIC KEY-----\n"
+        "agent": "agent:acme.example/buyer.s1",
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA3UXLoLdsLXbY4PUtSFwERoqNcRrRN1H+/a8BYm3YxsM=\n-----END PUBLIC KEY-----\n"
       },
       "audience": {
-        "executor_key_sha256": "f474764fdd153c8124f5aab8ff2a459f0a4e3f5d9c39502266cca1a261ba0b69"
+        "executor_key_sha256": "e9c5cbb50fcafb89d3d2fb3a88a74d72afc3c50f1909a16be67268d8f6204adb"
       },
       "issued_at": "2026-12-23T10:00:00Z",
       "not_before": "2026-12-23T10:00:00Z",
@@ -181,7 +181,7 @@
           }
         }
       },
-      "sig": "8/gMC0w9r64ohyKkc1Ul45oBygD6RL++M7Flkh51cmiKFfxoBzxoLvE4PDKgVUOJNZ3jxysZDeSr3FBCvW5CDQ=="
+      "sig": "8PlxnK9vOLrOlQdiLs2zMKOahZsCVxrCOhcr9BUUqNpTY7ub10VJdyAbFqAI67AXAIotLye+Ebe3JekhWScVDQ=="
     }
   ]
 }

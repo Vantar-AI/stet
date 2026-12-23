@@ -1,9 +1,13 @@
 {
   "v": 1,
   "type": "stet-revocations",
-  "updated": "2026-12-01T12:00:00.000Z",
-  "next_update": "2026-12-02T12:00:00.000Z",
+  "updated": "2026-12-23T09:00:00.000Z",
+  "next_update": "2026-12-24T09:00:00.000Z",
   "key_id": "test-issuing-1",
   "entries": [],
-  "sig": "0LvMb27pnpi/fd6GkUazPFdVSHCgmcN51+yyyyp5PEo8gqNMwnvLcmeoeqsbMJtZcOHhAJfQd3DCHqum7BfxAg=="
+  "log_head": {
+    "count": 2,
+    "sha256": "ec991aa731f30d167eb1cee2f97592118cf0d1d6a575eea5a8a70968c4e6db68"
+  },
+  "sig": "ix1ebE+vYA0KKkwQOO7N1hAXEQ9sDMDNchU5wHe71YqsdML4UCmLYaZUU5+BlN8+vg42BK/niXxmbzgcjTh8CA=="
 }
