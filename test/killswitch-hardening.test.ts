@@ -320,14 +320,14 @@ test("D-002: a later stop is not hidden: stet act check names the first reason a
   expect(r.json.why).toContain("stopped again at 2026-12-02T11:00:00.000Z: REAL INCIDENT");
   expect(r.json.why).toContain("at 2026-12-03T12:00:00.000Z");
   expect(r.json.later_stops).toEqual([{ stopped_at: "2026-12-02T11:00:00.000Z", reason: "REAL INCIDENT" }, { stopped_at: "2026-12-03T12:00:00.000Z" }]);
-  // Many later stops: the text shows the newest five and says how many it leaves out; the JSON has them all.
+  // Many later stops: the text shows the newest five and says how many it leaves out; the JSON has them.
   for (let i = 0; i < 8; i++) stopAgent(tmp, `again-${i}`);
   const many = check().json;
   expect(many.why).toContain("maintenance");
   expect(many.why).toContain("again-7");
   expect(many.why).toContain("again-3");
   expect(many.why).not.toContain("again-2");
-  expect(many.why).toContain("5 older ones, see .stet/agent/STOP");
+  expect(many.why).toContain("5 more in between, see .stet/agent/STOP");
   expect(many.later_stops).toHaveLength(10);
   // Entries that are not stops never break the check, and never clear the stop.
   writeFileSync(stopPath(tmp), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T10:00:00.000Z", reason: "first", later: [null, 7, "x", { reason: 9 }, { reason: "kept" }] }));
@@ -511,4 +511,34 @@ test("V-004: what a killed stop left behind does not hold up the next stop, and 
     expect(stopped(root, undefined)).toContain("SECOND");
     expect(readdirSync(agentDir(root)).sort()).toEqual(["STOP", ...(damaged ? [r.kept_file!.split("/").at(-1)!] : [])]);
   }
+});
+
+test("V-005: at the cap the oldest later stops stay as well as the newest, the file counts what was dropped, and the texts say so", () => {
+  stopAgent(tmp, "maintenance");
+  stopAgent(tmp, "REAL INCIDENT");
+  for (let i = 0; i < 150; i++) stopAgent(tmp, `noise-${i}`);
+  const doc = JSON.parse(readFileSync(stopPath(tmp), "utf8"));
+  expect(doc.reason).toBe("maintenance");
+  expect(doc.later).toHaveLength(100);
+  expect(doc.later[0].reason).toBe("REAL INCIDENT");
+  expect(doc.later[49].reason).toBe("noise-48");
+  expect(doc.later[50].reason).toBe("noise-100");
+  expect(doc.later[99].reason).toBe("noise-149");
+  expect(doc.later_dropped).toBe(51);
+  const r = cli(["act", "check", "--action", "answer", "--mandate", join(tmp, "mandate.json")], tmp).json;
+  expect(r.later_stops).toHaveLength(100);
+  expect(r.later_stops[0].reason).toBe("REAL INCIDENT");
+  expect(r.later_dropped).toBe(51);
+  expect(r.why).toContain("noise-149");
+  expect(r.why).toContain("146 more in between: 95 are in .stet/agent/STOP, 51 were dropped");
+  // A count or a list written by hand never breaks the check.
+  for (const later_dropped of [-1, "9", 1e99, null]) {
+    writeFileSync(stopPath(tmp), JSON.stringify({ ...doc, later_dropped }));
+    expect(stopped(tmp, undefined)).toContain("95 more in between, see .stet/agent/STOP");
+  }
+  writeFileSync(stopPath(tmp), JSON.stringify({ ...doc, later: Array.from({ length: 300 }, (_, i) => ({ reason: `hand-${i}` })), later_dropped: 0 }));
+  const h = cli(["act", "check", "--action", "answer", "--mandate", join(tmp, "mandate.json")], tmp).json;
+  expect(h.later_stops).toHaveLength(100);
+  expect(h.later_stops[0].reason).toBe("hand-0");
+  expect(h.later_dropped).toBe(200);
 });

@@ -1329,7 +1329,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         return out({ decision: "deny", why, action, kill_switch: true, ...extra }, () => `DENY ${action}: ${why}`, flags);
       };
       const stop = K.stopState(root);
-      if (stop) return halt(stop.why, { reason: stop.code, ...(stop.later_stops ? { later_stops: stop.later_stops } : {}) }); // reason: "stopped" or "stop_unreadable"
+      if (stop) return halt(stop.why, { reason: stop.code, ...(stop.later_stops ? { later_stops: stop.later_stops } : {}), ...(stop.later_dropped ? { later_dropped: stop.later_dropped } : {}) }); // reason: "stopped" or "stop_unreadable"
       const certRef = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined);
       let cert: Awaited<ReturnType<typeof K.certStatus>> | undefined;
       if (certRef) {
