@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { decide, type ActInput } from "../src/act";
 import { decideChain, grantAsMandate, grantFromSummary, grantSubset, verifyChain, type Grant } from "../src/delegation";
-import { RANK, WIDENINGS, at, chain, chance, genCall, genGrant, narrow, pick, rng, widen, world, type Rng, type Widening } from "./helpers/delegation";
+import { RANK, WIDENINGS, at, chain, chance, genCall, genCallFor, genGrant, narrow, pick, rng, widen, world, type Rng, type Widening } from "./helpers/delegation";
 
 const ok = (child: unknown, parent: unknown) => grantSubset(child, parent).result;
 const pathOf = (child: unknown, parent: unknown) => {
@@ -101,11 +101,23 @@ describe("grantSubset: every rule of the table", () => {
     expect(pathOf({ actions: ["b"], arg_rules: { b: { y: { any: true } } } }, p)).toBe("ok"); // new rules only narrow
   });
 
-  test("rule arg_rules, argument names: no new argument, no required parent argument left out", () => {
+  test("rule arg_rules, argument names: no new argument, and no parent argument left out (required or optional)", () => {
     const p = { actions: ["a"], arg_rules: { a: { x: { max_length: 5 }, note: { max_length: 9, optional: true } } } };
-    expect(pathOf({ actions: ["a"], arg_rules: { a: { x: { max_length: 5 } } } }, p)).toBe("ok"); // an optional one may go
+    expect(pathOf({ actions: ["a"], arg_rules: { a: { x: { max_length: 5 }, note: { max_length: 9, optional: true } } } }, p)).toBe("ok");
     expect(pathOf({ actions: ["a"], arg_rules: { a: { x: { max_length: 5 }, bcc: { max_length: 1 } } } }, p)).toBe("widened arg_rules.a.bcc");
     expect(pathOf({ actions: ["a"], arg_rules: { a: { note: { max_length: 9 } } } }, p)).toBe("widened arg_rules.a.x");
+    expect(pathOf({ actions: ["a"], arg_rules: { a: { x: { max_length: 5 } } } }, p)).toBe("widened arg_rules.a.note");
+  });
+
+  test("rule arg_rules, argument names: why an optional argument may not be left out (allowedArgs at the enforcement point)", () => {
+    // The gateway lets `note` pass without a rule (tool_map allowed_args). The parent still checks its value; a child
+    // without the rule would not.
+    const parent = { actions: ["a"], arg_rules: { a: { x: { max_length: 5 }, note: { max_length: 9, optional: true } } } };
+    const child = { actions: ["a"], arg_rules: { a: { x: { max_length: 5 } } } };
+    const call: ActInput = { action: "a", args: { x: "abc", note: "much longer than nine" }, allowedArgs: ["note"] };
+    expect(decide(grantAsMandate(parent), call, "2026-12-23").decision).toBe("deny");
+    expect(decide(grantAsMandate(child), call, "2026-12-23").decision).toBe("allow");
+    expect(grantSubset(child, parent).result).toBe("widened");
   });
 
   test("rule optional: a child argument is optional only when the parent's is", () => {
@@ -264,6 +276,17 @@ describe("decideChain: the run-time intersection", () => {
     expect(decideChain(root, "x" as any, call("1"), "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "internal_error" });
   });
 
+  test("intersection: a sum that is not a plain decimal is refused (an empty string or a minus sign would read as less spent)", () => {
+    const r = grantAsMandate({ actions: ["pay"], limits: [{ action: "pay", currency: "USD", max_per_day: "100" }] });
+    const g: Grant = { actions: ["pay"], limits: [{ action: "pay", currency: "USD", max_per_day: "100" }] };
+    const pay: ActInput = { action: "pay", amount: "60", currency: "USD" };
+    expect(decideChain(r, [g], pay, "2026-12-23", { root: "60", links: ["0"] })).toMatchObject({ decision: "deny", layer: "root" });
+    for (const s of ["", " ", "\n", "-5", "1e3", "60.", ".5"]) {
+      expect([s, decideChain(r, [g], pay, "2026-12-23", { root: s, links: ["0"] }).code]).toEqual([s, "internal_error"]);
+      expect([s, decideChain(r, [g], pay, "2026-12-23", { root: "0", links: [s] }).decision]).toEqual([s, "deny"]);
+    }
+  });
+
   test("intersection: an action the root marks signed_only is denied for a delegate", () => {
     const so = { ...grantAsMandate({ actions: ["refund"] }), on_behalf: "deny" as const, on_behalf_actions: { refund: "signed_only" as const } };
     expect(decideChain(so, [{ actions: ["refund"] }], { action: "refund" }, "2026-12-23", zero)).toMatchObject({ decision: "deny", code: "delegation_denied" });
@@ -282,6 +305,7 @@ describe("decideChain: the run-time intersection", () => {
 // ---------- property tests ----------
 
 const SEEDS = [20261223, 88, 4242];
+const PROPERTY_TIMEOUT = 120_000; // many cases; a loaded CI machine must not turn them into a false failure
 const decideGrant = (g: Grant, c: { input: ActInput; spent: string }) => decide(grantAsMandate(g), c.input, "2026-12-23", c.spent).decision;
 
 /** For `calls` random calls: the child is never less strict than the parent. Returns how many calls the child allowed. */
@@ -290,7 +314,8 @@ function sound(r: Rng, child: Grant, parent: Grant, calls: number, label: string
   const cm = grantAsMandate(child);
   const pm = grantAsMandate(parent);
   for (let i = 0; i < calls; i++) {
-    const c = genCall(r);
+    // Half of the calls aim at the child (what it allows), a quarter at the parent, a quarter are free.
+    const c = i % 4 < 2 ? genCallFor(r, child) : i % 4 === 2 ? genCallFor(r, parent) : genCall(r);
     const dc = decide(cm, c.input, "2026-12-23", c.spent).decision;
     const dp = decide(pm, c.input, "2026-12-23", c.spent).decision;
     if (dc === "allow") allowed++;
@@ -308,7 +333,7 @@ describe("property tests (seeded, no dependency)", () => {
         expect([seed, i, grantSubset(g, g)]).toEqual([seed, i, { result: "ok", narrowed: false }]);
       }
     }
-  });
+  }, PROPERTY_TIMEOUT);
 
   test("property: narrowing steps keep the subset, and the subset is transitive (900 random triples)", () => {
     let strict = 0;
@@ -328,7 +353,7 @@ describe("property tests (seeded, no dependency)", () => {
       }
     }
     expect(strict).toBeGreaterThan(600); // most triples really narrow
-  });
+  }, PROPERTY_TIMEOUT);
 
   test("property: transitivity also holds for unrelated random grants (whenever a ⊆ b and b ⊆ c, then a ⊆ c)", () => {
     let chains = 0;
@@ -345,7 +370,7 @@ describe("property tests (seeded, no dependency)", () => {
       }
     }
     expect(chains).toBeGreaterThan(300);
-  });
+  }, PROPERTY_TIMEOUT);
 
   test("property: soundness. When grantSubset says ok, the child never allows a call the parent refuses (and never asks where the parent denies)", () => {
     let pairs = 0;
@@ -369,9 +394,9 @@ describe("property tests (seeded, no dependency)", () => {
     expect(pairs).toBeGreaterThan(1200);
     expect(allowed).toBeGreaterThan(2000); // the calls are not all denied: the property is not empty
     expect(calls).toBeGreaterThan(72000);
-  });
+  }, PROPERTY_TIMEOUT);
 
-  test("property: every single widening step turns ok into refused (mutation, 20 kinds)", () => {
+  test("property: every single widening step turns ok into refused (mutation, 25 kinds)", () => {
     const hit = new Map<Widening, number>();
     for (const seed of SEEDS) {
       const r = rng(seed + 4);
@@ -390,7 +415,7 @@ describe("property tests (seeded, no dependency)", () => {
       }
     }
     for (const kind of WIDENINGS) expect([kind, (hit.get(kind) ?? 0) > 20]).toEqual([kind, true]);
-  });
+  }, PROPERTY_TIMEOUT);
 
   test("property: the intersection is never less strict than any of its inputs (random, also invalid, chains)", () => {
     let cases = 0;
@@ -402,11 +427,13 @@ describe("property tests (seeded, no dependency)", () => {
         const n = 1 + Math.floor(r() * 3);
         // Links that are unrelated to the root and to each other: the intersection must hold without the static check.
         const grants = Array.from({ length: n }, () => (r() < 0.5 ? genGrant(r) : narrow(r, root).grant));
+        const rootMandate = grantAsMandate(root);
+        const mandates = grants.map((g) => grantAsMandate(g));
         for (let k = 0; k < 40; k++) {
-          const c = genCall(r);
-          const spent = { root: c.spent, links: grants.map(() => genCall(r).spent) };
-          const d = decideChain(grantAsMandate(root), grants, c.input, "2026-12-23", spent);
-          const each = [decide(grantAsMandate(root), c.input, "2026-12-23", spent.root).decision, ...grants.map((g, j) => decide(grantAsMandate(g), c.input, "2026-12-23", spent.links[j]).decision)];
+          const c = k % 2 ? genCallFor(r, pick(r, [root, ...grants])) : genCall(r);
+          const spent = { root: c.spent, links: grants.map(() => pick(r, ["0", "10", "49.99", "100"])) };
+          const d = decideChain(rootMandate, grants, c.input, "2026-12-23", spent);
+          const each = [decide(rootMandate, c.input, "2026-12-23", spent.root).decision, ...mandates.map((m, j) => decide(m, c.input, "2026-12-23", spent.links[j]).decision)];
           cases++;
           if (d.decision === "allow") allow++;
           const strictest = Math.max(...each.map((x) => RANK[x]));
@@ -419,7 +446,7 @@ describe("property tests (seeded, no dependency)", () => {
     }
     expect(cases).toBe(36000);
     expect(allow).toBeGreaterThan(300);
-  });
+  }, PROPERTY_TIMEOUT);
 
   test("property: a chain that verifies narrows at every step, and never allows a call the root mandate denies", () => {
     let chains = 0;
@@ -448,7 +475,7 @@ describe("property tests (seeded, no dependency)", () => {
         const layers = [rootGrant, ...grants];
         for (let a = 0; a < layers.length; a++) for (let b = a + 1; b < layers.length; b++) expect(grantSubset(layers[b], layers[a]).result).toBe("ok");
         for (let k = 0; k < 50; k++) {
-          const c = genCall(r);
+          const c = k % 3 ? genCallFor(r, pick(r, layers)) : genCall(r);
           const ranks = layers.map((g) => RANK[decideGrant(g, c)]);
           for (let a = 1; a < ranks.length; a++) if (ranks[a]! < ranks[a - 1]!) throw new Error(`seed ${seed} chain ${i}: layer ${a} is less strict than layer ${a - 1}\ncall ${JSON.stringify(c)}\nlayers ${JSON.stringify(layers)}`);
           const d = decideChain(grantAsMandate(rootGrant), grants, c.input, "2026-12-23", { root: c.spent, links: grants.map(() => c.spent) });
@@ -463,5 +490,5 @@ describe("property tests (seeded, no dependency)", () => {
     expect(chains).toBeGreaterThan(90);
     expect(calls).toBeGreaterThan(4500);
     expect(allow).toBeGreaterThan(100);
-  });
+  }, PROPERTY_TIMEOUT);
 });

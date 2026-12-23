@@ -1,0 +1,46 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/buyer",
+  "actions": [
+    "search",
+    "refund",
+    "send_email",
+    "fetch_url",
+    "export_data"
+  ],
+  "limits": [
+    {
+      "action": "refund",
+      "max_per_action": "50.00",
+      "max_per_day": "100.00",
+      "currency": "USD"
+    }
+  ],
+  "human_approval_over": "25.00 USD",
+  "arg_rules": {
+    "send_email": {
+      "to": {
+        "email_domain": [
+          "acme.example",
+          "*.acme.example"
+        ]
+      },
+      "subject": {
+        "max_length": 80,
+        "optional": true
+      }
+    },
+    "fetch_url": {
+      "url": {
+        "url_host": [
+          "*.acme.example",
+          "status.partner.example:8443"
+        ],
+        "on_fail": "ask"
+      }
+    }
+  },
+  "expires": "2027-12-01",
+  "signed_by": "person:jane@acme.example"
+}

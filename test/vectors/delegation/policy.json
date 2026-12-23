@@ -1,0 +1,10 @@
+{
+  "max_depth": 3,
+  "max_ttl": "24h",
+  "actions": [
+    "search",
+    "refund",
+    "send_email",
+    "fetch_url"
+  ]
+}

@@ -1,0 +1,923 @@
+// Delegation chain, the pure core (DELEGATION.md, plan-delegation-chain.md; draft, not in any release).
+// An agent hands a part of its mandate to a sub-agent's key for a short time: one signed `stet-delegation` link.
+// A chain is the root certificate plus 1 to 3 links. This file holds the link format, its signature, the chain
+// rules, the subset rule (grantSubset) and the run-time intersection (decideChain).
+// NOTHING CALLS THIS FILE YET: no command, no gateway path, no receipt and no certificate field uses it.
+// SECURITY CODE (rope 1): these checks will decide whether a sub-agent's call may run. Everything fails closed:
+// what the code cannot read or cannot decide is refused. No file access, no network, no new crypto.
+import { createPublicKey, randomBytes } from "node:crypto";
+import { decide, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
+import { certSha, type AgentCert, type MandateLimit, type MandateSummary } from "./agentcert";
+import { parseTtl } from "./approval";
+import { checkArgs, parseArgRules, type ArgRule, type ArgRules } from "./argrules";
+import { compareDecimal } from "./deal";
+import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
+import { limitsProblems, parseApproval } from "./mandate";
+import { AGENT_RE, isSignedOnly } from "./onbehalf";
+import { parseStrictJson } from "./strict-json";
+
+export const LINK_TYPE = "stet-delegation";
+export const CHAIN_TYPE = "stet-delegation-chain";
+/** Hard limits of version 1. A mandate can only lower them (the `delegation` policy). */
+export const MAX_LINKS = 3;
+export const MAX_WINDOW_MS = 24 * 3600 * 1000;
+export const MAX_LINK_BYTES = 64 * 1024; // the canonical JSON of one link
+export const MAX_CHAIN_BYTES = 256 * 1024; // a chain file
+/** A link may be used this long before its not_before (clocks differ). There is no grace after not_after. */
+export const CLOCK_SKEW_MS = 60 * 1000;
+const MIN_TTL_MS = 30 * 1000;
+const MAX_ACTIONS = 1000;
+
+export type DelegationCode =
+  | "delegation_bad_format"
+  | "delegation_too_long"
+  | "delegation_root_invalid"
+  | "delegation_parent_hidden"
+  | "delegation_not_allowed"
+  | "delegation_root_mismatch"
+  | "delegation_broken_chain"
+  | "delegation_bad_signature"
+  | "delegation_key_reuse"
+  | "delegation_cross_operator"
+  | "delegation_audience"
+  | "delegation_window"
+  | "delegation_not_yet_valid"
+  | "delegation_expired"
+  | "delegation_depth"
+  | "delegation_widened"
+  | "delegation_undecidable";
+
+export class DelegationError extends Error {
+  constructor(
+    readonly code: DelegationCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "DelegationError";
+  }
+}
+
+const HEX64 = /^[0-9a-f]{64}$/;
+const ID_RE = /^[0-9a-f]{32}$/;
+const SIG_RE = /^[A-Za-z0-9+/]{86}==$/;
+const ACTION_RE = /^[^\s]{1,128}$/; // the rule of on_behalf_actions (onbehalf.ts)
+const SERIAL_RE = /^[^\s]{1,128}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// One form per time: UTC with Z, whole seconds or milliseconds.
+const TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
+// One form per amount: "<amount> <currency>" with one space (parseApproval also takes more spaces).
+const SUM_RE = /^\d+(?:\.\d+)?$/; // a sum of amounts: plain digits (addDecimal reads "" and "-5" without an error)
+const APPROVAL_RE = /^\d+(?:\.\d{1,8})? [A-Z]{3}$/;
+
+/** The text of anything thrown, without a second throw. */
+function errText(e: unknown): string {
+  try {
+    return String((e as Error)?.message ?? e);
+  } catch {
+    return "error";
+  }
+}
+const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
+const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
+const isInt = (v: unknown, min: number, max: number): v is number => typeof v === "number" && Number.isInteger(v) && !Object.is(v, -0) && v >= min && v <= max;
+
+/** Milliseconds of a time string in the one accepted form that is a real instant, else undefined. */
+function timeMs(v: unknown): number | undefined {
+  if (typeof v !== "string" || !TIME_RE.test(v)) return undefined;
+  const t = Date.parse(v);
+  if (Number.isNaN(t)) return undefined;
+  const iso = new Date(t).toISOString();
+  return (v.length === 20 ? `${iso.slice(0, 19)}Z` : iso) === v ? t : undefined;
+}
+const isoSeconds = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
+
+/** YYYY-MM-DD that is a day of the calendar. */
+const isRealDate = (v: unknown): v is string => typeof v === "string" && DATE_RE.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(Date.parse(`${v}T00:00:00Z`)).toISOString().slice(0, 10) === v;
+
+/** The path of a member named __proto__ anywhere in a parsed JSON value, or undefined. */
+function protoPath(v: unknown, at = ""): string | undefined {
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const p = protoPath(v[i], `${at}[${i}]`);
+      if (p !== undefined) return p;
+    }
+    return undefined;
+  }
+  if (!isObj(v)) return undefined;
+  for (const k of Object.keys(v)) {
+    if (k === "__proto__") return at || "the top level";
+    const p = protoPath(v[k], at ? `${at}.${k}` : k);
+    if (p !== undefined) return p;
+  }
+  return undefined;
+}
+
+/** A public key PEM in the one form Stet writes (SPKI, Ed25519 or P-256, not of small order), else why not. */
+function keyProblem(pem: unknown): string | undefined {
+  if (typeof pem !== "string") return "must be a public key (SPKI PEM)";
+  if (!publicKeyAlg(pem)) return "must be an Ed25519 or P-256 public key (SPKI PEM), not of small order";
+  try {
+    const key = createPublicKey(pem);
+    if (key.export({ type: "spki", format: "pem" }).toString() !== pem) return "must be written in the normal PEM form (64 characters per line, one final newline, nothing else)";
+    // One encoding per key: Ed25519 is 44 bytes of SPKI DER, P-256 is 91 bytes with the uncompressed point. OpenSSL
+    // (Node) also reads compressed and hybrid points and named-or-explicit curve forms: the same key, other bytes.
+    const der = key.export({ type: "spki", format: "der" }) as Buffer;
+    if (der.length !== (publicKeyAlg(pem) === "p256" ? 91 : 44) || (publicKeyAlg(pem) === "p256" && der[26] !== 0x04)) return "must be in the one normal SPKI form (P-256: the uncompressed point)";
+  } catch {
+    return "is not a valid public key PEM";
+  }
+  return undefined;
+}
+
+/**
+ * The key itself, whatever its encoding: the public numbers (JWK), not the SPKI bytes. Two PEM forms of one P-256
+ * key (compressed or uncompressed point) have two fingerprints and one identity. Used for "a key appears once".
+ */
+function keyIdentity(pem: string): string {
+  return canonical(createPublicKey(pem).export({ format: "jwk" }));
+}
+
+// ---------- the grant ----------
+
+/**
+ * What a link hands on. Only these four fields: everything else of a mandate (approvers, tool_map, the on_behalf
+ * fields, counterparties, expires) stays with the root and cannot be set by a link.
+ */
+export interface Grant {
+  actions: string[];
+  limits?: MandateLimit[];
+  human_approval_over?: string;
+  arg_rules?: Record<string, unknown>; // as written, the form of a mandate's arg_rules
+}
+
+const GRANT_KEYS = ["actions", "limits", "human_approval_over", "arg_rules"];
+
+/**
+ * Shape problems of a grant, each with its path. Strict, as the mandate parser (mandate.ts): an unknown field, an
+ * amount with more than 8 decimals, two limits for one action, a limit without a maximum, and a limit or argument
+ * rule for an action the grant does not list are all refused. Never throws.
+ */
+export function grantProblems(v: unknown, at = "grant"): string[] {
+  try {
+    return grantProblemsInner(v, at);
+  } catch (e) {
+    return [`${at} cannot be read: ${errText(e)}`];
+  }
+}
+
+function grantProblemsInner(v: unknown, at: string): string[] {
+  if (!isObj(v)) return [`${at} must be an object { actions, limits, human_approval_over, arg_rules }`];
+  const p: string[] = [];
+  for (const k of Object.keys(v)) if (!GRANT_KEYS.includes(k)) p.push(`${at}: unknown field ${JSON.stringify(k)} (a grant holds only ${GRANT_KEYS.join(", ")}; everything else stays with the root mandate)`);
+  const a = v.actions;
+  const actionsOk = Array.isArray(a) && a.length >= 1 && a.length <= MAX_ACTIONS && a.every((x) => typeof x === "string" && ACTION_RE.test(x));
+  if (!actionsOk) p.push(`${at}.actions must be a list of 1 to ${MAX_ACTIONS} action names (1 to 128 characters, no whitespace)`);
+  const actions = actionsOk ? (a as string[]) : [];
+  if (actionsOk && new Set(actions).size !== actions.length) p.push(`${at}.actions names an action twice`);
+  const listed = (action: string, where: string) => {
+    if (actionsOk && !actions.includes(action)) p.push(`${where}: ${JSON.stringify(action)} is not in actions: a rule for an action the grant does not list never applies`);
+  };
+  if (v.limits !== undefined) {
+    const lp = limitsProblems(v.limits, `${at}.limits`, { isoCurrency: true, needMax: true });
+    p.push(...lp);
+    if (!lp.length) (v.limits as MandateLimit[]).forEach((l, i) => listed(l.action, `${at}.limits[${i}].action`));
+  }
+  if (v.human_approval_over !== undefined && (typeof v.human_approval_over !== "string" || !APPROVAL_RE.test(v.human_approval_over))) p.push(`${at}.human_approval_over must be "<amount> <currency>" with one space, like "250.00 USD" (at most 8 decimals)`);
+  if (v.arg_rules !== undefined) {
+    try {
+      for (const action of parseArgRules(v.arg_rules, at)?.keys() ?? []) listed(action, `${at}.arg_rules.${action}`);
+    } catch (e) {
+      p.push((e as Error).message);
+    }
+  }
+  return p;
+}
+
+/** The grant as a mandate for decide(). Throws when the grant is malformed. */
+export function grantAsMandate(g: Grant): MandateDoc {
+  const p = grantProblems(g);
+  if (p.length) throw new Error(p.join("; "));
+  return {
+    actions: [...g.actions],
+    ...(g.limits ? { limits: g.limits } : {}),
+    ...(g.human_approval_over !== undefined ? { human_approval_over: g.human_approval_over } : {}),
+    ...(g.arg_rules ? { arg_rules: parseArgRules(g.arg_rules, "grant"), arg_rules_raw: g.arg_rules } : {}),
+  };
+}
+
+/** The part of a root mandate summary that a link can narrow: the parent of link 1 in grantSubset. */
+export function grantFromSummary(s: MandateSummary): Grant {
+  return {
+    actions: s.actions,
+    ...(s.limits !== undefined ? { limits: s.limits } : {}),
+    ...(s.human_approval_over !== undefined ? { human_approval_over: s.human_approval_over } : {}),
+    ...(s.arg_rules !== undefined ? { arg_rules: s.arg_rules } : {}),
+  };
+}
+
+// ---------- the subset rule ----------
+
+export type SubsetResult =
+  | { result: "ok"; narrowed: boolean } // narrowed false: the two grants allow exactly the same
+  | { result: "widened" | "undecidable"; path: string; why: string };
+
+type Refusal = Extract<SubsetResult, { path: string }>;
+
+interface NormGrant {
+  actions: string[];
+  limits: Map<string, MandateLimit>;
+  approval?: { amount: string; currency: string };
+  rules: ArgRules;
+}
+
+/**
+ * Read one side for the comparison. The child is read with the strict grant rules. The parent may be a root mandate
+ * summary of a certificate issued before 0.24, so its limits are read with the looser summary rules (a currency that
+ * is any string, a limit without a maximum); a parent with two limits for one action, a bad amount, a bad rule or
+ * an unknown field is not decided.
+ */
+function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
+  if (side === "grant") {
+    const p = grantProblems(v);
+    if (p.length) return p.join("; ");
+  } else {
+    if (!isObj(v)) return "the parent is not an object";
+    const extra = Object.keys(v).filter((k) => !GRANT_KEYS.includes(k));
+    if (extra.length) return `the parent has fields this check does not know: ${extra.join(", ")}`;
+    if (!Array.isArray(v.actions) || !v.actions.every((a) => typeof a === "string")) return "the parent's actions are not a list of strings";
+    if (v.limits !== undefined) {
+      const lp = limitsProblems(v.limits, "limits", { isoCurrency: false, needMax: false });
+      if (lp.length) return lp.join("; ");
+    }
+    if (v.human_approval_over !== undefined && (typeof v.human_approval_over !== "string" || !parseApproval(v.human_approval_over))) return "the parent's human_approval_over cannot be read";
+  }
+  const g = v as Grant;
+  let rules: ArgRules | undefined;
+  try {
+    rules = parseArgRules(g.arg_rules, side);
+  } catch (e) {
+    return (e as Error).message;
+  }
+  const limits = new Map<string, MandateLimit>();
+  for (const l of g.limits ?? []) limits.set(l.action, l);
+  return { actions: g.actions, limits, approval: g.human_approval_over !== undefined ? parseApproval(g.human_approval_over) : undefined, rules: rules ?? new Map() };
+}
+
+const RULE_KEYS = ["email_domain", "one_of", "url_host", "max_length", "any", "on_fail", "optional"];
+const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+/** Does the rule let this one string value pass? The rule's own check (argrules.ts) decides, not a copy of it. */
+function passes(rule: ArgRule, value: string): boolean {
+  const c = checkArgs(new Map([["v", { ...rule, optional: false }]]), { v: value });
+  return c.deny.length === 0 && c.ask.length === 0;
+}
+
+/** A normalized domain entry `c` ("d" or "*.d") is covered by the entry `p`. A wildcard is subdomains only. */
+function domainCovered(c: string, p: string): boolean {
+  if (!p.startsWith("*.")) return c === p; // an exact entry covers only itself (never a wildcard)
+  const suffix = p.slice(1); // ".x"
+  if (c.startsWith("*.")) return c === p || c.endsWith(suffix);
+  return c.endsWith(suffix) && c.length > suffix.length;
+}
+
+/** A normalized url_host entry as host and port text ("" for none). The split of urlProblem (argrules.ts). */
+function hostPort(e: string): { host: string; port: string; ip: boolean } {
+  if (e.startsWith("[")) {
+    const end = e.indexOf("]");
+    return { host: e.slice(0, end + 1), port: e.slice(end + 1), ip: true };
+  }
+  const i = e.indexOf(":");
+  const host = i < 0 ? e : e.slice(0, i);
+  return { host, port: i < 0 ? "" : e.slice(i), ip: IPV4.test(host) };
+}
+
+function hostCovered(c: string, p: string): boolean {
+  const x = hostPort(c);
+  const y = hostPort(p);
+  if (x.port !== y.port) return false;
+  if (x.ip || y.ip) return x.ip && y.ip && x.host === y.host;
+  return domainCovered(x.host, y.host);
+}
+
+/** One argument's rule: every value the child lets pass, the parent lets pass, and the child fails no softer. */
+function ruleSubset(c: ArgRule, p: ArgRule, at: string): Refusal | undefined {
+  const widened = (k: string, why: string): Refusal => ({ result: "widened", path: `${at}.${k}`, why });
+  const undecidable = (k: string, why: string): Refusal => ({ result: "undecidable", path: `${at}.${k}`, why });
+  for (const [side, r] of [["child", c], ["parent", p]] as const) {
+    const extra = Object.keys(r).filter((k) => !RULE_KEYS.includes(k) && (r as unknown as Record<string, unknown>)[k] !== undefined);
+    if (extra.length) return undecidable(extra[0]!, `the ${side} has a rule kind this check does not know`);
+  }
+  if (c.optional && !p.optional) return widened("optional", "the child makes the argument optional, the parent requires it");
+  if (c.on_fail === "ask" && p.on_fail !== "ask") return widened("on_fail", "the child asks a person where the parent denies");
+  if (p.any) return undefined;
+  if (c.any) return widened("any", "the child lets any value pass, the parent has a rule");
+  if (c.one_of) {
+    // A finite child: exact. Each literal the child's own rule lets pass must pass the parent's whole rule.
+    for (const v of c.one_of) if (passes(c, v) && !passes(p, v)) return widened("one_of", `${JSON.stringify(v.length > 80 ? `${v.slice(0, 80)}…` : v)} does not pass the parent's rule`);
+    return undefined;
+  }
+  if (p.one_of) return widened("one_of", "the parent has a list of values, the child has none");
+  if (p.max_length !== undefined) {
+    if (c.max_length === undefined) return widened("max_length", "the parent limits the length, the child does not");
+    if (c.max_length > p.max_length) return widened("max_length", `${c.max_length} is over the parent's ${p.max_length}`);
+  }
+  if (p.email_domain) {
+    if (!c.email_domain) return undecidable("email_domain", "the parent has email_domain, the child has another kind of rule");
+    for (const e of c.email_domain) if (!p.email_domain.some((x) => domainCovered(e, x))) return widened("email_domain", `${e} is not covered by the parent's list`);
+  }
+  if (p.url_host) {
+    if (!c.url_host) return undecidable("url_host", "the parent has url_host, the child has another kind of rule");
+    for (const e of c.url_host) if (!p.url_host.some((x) => hostCovered(e, x))) return widened("url_host", `${e} is not covered by the parent's list`);
+  }
+  return undefined;
+}
+
+function subsetInner(c: NormGrant, p: NormGrant): Refusal | undefined {
+  const widened = (path: string, why: string): Refusal => ({ result: "widened", path, why });
+  for (const a of c.actions) if (!p.actions.includes(a)) return widened("actions", `${JSON.stringify(a)} is not in the parent's actions`);
+  for (const a of c.actions) {
+    const pl = p.limits.get(a);
+    if (!pl) continue;
+    const cl = c.limits.get(a);
+    const at = `limits[${a}]`;
+    if (!cl) return widened(at, "the parent has a limit for this action, the child has none (no limit means no ceiling)");
+    if (cl.currency !== pl.currency) return widened(`${at}.currency`, `${cl.currency} is not the parent's ${pl.currency}`);
+    for (const k of ["max_per_action", "max_per_day"] as const) {
+      const pv = pl[k];
+      if (pv === undefined) continue;
+      const cv = cl[k];
+      if (cv === undefined) return widened(`${at}.${k}`, "the parent sets it, the child does not");
+      if (compareDecimal(cv, pv) > 0) return widened(`${at}.${k}`, `${cv} is over the parent's ${pv}`);
+    }
+  }
+  if (p.approval) {
+    if (!c.approval) return widened("human_approval_over", "the parent sets it, the child does not");
+    if (c.approval.currency !== p.approval.currency) return widened("human_approval_over", `${c.approval.currency} is not the parent's ${p.approval.currency}`);
+    if (compareDecimal(c.approval.amount, p.approval.amount) > 0) return widened("human_approval_over", `${c.approval.amount} is over the parent's ${p.approval.amount}`);
+  }
+  for (const a of c.actions) {
+    const pr = p.rules.get(a);
+    if (!pr) continue;
+    const cr = c.rules.get(a);
+    const at = `arg_rules.${a}`;
+    if (!cr) return widened(at, "the parent has argument rules for this action, the child has none");
+    for (const name of cr.keys()) if (!pr.has(name)) return widened(`${at}.${name}`, "an argument the parent's rules do not name");
+    // Every parent argument, also an optional one: an enforcement point may let an argument without a rule pass
+    // (allowedArgs: tool_map allowed_args, amount arguments), and then a child without the rule would not check a
+    // value that the parent checks.
+    for (const name of pr.keys()) if (!cr.has(name)) return widened(`${at}.${name}`, "the parent has a rule for this argument, the child has none");
+    for (const [name, r] of cr) {
+      const bad = ruleSubset(r, pr.get(name)!, `${at}.${name}`);
+      if (bad) return bad;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The subset rule (DELEGATION.md, "The subset rule"): is `child` ⊆ `parent`? ok means: for every call and every
+ * equal sum spent today, decide() on the child is at least as strict as decide() on the parent (allow < ask < deny).
+ * `widened`: the child allows more, at `path`. `undecidable`: the code cannot prove it. Both must be refused.
+ * `parent` is the grant of the link above, or grantFromSummary(root summary) for link 1. Never throws.
+ */
+export function grantSubset(child: unknown, parent: unknown): SubsetResult {
+  try {
+    const c = normGrant(child, "grant");
+    if (typeof c === "string") return { result: "undecidable", path: "grant", why: c };
+    const p = normGrant(parent, "parent");
+    if (typeof p === "string") return { result: "undecidable", path: "parent", why: p };
+    const bad = subsetInner(c, p);
+    if (bad) return bad;
+    // Equal when the parent is also a subset of the child (the looser parent form may make this undecidable: then
+    // the child counts as narrower).
+    let back: Refusal | undefined;
+    try {
+      back = subsetInner(p, c);
+    } catch {
+      back = { result: "undecidable", path: "parent", why: "" };
+    }
+    return { result: "ok", narrowed: back !== undefined };
+  } catch (e) {
+    return { result: "undecidable", path: "grant", why: `the check failed: ${errText(e)}` };
+  }
+}
+
+// ---------- the run-time intersection ----------
+
+const RANK: Record<Decision, number> = { allow: 0, ask: 1, deny: 2 };
+
+export interface ChainSpent {
+  root: string; // today's sum of the whole folder for this action and currency (spentToday)
+  links: string[]; // per link, in chain order: today's sum of every call made under that link AND under the links below it (its whole subtree)
+}
+
+export type ChainDecided = Omit<Decided, "code"> & {
+  code?: "internal_error" | "mandate_deny" | "delegation_denied";
+  /** Which layer gave the strictest decision: the root mandate, or the link at this position (1-based). */
+  layer?: "root" | number;
+  /** The decision of each layer: the root mandate first, then every link. */
+  decisions: Decision[];
+};
+
+/**
+ * The decision for one call of a delegate: the root mandate and every link's grant must allow it (DELEGATION.md,
+ * "Run-time intersection"). Each layer is asked with its own sum; the strictest answer wins, the earliest layer on a
+ * tie. This holds also when a link widens: the static check (grantSubset) is a second line, not a precondition.
+ * The caller has verified the chain (verifyChain) and the call request before. Never throws; any failure is deny.
+ */
+export function decideChain(root: MandateDoc, grants: Grant[], a: ActInput, on: string, spent: ChainSpent): ChainDecided {
+  const fail = (why: string): ChainDecided => ({ decision: "deny", code: "internal_error", why: `the delegation check failed (${why}): denied`, decisions: [] });
+  try {
+    if (!Array.isArray(grants) || grants.length < 1 || grants.length > MAX_LINKS) return fail(`a chain has 1 to ${MAX_LINKS} links`);
+    const isSum = (x: unknown) => typeof x === "string" && SUM_RE.test(x);
+    if (!spent || !isSum(spent.root) || !Array.isArray(spent.links) || spent.links.length !== grants.length || !spent.links.every(isSum)) return fail("one sum (a plain decimal) for the root and one for each link is needed");
+    const layers = grants.map((g) => grantAsMandate(g)); // throws on a malformed grant
+    const rootDecided = decide(root, a, on, spent.root);
+    const all: Decided[] = [rootDecided, ...layers.map((m, i) => decide(m, a, on, spent.links[i]!))];
+    const decisions = all.map((d) => d.decision);
+    // A signed_only action never runs for a delegate: no link can carry it.
+    if (isSignedOnly(root, a.action)) return { decision: "deny", code: "delegation_denied", layer: "root", why: `${a.action} is signed_only in the root mandate: it cannot be delegated`, decisions };
+    let worst = 0;
+    for (let i = 1; i < all.length; i++) if (RANK[all[i]!.decision] > RANK[all[worst]!.decision]) worst = i;
+    const w = all[worst]!;
+    const layer = worst === 0 ? ("root" as const) : worst;
+    const { code: _code, ...rootResult } = rootDecided;
+    return {
+      ...rootResult, // args_checked and args_rules_sha256 are the root mandate's, as on every act receipt
+      decision: w.decision,
+      why: worst === 0 ? w.why : `link ${worst}: ${w.why}`,
+      layer,
+      decisions,
+      ...(all.some((d) => d.code === "internal_error") ? { code: "internal_error" as const } : w.decision === "deny" ? { code: worst === 0 ? ("mandate_deny" as const) : ("delegation_denied" as const) } : {}),
+    };
+  } catch (e) {
+    return fail(errText(e));
+  }
+}
+
+// ---------- the opt-in policy ----------
+
+/** The root mandate's `delegation` field. Absent: this agent may not delegate. (The mandate field itself is PR 2.) */
+export interface DelegationPolicy {
+  max_depth: number; // 1 to 3: how many links may hang below the root. Default 1
+  max_ttl: string; // 30s to 24h: the longest window of one link
+  actions?: string[]; // only these may be delegated; left out: all but signed_only ones
+}
+
+const POLICY_KEYS = ["max_depth", "max_ttl", "actions"];
+
+/** Read a delegation policy strictly. Throws delegation_not_allowed: a policy that cannot be read allows nothing. */
+export function parseDelegationPolicy(v: unknown, where = "delegation"): DelegationPolicy {
+  const no = (why: string): never => {
+    throw new DelegationError("delegation_not_allowed", `${where}: ${why}`);
+  };
+  if (!isObj(v)) return no("must be an object { max_depth, max_ttl, actions }");
+  for (const k of Object.keys(v)) if (!POLICY_KEYS.includes(k)) no(`unknown field ${JSON.stringify(k)}`);
+  if (v.max_depth !== undefined && !isInt(v.max_depth, 1, MAX_LINKS)) no(`max_depth must be a whole number from 1 to ${MAX_LINKS}`);
+  if (typeof v.max_ttl !== "string" || !/^\d{1,6}(?:s|m|h)$/.test(v.max_ttl)) return no('max_ttl must look like "30s", "15m" or "24h"');
+  let ms = 0;
+  try {
+    ms = parseTtl(v.max_ttl);
+  } catch {
+    no("max_ttl must be between 30s and 24h");
+  }
+  if (ms < MIN_TTL_MS || ms > MAX_WINDOW_MS) no("max_ttl must be between 30s and 24h");
+  if (v.actions !== undefined) {
+    const a = v.actions;
+    if (!Array.isArray(a) || !a.length || a.length > MAX_ACTIONS || !a.every((x) => typeof x === "string" && ACTION_RE.test(x)) || new Set(a).size !== a.length) no("actions must be a list of distinct action names, or left out");
+  }
+  return { max_depth: (v.max_depth as number | undefined) ?? 1, max_ttl: v.max_ttl, ...(v.actions !== undefined ? { actions: [...(v.actions as string[])] } : {}) };
+}
+
+// ---------- the link ----------
+
+/** One signed delegation (`stet-delegation` v1). The delegator's agent key signs all fields but `sig`. */
+export interface DelegationLink {
+  type: typeof LINK_TYPE;
+  v: 1;
+  id: string; // 32 hex characters, random
+  root: { serial: string; cert_sha256: string; mandate_sha256: string }; // the root certificate this chain hangs on
+  depth: number; // the position in the chain: 1, 2 or 3
+  parent_sha256?: string; // only when depth > 1: linkSha of the link above
+  delegator: { agent: string; key_sha256: string }; // who hands on, and the fingerprint of the key that signs
+  delegate: { agent: string; key: string }; // who receives: an id in the root operator's domain, and its public key
+  audience: { executor_key_sha256: string }; // the one enforcement point where the link counts
+  issued_at: string;
+  not_before: string;
+  not_after: string;
+  max_depth: number; // how many more links the delegate may hang below this one
+  grant: Grant;
+  sig: string;
+}
+
+const LINK_KEYS = ["type", "v", "id", "root", "depth", "parent_sha256", "delegator", "delegate", "audience", "issued_at", "not_before", "not_after", "max_depth", "grant", "sig"];
+
+/** sha256 of the canonical JSON of the whole link, `sig` included: the name of a link (parent_sha256). */
+export const linkSha = (l: DelegationLink) => sha(canonical(l));
+
+/** Shape problems of one link, each with its path. Unknown fields at every level are problems. Never throws. */
+export function linkShapeProblems(v: unknown): string[] {
+  try {
+    return linkShapeInner(v);
+  } catch (e) {
+    return [`the link cannot be read: ${errText(e)}`]; // for example nesting so deep that the walk runs out of stack
+  }
+}
+
+function linkShapeInner(v: unknown): string[] {
+  if (!isObj(v)) return ["a link must be a JSON object"];
+  const proto = protoPath(v);
+  if (proto !== undefined) return [`the member name "__proto__" is not allowed (at ${proto})`];
+  const p: string[] = [];
+  const part = (name: string, keys: string[]): Record<string, unknown> | undefined => {
+    const x = v[name];
+    if (!isObj(x)) return void p.push(`${name} must be an object { ${keys.join(", ")} }`);
+    for (const k of Object.keys(x)) if (!keys.includes(k)) p.push(`${name}: unknown field ${JSON.stringify(k)}`);
+    return x;
+  };
+  for (const k of Object.keys(v)) if (!LINK_KEYS.includes(k)) p.push(`unknown field ${JSON.stringify(k)}`);
+  if (v.type !== LINK_TYPE || v.v !== 1) p.push(`not a ${LINK_TYPE} v1`);
+  if (typeof v.id !== "string" || !ID_RE.test(v.id)) p.push("id must be 32 lowercase hex characters");
+  const root = part("root", ["serial", "cert_sha256", "mandate_sha256"]);
+  if (root) {
+    if (typeof root.serial !== "string" || !SERIAL_RE.test(root.serial)) p.push("root.serial must be the root certificate's serial");
+    for (const k of ["cert_sha256", "mandate_sha256"]) if (typeof root[k] !== "string" || !HEX64.test(root[k] as string)) p.push(`root.${k} must be a sha256 (64 lowercase hex characters)`);
+  }
+  const depthOk = isInt(v.depth, 1, MAX_LINKS);
+  if (!depthOk) p.push(`depth must be a whole number from 1 to ${MAX_LINKS}`);
+  if (v.depth === 1 ? v.parent_sha256 !== undefined : typeof v.parent_sha256 !== "string" || !HEX64.test(v.parent_sha256)) p.push("parent_sha256 must be the sha256 of the link above, and absent on link 1");
+  const delegator = part("delegator", ["agent", "key_sha256"]);
+  if (delegator) {
+    if (typeof delegator.agent !== "string" || !AGENT_RE.test(delegator.agent)) p.push("delegator.agent must be agent:<domain>/<name>");
+    if (typeof delegator.key_sha256 !== "string" || !HEX64.test(delegator.key_sha256)) p.push("delegator.key_sha256 must be a sha256 (64 lowercase hex characters)");
+  }
+  const delegate = part("delegate", ["agent", "key"]);
+  if (delegate) {
+    if (typeof delegate.agent !== "string" || !AGENT_RE.test(delegate.agent)) p.push("delegate.agent must be agent:<domain>/<name>");
+    const kp = keyProblem(delegate.key);
+    if (kp) p.push(`delegate.key ${kp}`);
+  }
+  const audience = part("audience", ["executor_key_sha256"]);
+  if (audience && (typeof audience.executor_key_sha256 !== "string" || !HEX64.test(audience.executor_key_sha256))) p.push("audience.executor_key_sha256 must be a sha256 (64 lowercase hex characters)");
+  for (const k of ["issued_at", "not_before", "not_after"]) if (timeMs(v[k]) === undefined) p.push(`${k} must be a UTC time like 2026-12-23T10:00:00Z (whole seconds or milliseconds)`);
+  if (!isInt(v.max_depth, 0, MAX_LINKS - 1)) p.push(`max_depth must be a whole number from 0 to ${MAX_LINKS - 1}`);
+  else if (depthOk && (v.depth as number) + v.max_depth > MAX_LINKS) p.push(`depth ${v.depth as number} with max_depth ${v.max_depth} would allow more than ${MAX_LINKS} links`);
+  p.push(...grantProblems(v.grant, "grant"));
+  if (typeof v.sig !== "string" || !SIG_RE.test(v.sig)) p.push("sig must be a base64 signature of 64 bytes");
+  return p;
+}
+
+/**
+ * Read one link from JSON text (at most 256 KiB of text). Throws DelegationError: delegation_too_long (over 64 KiB of
+ * canonical JSON), delegation_bad_format
+ * (not JSON, a key twice at any depth, an unknown field, a wrong type). The signature is NOT checked here.
+ */
+export function parseLink(text: string): DelegationLink {
+  if (typeof text !== "string") throw new DelegationError("delegation_bad_format", "a link must be JSON text");
+  if (Buffer.byteLength(text) > MAX_CHAIN_BYTES) throw new DelegationError("delegation_too_long", `a link file is at most ${MAX_CHAIN_BYTES} bytes`);
+  let d: unknown;
+  try {
+    d = parseStrictJson(text);
+  } catch (e) {
+    throw new DelegationError("delegation_bad_format", `not valid JSON for a link: ${(e as Error).message}`);
+  }
+  return checkedLink(d, "link");
+}
+
+function checkedLink(d: unknown, where: string): DelegationLink {
+  let size = 0;
+  try {
+    size = isObj(d) ? Buffer.byteLength(canonical(d)) : 0;
+  } catch (e) {
+    throw new DelegationError("delegation_bad_format", `${where}: cannot be read: ${errText(e)}`);
+  }
+  if (size > MAX_LINK_BYTES) throw new DelegationError("delegation_too_long", `${where}: a link is at most ${MAX_LINK_BYTES} bytes of canonical JSON`);
+  const p = linkShapeProblems(d);
+  if (p.length) throw new DelegationError("delegation_bad_format", `${where}: ${p.join("; ")}`);
+  return d as DelegationLink;
+}
+
+export interface LinkInput {
+  root: DelegationLink["root"];
+  parent?: DelegationLink; // the link above; left out for link 1
+  delegatorAgent: string; // the signer's agent id
+  delegate: { agent: string; key: string };
+  audience: string; // fingerprint of the root's enforcement key
+  notBefore?: Date; // default: now
+  ttlMs: number; // the window's length, at most 24 h
+  maxDepth?: number; // default 0: the delegate cannot delegate
+  grant: Grant;
+  id?: string; // default: 16 random bytes
+}
+
+/**
+ * Sign one link with the delegator's agent key (the folder key of the root agent for link 1, the delegate key of the
+ * link above after that). Refuses a body that is not a well-formed link. It does NOT check the chain: the caller runs
+ * verifyChain on the result before it hands the link out.
+ */
+export function signLink(priv: SigningKey, i: LinkInput, now = new Date()): DelegationLink {
+  if (!isObj(i) || !isObj(i.root) || !isObj(i.delegate) || (i.parent !== undefined && linkShapeProblems(i.parent).length > 0)) throw new DelegationError("delegation_bad_format", "signLink needs root, delegate and, below link 1, a well-formed parent link");
+  if (Number.isNaN(now.getTime()) || (i.notBefore !== undefined && Number.isNaN(i.notBefore.getTime()))) throw new DelegationError("delegation_window", "the time is not a valid date");
+  const key = publicPemOf(priv);
+  const signerFp = keyFingerprint(key);
+  const depth = i.parent ? i.parent.depth + 1 : 1;
+  const maxDepth = i.maxDepth ?? 0;
+  if (depth > MAX_LINKS || !isInt(maxDepth, 0, MAX_LINKS - 1) || depth + maxDepth > MAX_LINKS || (i.parent && maxDepth > i.parent.max_depth - 1)) throw new DelegationError("delegation_depth", `a link at depth ${depth} with max_depth ${maxDepth} is not allowed (at most ${MAX_LINKS} links, and at most the parent's max_depth minus 1)`);
+  if (i.parent && i.parent.delegate.agent !== i.delegatorAgent) throw new DelegationError("delegation_broken_chain", "the signer is not the delegate of the parent link");
+  if (i.parent && keyFingerprint(i.parent.delegate.key) !== signerFp) throw new DelegationError("delegation_broken_chain", "the signing key is not the delegate key of the parent link");
+  if (!Number.isFinite(i.ttlMs) || i.ttlMs < 1000 || i.ttlMs > MAX_WINDOW_MS) throw new DelegationError("delegation_window", "a link's window is between 1 second and 24 hours");
+  const kp = keyProblem(i.delegate?.key);
+  if (kp) throw new DelegationError("delegation_bad_format", `delegate.key ${kp}`);
+  if (i.delegate.agent === i.delegatorAgent || keyIdentity(i.delegate.key) === keyIdentity(key)) throw new DelegationError("delegation_key_reuse", "an agent does not delegate to itself or to its own key");
+  const start = Math.floor((i.notBefore ?? now).getTime() / 1000) * 1000;
+  const body: Omit<DelegationLink, "sig"> = {
+    type: LINK_TYPE,
+    v: 1,
+    id: i.id ?? randomBytes(16).toString("hex"),
+    root: { serial: i.root.serial, cert_sha256: i.root.cert_sha256, mandate_sha256: i.root.mandate_sha256 },
+    depth,
+    ...(i.parent ? { parent_sha256: linkSha(i.parent) } : {}),
+    delegator: { agent: i.delegatorAgent, key_sha256: signerFp },
+    delegate: { agent: i.delegate.agent, key: i.delegate.key },
+    audience: { executor_key_sha256: i.audience },
+    issued_at: isoSeconds(now.getTime()),
+    not_before: isoSeconds(start),
+    not_after: isoSeconds(start + i.ttlMs),
+    max_depth: maxDepth,
+    grant: i.grant,
+  };
+  return checkedLink(sealWith(priv, body), "the new link");
+}
+
+// ---------- the chain file ----------
+
+export interface ChainFile {
+  v: 1;
+  type: typeof CHAIN_TYPE;
+  root_certificate: Record<string, unknown>; // NOT verified here: the caller verifies it as a certificate
+  disclosures?: string[];
+  links: DelegationLink[];
+}
+
+const CHAIN_KEYS = ["v", "type", "root_certificate", "disclosures", "links"];
+
+/**
+ * Read a chain file. Throws DelegationError. The member is `root_certificate`, never `certificate`: a verifier before
+ * this feature reads any object with a `certificate` member as a certificate wrapper and would report the parent as
+ * valid and ignore the links. Only the shape is checked here: no signature, not the root certificate, no rule.
+ */
+export function parseChain(text: string): ChainFile {
+  const bad = (why: string): never => {
+    throw new DelegationError("delegation_bad_format", `chain file: ${why}`);
+  };
+  if (typeof text !== "string") return bad("must be JSON text");
+  if (Buffer.byteLength(text) > MAX_CHAIN_BYTES) throw new DelegationError("delegation_too_long", `a chain file is at most ${MAX_CHAIN_BYTES} bytes`);
+  let d: unknown;
+  try {
+    d = parseStrictJson(text);
+  } catch (e) {
+    return bad(`not valid JSON: ${(e as Error).message}`);
+  }
+  if (!isObj(d)) return bad("must be a JSON object");
+  if (own(d, "certificate")) bad('the root certificate goes in "root_certificate", not "certificate"');
+  for (const k of Object.keys(d)) if (!CHAIN_KEYS.includes(k)) bad(`unknown field ${JSON.stringify(k)}`);
+  if (d.type !== CHAIN_TYPE || d.v !== 1) bad(`not a ${CHAIN_TYPE} v1`);
+  if (!isObj(d.root_certificate)) bad("root_certificate must be the root agent's certificate (an object)");
+  if (d.disclosures !== undefined && (!Array.isArray(d.disclosures) || !d.disclosures.every((x) => typeof x === "string"))) bad("disclosures must be a list of strings");
+  if (!Array.isArray(d.links) || d.links.length < 1) return bad(`links must be a list of 1 to ${MAX_LINKS} links`);
+  if (d.links.length > MAX_LINKS) throw new DelegationError("delegation_too_long", `a chain has at most ${MAX_LINKS} links`);
+  d.links.forEach((l, i) => checkedLink(l, `links[${i}]`));
+  return d as unknown as ChainFile;
+}
+
+// ---------- chain verification ----------
+
+/**
+ * What verifyChain needs from the root certificate. The caller has ALREADY verified the certificate (signature,
+ * issuer, revocation, expiry: verifyCert and certStatus); verifyChain does not and cannot do that.
+ */
+export interface ChainRoot {
+  serial: string;
+  cert_sha256: string; // certSha(cert): a renewed certificate has another hash, so every old link ends at renewal
+  mandate_sha256: string; // the certificate's mandate.sha256
+  agent: string; // the root agent's id
+  operator_domain: string;
+  receipt_key: string; // the root agent's key: it signs link 1
+  gateway_key?: string; // when named, the audience of every link
+  not_before: string; // YYYY-MM-DD
+  expires: string; // YYYY-MM-DD, the last valid day
+  summary: MandateSummary; // the root mandate summary, with every field disclosed
+  policy?: DelegationPolicy; // the root mandate's opt-in. Absent: no delegation
+}
+
+/**
+ * The root view of a certificate that the caller has verified. `policy`: the mandate's `delegation` opt-in (until
+ * PR 2 puts it into the mandate and the certificate summary, the caller passes it). Throws DelegationError.
+ */
+export function rootFromCert(cert: AgentCert, policy?: unknown): ChainRoot {
+  if (!isObj(cert) || !isObj(cert.agent) || !isObj(cert.operator) || !isObj(cert.mandate)) throw new DelegationError("delegation_root_invalid", "not an agent certificate");
+  // With hidden fields the summary shown is not the whole mandate: a limit may be among the hidden ones.
+  if (own(cert, "_sd") || own(cert, "sd_alg")) throw new DelegationError("delegation_parent_hidden", "the root certificate has hidden fields: a chain needs the whole mandate summary");
+  if (!isObj(cert.mandate.summary)) throw new DelegationError("delegation_root_invalid", "the root certificate has no mandate summary");
+  return {
+    serial: cert.serial,
+    cert_sha256: certSha(cert),
+    mandate_sha256: cert.mandate.sha256,
+    agent: cert.agent.id,
+    operator_domain: cert.operator.domain,
+    receipt_key: cert.agent.receipt_key,
+    ...(cert.agent.gateway_key !== undefined ? { gateway_key: cert.agent.gateway_key } : {}),
+    not_before: cert.not_before,
+    expires: cert.expires,
+    summary: cert.mandate.summary,
+    ...(policy !== undefined ? { policy: parseDelegationPolicy(policy) } : {}),
+  };
+}
+
+function rootProblems(r: unknown): string[] {
+  if (!isObj(r)) return ["the root view is not an object"];
+  const p: string[] = [];
+  if (typeof r.serial !== "string" || !SERIAL_RE.test(r.serial)) p.push("serial");
+  for (const k of ["cert_sha256", "mandate_sha256"]) if (typeof r[k] !== "string" || !HEX64.test(r[k] as string)) p.push(k);
+  const m = typeof r.agent === "string" ? AGENT_RE.exec(r.agent) : null;
+  if (!m) p.push("agent");
+  if (typeof r.operator_domain !== "string" || !m || m[1] !== r.operator_domain) p.push("operator_domain (must be the domain of the agent id)");
+  if (typeof r.receipt_key !== "string" || !publicKeyAlg(r.receipt_key)) p.push("receipt_key");
+  if (r.gateway_key !== undefined && (typeof r.gateway_key !== "string" || !publicKeyAlg(r.gateway_key) || (typeof r.receipt_key === "string" && publicKeyAlg(r.receipt_key) !== undefined && keyIdentity(r.gateway_key) === keyIdentity(r.receipt_key)))) p.push("gateway_key");
+  if (!isRealDate(r.not_before)) p.push("not_before");
+  if (!isRealDate(r.expires)) p.push("expires");
+  if (!isObj(r.summary) || !Array.isArray(r.summary.actions) || !r.summary.actions.every((a) => typeof a === "string")) p.push("summary (with every field disclosed)");
+  return p;
+}
+
+export interface Problem {
+  code: DelegationCode;
+  link?: number; // 1-based position in the chain
+  path?: string; // for delegation_widened and delegation_undecidable: where in the grant
+  detail: string;
+}
+
+export interface VerifyContext {
+  now: Date; // the time of the check (at an enforcement point: the call's started_at)
+  /** At an enforcement point: the fingerprint of its own key. A chain for another point is refused. */
+  executorKeySha256?: string;
+}
+
+export interface ChainResult {
+  valid: boolean;
+  problems: Problem[];
+  /** The links whose binding, order and signature hold, in chain order. */
+  links: { sha256: string; delegate: string; not_after: string; narrowed: boolean }[];
+  effective?: Grant; // only when valid: the leaf link's grant
+}
+
+/**
+ * Check the links of a chain against a root that the caller has verified (DELEGATION.md, "What a verifier must
+ * check"). Pure: no file, no network, no clock but ctx.now. Order: size and shape, then the opt-in, then per link
+ * root binding, chain order, signature (the check stops at the first link that fails one of these three), then
+ * keys, operator, audience, window, clock, depth and the subset rule. NOT checked here, and required before a
+ * chain may be trusted: the root certificate itself, its revocation status, and revocation of single links.
+ * Never throws.
+ */
+export function verifyChain(root: ChainRoot, links: unknown, ctx: VerifyContext): ChainResult {
+  const problems: Problem[] = [];
+  const infos: ChainResult["links"] = [];
+  const bad = (code: DelegationCode, detail: string, link?: number, path?: string) => void problems.push({ code, ...(link !== undefined ? { link } : {}), ...(path !== undefined ? { path } : {}), detail });
+  const done = (effective?: Grant): ChainResult => ({ valid: problems.length === 0, problems, links: infos, ...(problems.length === 0 && effective ? { effective } : {}) });
+  try {
+    const now = ctx?.now instanceof Date ? ctx.now.getTime() : NaN;
+    if (Number.isNaN(now)) {
+      bad("delegation_bad_format", "the time of the check is missing (ctx.now)");
+      return done();
+    }
+    // 0. size and shape, before any signature work
+    if (!Array.isArray(links) || links.length < 1) {
+      bad("delegation_bad_format", `a chain has 1 to ${MAX_LINKS} links`);
+      return done();
+    }
+    // One plain copy: every later step reads the same data (a caller's object with getters could answer two ways).
+    links = JSON.parse(JSON.stringify(links)) as unknown[];
+    if (!Array.isArray(links) || links.length < 1) {
+      bad("delegation_bad_format", `a chain has 1 to ${MAX_LINKS} links`);
+      return done();
+    }
+    if (links.length > MAX_LINKS) {
+      bad("delegation_too_long", `a chain has at most ${MAX_LINKS} links, this one has ${links.length}`);
+      return done();
+    }
+    links.forEach((l, i) => {
+      if (isObj(l) && Buffer.byteLength(canonical(l)) > MAX_LINK_BYTES) return bad("delegation_too_long", `a link is at most ${MAX_LINK_BYTES} bytes of canonical JSON`, i + 1);
+      for (const p of linkShapeProblems(l)) bad("delegation_bad_format", p, i + 1);
+    });
+    if (problems.length) return done();
+    const chain = links as DelegationLink[];
+    if (new Set(chain.map((l) => l.id)).size !== chain.length) {
+      bad("delegation_bad_format", "two links of the chain have the same id");
+      return done();
+    }
+    // the root view
+    const rp = rootProblems(root);
+    if (rp.length) {
+      bad("delegation_root_invalid", `the root view cannot be used: ${rp.join(", ")}`);
+      return done();
+    }
+    // 4. the opt-in
+    if (root.policy === undefined) {
+      bad("delegation_not_allowed", "the root mandate does not allow delegation (no delegation policy)");
+      return done();
+    }
+    let policy: DelegationPolicy;
+    try {
+      policy = parseDelegationPolicy(root.policy);
+    } catch (e) {
+      bad("delegation_not_allowed", (e as Error).message);
+      return done();
+    }
+    const maxWindow = Math.min(MAX_WINDOW_MS, parseTtl(policy.max_ttl));
+    const audience = keyFingerprint(root.gateway_key ?? root.receipt_key);
+    const seenKeys = [keyIdentity(root.receipt_key), ...(root.gateway_key !== undefined ? [keyIdentity(root.gateway_key)] : [])];
+    const seenIds = [root.agent];
+    const certFrom = Date.parse(`${root.not_before}T00:00:00Z`);
+
+    let signerKey = root.receipt_key;
+    let signerAgent = root.agent;
+    let parentGrant = grantFromSummary(root.summary);
+    let parentMaxDepth = policy.max_depth;
+    let parent: DelegationLink | undefined;
+
+    for (let i = 0; i < chain.length; i++) {
+      const l = chain[i]!;
+      const n = i + 1;
+      // 5. root binding
+      if (l.root.serial !== root.serial || l.root.cert_sha256 !== root.cert_sha256 || l.root.mandate_sha256 !== root.mandate_sha256) {
+        bad("delegation_root_mismatch", "the link names another root certificate or another mandate", n);
+        break;
+      }
+      // 6. chain order
+      if (l.depth !== n) {
+        bad("delegation_broken_chain", `the link at position ${n} says depth ${l.depth}`, n);
+        break;
+      }
+      if (parent ? l.parent_sha256 !== linkSha(parent) : l.parent_sha256 !== undefined) {
+        bad("delegation_broken_chain", "parent_sha256 is not the hash of the link above", n);
+        break;
+      }
+      if (l.delegator.agent !== signerAgent || l.delegator.key_sha256 !== keyFingerprint(signerKey)) {
+        bad("delegation_broken_chain", n === 1 ? "the delegator is not the root agent with its receipt key" : "the delegator is not the delegate of the link above", n);
+        break;
+      }
+      // 7. signature, by the key the root certificate or the link above names
+      if (!verifySealed(signerKey, l, { allowP256: true })) {
+        bad("delegation_bad_signature", n === 1 ? "the link is not signed by the root agent's receipt key" : "the link is not signed by the delegate key of the link above", n);
+        break;
+      }
+      // 8. a key and an id appear once (this also makes a cycle impossible)
+      const fp = keyIdentity(l.delegate.key);
+      if (seenKeys.includes(fp)) bad("delegation_key_reuse", "the delegate key is the root's receipt key, its gateway key or a key higher in the chain", n);
+      if (seenIds.includes(l.delegate.agent)) bad("delegation_key_reuse", "the delegate id is the root agent's id or an id higher in the chain", n);
+      // 9. same operator
+      if (AGENT_RE.exec(l.delegate.agent)?.[1] !== root.operator_domain) bad("delegation_cross_operator", `the delegate id is not in the operator's domain ${root.operator_domain}`, n);
+      // 10. audience
+      if (l.audience.executor_key_sha256 !== audience) bad("delegation_audience", "the audience is not the root agent's enforcement key (its gateway key, else its receipt key)", n);
+      else if (ctx.executorKeySha256 !== undefined && ctx.executorKeySha256 !== audience) bad("delegation_audience", "the link is for another enforcement point than this one", n);
+      // 11. the window
+      const issued = timeMs(l.issued_at)!;
+      const from = timeMs(l.not_before)!;
+      const to = timeMs(l.not_after)!;
+      const window: string[] = [];
+      if (from >= to) window.push("not_before is not before not_after");
+      if (to - from > maxWindow) window.push(`the window is longer than ${maxWindow === MAX_WINDOW_MS ? "24 hours" : `the mandate's max_ttl ${policy.max_ttl}`}`);
+      if (from < issued) window.push("not_before is before issued_at");
+      if (parent && (from < timeMs(parent.not_before)! || to > timeMs(parent.not_after)!)) window.push("the window is not inside the window of the link above");
+      if (from < certFrom || l.not_after.slice(0, 10) > root.expires) window.push(`the window is not inside the root certificate's days (${root.not_before} to ${root.expires})`);
+      if (window.length) bad("delegation_window", window.join("; "), n);
+      // 12. the clock: no grace after not_after
+      if (now < from - CLOCK_SKEW_MS) bad("delegation_not_yet_valid", `the link starts at ${l.not_before}`, n);
+      if (now > to) bad("delegation_expired", `the link ended at ${l.not_after}`, n);
+      // 13. depth: strictly less than the layer above
+      if (l.max_depth > parentMaxDepth - 1) bad("delegation_depth", `max_depth ${l.max_depth} is over ${parentMaxDepth - 1} (the layer above allows ${parentMaxDepth} more ${parentMaxDepth === 1 ? "link" : "links"})`, n);
+      // 14. the subset rule
+      let narrowed = true;
+      // Root actions that are closed for delegation (an action the root does not have at all is a widening, below).
+      const closed = n === 1 ? l.grant.actions.filter((a) => root.summary.actions.includes(a) && (isSignedOnly(root.summary, a) || (policy.actions !== undefined && !policy.actions.includes(a)))) : [];
+      if (closed.length) bad("delegation_not_allowed", `the root mandate does not allow to delegate ${closed.join(", ")}`, n, "actions");
+      else {
+        const s = grantSubset(l.grant, parentGrant);
+        if (s.result === "ok") narrowed = s.narrowed;
+        else bad(s.result === "widened" ? "delegation_widened" : "delegation_undecidable", s.why, n, s.path);
+      }
+      infos.push({ sha256: linkSha(l), delegate: l.delegate.agent, not_after: l.not_after, narrowed });
+      seenKeys.push(fp);
+      seenIds.push(l.delegate.agent);
+      signerKey = l.delegate.key;
+      signerAgent = l.delegate.agent;
+      parentGrant = l.grant;
+      parentMaxDepth = l.max_depth;
+      parent = l;
+    }
+    return done(chain[chain.length - 1]!.grant);
+  } catch (e) {
+    bad("delegation_bad_format", `the check failed: ${errText(e)}`);
+    return done();
+  }
+}

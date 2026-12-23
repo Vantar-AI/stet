@@ -68,7 +68,7 @@ describe("link format", () => {
     const l = link(w, w.agent, w.subs[0]!, undefined);
     expect(verifySealed(w.agent.pub, l, { allowP256: true })).toBe(true);
     expect(verifySealed(w.gateway.pub, l, { allowP256: true })).toBe(false);
-    expect(verifySealed(w.agent.pub, { ...l, max_depth: 1 }, { allowP256: true })).toBe(false);
+    expect(verifySealed(w.agent.pub, { ...l, max_depth: 1 } as { sig?: unknown }, { allowP256: true })).toBe(false);
   });
 
   test("hash: the link hash is over canonical JSON, so key order and spaces in the file do not change it", () => {
@@ -514,7 +514,9 @@ describe("chain verification", () => {
     const l1 = link(w, w.agent, w.subs[0]!, undefined, { maxDepth: 0 });
     expect(verifyChain(w.root, [l1], ctx).valid).toBe(true);
     expect(code(() => link(w, w.subs[0]!, w.subs[1]!, l1))).toBe("delegation_depth");
+    expect(code(() => link(w, w.subs[0]!, w.subs[1]!, l1, { maxDepth: 0 }))).toBe("delegation_depth");
     const l2 = resign(w.subs[0]!, l1, (x) => {
+      x.id = "ab".repeat(16);
       x.depth = 2;
       x.parent_sha256 = linkSha(l1);
       x.delegator = { agent: w.subs[0]!.agent, key_sha256: w.subs[0]!.fp };
@@ -700,7 +702,7 @@ describe("chain verification", () => {
 
   test("subset: a grant the check cannot decide is refused (delegation_undecidable)", () => {
     const w = world();
-    const g = { actions: ["send_email"], human_approval_over: "25.00 USD", arg_rules: { send_email: { to: { url_host: ["acme.com"] } } } };
+    const g = { actions: ["send_email"], human_approval_over: "25.00 USD", arg_rules: { send_email: { to: { url_host: ["acme.com"] }, subject: { max_length: 80, optional: true } } } };
     const r = verifyChain(w.root, [link(w, w.agent, w.subs[0]!, undefined, { grant: g })], ctx);
     expect(codes(r)).toEqual(["delegation_undecidable"]);
     expect(r.problems[0]!.path).toBe("arg_rules.send_email.to.email_domain");
@@ -730,6 +732,59 @@ describe("chain verification", () => {
     expect(codes(r).sort()).toEqual(["delegation_audience", "delegation_cross_operator", "delegation_widened"]);
     expect(r.problems.every((p) => p.link === 2 && p.detail.length > 0)).toBe(true);
     expect(r.effective).toBeUndefined();
+  });
+});
+
+describe("review findings (independent review of PR 1)", () => {
+  test("keys: one P-256 key in another point encoding is refused, so 'a key appears once' cannot be passed with a second PEM form", () => {
+    const w = world();
+    const p256 = w.subs[1]!;
+    const { createPublicKey } = require("node:crypto") as typeof import("node:crypto");
+    const der = createPublicKey(p256.pub).export({ type: "spki", format: "der" }) as Buffer;
+    expect(der.length).toBe(91);
+    expect(der[26]).toBe(0x04);
+    // The compressed point of the same key: 02 or 03 (the parity of Y) and X.
+    const point = Buffer.concat([Buffer.from([0x02 + (der[90]! & 1)]), der.subarray(27, 59)]);
+    const compressed = Buffer.concat([Buffer.from("3039301306072a8648ce3d020106082a8648ce3d030107032200", "hex"), point]);
+    const pem = `-----BEGIN PUBLIC KEY-----\n${compressed.toString("base64").replace(/(.{64})/g, "$1\n").trimEnd()}\n-----END PUBLIC KEY-----\n`;
+    const l = link(w, w.agent, w.subs[0]!, undefined);
+    expect(linkShapeProblems({ ...clone(l), delegate: { agent: l.delegate.agent, key: pem } }).join()).toContain("delegate.key");
+    expect(code(() => signLink(p256.priv, { root: l.root, delegatorAgent: p256.agent, delegate: { agent: "agent:acme.com/other", key: pem }, audience: w.gateway.fp, ttlMs: 1000, grant: BASE_GRANT }, T0))).not.toBe("no error");
+  });
+
+  test("shape: max_depth -0 and two links with one id are refused", () => {
+    const w = world();
+    const [l1, l2] = chain(w, 2);
+    expect(linkShapeProblems({ ...clone(l2!), max_depth: -0 }).length).toBeGreaterThan(0);
+    const sameId = resign(w.subs[0]!, l2!, (x) => (x.id = l1!.id));
+    expect(codes(verifyChain(w.root, [l1!, sameId], ctx))).toEqual(["delegation_bad_format"]);
+  });
+
+  test("never throws: deep nesting and objects with throwing getters give a problem or a DelegationError, not another error", () => {
+    const w = world();
+    const l = link(w, w.agent, w.subs[0]!, undefined);
+    const deep = `${"[".repeat(100000)}${"]".repeat(100000)}`;
+    expect(code(() => parseLink(JSON.stringify(l).replace('"grant":{', `"x":${deep},"grant":{`)))).toMatch(/^delegation_/);
+    let nested: unknown = 1;
+    for (let i = 0; i < 100000; i++) nested = { a: nested };
+    expect(linkShapeProblems({ ...l, grant: nested }).length).toBeGreaterThan(0);
+    const hostile = { get actions(): string[] { throw new Error("boom"); } };
+    expect(grantProblems(hostile)).toHaveLength(1);
+    expect(verifyChain(w.root, [{ ...l, grant: hostile }], ctx).valid).toBe(false);
+    expect(code(() => link(w, w.agent, w.subs[0]!, undefined, { notBefore: new Date(NaN) }))).toBe("delegation_window");
+    expect(code(() => signLink(w.agent.priv, { parent: {} } as any, T0))).toBe("delegation_bad_format");
+  });
+
+  test("one reading: a link object that answers two ways is checked and reported as one plain copy", () => {
+    const w = world();
+    const l = link(w, w.agent, w.subs[0]!, undefined);
+    for (let flipAt = 1; flipAt < 30; flipAt++) {
+      let reads = 0;
+      const tricky = { ...l };
+      Object.defineProperty(tricky, "grant", { enumerable: true, get: () => (++reads >= flipAt ? { actions: ["refund", "search"] } : l.grant) });
+      const r = verifyChain(w.root, [tricky], ctx);
+      if (r.valid) expect(r.effective).toEqual(l.grant);
+    }
   });
 });
 

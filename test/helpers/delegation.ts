@@ -3,7 +3,7 @@
 import type { KeyObject } from "node:crypto";
 import { generateEd25519, generateP256, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../../src/keys";
 import { signLink, type ChainRoot, type DelegationLink, type DelegationPolicy, type Grant, type LinkInput } from "../../src/delegation";
-import type { ActInput } from "../../src/act";
+import { addDecimal, type ActInput } from "../../src/act";
 
 // ---------- seeded random (mulberry32) ----------
 
@@ -304,13 +304,6 @@ function narrowOnce(r: Rng, g: Grant): string | undefined {
       x.rule.max_length = pick(r, LENGTHS);
       return true;
     }],
-    ["drop_optional_arg", () => {
-      const c = rules.filter((x) => x.rule.optional && Object.keys(x.args).length > 1);
-      if (!c.length) return false;
-      const x = pick(r, c);
-      delete x.args[x.name];
-      return true;
-    }],
   ];
   const [name, run] = pick(r, steps);
   return run() ? name : undefined;
@@ -349,6 +342,11 @@ export const WIDENINGS = [
   "add_email_domain",
   "add_url_host",
   "drop_one_of",
+  "apex_for_wildcard",
+  "wildcard_for_exact",
+  "change_port",
+  "swap_kind",
+  "drop_optional_arg",
 ] as const;
 export type Widening = (typeof WIDENINGS)[number];
 
@@ -477,6 +475,43 @@ export function widen(r: Rng, g0: Grant, kind: Widening): Grant | undefined {
       (x.rule.url_host as string[]).push("uncovered.net");
       return g;
     }
+    case "apex_for_wildcard":
+    case "wildcard_for_exact": {
+      // "*.d" becomes "d" (the apex is not a subdomain), or "d" becomes "*.d" (every subdomain is new).
+      const wild = kind === "apex_for_wildcard";
+      const c = noLiterals.flatMap((y) => (["email_domain", "url_host"] as const).flatMap((k) => ((y.rule[k] as string[] | undefined) ?? []).map((e, i) => ({ list: y.rule[k] as string[], e, i }))));
+      // Only where no other entry of the list covers the new one: else nothing widens.
+      const next = (e: string) => (wild ? e.slice(2) : `*.${e}`);
+      const coveredByOther = (list: string[], i: number, e: string) => list.some((o, j) => j !== i && (o === e || (o.startsWith("*.") && e.endsWith(o.slice(1)))));
+      const x = one(c.filter((y) => y.e.startsWith("*.") === wild && !/^[\d[]/.test(y.e) && !coveredByOther(y.list, y.i, next(y.e))));
+      if (!x) return undefined;
+      x.list[x.i] = next(x.e);
+      return g;
+    }
+    case "change_port": {
+      const c = noLiterals.flatMap((y) => ((y.rule.url_host as string[] | undefined) ?? []).map((e, i) => ({ list: y.rule.url_host as string[], e, i })));
+      const x = one(c);
+      if (!x) return undefined;
+      x.list[x.i] = `${x.e.replace(/:\d+$/, "")}:9999`; // a port no other entry has
+      return g;
+    }
+    case "swap_kind": {
+      // The domain rule goes, a length rule stays: any short string passes now.
+      const x = one(noLiterals.filter((y) => y.rule.email_domain || y.rule.url_host));
+      if (!x) return undefined;
+      delete x.rule.email_domain;
+      delete x.rule.url_host;
+      x.rule.max_length = Math.min((x.rule.max_length as number | undefined) ?? 40, 40);
+      return g;
+    }
+    case "drop_optional_arg": {
+      // Not a narrowing: an enforcement point may let an argument without a rule pass (allowedArgs), and then the
+      // child no longer checks a value the parent checks.
+      const x = one(rules.filter((y) => y.rule.optional && Object.keys(y.args).length > 1));
+      if (!x) return undefined;
+      delete x.args[x.name];
+      return g;
+    }
     case "drop_one_of": {
       const x = one(real.filter((y) => y.rule.one_of && (y.rule.email_domain || y.rule.url_host || y.rule.max_length !== undefined)));
       if (!x) return undefined;
@@ -508,7 +543,58 @@ export function genCall(r: Rng): Call {
     }
     input.args = args;
   }
+  // The gateway lets some arguments pass without a rule (tool_map allowed_args, amount arguments).
+  if (chance(r, 0.3)) input.allowedArgs = subset(r, [...ARGS, "bcc"]).slice(0, 2);
   return { input, spent: pick(r, AMOUNTS) };
+}
+
+/** A value that the rule probably lets pass (built from the rule's own entries), sometimes changed a little. */
+function valueFor(r: Rng, rule: RawRule): unknown {
+  let v: unknown;
+  if (rule.any) v = chance(r, 0.8) ? pick(r, LITERALS) : 42;
+  else if (Array.isArray(rule.one_of)) v = pick(r, rule.one_of as string[]);
+  else if (Array.isArray(rule.email_domain)) {
+    const e = pick(r, rule.email_domain as string[]);
+    v = `${pick(r, ["bob", "b"])}@${e.startsWith("*.") ? `${pick(r, ["x", "mail", "a.b"])}.${e.slice(2)}` : e}`;
+  } else if (Array.isArray(rule.url_host)) {
+    const e = pick(r, rule.url_host as string[]);
+    v = `https://${e.startsWith("*.") ? `${pick(r, ["x", "v2.api"])}.${e.slice(2)}` : e}/${pick(r, ["", "p"])}`;
+  } else {
+    const max = rule.max_length as number;
+    v = "x".repeat(pick(r, [max, max, Math.max(0, max - 1), max + 1]));
+  }
+  if (chance(r, 0.15)) v = pick(r, LITERALS);
+  return chance(r, 0.12) ? [v, v] : v;
+}
+
+/**
+ * A call aimed at one grant: an action it lists, an amount at or just over its limits, arguments built from its
+ * rules. Most of these calls are allowed by `g`, so a property over them is not a property over denials only.
+ */
+export function genCallFor(r: Rng, g: Grant): Call {
+  const action = pick(r, g.actions);
+  const input: ActInput = { action };
+  const lim = g.limits?.find((l) => l.action === action);
+  const hao = g.human_approval_over?.split(" ");
+  if (lim || chance(r, 0.5)) {
+    const base = pick(r, [lim?.max_per_action, lim?.max_per_day, hao?.[0], "0", "0.01", "10"].filter((x): x is string => x !== undefined));
+    input.amount = chance(r, 0.25) ? addDecimal(base, "0.01") : base;
+    input.currency = chance(r, 0.9) ? (lim?.currency ?? hao?.[1] ?? pick(r, CURRENCIES)) : pick(r, CURRENCIES);
+  }
+  const rules = (g.arg_rules as RawRules | undefined)?.[action];
+  if (rules) {
+    const args: Record<string, unknown> = {};
+    for (const [name, rule] of Object.entries(rules)) {
+      if (chance(r, rule.optional ? 0.4 : 0.06)) continue;
+      args[name] = valueFor(r, rule);
+    }
+    if (chance(r, 0.06)) args.bcc = "bob@evil.com";
+    input.args = args;
+  } else if (chance(r, 0.3)) input.args = genCall(r).input.args;
+  if (chance(r, 0.3)) input.allowedArgs = subset(r, [...ARGS, "bcc"]).slice(0, 2);
+  // Sometimes an argument that the grant has no rule for, with a value that most rules refuse.
+  if (input.args && chance(r, 0.25)) input.args[pick(r, ARGS)] ??= pick(r, ["x".repeat(41), "bob@evil.com", "https://evil.com/"]);
+  return { input, spent: chance(r, 0.6) ? "0" : pick(r, AMOUNTS) };
 }
 
 export const RANK = { allow: 0, ask: 1, deny: 2 } as const;

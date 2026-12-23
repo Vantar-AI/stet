@@ -2,7 +2,7 @@
 
 ## 0. How I read the code, and the short answer
 
-**Read method.** `/tmp/stet-delegation-design` did not exist. My session is read-only and may not create files, so I did not clone. I read every file through `gh api` at commit `2ce5a82` (release 0.23.0, #84). All `path:line` references are for that commit. I did not touch `/Users/malte/Development/stet`. I ran no tests and no code.
+**Read method.** `/tmp/stet-delegation-design` did not exist. My session is read-only and may not create files, so I did not clone. I read every file through `gh api` at commit `2ce5a82` (release 0.23.0, #84). All `path:line` references are for that commit. I did not touch the owner's working copy. I ran no tests and no code.
 
 **The design in 10 lines.**
 1. A delegation is one signed JSON object (`stet-delegation` v1), a "link". A chain is the root certificate plus 1 to 3 links.
@@ -450,8 +450,8 @@ W1, W2, W3 and W9 matter most for this plan: the subset proof is only as good as
 5. **Binding dishonest sub-agents and other gateways.** Recommendation: ship `--signed-calls-only` in PR 3 and say plainly that without it the narrowing binds honest sub-agents only; refuse other gateways in version 1 and design carve-out budgets later.
 
 ### Critical Files for Implementation
-- /tmp/stet-delegation-design/src/act.ts (`decide`, `parseMandate`, `spentToday`, `actProblemsAll`; path as in the planned clone, which I did not create)
-- /tmp/stet-delegation-design/src/argrules.ts (rule kinds and matchers that `grantSubset` must mirror)
-- /tmp/stet-delegation-design/src/gateway.ts (`Gateway.call`, `_meta` keys, `GatewayReason`, the lock)
-- /tmp/stet-delegation-design/src/onbehalf.ts and /tmp/stet-delegation-design/src/onbehalfcheck.ts (request format, nonce store to reuse)
-- /tmp/stet-delegation-design/src/agentcert.ts (`MandateSummary`, `certShapeProblems`, `checkReceipts`, `verifyCert`) and /tmp/stet-delegation-design/src/agentverify.ts (`unwrap`, `verifyTarget`)
+- src/act.ts (`decide`, `parseMandate`, `spentToday`, `actProblemsAll`; path as in the planned clone, which I did not create)
+- src/argrules.ts (rule kinds and matchers that `grantSubset` must mirror)
+- src/gateway.ts (`Gateway.call`, `_meta` keys, `GatewayReason`, the lock)
+- src/onbehalf.ts and src/onbehalfcheck.ts (request format, nonce store to reuse)
+- src/agentcert.ts (`MandateSummary`, `certShapeProblems`, `checkReceipts`, `verifyCert`) and src/agentverify.ts (`unwrap`, `verifyTarget`)
