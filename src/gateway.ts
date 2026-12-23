@@ -471,6 +471,7 @@ export class Gateway {
           return "why" in ra ? {} : { args: ra.args, allowed: [...ra.allowed] };
         })();
         obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, at: started_at }, this.o.status ?? {});
+        if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
         if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
       // A signed request is good for one call: reserve its nonce only when the call runs.

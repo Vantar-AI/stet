@@ -1382,6 +1382,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         // The executor: this folder's key signs the receipt (stet act record), so a request names it.
         const executor = request !== undefined ? keyFingerprint(publicKeyPem(root)) : undefined;
         obo = await OB.checkOnBehalf(root, A.loadMandate(str(flags, "mandate")).doc, { agent: agent!, requester: forAgent, request, forCert: forCert && existsSync(forCert) ? resolve(forCert) : forCert, ...input, args: parsedArgs, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), executor_key_sha256: executor }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) });
+        if (obo.operator_hint) process.stderr.write(`stet: ${obo.operator_hint}\n`);
+        delete obo.operator_hint;
         r.on_behalf = { for: forAgent, ...obo };
         if (!obo.ok && r.decision !== "deny") Object.assign(r, { decision: "deny", why: obo.why });
       }

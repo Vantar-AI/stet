@@ -553,10 +553,13 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions):
       // hold a newer list or log (a mirror that was read before a revocation).
       if (!cached!.issuer || !cached!.revoked || !cached!.log) return decide(cached!, "cache", Math.round(fresh), cached!.fetched_at);
       const all = withSeen({ issuer: cached!.issuer, revoked: cached!.revoked, log: cached!.log });
-      if ("denied" in all) return all.denied;
-      return decide(all.docs, "cache", Math.round(fresh), cached!.fetched_at);
-    }
-    if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`, { reasons: ["cert_not_found"] });
+      if (!("denied" in all)) return decide(all.docs, "cache", Math.round(fresh), cached!.fetched_at);
+      // A damaged cache file denies. A "rollback" here only says this cache is behind another local file (the
+      // issuer added a key, a mirror was read later): that is no proof against the registry. Read the registry and
+      // let its answer decide (it is compared with the same files below). No network: the status is not known.
+      if (!all.denied.reasons.includes("status_rollback")) return all.denied;
+      if (o.offline) return unknown(`offline: the cached status for ${registry} is older than another status cache of this folder`);
+    } else if (o.offline) return deny(`offline: the status cache has no certificate for ${ref}`, { reasons: ["cert_not_found"] });
   } else if (o.offline) {
     return unknown(cached ? `offline: the cached status is ${Number.isNaN(fresh) ? "unreadable" : `${Math.round(fresh)} s old`}, more than --status-max-age ${maxAge}` : `offline: no cached status for ${registry} in ${cachePath}`);
   }

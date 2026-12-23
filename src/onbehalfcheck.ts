@@ -37,6 +37,8 @@ export interface OnBehalfResult {
   signed?: boolean; // a valid requester signature was checked
   nonce?: string; // the request's nonce, to reserve when the call runs (reserveRequest)
   requester_cert?: { serial?: string; level?: string; why: string };
+  /** Since 0.24: how to recover a status cache, for the person who runs the folder. For the log, never for the agent. */
+  operator_hint?: string;
 }
 
 /** The mandate's on_behalf policy, or undefined (no requester concept). */
@@ -111,7 +113,7 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     code = "requester_cert_invalid";
     const s = await certStatus(root, i.forCert ?? i.requester, { ...status, peer: i.requester });
     certInfo = { serial: s.serial, level: s.level, why: s.why };
-    if (!s.ok || !s.cert) return deny(`the requester's certificate is not good: ${s.why}`, { mode, requester_cert: certInfo });
+    if (!s.ok || !s.cert) return deny(`the requester's certificate is not good: ${s.why}`, { mode, requester_cert: certInfo, ...(s.operator_hint ? { operator_hint: s.operator_hint } : {}) });
     cert = s.cert;
   }
   code = "requester_unsigned";

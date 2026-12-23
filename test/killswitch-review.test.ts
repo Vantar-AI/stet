@@ -769,3 +769,50 @@ test("S-006: a batch array from the client is never forwarded, stopped or not", 
   w.fromClient({ id: 11, method: "ping" }); // the session still works
   expect(w.up.map((m) => m.id)).toEqual([11]);
 });
+
+test("T-001: a fresh cache that is behind another local cache file does not deny: the registry is read and decides", async () => {
+  const s = registrySetup();
+  const o = { roots: s.roots, maxAge: 3600 };
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: s.reg })).toMatchObject({ ok: true, source: "registry" });
+  // The root adds a key. An up-to-date mirror is checked once; the production cache is now behind, not rolled back.
+  delegate(s.state, s.rootKey, { publicPem: generateEd25519().publicPem, role: "status", keyId: "t-status-1", validUntil: "2027-12-31" });
+  s.build();
+  const mirror = join(tmp, "mirror");
+  cpSync(s.reg, mirror, { recursive: true });
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: mirror })).toMatchObject({ ok: true });
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: s.reg })).toMatchObject({ ok: true, source: "registry" });
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: s.reg })).toMatchObject({ ok: true, source: "cache" });
+  // The same, but the registry cannot be read: fail closed, as an unknown status.
+  delegate(s.state, s.rootKey, { publicPem: generateEd25519().publicPem, role: "status", keyId: "t-status-2", validUntil: "2027-12-31" });
+  s.build();
+  rmSync(mirror, { recursive: true });
+  cpSync(s.reg, mirror, { recursive: true });
+  expect(await certStatus(s.op, s.certFile, { ...o, registry: mirror, maxAge: 0 })).toMatchObject({ ok: true });
+  const off = await certStatus(s.op, s.certFile, { ...o, registry: s.reg, offline: true });
+  expect([off.ok, off.reasons]).toEqual([false, ["status_unchecked"]]);
+  // A real rollback of the registry is still a deny after the read.
+  const old = join(tmp, "old");
+  cpSync(s.reg, old, { recursive: true });
+  s.revoke();
+  expect((await certStatus(s.op, s.certFile, { ...o, registry: mirror, maxAge: 0 })).ok).toBe(true); // the mirror is behind: no revocation yet
+  expect((await certStatus(s.op, s.certFile, { ...o, registry: s.reg, maxAge: 0 })).reasons).toContain("revoked");
+});
+
+test("T-001: the recovery hint for a requester's certificate goes to the operator, not into the deny text", async () => {
+  const s = registrySetup();
+  const { checkOnBehalf } = await import("../src/onbehalfcheck");
+  const caller = "agent:acme.com/caller";
+  const m = { v: 1, type: "stet-mandate", agent: caller, actions: ["answer"], on_behalf: "both", signed_by: "person:jane@acme.com" } as never;
+  const status = { registry: s.reg, roots: s.roots, maxAge: 0 };
+  const input = { agent: caller, requester: AGENT, action: "answer", args_sha256: sha("{}"), forCert: s.certFile };
+  await checkOnBehalf(s.op, m, input, status); // writes the requester's status cache
+  const peer = K.peerCachePath(s.op, s.reg);
+  expect(existsSync(peer)).toBe(true);
+  writeFileSync(peer, "{half");
+  const r = await checkOnBehalf(s.op, m, input, status);
+  expect([r.ok, r.code]).toEqual([false, "requester_cert_invalid"]);
+  expect(JSON.stringify({ ...r, operator_hint: undefined })).not.toContain("delete");
+  expect((r as { operator_hint?: string }).operator_hint).toContain("delete");
+  // The gateway writes it to its log.
+  expect(readFileSync(join(import.meta.dir, "..", "src", "gateway.ts"), "utf8")).toContain("obo.operator_hint");
+});
