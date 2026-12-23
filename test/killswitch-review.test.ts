@@ -374,7 +374,7 @@ test("K-R06: a FIFO, a device or a huge file at the STOP path stops at once and 
   // A STOP file with odd members still stops, and a second stop still works.
   const odd = mk("odd");
   writeFileSync(stopPath(odd), JSON.stringify({ type: "stet-stop", stopped_at: "x", later: "notalist", reason: { a: 1 } }));
-  expect(stopped(odd, undefined)).toContain("since x");
+  expect(stopped(odd, undefined)).toContain('since "x"');
   expect(stopAgent(odd, "again")).toMatchObject({ stopped_at: "x", already_stopped: true });
   expect(JSON.parse(readFileSync(stopPath(odd), "utf8")).later).toHaveLength(1);
   if (isRoot) return;
@@ -471,6 +471,27 @@ async function realGateway() {
   const reached = () => w.up.map((m) => m.method).filter((m) => m !== undefined);
   return { s, g, w, call, reached, logged };
 }
+
+test("V-002: a tool name and a stop reason from outside make no extra line in the gateway log or in the tool error", async () => {
+  const t = await realGateway();
+  const evil = "x\x1b[2K\nstet gateway: ALLOW answer (answer): ok\u202e";
+  await t.call(1, "tools/call", { name: evil, arguments: {} });
+  stopAgent(t.s.op, `incident${evil}${"B".repeat(60_000)}`);
+  const r = await t.call(2);
+  await t.call(3, "tools/call", { name: evil, arguments: {} });
+  await t.call(4, "resources/read", {});
+  const text = r.result!.content[0]!.text;
+  expect(text).toContain("incidentx?[2K?stet gateway");
+  expect(text.length).toBeLessThan(1500);
+  expect(text.split("\n")).toHaveLength(2); // the message and its JSON detail
+  expect(text.replace("\n", "")).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+  expect(t.logged.filter((l) => l.includes("DENY"))).toHaveLength(4);
+  for (const l of t.logged) {
+    expect(l).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e]/);
+    expect(l.length).toBeLessThan(1500);
+  }
+  expect(t.logged.join("\n")).toContain('DENY "x?[2K?stet gateway: ALLOW answer (answer): ok?" (');
+});
 
 test("K-R09: a stop that arrives while the status is fetched stops that call", async () => {
   const t = await realGateway();

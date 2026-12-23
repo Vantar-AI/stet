@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
+import { clean } from "./audit";
 import { stetDir } from "./config";
 import { isPresentation } from "./disclose";
 import { MAX_NEXT_UPDATE_HOURS, NEXT_UPDATE_SKEW_MS, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
@@ -96,6 +97,22 @@ function readStop(file: string): { absent: true } | { text: string } | { error: 
 }
 
 const MAX_LATER_STOPS = 100;
+const MAX_STORED_REASON = 1000; // characters: with 101 of them the file stays under MAX_STOP_BYTES in any encoding
+const MAX_SHOWN = 200; // characters
+
+/**
+ * Free text (a stop's reason, a time in a file written by hand, a tool's name) as it goes into a line that people
+ * read: no control or invisible characters (clean, audit.ts), cut at MAX_SHOWN with a mark, and in quotes with the
+ * quotes in it escaped, so that it cannot look like another entry. `quote` false: for a JSON value of its own.
+ */
+export function shownText(v: unknown, quote = true): string {
+  const s = String(v ?? "");
+  const head = [...s.slice(0, 2 * MAX_SHOWN)].slice(0, MAX_SHOWN).join("");
+  const t = clean(head);
+  return (quote ? JSON.stringify(t) : t) + (head.length < s.length ? `… (cut, ${s.length} characters)` : "");
+}
+const TIME_RE = /^\d{4}-\d{2}-\d{2}T[\d:.]{5,18}(?:Z|[+-]\d{2}:\d{2})$/;
+const shownTime = (v: string) => (TIME_RE.test(v) ? v : shownText(v));
 
 const lst = (file: string) => {
   try {
@@ -159,6 +176,7 @@ export interface StopResult {
   stopped_at: string;
   already_stopped?: true;
   not_recorded?: string; // the agent is stopped, but this time and reason are not in the STOP file: the error code
+  reason_cut?: number; // the reason had this many characters: the STOP file has the first MAX_STORED_REASON
   kept_file?: string; // the STOP file that was there and is not a stop record (damaged, unreadable, too large), under its new name
   not_kept?: string; // that file could not be kept: the error code
 }
@@ -216,17 +234,23 @@ const STOP_TRIES = 50; // about 2 ms in all; the agent is stopped from the first
 export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): StopResult {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
-  const own = { stopped_at: at, reason };
-  const isOwn = (x: unknown) => !!x && typeof x === "object" && (x as LaterStop).stopped_at === at && (x as LaterStop).reason === reason;
+  const cut = reason !== undefined && reason.length > MAX_STORED_REASON;
+  const own = { stopped_at: at, reason: cut ? `${reason.slice(0, MAX_STORED_REASON)}… (cut, ${reason.length} characters)` : reason };
+  const isOwn = (x: unknown) => !!x && typeof x === "object" && (x as LaterStop).stopped_at === at && (x as LaterStop).reason === own.reason;
   let old: ReturnType<typeof keepOld> = {};
   for (let i = 1; ; i++) {
     const entry = lst(file);
     const cur = readStop(file);
-    const d = stopDoc(cur);
+    let d = stopDoc(cur);
+    let text = "";
+    if (d) {
+      text = JSON.stringify({ ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) }, null, 2) + "\n";
+      if (Buffer.byteLength(text) > MAX_STOP_BYTES) d = undefined; // it would be too large to read: a new record, the old one is kept
+    }
+    if (!d) text = JSON.stringify({ v: 1, type: "stet-stop", ...own }, null, 2) + "\n";
     if (!d && !("absent" in cur) && !(old.kept_file && lst(old.kept_file)?.ino === entry?.ino)) old = { ...old, ...keepOld(file) };
-    const doc = d ? { ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) } : { v: 1, type: "stet-stop", ...own };
     if (i === STOP_TRIES && entry) rmSync(versionName(file, entry), { force: true }); // left by a stop that was killed
-    let failed = writeStop(file, JSON.stringify(doc, null, 2) + "\n", i < STOP_TRIES ? { entry } : undefined); // the last try always writes
+    let failed = writeStop(file, text, i < STOP_TRIES ? { entry } : undefined); // the last try always writes
     if (failed === CHANGED) continue;
     if (!failed) {
       const now = stopDoc(readStop(file));
@@ -240,7 +264,7 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
       rmSync(old.kept_file, { force: true });
       old = { not_kept: "written in place" };
     }
-    return { file, stopped_at: d ? d.stopped_at : at, ...(d ? { already_stopped: true as const } : {}), ...(failed ? { not_recorded: failed } : old) };
+    return { file, stopped_at: d ? shownText(d.stopped_at, false) : at, ...(d ? { already_stopped: true as const } : {}), ...(failed ? { not_recorded: failed } : { ...(cut ? { reason_cut: reason.length } : {}), ...old }) };
   }
 }
 
@@ -271,7 +295,9 @@ export interface LaterStop {
 }
 
 const SHOWN_LATER_STOPS = 5;
-const laterText = (s: LaterStop) => [s.stopped_at !== undefined ? ` at ${s.stopped_at}` : "", s.reason ? `: ${s.reason}` : ""].join("");
+const laterText = (s: LaterStop) => [s.stopped_at !== undefined ? ` at ${shownTime(s.stopped_at)}` : "", s.reason ? `: ${shownText(s.reason)}` : ""].join("");
+
+const shownStop = (s: LaterStop): LaterStop => ({ ...(s.stopped_at !== undefined ? { stopped_at: shownText(s.stopped_at, false) } : {}), ...(s.reason !== undefined ? { reason: shownText(s.reason, false) } : {}) });
 
 /** The later stops of a STOP file, oldest first. Only for people to read: whatever is in it, the agent stays stopped. */
 function laterStops(v: unknown): LaterStop[] {
@@ -286,27 +312,27 @@ function laterStops(v: unknown): LaterStop[] {
  * Whether the agent is stopped, with a code: `stopped` (STET_STOP, or a STOP file, also one whose text is not a
  * stop document) or `stop_unreadable` (the STOP path cannot be checked). Only a clean "does not exist" is undefined.
  * `why` names the first stop and the newest later ones; `later_stops` has the later ones, at most
- * MAX_LATER_STOPS (left out when there is none), and `later_dropped` says how many are not in that list.
+ * MAX_LATER_STOPS (left out when there is none), their text cleaned and cut like in `why`, and `later_dropped` says how many are not in that list.
  */
 export function stopState(root: string, env: string | undefined = process.env.STET_STOP): { code: "stopped" | "stop_unreadable"; why: string; later_stops?: LaterStop[]; later_dropped?: number } | undefined {
   if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return { code: "stopped", why: "stopped by the operator (STET_STOP is set)" };
   const file = stopPath(root);
   const cur = readStop(file);
   if ("absent" in cur) return undefined;
-  if ("error" in cur) return { code: "stop_unreadable", why: `stopped by the operator (stop_unreadable: the STOP file ${file} cannot be checked, ${cur.error}); ${cur.byHand ? "stet act resume cannot remove this: look at it and remove or repair it by hand" : "make it readable for this user, or run stet act resume as its owner"}` };
+  if ("error" in cur) return { code: "stop_unreadable", why: `stopped by the operator (stop_unreadable: the STOP file ${clean(file)} cannot be checked, ${clean(cur.error)}); ${cur.byHand ? "stet act resume cannot remove this: look at it and remove or repair it by hand" : "make it readable for this user, or run stet act resume as its owner"}` };
   let reason: string | undefined;
   let later: LaterStop[] = [];
   let dropped: number | undefined;
   try {
     const d = JSON.parse(cur.text) as { reason?: unknown; stopped_at?: unknown; later?: unknown; later_dropped?: unknown };
-    reason = [typeof d.stopped_at === "string" ? `since ${d.stopped_at}` : "", typeof d.reason === "string" && d.reason ? `: ${d.reason}` : ""].join("");
+    reason = [typeof d.stopped_at === "string" ? `since ${shownTime(d.stopped_at)}` : "", typeof d.reason === "string" && d.reason ? `: ${shownText(d.reason)}` : ""].join("");
     later = laterStops(d.later);
     dropped = capLater([], d.later_dropped).later_dropped;
   } catch {}
   const more = Math.max(0, later.length - SHOWN_LATER_STOPS);
   const between = dropped ? `; ${more + dropped} more in between: ${more} are in .stet/agent/STOP, ${dropped} were dropped` : more ? `; ${more} more in between, see .stet/agent/STOP` : "";
   const also = later.length ? `; stopped again${later.slice(-SHOWN_LATER_STOPS).map(laterText).join(";")}${between}` : "";
-  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}${also}); run stet act resume to go on`, ...(later.length ? (({ later: l, ...n }) => ({ later_stops: l, ...n }))(capLater(later, dropped)) : {}) };
+  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}${also}); run stet act resume to go on`, ...(later.length ? (({ later: l, ...n }) => ({ later_stops: l.map(shownStop), ...n }))(capLater(later, dropped)) : {}) };
 }
 
 /** Why the agent is stopped, or undefined (the text of stopState). */

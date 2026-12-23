@@ -11,9 +11,10 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
 import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateBytes, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
+import { clean } from "./audit";
 import { stetDir } from "./config";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
+import { certStatus, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { today } from "./spec";
@@ -290,7 +291,8 @@ export class Gateway {
       }
     }
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
-    this.log = o.log ?? ((l) => process.stderr.write(`stet gateway: ${l}\n`));
+    const write = o.log ?? ((l: string) => process.stderr.write(`stet gateway: ${l}\n`));
+    this.log = (l) => void write(clean(l)); // one event is one line, whatever text a client or a file puts in it
     if (o.key) this.gatewayPub = publicPemOf(o.key);
     for (const f of o.peerCerts ?? []) {
       let id: unknown;
@@ -413,7 +415,7 @@ export class Gateway {
       const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
         this.receipt({ ...base, ...money, outcome: "blocked", decision });
-        this.log(`${decision.toUpperCase()} ${tool} (${mapped.action}): ${reason}: ${why}`);
+        this.log(`${decision.toUpperCase()} ${shownName(tool)} (${shownName(mapped.action)}): ${reason}: ${why}`);
         return toolError(id, reason, decision, why, extra);
       };
       // 1. Kill switch: also in observe mode.
@@ -566,7 +568,7 @@ export class Gateway {
     const stop = stopState(this.root);
     if (stop) {
       this.receipt({ ...r, outcome: "blocked", decision: "deny" });
-      this.log(`DENY ${r.tool} (${r.action}): stopped: ${stop.why}`);
+      this.log(`DENY ${shownName(r.tool)} (${shownName(r.action)}): stopped: ${stop.why}`);
       return toolError(id, "stopped", "deny", stop.why, { code: stop.code });
     }
     let res: Response;
@@ -579,7 +581,7 @@ export class Gateway {
     const outcome: Outcome = UNKNOWN.has(res) ? "unknown" : res.error || res.result?.isError === true ? "error" : "ok";
     const result_sha256 = sha(canonical(res.error ? { error: res.error } : res.result ?? null));
     this.receipt({ ...r, outcome, decision, result_sha256, approval });
-    this.log(`${decision.toUpperCase()} ${r.tool} (${r.action}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${(approval as { approver: string }).approver}` : ""}`);
+    this.log(`${decision.toUpperCase()} ${shownName(r.tool)} (${shownName(r.action)}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${shownName((approval as { approver: string }).approver)}` : ""}`);
     return res;
   }
 
@@ -637,6 +639,9 @@ function preview(v: unknown): string {
   const t = JSON.stringify(v) ?? "null";
   return t.length > PREVIEW_CHARS ? `${t.slice(0, PREVIEW_CHARS)}… (${t.length} characters; the sha256 covers all of it)` : t;
 }
+
+/** A name in a log line: plain names as they are, any other text cleaned, cut and in quotes. */
+const shownName = (s: string) => (/^[\w@+:./-]{1,200}$/.test(s) ? s : shownText(s));
 
 const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
