@@ -823,6 +823,22 @@ describe("the root of a chain (review X-003, Y-002)", () => {
     expect(() => (r.summary.actions as string[]).push("wire")).toThrow();
   });
 
+  test("a valid result ends with its shortest link (valid_until) and with the freshness of the root check", () => {
+    const l1 = link(w, w.agent, w.subs[0]!, undefined, { ttlMs: 3600_000 });
+    const l2 = link(w, w.subs[0]!, w.subs[1]!, l1, { ttlMs: 300_000 });
+    const r = verifyChain(vr(w.root), [l1, l2], ctx);
+    expect(r.valid).toBe(true);
+    expect([l1.not_after, l2.not_after]).toEqual(["2026-12-23T11:00:00Z", "2026-12-23T10:05:00Z"]);
+    expect(r.valid_until).toBe("2026-12-23T10:05:00Z");
+    expect(r.root_fresh_until).toBe("2026-12-23T10:06:00.000Z");
+    expect(r.mandate_sha256).toBe(w.root.mandate_sha256);
+    const mandate = md(grantAsMandate(grantFromSummary(w.root.summary)));
+    const call = { action: "refund", amount: "5.00", currency: "USD" };
+    const spent = { root: "0", links: ["0", "0"] };
+    expect(decideChain(mandate, r, call, at(300), spent)).toMatchObject({ decision: "allow" });
+    expect(decideChain(mandate, r, call, at(301), spent)).toMatchObject({ decision: "deny", code: "delegation_expired" });
+  });
+
   test("a root whose check time cannot be read is refused", () => {
     const links = chain(w, 1);
     for (const t of ["", "yesterday", "2026-12-23", "2026-12-23T10:01:00Z", 5, null]) expect([String(t), codes(verifyChain(vr({ ...w.root, checked_at: t }), links, ctx))]).toEqual([String(t), ["delegation_root_invalid"]]);

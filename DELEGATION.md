@@ -12,7 +12,8 @@ Built (PR 1 of 4, `src/delegation.ts`, no caller):
 
 - the link format `stet-delegation` v1: shape check, canonical form, signature, hash
 - the chain file format `stet-delegation-chain` v1: shape check only
-- `verifiedRoot`: the one way to a root for a chain. It takes the result of the certificate check and refuses without a good one
+- `verifiedRoot`: the one way to a root for a chain. It runs the certificate check itself on the documents it is given (trust roots, issuer document, revocation list, log) and takes no result from its caller
+- `rootMandate`: the root mandate for `decideChain`, parsed from the mandate bytes and bound to their sha256
 - the chain rules: root binding, order, signatures, keys, operator, delegate id, audience, window, clock, depth
 - the subset rule `grantSubset`: is a grant a subset of the grant above it
 - the run-time intersection `decideChain`: the root mandate and every link must allow a call
@@ -25,7 +26,7 @@ Built (PR 1 of 4, `src/delegation.ts`, no caller):
 | 3 | Enforcement: the signed call request of the sub-agent (proof that it holds its key), the nonce store, `stet act check` and `stet gateway` support, daily sums per link, the receipt fields, the receipt kind for create and revoke, revocation of a single link, `--signed-calls-only`. |
 | 4 | The audit side: receipt checks after the fact, `--act`, the audit report, the audit record export. |
 
-So today there is no proof of possession, no revocation of a link and no receipt. This code does not check the root certificate itself: `verifiedRoot` takes the result of that check from its caller and refuses when the result is not good, and `verifyChain` accepts only a root that `verifiedRoot` made.
+So today there is no proof of possession, no revocation of a link and no receipt. The root certificate is checked by `verifiedRoot` itself, on documents its caller reads (this module reads no file and no network), and `verifyChain` accepts only a root that `verifiedRoot` made.
 
 ## The link
 
@@ -109,6 +110,8 @@ Limits: 3 links, 64 KiB of canonical JSON per link, 256 KiB per file. `verifyCha
 
 A delegator can name delegates only below its own name. `signLink` refuses any other id, and `verifyChain` gives `delegation_delegate_id`.
 
+The rule costs name length. The name after the slash is at most 64 characters, and every link adds a dot and at least one character. So a root agent whose name has 63 or 64 characters cannot delegate, and a chain of 3 links needs a root name of at most 58 characters.
+
 This rule does not make a delegate id unique. A certified agent id may hold dots itself, so an operator can also hold a certificate for `agent:acme.com/buyer.s1`. And two links from one delegator can use one label.
 
 **Requirement for PR 3.** An approval, and a signed "on behalf of" request, for a delegated call must be bound to the hash of the leaf link (or to the root serial plus that link hash). It must never be bound to the agent id alone. Else an approval made for the certified agent `agent:acme.com/buyer.s1` counts for a delegate with the same name. The same holds for every later place that looks up a right by agent id: a delegate is known by its link hash and its key, and its id is a label for people.
@@ -138,22 +141,28 @@ Without a policy every chain is refused (`delegation_not_allowed`). **The mandat
 
 ## What a verifier must check
 
-First the root certificate. The verifier runs the certificate check (`verifyCert` with the issuer document, the revocation list and the log; at an enforcement point the status check on top) and hands the result to `verifiedRoot(cert, check, policy)`. That is the only way to a root for `verifyChain`. It refuses (`delegation_root_invalid`) unless all of these hold:
+First the root certificate. The verifier reads the documents and calls `verifiedRoot(cert, { roots, issuer, revoked, log, now }, policy)`. All five members are required. `verifiedRoot` runs the certificate check (`verifyCert`) itself on these documents. It takes no check result from its caller: a result object, real or hand-written, is refused. It is the only way to a root for `verifyChain`.
 
-- the check says `valid: true` and `status: "certified"`, with no reason
+It decides from facts it has established, never from the absence of a warning. It refuses (`delegation_root_invalid`) unless all of these hold:
+
+- **status checked:** the revocation list is signed by a trusted key and matches the head of the log
+- **status fresh:** the list was signed before `now`, and `now` is not after its `next_update`. A list without `next_update` must be signed at most 300 seconds before `now`
+- **log checked:** the log verifies line by line, and it holds the issue or renew entry of exactly this certificate (its hash). Supersession (a renewed certificate), revocation in the log and "not in the log" come only from the log, so a check without the log gives no root
+- the certificate check on these documents says `valid: true` and `status: "certified"`, with no reason
 - the certificate's level is `verified` or `audited`. A `self_declared` certificate never carries a chain: no issuer checked it
-- the check result is for this certificate (serial, agent id, level)
-- the revocation list was read and is not stale (no `revocation not checked`, no `status_stale`, no `status_unchecked`)
 - the certificate has no hidden fields, because the summary shown may miss a limit (`delegation_parent_hidden`)
 
-**Revocation and supersession (a renewed certificate) come from that check result.** This code reads no registry. A caller that runs the certificate check without the revocation list and the log gets no root. The root that `verifiedRoot` returns is a frozen copy; a plain object, or a copy of a verified root, is refused by `verifyChain`. A test may use `unverifiedRootForTestsOnly`, which works in test mode only.
+**Revocation and supersession are known as of `now`, the time of that check.** The root holds it as `checked_at`. `verifyChain` refuses a root whose check is older than 300 seconds (the status max age of `stet act check`), or later than its own `now` by more than 60 seconds. A caller may lower the 300 seconds with `maxRootAgeS`, never raise them. A verifier that holds old documents gets a root as of their time only; fetch the registry again for each check. The root is a frozen copy; a plain object, or a copy of a root, is refused by `verifyChain`.
 
-Then `verifyChain(root, links, { now, executorKeySha256 })` checks, in this order. Every step fails closed.
+There is no test door in the code: `src/delegation.ts` reads no environment variable. The tests build roots by hand through `src/delegation-internal.ts` (the marks), which only `src/delegation.ts` and the test helper import; a test checks that. The npm package ships the bundle of `src/cli.ts` only.
+
+Then `verifyChain(root, links, { now, executorKeySha256, maxRootAgeS })` checks, in this order. Every step fails closed.
 
 | # | Check | Code |
 |---|---|---|
 | 0 | 1 to 3 links (counted before anything is copied); all links together at most 256 KiB; each link at most 64 KiB; shape of every link | `delegation_bad_format`, `delegation_too_long` |
 | 1 | The root was made by `verifiedRoot`. Its view can be used: ids, days, a mandate summary, and the receipt key and the gateway key each in the one normal SPKI form (as for `delegate.key`; Bun and Node read a compressed P-256 point differently) | `delegation_root_invalid` |
+| 1b | The root's certificate check (`checked_at`) is at most 300 seconds old (or `maxRootAgeS`, when lower) and not later than `now` plus 60 seconds | `delegation_root_invalid` |
 | 1a | The root's mandate summary has only fields this check knows (`actions`, `limits`, `counterparties`, `human_approval_over`, `approvers`, `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature`). Another field may be a restriction that no link could be compared with | `delegation_undecidable` (path `parent`) |
 | 2 | The root has a delegation policy, and it can be read | `delegation_not_allowed` |
 | 3 | Per link: `root.serial`, `root.cert_sha256` and `root.mandate_sha256` are the root certificate's | `delegation_root_mismatch` |
@@ -169,7 +178,7 @@ Then `verifyChain(root, links, { now, executorKeySha256 })` checks, in this orde
 | 12 | Link 1: no action that the root marks `signed_only`, and no root action outside the policy's `actions` | `delegation_not_allowed` |
 | 13 | Per link: the grant is a subset of the grant above (for link 1: of the root mandate summary) | `delegation_widened`, `delegation_undecidable` |
 
-The check stops at the first link that fails step 3, 4 or 5: nothing below an unbound or unsigned link is looked at. For steps 6 to 13 it reports every problem. A result is `valid` only with no problem. It then carries the hash of each link, `narrowed` per link, the grant of every link in chain order as `grants`, and the leaf grant as `effective`. The grants are from the copy that was checked, and the result is frozen: a later change of the caller's link objects does not reach it.
+The check stops at the first link that fails step 3, 4 or 5: nothing below an unbound or unsigned link is looked at. For steps 6 to 13 it reports every problem. A result is `valid` only with no problem. It then carries the hash of each link, `narrowed` per link, the grant of every link in chain order as `grants`, the leaf grant as `effective`, `valid_until` (the lowest `not_after` of the links), `root_fresh_until` (`checked_at` plus the maximum root age) and `mandate_sha256` (the mandate of the root certificate). The grants are from the copy that was checked, and the result is frozen: a later change of the caller's link objects does not reach it.
 
 Not checked by any code yet: revocation of a single link, and that the sub-agent holds its key (PR 3).
 
@@ -207,7 +216,7 @@ The time window and `expires` are not part of the grant: the window rules above 
 
 The subset rule is a static check. It is the second line. The first line is the decision at the time of the call:
 
-`decideChain(rootMandate, chain, call, day, spent)` takes the valid result of `verifyChain` (`chain`) and reads its `grants`. Loose grants, a copy of a result, or an invalid result are a deny. It asks `decide()` (the mandate check of [RECEIPTS.md](RECEIPTS.md)) for the root mandate and for every link's grant, each with its own daily sum. The strictest answer wins. So a call runs only when the root mandate and every link allow it, also when a link is wider than it should be. An action that the root marks `signed_only` is denied for every delegate. Any failure inside the check is a deny.
+`decideChain(mandate, chain, call, now, spent)` takes the valid result of `verifyChain` (`chain`) and reads its `grants`. Loose grants, a copy of a result, or an invalid result are a deny. `mandate` comes from `rootMandate(bytes)`: the mandate file's bytes, parsed by the strict parser of `stet act check`. `decideChain` takes it only when the sha256 of those bytes is the result's `mandate_sha256`; another mandate, or a mandate object made another way, is a deny. `now` is the time of the call and is required. After `valid_until` or `root_fresh_until` the result is refused with `delegation_expired`: check the chain again. The day for the daily sums is the UTC day of `now`. It asks `decide()` (the mandate check of [RECEIPTS.md](RECEIPTS.md)) for the root mandate and for every link's grant, each with its own daily sum. The strictest answer wins. So a call runs only when the root mandate and every link allow it, also when a link is wider than it should be. An action that the root marks `signed_only` is denied for every delegate. Any failure inside the check is a deny.
 
 The sums are the caller's job (PR 3): the root's sum counts every call of the folder, each link's sum counts the calls made under that link and under every link below it (its whole subtree). A sum that is not a plain decimal is a deny. Three delegates with 100 per day under a root with 100 per day can spend 100 together, not 300.
 
@@ -219,13 +228,13 @@ What the intersection does not do:
 
 ## Reason codes
 
-`delegation_bad_format`, `delegation_too_long`, `delegation_root_invalid`, `delegation_parent_hidden`, `delegation_not_allowed`, `delegation_root_mismatch`, `delegation_broken_chain`, `delegation_bad_signature`, `delegation_key_reuse`, `delegation_cross_operator`, `delegation_delegate_id`, `delegation_audience`, `delegation_window`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_depth`, `delegation_widened`, `delegation_undecidable`.
+`delegation_bad_format`, `delegation_too_long`, `delegation_root_invalid`, `delegation_parent_hidden`, `delegation_not_allowed`, `delegation_root_mismatch`, `delegation_broken_chain`, `delegation_bad_signature`, `delegation_key_reuse`, `delegation_cross_operator`, `delegation_delegate_id`, `delegation_audience`, `delegation_window`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_depth`, `delegation_widened`, `delegation_undecidable`. `decideChain` also gives `delegation_expired` for a result that is too old.
 
 Reserved for later PRs: `delegation_revoked`, `delegation_status_unknown`, `delegation_unsigned`, `delegation_replayed`, `delegation_denied` (already used by `decideChain`), `delegation_unknown`, `delegation_invalid`.
 
 ## Test vectors
 
-[`test/vectors/delegation/`](test/vectors/delegation/), made by `bun scripts/make-delegation-vectors.ts` with a test root (never the real one). `manifest.json` lists every chain file with the time of the check, whether it is valid, the one reason code a negative file must give, and the stage where it fails (`parse`: reading the file; `root`: the certificate check of the certificate in the file; `verify`: the chain check). `cert.json` is the root certificate (it verifies against `root.pub.pem`, `issuer.json`, `log.jsonl`, `revoked-list.json`), `policy.json` the root policy, `gateway.pub.pem` the enforcement key. The revocation list of the folder is signed on 2026-12-23, the day of the checks: with an older list the root is refused as stale. `test/delegation-node.test.ts` runs the key-form checks and every vector under Node as well as under Bun (it is skipped with a message when `node` is not installed). The vectors will be made again when PR 2 moves the policy into the mandate.
+[`test/vectors/delegation/`](test/vectors/delegation/), made by `bun scripts/make-delegation-vectors.ts` with a test root (never the real one). `manifest.json` lists every chain file with the time of the check, whether it is valid, the one reason code a negative file must give, and the stage where it fails (`parse`: reading the file; `root`: `verifiedRoot` on the certificate in the file with the documents of the folder; `verify`: the chain check). Check each file with `now` as the time of the certificate check too. `cert.json` is the root certificate (it verifies against `root.pub.pem`, `issuer.json`, `log.jsonl`, `revoked-list.json`), `policy.json` the root policy, `gateway.pub.pem` the enforcement key. The revocation list of the folder is signed on 2026-12-23, the day of the checks: with an older list the root is refused as stale. `test/delegation-node.test.ts` runs the key-form checks and every vector under Node as well as under Bun (it is skipped with a message when `node` is not installed). The vectors will be made again when PR 2 moves the policy into the mandate.
 
 ## Limits of this design
 
