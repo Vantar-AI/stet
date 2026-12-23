@@ -1237,7 +1237,7 @@ async function auditReportCommand(root: string, flags: Flags) {
     const KS = await import("./killswitch");
     stoppedNow = KS.stopped(root);
     // The framework map looks at the file only, never at STET_STOP in the auditor's own shell.
-    stopFile = existsSync(KS.stopPath(root));
+    stopFile = KS.stopped(root, "") !== undefined;
     source = root;
   }
   let keptHead: { count: number; last_sha256: string } | undefined;
