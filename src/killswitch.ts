@@ -2,7 +2,7 @@
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync, appendFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { clean } from "./audit";
 import { stetDir } from "./config";
@@ -30,6 +30,8 @@ export function statusMaxAge(v: number | undefined): { seconds: number; warning?
 }
 
 export const stopPath = (root: string) => join(stetDir(root), "agent", "STOP");
+/** Where a drill moves STOP for a moment before it deletes its own stop or puts another one back. It stops the agent too. */
+export const clearingPath = (root: string) => `${stopPath(root)}.clearing`;
 export const statusCachePath = (root: string) => join(stetDir(root), "cache", "status.json");
 /**
  * Since 0.15: requesters' certificates have their own cache, one file per registry, so a requester from another
@@ -94,6 +96,18 @@ function readStop(file: string): { absent: true } | { text: string } | { error: 
   } catch (e) {
     return { error: errCode(e) };
   }
+}
+
+/**
+ * What stops the agent: STOP, or a STOP under move (clearingPath). STOP is read again at the end: a reader that found
+ * no STOP before the move back and nothing at the other name after it would else see neither.
+ */
+function readStops(root: string): { file: string; cur: ReturnType<typeof readStop> } {
+  for (const file of [stopPath(root), clearingPath(root)]) {
+    const cur = readStop(file);
+    if (!("absent" in cur)) return { file, cur };
+  }
+  return { file: stopPath(root), cur: readStop(stopPath(root)) };
 }
 
 const MAX_LATER_STOPS = 100;
@@ -274,24 +288,25 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
   return { ...first(), not_recorded: failed || "STOP changed at the same moment" };
 }
 
-export function resumeAgent(root: string): { file: string; was_stopped: boolean } {
+export function resumeAgent(root: string): { file: string; was_stopped: boolean; also_removed?: string } {
   const file = stopPath(root);
-  if ("absent" in readStop(file)) return { file, was_stopped: false };
-  let dir = false;
-  try {
-    dir = lstatSync(file).isDirectory();
-  } catch {}
+  if ("absent" in readStops(root).cur) return { file, was_stopped: false };
+  // The moved one first: a drill that puts it back in between puts it at STOP, which goes last.
+  const both = [clearingPath(root), file];
   // Never remove a folder for the operator: what is in it is not ours to judge.
-  if (dir) throw new Error(`${file} is a directory, not a STOP file: stet act resume does not remove folders. Look at what is in it and remove it by hand (rmdir, or rm -r); the agent stays stopped until then`);
-  try {
-    rmSync(file, { force: true });
-  } catch (e) {
-    throw new Error(`cannot remove ${file} (${errCode(e)}): remove it by hand as its owner; the agent stays stopped until then`);
+  for (const f of both) if (lst(f)?.isDirectory()) throw new Error(`${f} is a directory, not a STOP file: stet act resume does not remove folders. Look at what is in it and remove it by hand (rmdir, or rm -r); the agent stays stopped until then`);
+  const also = lst(both[0]!) ? { also_removed: both[0]! } : {};
+  for (const f of both) {
+    try {
+      rmSync(f, { force: true });
+    } catch (e) {
+      throw new Error(`cannot remove ${f} (${errCode(e)}): remove it by hand as its owner; the agent stays stopped until then`);
+    }
   }
   // Say "resumed" only when the check now says so (a .stet/agent that is a symlink to nothing has nothing to remove).
-  const after = readStop(file);
-  if (!("absent" in after)) throw new Error(`the agent is still stopped: ${"error" in after ? `${file} cannot be checked, ${after.error}` : `${file} is still there`}. Repair it by hand, then check with stet act check`);
-  return { file, was_stopped: true };
+  const { file: left, cur: after } = readStops(root);
+  if (!("absent" in after)) throw new Error(`the agent is still stopped: ${"error" in after ? `${left} cannot be checked, ${after.error}` : `${left} is still there`}. Repair it by hand, then check with stet act check`);
+  return { file, was_stopped: true, ...also };
 }
 
 /** A stop set while the agent was stopped already (`later` in the STOP file). */
@@ -322,8 +337,7 @@ function laterStops(v: unknown): LaterStop[] {
  */
 export function stopState(root: string, env: string | undefined = process.env.STET_STOP): { code: "stopped" | "stop_unreadable"; why: string; later_stops?: LaterStop[]; later_dropped?: number } | undefined {
   if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return { code: "stopped", why: "stopped by the operator (STET_STOP is set)" };
-  const file = stopPath(root);
-  const cur = readStop(file);
+  const { file, cur } = readStops(root);
   if ("absent" in cur) return undefined;
   if ("error" in cur) return { code: "stop_unreadable", why: `stopped by the operator (stop_unreadable: the STOP file ${clean(file)} cannot be checked, ${clean(cur.error)}); ${cur.byHand ? "stet act resume cannot remove this: look at it and remove or repair it by hand" : "make it readable for this user, or run stet act resume as its owner"}` };
   let reason: string | undefined;
@@ -338,7 +352,7 @@ export function stopState(root: string, env: string | undefined = process.env.ST
   const more = Math.max(0, later.length - SHOWN_LATER_STOPS);
   const between = dropped ? `; ${more + dropped} more in between: ${more} are in .stet/agent/STOP, ${dropped} were dropped` : more ? `; ${more} more in between, see .stet/agent/STOP` : "";
   const also = later.length ? `; stopped again${later.slice(-SHOWN_LATER_STOPS).map(laterText).join(";")}${between}` : "";
-  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}${also}); run stet act resume to go on`, ...(later.length ? (({ later: l, ...n }) => ({ later_stops: l.map(shownStop), ...n }))(capLater(later, dropped)) : {}) };
+  return { code: "stopped", why: `stopped by the operator (${basename(file)} file${reason ? ` ${reason}` : ""}${also}); run stet act resume to go on`, ...(later.length ? (({ later: l, ...n }) => ({ later_stops: l.map(shownStop), ...n }))(capLater(later, dropped)) : {}) };
 }
 
 /** Why the agent is stopped, or undefined (the text of stopState). */

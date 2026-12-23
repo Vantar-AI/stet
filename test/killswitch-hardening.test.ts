@@ -1,6 +1,6 @@
 // Kill switch and revocation status hardening (K1 to K7): every unknown state denies.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, issueIntoState, verifyCert } from "../src/agentcert";
@@ -688,3 +688,51 @@ test("W-003: a STOP that somebody deletes at the same moment is never reported a
   await Promise.all(ps.map((p) => p.exited));
   for (const x of said) if (x !== "recorded") expect(x).toMatch(/the agent may NOT be stopped.*STOP was deleted/);
 }, 20_000);
+
+// ---------- a STOP file under move (the clear step of a drill, PR #87) ----------
+
+test("X-001: a STOP that a drill has moved to STOP.clearing still stops; act stop works as always; act resume removes both and says so", () => {
+  const moved = `${stopPath(tmp)}.clearing`;
+  const check = () => cli(["act", "check", "--action", "answer", "--mandate", join(tmp, "mandate.json")], tmp);
+  stopAgent(tmp, "PERSON", "2026-12-01T10:00:00.000Z");
+  const plain = cli(["act", "resume"], tmp);
+  expect(plain.json).toEqual({ ok: true, stopped: false, file: expect.any(String), was_stopped: true });
+  stopAgent(tmp, "PERSON", "2026-12-01T10:00:00.000Z");
+  renameSync(stopPath(tmp), moved);
+  expect(check()).toMatchObject({ code: 3, json: { decision: "deny", reason: "stopped", why: 'stopped by the operator (STOP.clearing file since 2026-12-01T10:00:00.000Z: "PERSON"); run stet act resume to go on' } });
+  // Whatever it holds: empty, a folder, a link to nothing.
+  for (const make of [() => writeFileSync(moved, ""), () => symlinkSync(join(tmp, "nowhere"), moved), () => mkdirSync(moved)]) {
+    rmSync(moved, { recursive: true, force: true });
+    make();
+    expect(stopped(tmp, undefined)).toBeDefined();
+  }
+  expect(() => resumeAgent(tmp)).toThrow("STOP.clearing is a directory");
+  rmSync(moved, { recursive: true });
+  expect(stopped(tmp, undefined)).toBeUndefined();
+  // A person's stop in that moment is a STOP of its own. Resume clears both.
+  writeFileSync(moved, "x");
+  expect(stopAgent(tmp, "SECOND")).toEqual({ file: stopPath(tmp), stopped_at: expect.any(String) });
+  expect(stopped(tmp, undefined)).toContain('"SECOND"');
+  expect(cli(["act", "resume"], tmp).json).toEqual({ ok: true, stopped: false, file: expect.any(String), was_stopped: true, also_removed: expect.stringMatching(/STOP\.clearing$/) });
+  expect(readdirSync(agentDir(tmp))).toEqual([]);
+  expect(stopped(tmp, undefined)).toBeUndefined();
+});
+
+test("X-001: a reader sees no gap while STOP is moved to STOP.clearing and back, 1000 times", async () => {
+  stopAgent(tmp, "PERSON");
+  const file = stopPath(tmp);
+  writeFileSync(join(tmp, "mover.js"), `const { linkSync, renameSync, rmSync } = require("node:fs"); self.onmessage = ({ data: { n, file } }) => { for (let i = 0; i < 1000; i++) { Atomics.add(n, 0, 1); renameSync(file, file + ".clearing"); linkSync(file + ".clearing", file); rmSync(file + ".clearing"); Atomics.wait(n, 1, 0, 1); } Atomics.store(n, 0, -1); };`);
+  const n = new Int32Array(new SharedArrayBuffer(8));
+  const w = new Worker(join(tmp, "mover.js"));
+  w.postMessage({ n, file });
+  let [gaps, polls] = [0, 0];
+  for (let a = 0; (a = Atomics.load(n, 0)) !== -1; ) {
+    const s = stopped(tmp, undefined);
+    // One stop is moved once in its life. A read that lasts over two moves of this loop says nothing.
+    if (Atomics.load(n, 0) === a) polls++, (gaps += s ? 0 : 1);
+    if (polls % 200 === 0) await Bun.sleep(0);
+  }
+  w.terminate();
+  expect(polls).toBeGreaterThan(1000);
+  expect(gaps).toBe(0);
+}, 30_000);

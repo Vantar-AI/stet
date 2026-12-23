@@ -1311,7 +1311,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   }
   if (pos[0] === "resume") {
     const r = K.resumeAgent(root);
-    return out({ ok: true, stopped: false, ...r }, () => (r.was_stopped ? "Resumed: stet act check decides again." : "Not stopped: nothing to resume."), flags);
+    return out({ ok: true, stopped: false, ...r }, () => (r.was_stopped ? `Resumed: stet act check decides again.${r.also_removed ? ` Also removed ${r.also_removed}: a STOP file that a drill was moving when it ended.` : ""}` : "Not stopped: nothing to resume."), flags);
   }
   const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
   const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };

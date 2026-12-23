@@ -314,6 +314,8 @@ Since 0.24:
 
 Two people may run `stet act stop` at the same moment. There is no lock and nobody waits: each stop reads the file again after its write, and when its reason is not there it is added again (at most 50 tries, a few milliseconds). The agent stays stopped in all cases. What remains: with many stops in the same millisecond a reason can still be lost without a message (6 processes released together on a busy machine, 2400 rounds: 37 of 14400 reasons; with 2, 2400 rounds: none). A stop that is killed in the middle can leave a small file `STOP.new-...`: it stops nothing and can be deleted. Look at `.stet/agent/STOP` when more than one person stopped the agent.
 
+`.stet/agent/STOP.clearing` stops the agent like STOP, whatever is in it (since 0.24). A kill-switch drill moves its own STOP there for a moment before it deletes it; if the drill is killed in that moment, the agent stays stopped. `stet act stop` writes STOP as always. `stet act resume` removes both files and names the second one in `also_removed` when it was there.
+
 When STOP is a symlink, `stet act stop` replaces the link with a file (0.23 wrote through the link): a setup that shares one stop file across folders by symlink stops only this folder. `stet act resume` deletes the file and leaves no record: keep the incident record elsewhere.
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
