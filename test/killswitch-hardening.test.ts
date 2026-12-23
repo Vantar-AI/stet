@@ -420,3 +420,50 @@ test("V-007: a write that is cut short (full disk) never cuts the STOP file that
   cut(b);
   expect(stopped(b, undefined)).toContain("stopped by the operator");
 }, 20_000);
+
+test("V-003: a STOP file that is not a stop record (damaged, unreadable, too large) is kept under a new name, never without a STOP in between, and the output names it", () => {
+  const kept = (root: string) => readdirSync(agentDir(root)).filter((f) => f !== "STOP");
+  const cases: [string, string, number?][] = [
+    ["damaged", '{"v":1,"type":"stet-stop","reason":"FIRST'],
+    ["large", JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T10:00:00.000Z", reason: "FIRST" + "A".repeat(1_100_000) })],
+    ...(isRoot ? [] : [["unreadable", JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T10:00:00.000Z", reason: "FIRST" }), 0o000] as [string, string, number]]),
+  ];
+  for (const [name, text, mode] of cases) {
+    const root = join(tmp, name);
+    mkdirSync(agentDir(root), { recursive: true });
+    writeFileSync(stopPath(root), text);
+    if (mode !== undefined) chmodSync(stopPath(root), mode);
+    const r = actStop(root, "SECOND");
+    expect([name, r.code]).toEqual([name, 0]);
+    expect(stopped(root, undefined)).toContain("SECOND");
+    expect(kept(root)).toHaveLength(1);
+    const f = join(agentDir(root), kept(root)[0]!);
+    expect(f).toMatch(/STOP\.replaced-[0-9a-f-]{36}$/);
+    expect(r.json.kept_file).toEndWith(kept(root)[0]!);
+    if (mode !== undefined) chmodSync(f, 0o600);
+    expect(readFileSync(f, "utf8")).toBe(text);
+    // The next stop is an ordinary later stop: nothing more is kept. The kept file is no stop: resume works.
+    expect(stopAgent(root, "third")).not.toHaveProperty("kept_file");
+    expect(kept(root)).toHaveLength(1);
+    expect(resumeAgent(root).was_stopped).toBe(true);
+    expect(stopped(root, undefined)).toBeUndefined();
+  }
+  // It cannot be kept (the folder takes no new name): still stopped, and the output says so.
+  if (!isRoot) {
+    const root = join(tmp, "shut");
+    mkdirSync(agentDir(root), { recursive: true });
+    writeFileSync(stopPath(root), "FIRST, by hand");
+    restore.push(agentDir(root));
+    chmodSync(agentDir(root), 0o555);
+    const r = actStop(root, "SECOND");
+    chmodSync(agentDir(root), 0o755);
+    expect(r.json).toMatchObject({ ok: true, stopped: true, not_kept: "EACCES" });
+    expect(stopped(root, undefined)).toContain("SECOND");
+  }
+  // An empty file (touch STOP) has no record to keep.
+  const empty = join(tmp, "empty");
+  mkdirSync(agentDir(empty), { recursive: true });
+  writeFileSync(stopPath(empty), "");
+  expect(stopAgent(empty, "x")).not.toHaveProperty("kept_file");
+  expect(kept(empty)).toEqual([]);
+}, 20_000);

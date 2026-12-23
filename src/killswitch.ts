@@ -1,7 +1,7 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { stetDir } from "./config";
@@ -140,6 +140,24 @@ export interface StopResult {
   stopped_at: string;
   already_stopped?: true;
   not_recorded?: string; // the agent is stopped, but this time and reason are not in the STOP file: the error code
+  kept_file?: string; // the STOP file that was there and is not a stop record (damaged, unreadable, too large), under its new name
+  not_kept?: string; // that file could not be kept: the error code
+}
+
+/**
+ * A STOP file that is not a stop record may still be the only trace of the first stop. Before a new STOP takes its
+ * name it gets a second name (a hard link), so there is no moment without a STOP. Never makes a stop fail.
+ */
+function keepOld(file: string): { kept_file?: string; not_kept?: string } {
+  const st = lst(file);
+  if (!st?.isFile() || st.size === 0) return {}; // a FIFO, a folder, a link, `touch STOP`: no record
+  const kept = `${file}.replaced-${randomUUID()}`;
+  try {
+    linkSync(file, kept);
+    return { kept_file: kept };
+  } catch (e) {
+    return { not_kept: errCode(e) };
+  }
 }
 
 /**
@@ -161,8 +179,14 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
       return { file, stopped_at: d.stopped_at, already_stopped: true, ...(failed ? { not_recorded: failed } : {}) };
     }
   }
+  let old = keepOld(file);
   const failed = writeStop(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
-  return { file, stopped_at: at, ...(failed ? { not_recorded: failed } : {}) };
+  if (old.kept_file && lst(old.kept_file)?.ino === lst(file)?.ino) {
+    // Still one file: STOP was not replaced, or it was written in place. The second name keeps nothing.
+    rmSync(old.kept_file, { force: true });
+    old = { not_kept: "written in place" };
+  }
+  return { file, stopped_at: at, ...(failed ? { not_recorded: failed } : old) };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {

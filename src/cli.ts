@@ -1304,6 +1304,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
     const notes = r.not_recorded ? [`The agent is stopped, but this time and reason are not in the STOP file (${r.not_recorded}): write them down elsewhere.`] : [];
+    if (r.kept_file) notes.push(`The STOP file that was there is not a stop record that can be read: it is kept as ${r.kept_file}`);
+    if (r.not_kept) notes.push(`The STOP file that was there is not a stop record that can be read, and it could not be kept (${r.not_kept}): its text is lost.`);
     return out({ ok: true, stopped: true, ...r }, () => [r.already_stopped ? `Already stopped since ${r.stopped_at}: the first time and reason are kept${r.not_recorded ? "" : ", this one is added"}. Undo with stet act resume. (${r.file})` : `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, ...notes].join("\n"), flags);
   }
   if (pos[0] === "resume") {
