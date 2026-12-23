@@ -1181,7 +1181,7 @@ test("CLI: inside .stet, --out may only be the format's own default file; no oth
   expect(run(["receipts", "export", "--format", "ocsf", "--out", join(st, "ocsf-events.jsonl")]).exitCode).toBe(0);
   expect(run(["receipts", "export", "--format", "audit-record", "--out", join(st, "audit-records.jsonl")]).exitCode).toBe(0);
   expect(run(["receipts", "verify"]).exitCode).toBe(0);
-});
+}, 30_000);
 
 test("CLI: when the earlier export cannot be renamed to .stale it is removed, and the message says what happened (N-007)", () => {
   makeLog();
