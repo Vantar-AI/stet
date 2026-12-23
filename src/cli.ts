@@ -1303,7 +1303,8 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   // Kill switch: stop and resume need no action.
   if (pos[0] === "stop") {
     const r = K.stopAgent(root, str(flags, "reason"));
-    return out({ ok: true, stopped: true, ...r }, () => (r.already_stopped ? `Already stopped since ${r.stopped_at}: the first time and reason are kept, this one is added. Undo with stet act resume. (${r.file})` : `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`), flags);
+    const notes = r.not_recorded ? [`The agent is stopped, but this time and reason are not in the STOP file (${r.not_recorded}): write them down elsewhere.`] : [];
+    return out({ ok: true, stopped: true, ...r }, () => [r.already_stopped ? `Already stopped since ${r.stopped_at}: the first time and reason are kept${r.not_recorded ? "" : ", this one is added"}. Undo with stet act resume. (${r.file})` : `Stopped: every stet act check now denies. Undo with stet act resume. (${r.file})`, ...notes].join("\n"), flags);
   }
   if (pos[0] === "resume") {
     const r = K.resumeAgent(root);

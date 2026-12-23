@@ -97,27 +97,56 @@ function readStop(file: string): { absent: true } | { text: string } | { error: 
 
 const MAX_LATER_STOPS = 100;
 
+const lst = (file: string) => {
+  try {
+    return lstatSync(file);
+  } catch {
+    return undefined;
+  }
+};
+
 /**
  * Write the STOP file as a new file that takes the name STOP in one step (rename), never into the file that is
  * there (since 0.24). So a STOP file is never half written, and a FIFO at STOP cannot make a stop wait.
+ * When that fails but something has the name STOP, the agent is stopped all the same: then the error code comes
+ * back (the text is not in STOP). It throws only when nothing has the name STOP.
  */
-function writeStop(file: string, text: string): void {
+function writeStop(file: string, text: string): string | undefined {
   const tmp = `${file}.new-${randomUUID()}`;
   try {
     writeFileSync(tmp, text, { flag: "wx" });
     renameSync(tmp, file);
-  } catch {
-    // The new file cannot take the name (STOP is a folder, no rename here): write as before 0.24, with its errors.
+    return undefined;
+  } catch (e) {
     rmSync(tmp, { force: true });
-    writeFileSync(file, text);
+    const there = lst(file);
+    try {
+      // No STOP: even a cut or empty file with this name stops. `wx` leaves a STOP that came in the meantime alone.
+      if (!there) writeFileSync(file, text, { flag: "wx" });
+      // The folder takes no new file: write into STOP, only when it is a regular file (a FIFO would wait), and never
+      // after another error (a full disk would cut the record that is there).
+      else if (there.isFile() && ["EACCES", "EPERM"].includes(errCode(e))) writeFileSync(file, text);
+      else return errCode(e);
+      return undefined;
+    } catch (e2) {
+      if (!lst(file)) throw e2;
+      return errCode(e2);
+    }
   }
+}
+
+export interface StopResult {
+  file: string;
+  stopped_at: string;
+  already_stopped?: true;
+  not_recorded?: string; // the agent is stopped, but this time and reason are not in the STOP file: the error code
 }
 
 /**
  * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason (the file
  * stays the same stop for every reader) and adds its own under `later`.
  */
-export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): { file: string; stopped_at: string; already_stopped?: true } {
+export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): StopResult {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
   const cur = readStop(file);
@@ -128,12 +157,12 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
     } catch {}
     if (d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string") {
       const later = [...(Array.isArray(d.later) ? d.later : []), { stopped_at: at, reason }].slice(-MAX_LATER_STOPS);
-      writeStop(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
-      return { file, stopped_at: d.stopped_at, already_stopped: true };
+      const failed = writeStop(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
+      return { file, stopped_at: d.stopped_at, already_stopped: true, ...(failed ? { not_recorded: failed } : {}) };
     }
   }
-  writeStop(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
-  return { file, stopped_at: at };
+  const failed = writeStop(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
+  return { file, stopped_at: at, ...(failed ? { not_recorded: failed } : {}) };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {

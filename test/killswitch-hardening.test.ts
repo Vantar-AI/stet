@@ -368,3 +368,55 @@ test("K7: --status-max-age over 300 s warns, and is capped at the longest life o
   expect(r.code).toBe(3); // the cache is 40 days old: read again, and the certificate is revoked
   expect(r.json.cert.reasons).toContain("revoked");
 });
+
+// ---------- independent review (V-002 to V-007) ----------
+
+const agentDir = (root: string) => join(root, ".stet", "agent");
+const actStop = (cwd: string, reason: string, timeout = 5000) => {
+  const r = Bun.spawnSync(["bun", CLI, "act", "stop", "--reason", reason, "--json"], { cwd, env: { ...(process.env as Record<string, string>), STET_TEST: "1" }, stdin: "ignore", timeout });
+  return { code: r.exitCode, json: r.exitCode === 0 ? JSON.parse(r.stdout.toString()) : undefined, err: r.stdout.toString() + r.stderr.toString() };
+};
+
+test("V-006: a FIFO at STOP in a folder that takes no new file does not make stet act stop wait: the agent is stopped, and the output says the reason is not recorded", () => {
+  if (isRoot) return;
+  mkdirSync(agentDir(tmp), { recursive: true });
+  expect(Bun.spawnSync(["mkfifo", stopPath(tmp)]).exitCode).toBe(0);
+  restore.push(agentDir(tmp));
+  chmodSync(agentDir(tmp), 0o555);
+  const r = actStop(tmp, "incident 42", 4000);
+  chmodSync(agentDir(tmp), 0o755);
+  expect(r.code).toBe(0); // a hang is killed after 4 s: null
+  expect(r.json).toMatchObject({ ok: true, stopped: true, not_recorded: "EACCES" });
+  expect(stopped(tmp, undefined)).toContain("it is not a regular file");
+  // A regular STOP file in such a folder still takes the later stop.
+  const b = join(tmp, "b");
+  mkdirSync(b);
+  stopAgent(b, "first");
+  restore.push(agentDir(b));
+  chmodSync(agentDir(b), 0o555);
+  const s = actStop(b, "second");
+  chmodSync(agentDir(b), 0o755);
+  expect(s.json).toMatchObject({ already_stopped: true });
+  expect(s.json).not.toHaveProperty("not_recorded");
+  expect(JSON.parse(readFileSync(stopPath(b), "utf8"))).toMatchObject({ reason: "first", later: [{ reason: "second" }] });
+}, 20_000);
+
+test("V-007: a write that is cut short (full disk) never cuts the STOP file that is there; without one, the cut file still stops", () => {
+  // `ulimit -f` cuts a write like a full disk does (EFBIG instead of ENOSPC). XFSZ ignored: the write gives the error.
+  const cut = (root: string) => {
+    const code = `const K = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "killswitch.ts"))}); try { console.log(JSON.stringify(K.stopAgent(${JSON.stringify(root)}, "SECOND " + "y".repeat(900)))); } catch (e) { console.log("THROW " + e.message); }`;
+    const r = Bun.spawnSync(["bash", "-c", `trap '' XFSZ; ulimit -f 1; exec bun -e "$0"`, code], { cwd: tmp, env: { ...(process.env as Record<string, string>), STET_TEST: "1" }, stdin: "ignore", timeout: 5000 });
+    return r.stdout.toString() + r.stderr.toString();
+  };
+  const a = join(tmp, "a");
+  stopAgent(a, "FIRST INCIDENT");
+  for (let i = 0; i < 3; i++) stopAgent(a, "z".repeat(900));
+  const before = readFileSync(stopPath(a), "utf8");
+  expect(cut(a)).toContain('"not_recorded":"EFBIG"');
+  expect(readFileSync(stopPath(a), "utf8")).toBe(before);
+  expect(readdirSync(agentDir(a))).toEqual(["STOP"]);
+  const b = join(tmp, "b");
+  mkdirSync(agentDir(b), { recursive: true });
+  cut(b);
+  expect(stopped(b, undefined)).toContain("stopped by the operator");
+}, 20_000);
