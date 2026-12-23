@@ -200,9 +200,9 @@ export interface EvidenceFacts {
   // ----- the log, checked with the keys given to the report -----
   log_verified: boolean; // receipts.verifyLines over the whole log: every signature and the hash chain hold
   lines: number; // lines in the whole log
-  acts: number; // period act receipts whose own signature verified (audit.ts verifyCanonical), without those that carry a `drill` member (a kill-switch drill is not a call); 0 unless log_verified
+  acts: number; // period act receipts whose own signature verified (audit.ts verifyCanonical), without the receipts of a kill-switch drill (isDrillReceipt: a drill is not a call); 0 unless log_verified
   blocked: number; // of `acts`: outcome blocked or decision deny
-  denied_ran: number; // like `acts`, but WITH receipts that carry a `drill` member (the member must not hide a call that ran): decision deny, outcome not blocked
+  denied_ran: number; // of `acts`: decision deny, outcome not blocked
   asks: number; // of `acts`: decision ask
   hashed_acts: number; // of `acts`: holds args_sha256 or result_sha256
   reads: number; // period read receipts; 0 unless log_verified (verifyLines checked their signatures)
@@ -236,7 +236,8 @@ export interface EvidenceFacts {
   gateway_status: number; // of `gateway_acts`, with gateway_proven: receipts that name the revocation list their decision used
   // ----- context only (never decides in_folder) -----
   ctx_period_receipts: number;
-  ctx_drills: number; // period act receipts whose signature verified and that carry a `drill` member: in no count above
+  ctx_drills: number; // period receipts of a kill-switch drill whose signature verified (isDrillReceipt): in no count above
+  ctx_odd_drills: number; // period act receipts whose signature verified, with a `drill` member that is not of a drill: counted as calls
   ctx_act_lines: number; // act lines in the period, verified or not, without ctx_drills
   ctx_cert_agent_acts: number; // with cert_tied: period acts accepted with the certificate's receipt key
   ctx_cert_gateway_acts: number; // with cert_tied: period acts accepted with the certificate's gateway key
@@ -263,6 +264,15 @@ export interface EvidenceFacts {
   ctx_stop_file: boolean; // a STOP file is in the folder now; nobody signs it
 }
 
+/**
+ * The receipt of a kill-switch drill: what `stet agent drill` writes, and nothing else. `drill` is a free member of a
+ * signed receipt, so on its own it must not take a call out of the counts.
+ */
+function isDrillReceipt(r: Receipt | undefined): boolean {
+  const d = (r as { drill?: unknown } | undefined)?.drill;
+  return !!d && typeof d === "object" && !Array.isArray(d) && r!.tool === "stet agent drill" && r!.outcome === "blocked";
+}
+
 export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const r = i.report;
   const c = i.cert;
@@ -270,8 +280,8 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const log_verified = r.integrity.signatures_and_chain === true;
   const raw = new Map(i.period.map((p) => [sha(p.line), p.r]));
   const verifiedRows = log_verified ? r.acts.filter((x) => x.signed_by === "agent" || x.signed_by === "gateway") : [];
-  // A receipt with a `drill` member records a kill-switch drill: no call was made, so it is in no count of calls.
-  const drillSha = new Set(verifiedRows.filter((x) => (raw.get(x.line_sha256) as { drill?: unknown } | undefined)?.drill !== undefined).map((x) => x.line_sha256));
+  // The receipt of a drill: no call was made, so it is in no count of calls. Every other receipt is a call.
+  const drillSha = new Set(verifiedRows.filter((x) => isDrillReceipt(raw.get(x.line_sha256))).map((x) => x.line_sha256));
   const signedRows = verifiedRows.filter((x) => !drillSha.has(x.line_sha256));
   const rowSha = new Set(signedRows.map((x) => x.line_sha256));
   const isBlocked = (x: (typeof signedRows)[number]) => x.outcome === "blocked" || x.decision === "deny";
@@ -350,7 +360,7 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     lines: i.totalLines,
     acts: signedRows.length,
     blocked: signedRows.filter(isBlocked).length,
-    denied_ran: verifiedRows.filter((x) => x.decision === "deny" && x.outcome !== "blocked").length,
+    denied_ran: signedRows.filter((x) => x.decision === "deny" && x.outcome !== "blocked").length,
     asks: signedRows.filter((x) => x.decision === "ask").length,
     hashed_acts: [...rowSha].filter((h) => typeof raw.get(h)?.args_sha256 === "string" || typeof raw.get(h)?.result_sha256 === "string").length,
     reads: reads.length,
@@ -381,6 +391,7 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     gateway_status: ctx_status.by_cert_gateway,
     ctx_period_receipts: i.period.length,
     ctx_drills: drillSha.size,
+    ctx_odd_drills: signedRows.filter((x) => (raw.get(x.line_sha256) as { drill?: unknown } | undefined)?.drill !== undefined).length,
     ctx_act_lines: r.acts.length - drillSha.size,
     ctx_cert_agent_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "agent").length,
     ctx_cert_gateway_acts: signedRows.filter((x) => certSigner(x.line_sha256) === "gateway").length,
@@ -515,7 +526,8 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
       ? `${c.agent} with the certificate's receipt key (the agent's own statement), ${c.gateway} with the gateway key the certificate names`
       : `with the keys given to this report; no certificate that holds says whose keys they are${c.report_gateway ? ` (${c.report_gateway} with the key passed as gateway key)` : ""}`;
   const signers = signersOf({ agent: F.ctx_cert_agent_acts, gateway: F.ctx_cert_gateway_acts, report_gateway: F.ctx_report_gateway_acts });
-  const drillNote = F.ctx_drills ? [`${n(F.ctx_drills, "kill-switch drill record")} in the period (${F.ctx_drills === 1 ? "a receipt" : "receipts"} with a drill member): ${F.ctx_drills === 1 ? "not a call" : "not calls"}, not counted`] : [];
+  const drillNote = F.ctx_drills ? [`${n(F.ctx_drills, "kill-switch drill record")} in the period (${F.ctx_drills === 1 ? "a receipt" : "receipts"} of stet agent drill, blocked, with a drill member): ${F.ctx_drills === 1 ? "not a call" : "not calls"}, not counted`] : [];
+  if (F.ctx_odd_drills) drillNote.push(`${n(F.ctx_odd_drills, "receipt")} ${F.ctx_odd_drills === 1 ? "carries" : "carry"} a drill member that does not fit a drill (counted as ${F.ctx_odd_drills === 1 ? "a call" : "calls"})`);
   const logLines = !F.log_verified
     ? [brokenLog, ...(F.ctx_act_lines ? [`${n(F.ctx_act_lines, "act line")} present in the period, not counted`] : [])]
     : [F.acts ? `${n(F.acts, "act receipt")} in the period ${F.acts === 1 ? "verifies" : "verify"}: ${signers}` : F.ctx_drills ? "no act receipts of calls in the period" : F.ctx_period_receipts ? "no act receipts in the period" : "no receipts in the period", ...(unsigned ? [`${n(unsigned, "act line")} signed by no known key: not counted`] : []), ...drillNote];

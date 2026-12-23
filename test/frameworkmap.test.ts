@@ -822,7 +822,7 @@ test("D-003: verified receipts with a drill member are left out of every count, 
   expect(q.r.certificate.valid).toBe(true);
   expect(q.found).toEqual([]);
   expect(q.text("Q17")).toContain("0 denied or blocked calls in the period");
-  expect(q.text("Q17")).toContain("2 kill-switch drill records in the period (receipts with a drill member): not calls, not counted");
+  expect(q.text("Q17")).toContain("2 kill-switch drill records in the period (receipts of stet agent drill, blocked, with a drill member): not calls, not counted");
   expect(q.text("Q11")).toContain("no act receipts of calls in the period");
   expect(q.text("Q11")).not.toContain("signed by no known key");
   expect(q.text("Q12")).toContain("0 act receipts of 0 hold");
@@ -840,9 +840,34 @@ test("D-003: verified receipts with a drill member are left out of every count, 
   expect(one.rows.Q17!.in_folder).toBe(true);
   expect(one.text("Q17")).toContain("1 denied or blocked call in the period, signed 1 with the certificate's receipt key");
   expect(one.text("Q11")).toContain("1 act receipt in the period verifies");
-  // The member cannot hide a call that ran against the mandate's deny.
+  // V-001: the member cannot hide a call: this one ran against the mandate's deny.
   rec("18", { tool: "t", outcome: "ok", decision: "deny", drill });
   expect(cli(["--framework", "nydfs-rfi-2026", ...args], s.env).text("Q17")).toContain("1 denied but ran");
+});
+
+test("V-001: only a receipt of the drill itself is left out: a drill member of another form or on another tool hides no call", () => {
+  const gw = generateEd25519();
+  const s = issued({ gatewayKey: gw.publicPem });
+  const m = s.cert.mandate.sha256;
+  const drill = { mode: "local_stop", started_at: "2026-11-15T09:59:59Z", ended_at: "2026-11-15T10:00:00Z", result: "pass", reasons: [], probes: { stopped: "stopped" } };
+  const rec = (day: string, x: object) => writeReceipt(tmp, { kind: "act", agent: AGENT, facts: [], ts: `2026-11-${day}T10:00:00Z`, action: "answer", mandate_sha256: m, ...x } as unknown as Parameters<typeof writeReceipt>[1]);
+  const Q = () => cli(["--framework", "nydfs-rfi-2026", ...s.args("reg-fresh")], s.env);
+  rec("10", { tool: "stet agent drill", outcome: "blocked", decision: "deny", drill });
+  expect(Q().text("Q11")).not.toContain("does not fit");
+  rec("11", { tool: "refund", outcome: "ok", decision: "allow", drill: {} });
+  expect(Q().text("Q11")).toContain("1 receipt carries a drill member that does not fit a drill (counted as a call)");
+  rec("12", { tool: "refund", outcome: "ok", decision: "allow", drill: null });
+  rec("13", { tool: "refund", outcome: "blocked", decision: "deny", drill }); // a well-formed drill on another tool
+  rec("14", { tool: "stet agent drill", outcome: "ok", decision: "allow", drill }); // it ran
+  rec("15", { tool: "stet agent drill", outcome: "blocked", decision: "deny", drill: [drill] });
+  rec("16", { tool: "stet agent drill", outcome: "blocked", decision: "deny", drill: null });
+  const q = Q();
+  const note = "6 receipts carry a drill member that does not fit a drill (counted as calls)";
+  expect(q.text("Q11")).toContain("6 act receipts in the period verify");
+  expect(q.text("Q11")).toContain("1 kill-switch drill record in the period");
+  expect(q.text("Q17")).toContain("3 denied or blocked calls in the period");
+  for (const id of ["Q11", "Q17"]) expect(q.text(id)).toContain(note);
+  expect(cli(["--framework", "csa-agentic", ...s.args("reg-fresh")], s.env).text("SEF-AG-01")).toContain(note);
 });
 
 test("D-003: a drill member in a line that no known key signed changes nothing: the line is not evidence and not a drill", () => {
