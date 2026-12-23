@@ -58,7 +58,7 @@ Every message goes through unchanged, both ways, except:
 
 For each `tools/call`:
 
-1. Kill switch: `.stet/agent/STOP` in the gateway's folder (`stet act stop --root <dir>`), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The stop is read again just before the call is forwarded (since 0.24), so a stop that arrives while the status is fetched stops that call (receipt `blocked`; an approval or a signed request reserved for it stays used). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
+1. Kill switch: `.stet/agent/STOP` or `.stet/agent/STOP.clearing` in the gateway's folder (`stet act stop --root <dir>` writes the first), `STET_STOP`, then the certificate status, as in [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). The stop is read again just before the call is forwarded (since 0.24), so a stop that arrives while the status is fetched stops that call (receipt `blocked`; an approval or a signed request reserved for it stays used). The certificate must be for the gateway's agent, name the gateway key, and have the mandate the gateway loaded.
 2. Tool name -> action (below).
 3. Decision with the same code as `stet act check` (RECEIPTS.md, steps 1 to 7), including the mandate's `arg_rules` (since 0.15) on the call's `arguments`. The daily sum counts the `ok` and `unknown` receipts in the gateway's folder. Then the money-name rule (see [Mapping](#mapping)): under a mandate with `human_approval_over` or limits, a call to a tool that is not in `tool_map` with a money-looking argument name, at any depth, is `bad_arguments`.
 3b. On behalf of another agent (0.15): when the call names a requester in `params._meta`, the on-behalf check of `stet act check --for` runs ([below](#on-behalf-of-another-agent-since-015)). It can only turn the decision into `deny`.
@@ -72,7 +72,7 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 
 | Reason | Decision | When |
 |---|---|---|
-| `stopped` | deny | STOP file or `STET_STOP`, or (since 0.24) a STOP path that cannot be checked ([RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)). Since 0.24 the detail has `code`: `stopped` or `stop_unreadable` |
+| `stopped` | deny | STOP file, `STOP.clearing` file or `STET_STOP`, or (since 0.24) a STOP path that cannot be checked ([RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)). Since 0.24 the detail has `code`: `stopped` or `stop_unreadable` |
 | `cert_invalid` | deny | The certificate status is not good, or it is for another agent (`cert.reasons` lists why) |
 | `mandate_changed` | deny | `--mandate` is not the certificate's mandate, or the file changed after the start |
 | `bad_arguments` | deny | `arguments` is not an object; a mapped amount or currency argument is missing or not valid; an argument outside `allowed_args` with `strict_args`; a money-looking argument name on a tool that is not in `tool_map` (or arguments too deep or too large to check) |
