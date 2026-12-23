@@ -1,5 +1,5 @@
 // `stet agent verify <target>`: find a certificate (file, URL, serial, agent id or domain), then check it.
-import { applyDisclosures, isPresentation } from "./disclose";
+import { applyDisclosures, isPresentation, unwrapCertificate } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
@@ -103,10 +103,8 @@ function unwrapPresentation(v: unknown): { cert: AgentCert; disclosures?: string
   return { cert: unwrap(v) };
 }
 
-function unwrap(v: unknown): AgentCert {
-  const x = v as { certificate?: AgentCert };
-  return (x && typeof x === "object" && x.certificate ? x.certificate : v) as AgentCert;
-}
+// Since 0.24: only the known wrappers (disclose.ts unwrapCertificate), never any object with a `certificate` member.
+const unwrap = unwrapCertificate;
 
 async function getJson<T>(url: string): Promise<T> {
   let res: Response;

@@ -562,8 +562,10 @@ test("vector: a chain with a receipt-key line and a gateway-key act line (test/v
   expect(verifyLines(lines, rk).problems).toEqual([{ id: JSON.parse(lines[1]!).id, problem: "bad_signature" }]);
   expect(verifyLines(lines, rk, gk2)).toMatchObject({ ok: true, count: 2 });
   expect(JSON.parse(lines[1]!)).toMatchObject({ kind: "act", checked_by: "gateway", decision: "allow", outcome: "ok" });
-  const cert = { agent: { id: "agent:acme.example/support-bot", receipt_key: rk, gateway_key: gk2 }, mandate: { sha256: "x" }, level: "verified" } as unknown as AgentCert;
+  const cert = { agent: { id: "agent:acme.example/support-bot", receipt_key: rk, gateway_key: gk2 }, mandate: { sha256: "x", format: "stet-mandate-v1", summary: { actions: ["answer"] } }, level: "verified" } as unknown as AgentCert;
   expect(checkReceipts(cert, lines)).toMatchObject({ ok: true, checked_by: { gateway: 1, agent: 0 } });
+  // Since 0.24: without a mandate summary the act receipt cannot be checked, and that is said.
+  expect(checkReceipts({ ...cert, mandate: { sha256: "x" } } as unknown as AgentCert, lines).problems.map((x) => x.problem)).toEqual(["mandate_not_checkable"]);
 });
 
 // ---------- review fixes (attack scripts a1, a2, a5, a6, a7 as regression tests) ----------

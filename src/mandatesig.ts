@@ -8,6 +8,7 @@ import type { KeyObject } from "node:crypto";
 import { pinStatus } from "./anchor";
 import { loadConfig } from "./config";
 import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
+import { parseMandate } from "./mandate";
 import { loadPeople, requireOwnKey } from "./people";
 
 export interface MandateSig {
@@ -31,9 +32,22 @@ function readMandate(mandateFile: string, given?: Buffer): { bytes: Buffer; sign
   const abs = resolve(mandateFile);
   if (!given && !existsSync(abs)) throw new Error(`no such mandate file: ${mandateFile}`);
   const bytes = given ?? readFileSync(abs);
-  const d = JSON.parse(bytes.toString("utf8")) as Record<string, unknown>;
-  if (d.type !== "stet-mandate" || d.v !== 1) throw new Error(`${mandateFile} is not a stet-mandate v1`);
-  return { bytes, signedBy: typeof d.signed_by === "string" ? d.signed_by : undefined };
+  // Since 0.24: the strict parser. A person never signs, and a signature never covers, a mandate with a key twice,
+  // an unknown field or a value of the wrong type.
+  return { bytes, signedBy: parseMandate(bytes.toString("utf8"), mandateFile).signed_by };
+}
+
+/**
+ * Since 0.24, for stet mandate verify: why the file is not a mandate Stet accepts (the strict parser's message with
+ * the path and the field), or undefined. An unsigned mandate with a typo must not read as "not signed, else fine".
+ */
+export function mandateFileProblem(mandateFile: string): string | undefined {
+  try {
+    readMandate(mandateFile);
+    return undefined;
+  } catch (e) {
+    return (e as Error).message;
+  }
 }
 
 /** The responsible person signs the mandate with the key listed for them in root's .stet/people.yml. */

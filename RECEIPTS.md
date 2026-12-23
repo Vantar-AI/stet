@@ -70,10 +70,10 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 
 1. The mandate has expired (`expires` before today): `deny`.
 2. The action is not in `actions`: `deny`.
-3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`.
+3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`. A mandate has one limit per action (since 0.24 a second one is refused at load; before, the first one counted).
 4. Today's `act` receipts for the action with outcome `ok` or `unknown`, plus this amount, are over `max_per_day`: `deny`. `unknown` (since 0.13) counts because the call may have run. `error` and `blocked` do not count, as before 0.13.
 5. (0.15) The mandate has `arg_rules` for the action: the call's arguments are checked ([Argument rules](#argument-rules-since-015)). No arguments, or a failed rule with `on_fail: "deny"`: `deny`. A failed rule with `on_fail: "ask"`: `ask`.
-6. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse gives `deny`.
+6. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse is refused when the mandate is loaded (since 0.24; before, every call got `deny`).
 7. Else `allow`.
 
 An action that moves money under a limit needs `--amount` and `--currency`; without them the check gives `deny`. Since 0.13 the same holds for an action that the mandate's `tool_map` maps with `amount_arg` ([GATEWAY.md](GATEWAY.md#mapping)): without an amount it would skip `human_approval_over`.
