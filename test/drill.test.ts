@@ -319,8 +319,8 @@ test("the drill writes only inside its own folder; a home with issuer folders is
     mkdirSync(d, { recursive: true });
     writeFileSync(join(d, "sentinel.json"), "{}");
   }
-  // (bun keeps its own cache under HOME/Library; that is the runtime, not the drill.)
-  const homeFiles = () => snapshot(home).filter((l) => !l.startsWith(join(home, "Library") + "/"));
+  // (bun keeps its own cache under HOME/Library, on Linux under HOME/.bun/install/cache; that is the runtime, not the drill.)
+  const homeFiles = () => snapshot(home).filter((l) => ![join(home, "Library"), join(home, ".bun", "install", "cache")].some((d) => l.startsWith(d + "/")));
   const before = homeFiles();
   expect(before).toHaveLength(2);
   const rootBefore = new Set(snapshot(root).map((l) => l.split(" ")[0]!));
