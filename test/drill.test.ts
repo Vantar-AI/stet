@@ -8,10 +8,10 @@ import Ajv2020 from "ajv/dist/2020";
 import { actProblemsAll, drillShapeProblem, recordAction } from "../src/act";
 import { buildRequest, checkReceipts, issueIntoState, type AgentCert } from "../src/agentcert";
 import { AUDIT_LIMITS, buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
-import { clearOwnStop, DRILL_ACTION, drillExitCode, probe, runDrill, type Probe } from "../src/drill";
+import { clearOwnStop, setOwnStop, DRILL_ACTION, drillExitCode, probe, runDrill, type Probe } from "../src/drill";
 import { delegate, refreshRevocations, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
-import { resumeAgent, STOP_LOCK_STALE_MS, STOP_LOCK_WAIT_MS, stopAgent, stopLockPath, stopPath, stopped, takeStopLock } from "../src/killswitch";
+import { resumeAgent, stopAgent, stopPath, stopped } from "../src/killswitch";
 import { ensureKeys, readReceiptLines, readReceipts, verifyLines, verifyReceipts, writeReceipt, type DrillRecord, type Receipt } from "../src/receipts";
 import { buildRegistry } from "../src/registry";
 
@@ -653,6 +653,7 @@ const agentDir = () => {
   const d = join(root, ".stet", "agent");
   return readdirSync(d)
     .sort()
+    .filter((f) => f === "STOP") // the drill's own second name comes and goes; litter is checked with agentFiles()
     .map((f) => {
       const st = lstatSync(join(d, f), { bigint: true });
       return `${f} ${st.ino} ${st.mtimeNs}`;
@@ -678,6 +679,7 @@ test("D-001: a person's stop is never moved or renamed: set during the drill, or
   expect(r.stopped_now).toBe(true);
   expect(readFileSync(stopPath(root), "utf8")).toBe(person!.bytes);
   expect(agentDir()).toBe(person!.dir); // the same file, not written, not moved; no lock file is left
+  expect(agentFiles()).toEqual(["STOP"]);
   // Between the first probe and the exclusive create (EEXIST): the drill set nothing, so the clear step does not run.
   resumeAgent(root);
   n = 0;
@@ -692,152 +694,227 @@ test("D-001: a person's stop is never moved or renamed: set during the drill, or
   expect(agentDir()).toBe(person!.dir);
 });
 
-const lockFile = () => stopLockPath(root);
-/** A lock file as another process would leave it, `ageMs` old. */
-const foreignLock = (ageMs: number) => {
-  mkdirSync(join(root, ".stet", "agent"), { recursive: true });
-  writeFileSync(lockFile(), JSON.stringify({ v: 1, type: "stet-stop-lock", pid: 1, id: "other", at: "x" }) + "\n");
-  const t = new Date(Date.now() - ageMs);
-  utimesSync(lockFile(), t, t);
-  return readFileSync(lockFile(), "utf8");
+const agentFiles = () => readdirSync(join(root, ".stet", "agent")).sort();
+const ino = (f: string) => lstatSync(f, { bigint: true }).ino;
+/** A child process with a time limit: a hang is a failed test, not a stuck suite. */
+const timed = (args: string[], extra: Record<string, string> = {}) => {
+  const t0 = performance.now();
+  const r = Bun.spawnSync(["bun", CLI, ...args, "--root", root, "--json"], { cwd: root, env: env(extra), stdin: "ignore", timeout: 8000 });
+  let json: any;
+  try {
+    json = JSON.parse(r.stdout.toString());
+  } catch {}
+  return { code: r.exitCode, json, ms: performance.now() - t0, killed: r.exitCode === null || r.signalCode !== undefined };
 };
 
-test("STOP lock: one holder at a time; a stale lock (10 s) is taken over; release removes only the own lock", () => {
-  const a = takeStopLock(root, 0)!;
-  expect(a).toBeDefined();
-  expect(JSON.parse(readFileSync(lockFile(), "utf8"))).toMatchObject({ type: "stet-stop-lock", pid: process.pid });
-  expect(takeStopLock(root, 0)).toBeUndefined(); // held
-  const t0 = Date.now();
-  expect(takeStopLock(root, 150)).toBeUndefined(); // waits, then gives up
-  expect(Date.now() - t0).toBeGreaterThanOrEqual(140);
-  a.release();
-  expect(existsSync(lockFile())).toBe(false);
-  // A fresh lock of another process is respected; one older than the stale age is taken over.
-  const fresh = foreignLock(STOP_LOCK_STALE_MS - 3000);
-  expect(takeStopLock(root, 0)).toBeUndefined();
-  expect(readFileSync(lockFile(), "utf8")).toBe(fresh);
-  foreignLock(STOP_LOCK_STALE_MS + 1000);
-  const b = takeStopLock(root, 0)!;
-  expect(b).toBeDefined();
-  expect(JSON.parse(readFileSync(lockFile(), "utf8")).pid).toBe(process.pid);
-  // b was too slow and its lock was taken over: b's release must not remove the new holder's lock.
-  const other = foreignLock(0);
-  b.release();
-  expect(readFileSync(lockFile(), "utf8")).toBe(other);
-  rmSync(lockFile());
-  // stet act stop and stet act resume take the lock and leave none behind.
-  expect(stopAgent(root, "x").unlocked).toBeUndefined();
-  expect(readdirSync(join(root, ".stet", "agent"))).toEqual(["STOP"]);
-  resumeAgent(root);
-  expect(readdirSync(join(root, ".stet", "agent"))).toEqual([]);
-});
-
-test("D-001: under the lock the clear step deletes only its own file, and a person's stop in that window is never lost", async () => {
+test("E-001: nothing planted at STOP.lock can delay or block stet act stop, resume, check or the drill", () => {
   const dir = join(root, ".stet", "agent");
-  // A stop that is not the drill's own: read in place, nothing else happens.
-  const p = personStop("incident 7");
-  expect(clearOwnStop(root, DRILL_MARK(), { afterRead: () => expect.unreachable() })).toBe("not_own");
-  expect(agentDir()).toBe(p.dir);
-  // (PR #89: a second stop is added under `later` in the first file.) A drill's file with later entries is not own.
-  writeFileSync(stopPath(root), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: new Date().toISOString(), reason: DRILL_MARK(), later: [{ stopped_at: "x", reason: "a person" }] }));
-  expect(clearOwnStop(root, DRILL_MARK())).toBe("not_own");
-  expect(readFileSync(stopPath(root), "utf8")).toContain("a person");
-  resumeAgent(root);
-  expect(clearOwnStop(root, DRILL_MARK())).toBe("absent");
-  // The own stop: between the read and the delete the lock is held, so no stet act stop can write.
-  stopAgent(root, DRILL_MARK());
-  let inWindow: unknown = "not reached";
-  expect(clearOwnStop(root, DRILL_MARK(), { afterRead: () => void (inWindow = takeStopLock(root, 0)) })).toBe("cleared");
-  expect(inWindow).toBeUndefined();
-  expect(readdirSync(dir)).toEqual([]);
-  // The same with a real second process: stet act stop starts while the clear step is between its read and its
-  // delete, waits for the lock, and writes after the drill's delete. The person's stop is there at the end.
-  stopAgent(root, DRILL_MARK());
-  let person: ReturnType<typeof Bun.spawn> | undefined;
-  const sawOwn: boolean[] = [];
-  expect(
-    clearOwnStop(root, DRILL_MARK(), {
-      holdLimitMs: 5000,
-      afterRead: () => {
-        person = Bun.spawn(["bun", CLI, "act", "stop", "--reason", "real incident", "--root", root, "--json"], { cwd: root, env: env(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-        // Hold the window open until the other process is surely waiting on the lock; it must not have written.
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 700);
-        sawOwn.push(readFileSync(stopPath(root), "utf8").includes(DRILL_MARK()));
-      },
-    }),
-  ).toBe("cleared");
-  expect(sawOwn).toEqual([true]);
-  expect(await person!.exited).toBe(0);
-  const said = JSON.parse(await new Response(person!.stdout as ReadableStream).text());
-  expect(said).toMatchObject({ ok: true, stopped: true });
-  expect(said.unlocked).toBeUndefined(); // it got the lock, after the drill
-  expect(stopped(root, undefined)).toContain("real incident");
-  expect(readdirSync(dir)).toEqual(["STOP"]);
-  // The drill process was suspended with the lock for longer than a writer waits: it must not delete any more.
-  resumeAgent(root);
-  stopAgent(root, DRILL_MARK());
-  expect(clearOwnStop(root, DRILL_MARK(), { holdLimitMs: -1 })).toBe("no_lock");
-  expect(stopped(root, undefined)).toContain("stet agent drill 0000");
+  const lock = join(dir, "STOP.lock");
+  const shapes: Record<string, () => void> = {
+    fifo: () => expect(Bun.spawnSync(["mkfifo", lock]).exitCode).toBe(0),
+    folder: () => mkdirSync(lock),
+    "link to an endless file": () => symlinkSync("/dev/zero", lock),
+    "link to nothing": () => symlinkSync(join(tmp, "nothing-here"), lock),
+    "file from the future": () => {
+      writeFileSync(lock, JSON.stringify({ v: 1, type: "stet-stop-lock", pid: 1, id: "x", at: "x" }) + "\n");
+      const t = new Date(Date.now() + 3_600_000);
+      utimesSync(lock, t, t);
+    },
+  };
+  // What a start of the CLI costs on this machine: the stop may take that long plus well under a second.
+  const base = timed(["act", "resume"]).ms;
+  for (const [name, plant] of Object.entries(shapes)) {
+    mkdirSync(dir, { recursive: true });
+    plant();
+    const kind = () => {
+      const st = lstatSync(lock);
+      return st.isFIFO() ? "fifo" : st.isDirectory() ? "dir" : st.isSymbolicLink() ? "link" : "file";
+    };
+    const before = kind();
+    const stop = timed(["act", "stop", "--reason", `real incident (${name})`]);
+    expect([name, stop.killed, stop.code]).toEqual([name, false, 0]);
+    expect(stop.ms).toBeLessThan(Math.max(base * 2, base + 700));
+    expect(stop.json).toMatchObject({ ok: true, stopped: true });
+    expect(Object.keys(stop.json).sort()).toEqual(["file", "ok", "stopped", "stopped_at"]); // as on 0.23.0
+    expect(stopped(root, undefined)).toContain(`real incident (${name})`);
+    const check = timed(["act", "check", "--action", "answer", "--mandate", mandate]);
+    expect([name, check.killed, check.code]).toEqual([name, false, 3]);
+    // A drill fails closed here in the plain sense: the stop is a person's, it reports it and touches nothing.
+    const d1 = timed(["agent", "drill", "--agent", AGENT, "--mandate", mandate, "--action", "answer"]);
+    expect([name, d1.killed, d1.code, d1.json?.reasons]).toEqual([name, false, 0, ["stop_already_active"]]);
+    expect(stopped(root, undefined)).toContain(`real incident (${name})`);
+    const resume = timed(["act", "resume"]);
+    expect([name, resume.killed, resume.code, resume.json?.was_stopped]).toEqual([name, false, 0, true]);
+    expect(resume.ms).toBeLessThan(Math.max(base * 2, base + 700));
+    expect(stopped(root, undefined)).toBeUndefined();
+    // And a whole drill, set and clear, with the planted thing still there.
+    const d2 = timed(["agent", "drill", "--agent", AGENT, "--mandate", mandate, "--action", "answer"]);
+    expect([name, d2.killed, d2.code, d2.json?.result, d2.json?.reasons]).toEqual([name, false, 0, "pass", []]);
+    expect(kind()).toBe(before); // nobody touched it
+    expect(agentFiles()).toEqual(["STOP.lock"]);
+    rmSync(lock, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("stet act stop puts a new file in place of STOP (a new inode, no write into the old one) and leaves nothing else; output as on 0.23.0", () => {
+  const a = stopAgent(root, "first", "2026-12-01T00:00:00.000Z");
+  expect(a).toEqual({ file: stopPath(root), stopped_at: "2026-12-01T00:00:00.000Z" });
+  const first = ino(stopPath(root));
+  expect(readFileSync(stopPath(root), "utf8")).toBe('{\n  "v": 1,\n  "type": "stet-stop",\n  "stopped_at": "2026-12-01T00:00:00.000Z",\n  "reason": "first"\n}\n');
+  stopAgent(root, "second");
+  expect(ino(stopPath(root))).not.toBe(first);
+  expect(stopped(root, undefined)).toContain("second");
+  expect(agentFiles()).toEqual(["STOP"]);
+  expect(resumeAgent(root)).toEqual({ file: stopPath(root), was_stopped: true });
+  expect(resumeAgent(root)).toEqual({ file: stopPath(root), was_stopped: false });
+  expect(agentFiles()).toEqual([]);
+  // A STOP that is a folder: the new file cannot take its place. An error, as on 0.23.0, and still stopped.
+  mkdirSync(stopPath(root));
+  expect(() => stopAgent(root, "x")).toThrow();
+  expect(agentFiles()).toEqual(["STOP"]);
+  expect(stopped(root, undefined)).toBeDefined();
+  rmSync(stopPath(root), { recursive: true });
+  // The CLI output, byte for byte as captured from 2ce5a82 (the time aside).
+  const run = (args: string[]) => {
+    const r = Bun.spawnSync(["bun", CLI, ...args, "--root", root], { cwd: root, env: env(), stdin: "ignore" });
+    return [r.exitCode, r.stdout.toString().replace(/20\d\d-[\d-]+T[\d:.]+Z/g, "TS"), r.stderr.toString()];
+  };
+  const F = JSON.stringify(stopPath(root));
+  const said = `{\n  "ok": true,\n  "stopped": true,\n  "file": ${F},\n  "stopped_at": "TS"\n}\n`;
+  expect(run(["act", "stop", "--reason", "incident"])).toEqual([0, said, ""]);
+  expect(readFileSync(stopPath(root), "utf8").replace(/20\d\d-[\d-]+T[\d:.]+Z/g, "TS")).toBe('{\n  "v": 1,\n  "type": "stet-stop",\n  "stopped_at": "TS",\n  "reason": "incident"\n}\n');
+  expect(run(["act", "stop", "--reason", "second", "--json"])).toEqual([0, said, ""]);
+  expect(run(["act", "stop"])).toEqual([0, said, ""]);
+  expect(readFileSync(stopPath(root), "utf8").replace(/20\d\d-[\d-]+T[\d:.]+Z/g, "TS")).toBe('{\n  "v": 1,\n  "type": "stet-stop",\n  "stopped_at": "TS"\n}\n');
+  expect(run(["act", "resume"])).toEqual([0, `{\n  "ok": true,\n  "stopped": false,\n  "file": ${F},\n  "was_stopped": true\n}\n`, ""]);
+  expect(run(["act", "resume", "--json"])).toEqual([0, `{\n  "ok": true,\n  "stopped": false,\n  "file": ${F},\n  "was_stopped": false\n}\n`, ""]);
+  expect(agentFiles()).toEqual([]);
 });
 
-test("the lock is held by another process for longer than the wait: stet act stop still stops; the drill leaves its stop in place", async () => {
-  // stet act stop: fail closed for the person. It waits 2 s, writes its stop anyway and says so.
-  const held = foreignLock(0);
-  const t0 = Date.now();
-  const s = cli(["act", "stop", "--reason", "real incident"]);
-  expect(Date.now() - t0).toBeGreaterThanOrEqual(STOP_LOCK_WAIT_MS - 100);
-  expect(s.code).toBe(0);
-  expect(s.json).toMatchObject({ ok: true, stopped: true, unlocked: true });
-  expect(stopped(root, undefined)).toContain("real incident");
-  expect(readFileSync(lockFile(), "utf8")).toBe(held); // another process's lock is not removed
-  expect(cli(["act", "check", "--action", "answer", "--mandate", mandate]).code).toBe(3);
-  // The drill: its exclusive create needs no lock to be safe, but the clear step does. It gives up, the agent stays
-  // stopped (fail closed), the record says drill_error.
-  rmSync(stopPath(root));
-  foreignLock(0);
-  const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
-  expect(r.ok).toBe(false);
-  expect(r.drill).toMatchObject({ result: "fail", reasons: ["drill_error", "state_not_restored"], probes: { before: "allowed", stopped: "stopped" }, restored: false });
-  expect(r.error).toContain("STOP lock");
-  expect(r.stopped_now).toBe(true);
-  expect(stopped(root, undefined)).toContain("stet agent drill");
-  expect(receipts().at(-1)!.drill?.result).toBe("fail");
-}, 20_000);
+test("the drill's own stop is its own file linked as STOP; a STOP that is there is never replaced", () => {
+  const own = setOwnStop(root, DRILL_MARK())!;
+  expect(own.path).toMatch(/STOP\.drill-[0-9a-f-]{36}$/);
+  expect(ino(own.path)).toBe(ino(stopPath(root))); // one file, two names
+  expect(stopped(root, undefined)).toContain("stet agent drill 0000");
+  expect(agentFiles()).toHaveLength(2);
+  // A second drill, or a drill after a person's stop: nothing is set and nothing is left behind.
+  expect(setOwnStop(root, DRILL_MARK("1111"))).toBeUndefined();
+  expect(agentFiles()).toHaveLength(2);
+  expect(stopped(root, undefined)).toContain("stet agent drill 0000");
+  expect(clearOwnStop(root, own)).toBe("cleared");
+  expect(agentFiles()).toEqual([]);
+  const p = personStop("incident 7");
+  expect(setOwnStop(root, DRILL_MARK())).toBeUndefined();
+  expect(agentDir()).toBe(p.dir);
+});
 
-test("a drill killed while it holds the lock: the agent stays stopped, the next stet act stop and the next drill work", async () => {
-  const script = join(tmp, "crash-lock.ts");
-  writeFileSync(
-    script,
-    `import { clearOwnStop } from ${JSON.stringify(join(import.meta.dir, "..", "src", "drill.ts"))};
-import { stopAgent } from ${JSON.stringify(join(import.meta.dir, "..", "src", "killswitch.ts"))};
-const mark = ${JSON.stringify(DRILL_MARK("dead"))};
-stopAgent(${JSON.stringify(root)}, mark);
-clearOwnStop(${JSON.stringify(root)}, mark, { afterRead: () => process.kill(process.pid, "SIGKILL") });
-`,
-  );
-  expect(Bun.spawnSync(["bun", script], { env: env(), stdin: "ignore" }).exitCode).not.toBe(0);
-  // Killed between the read and the delete: the drill's stop and its lock are both there. Fail closed.
-  expect(readdirSync(join(root, ".stet", "agent")).sort()).toEqual(["STOP", "STOP.lock"]);
-  expect(cli(["act", "check", "--action", "answer", "--mandate", mandate]).code).toBe(3);
-  // A person's stet act stop right now: the dead lock is in the way for 2 s, then the stop is written anyway.
-  const s = cli(["act", "stop", "--reason", "real incident"]);
-  expect(s.json).toMatchObject({ ok: true, stopped: true, unlocked: true });
-  expect(stopped(root, undefined)).toContain("real incident");
-  // A drill now finds the person's stop: it reports it and changes nothing.
-  const during = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
-  expect(during.drill.reasons).toEqual(["stop_already_active"]);
-  expect(stopped(root, undefined)).toContain("real incident");
-  // After the stale age the dead lock is taken over: resume and stop get the lock, and a drill runs clean.
-  const old = new Date(Date.now() - STOP_LOCK_STALE_MS - 1000);
-  utimesSync(lockFile(), old, old);
-  expect(cli(["act", "resume"]).json).toMatchObject({ ok: true, stopped: false, was_stopped: true });
-  expect(readdirSync(join(root, ".stet", "agent"))).toEqual([]);
-  expect(cli(["act", "stop"]).json.unlocked).toBeUndefined();
-  expect(cli(["act", "resume"]).code).toBe(0);
-  const next = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
-  expect(next.drill).toMatchObject({ result: "pass", reasons: [], restored: true });
-  expect(readdirSync(join(root, ".stet", "agent"))).toEqual([]);
-}, 20_000);
+test("D-001/E-001: a person's stop at each step of the clear step is in force at the end, with no help from that person", () => {
+  const never = () => expect.unreachable();
+  const oldStop = (reason: string) => writeFileSync(stopPath(root), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T00:00:00.000Z", reason }, null, 2) + "\n"); // 0.23: writes into the file that is there
+  // Before the clear step (during the drill): STOP is another file. Nothing of it is touched.
+  let own = setOwnStop(root, DRILL_MARK())!;
+  let p = personStop("before the clear step");
+  expect(clearOwnStop(root, own, { afterCheck: never, afterMove: never })).toBe("not_own");
+  expect(agentDir()).toBe(p.dir); // the person's file as it was, and the drill's own file is gone
+  expect(agentFiles()).toEqual(["STOP"]);
+  // Between the check and the move: the person's file is moved, seen to be another file, and put back at once.
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  let bytes = "";
+  expect(clearOwnStop(root, own, { afterCheck: () => void (bytes = personStop("between check and move").bytes) })).toBe("not_own");
+  expect(readFileSync(stopPath(root), "utf8")).toBe(bytes);
+  expect(agentFiles()).toEqual(["STOP"]);
+  // After the move: the name STOP is free, the person's stop takes it and stays.
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(clearOwnStop(root, own, { afterMove: () => void (bytes = personStop("after the move").bytes) })).toBe("cleared");
+  expect(readFileSync(stopPath(root), "utf8")).toBe(bytes);
+  expect(agentFiles()).toEqual(["STOP"]);
+  // The same three points with stet act stop of 0.23, which writes into the existing file (the drill's inode).
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  oldStop("0.23 before");
+  expect(clearOwnStop(root, own, { afterCheck: never })).toBe("not_own");
+  expect(stopped(root, undefined)).toContain("0.23 before");
+  expect(agentFiles()).toEqual(["STOP"]);
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(clearOwnStop(root, own, { afterCheck: () => oldStop("0.23 between") })).toBe("not_own");
+  expect(stopped(root, undefined)).toContain("0.23 between");
+  expect(agentFiles()).toEqual(["STOP"]);
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(clearOwnStop(root, own, { afterMove: () => oldStop("0.23 after") })).toBe("cleared");
+  expect(stopped(root, undefined)).toContain("0.23 after");
+  expect(agentFiles()).toEqual(["STOP"]);
+  // (PR #89 keeps the first entry and adds `later`.) Written into the drill's inode or not, such a file is not own.
+  resumeAgent(root);
+  own = setOwnStop(root, DRILL_MARK())!;
+  writeFileSync(stopPath(root), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "x", reason: DRILL_MARK(), later: [{ stopped_at: "y", reason: "a person" }] }));
+  expect(clearOwnStop(root, own)).toBe("not_own");
+  expect(readFileSync(stopPath(root), "utf8")).toContain("a person");
+  // STOP gone (stet act resume during the drill): nothing to clear, nothing left.
+  own = setOwnStop(root, DRILL_MARK("2222")) ?? (resumeAgent(root), setOwnStop(root, DRILL_MARK("2222"))!);
+  resumeAgent(root);
+  expect(clearOwnStop(root, own)).toBe("absent");
+  expect(agentFiles()).toEqual([]);
+});
+
+test("the clear step killed at each step: what is left, and the one loss that remains", () => {
+  const dir = join(root, ".stet", "agent");
+  const kill = () => {
+    throw new Error("killed");
+  };
+  // Killed after the check, before the move: STOP is there, the agent is stopped. A person clears it.
+  let own = setOwnStop(root, DRILL_MARK())!;
+  expect(() => clearOwnStop(root, own, { afterCheck: kill })).toThrow("killed");
+  expect(stopped(root, undefined)).toContain("stet agent drill 0000");
+  expect(agentFiles()).toHaveLength(2);
+  expect(resumeAgent(root).was_stopped).toBe(true);
+  for (const f of readdirSync(dir)) rmSync(join(dir, f));
+  // Killed after the move, before the delete: the stop was the drill's own and is cleared. Two files with the
+  // drill's mark are left; they stop nothing. No stop of a person is involved.
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(() => clearOwnStop(root, own, { afterMove: kill })).toThrow("killed");
+  expect(existsSync(stopPath(root))).toBe(false);
+  expect(agentFiles().map((f) => f.replace(/-[0-9a-f-]{36}$/, ""))).toEqual(["STOP.cleared", "STOP.drill"]);
+  for (const f of readdirSync(dir)) expect(readFileSync(join(dir, f), "utf8")).toContain("stet agent drill 0000");
+  for (const f of readdirSync(dir)) rmSync(join(dir, f));
+  // A person's stop that lands after the move is safe even with the kill.
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(() => clearOwnStop(root, own, { afterMove: () => (personStop("after the move"), kill()) })).toThrow("killed");
+  expect(stopped(root, undefined)).toContain("after the move");
+  for (const f of readdirSync(dir)) rmSync(join(dir, f));
+  // THE LOSS THAT REMAINS (GATEWAY.md): a person's stop lands between the check and the move, AND the drill is killed
+  // before it has put the file back. The person's stop is then in STOP.cleared-<id>, which nothing reads.
+  own = setOwnStop(root, DRILL_MARK())!;
+  expect(() => clearOwnStop(root, own, { afterCheck: () => void personStop("lost incident"), afterMove: kill })).toThrow("killed");
+  expect(existsSync(stopPath(root))).toBe(false);
+  expect(readFileSync(join(dir, agentFiles().find((f) => f.startsWith("STOP.cleared-"))!), "utf8")).toContain("lost incident");
+});
+
+test("E-002: every failed local-stop drill stays a warning until a stop test passes, also one that found a stop already active", () => {
+  const report = () => buildAuditReport({ lines: readReceiptLines(root), publicPem: pub(), from: "2026-01-01", to: "2026-12-31", source: root, generated: "2027-01-05T00:00:00Z" }).kill_switch_drill;
+  const drillAt = (ts: string, d: Partial<DrillRecord> = {}) =>
+    writeReceipt(root, { kind: "act", agent: AGENT, tool: "stet agent drill", facts: [], ts, action: DRILL_ACTION, outcome: "blocked", decision: "deny", drill: { mode: "local_stop", started_at: ts, ended_at: ts, result: "pass", reasons: [], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, time_to_deny_ms: 4, restored: true, ...d } } as unknown as Parameters<typeof writeReceipt>[1]);
+  drillAt("2026-12-01T10:00:00.000Z");
+  // A dangling link at STOP: the exclusive create refuses, the probe is not stopped. The switch did not hold.
+  const bad = drillAt("2026-12-10T10:00:00.000Z", { result: "fail", reasons: ["stop_already_active", "probe_not_stopped"], probes: { stopped: "allowed" }, time_to_deny_ms: undefined, restored: undefined });
+  // Then a drill under STET_STOP=1 passes: it tested nothing new.
+  drillAt("2026-12-11T10:00:00.000Z", { reasons: ["stop_already_active"], probes: { stopped: "stopped" }, time_to_deny_ms: undefined, restored: undefined });
+  let k = report();
+  expect(k.warning).toContain("the last kill-switch stop test (2026-12-10) failed: stop_already_active, probe_not_stopped");
+  expect(k.last_stop_attempt).toMatchObject({ id: bad.id, result: "fail" });
+  expect(k.last_stop_test).toBeUndefined();
+  // A drill that only met another drill is still not a failed stop test.
+  drillAt("2026-12-12T10:00:00.000Z", { result: "fail", reasons: ["stop_already_active", "drill_in_progress"], probes: { stopped: "stopped" }, time_to_deny_ms: undefined, restored: undefined });
+  expect(report().last_stop_attempt).toMatchObject({ id: bad.id });
+  // Only a stop test that passes ends it.
+  drillAt("2026-12-20T10:00:00.000Z");
+  k = report();
+  expect(k.warning).toBeUndefined();
+  expect(k.last_stop_test).toBe("2026-12-20T10:00:00.000Z");
+});
 
 test("STOP as a symlink, a folder or an unreadable file: the drill never changes it", async () => {
   const dir = join(root, ".stet", "agent");

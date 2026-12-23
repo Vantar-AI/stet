@@ -282,7 +282,10 @@ function drillSummary(parsed: { r: Receipt; day?: string }[], i: AuditInput, gen
     last = { id: r.id, ts: r.ts, agent: typeof r.agent === "string" ? r.agent : "", mode: d.mode, result: d.result, reasons: [...d.reasons], ...(d.time_to_deny_ms !== undefined ? { time_to_deny_ms: d.time_to_deny_ms } : {}), signed_by: byGateway ? "gateway" : "agent" };
     // A stop test: the drill tried to set and clear the stop itself. A revocation drill, a drill that found a stop
     // already active, or one that met another drill (both carry stop_already_active) is not a stop test.
-    if (d.mode === "local_stop" && !d.reasons.includes("stop_already_active")) {
+    // Every failed local-stop drill is a failed stop test too (a probe that was not stopped under a stop that was
+    // already there): only a drill that met another drill (drill_in_progress) tested nothing.
+    const sawStop = d.reasons.includes("stop_already_active");
+    if (d.mode === "local_stop" && !d.reasons.includes("drill_in_progress") && (!sawStop || d.result !== "pass")) {
       attempt = { id: r.id, ts: r.ts, result: d.result, reasons: [...d.reasons] };
       attemptPassed = d.result === "pass" && d.probes.stopped === "stopped" && d.restored === true;
     }

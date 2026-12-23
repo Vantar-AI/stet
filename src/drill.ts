@@ -2,12 +2,12 @@
 // The probe runs the functions `stet act check` runs (killSwitch, then checkAction). It never calls a tool.
 // The drill never issues or revokes a certificate: the revocation mode only reads and verifies the signed list.
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { checkAction, DRILL_NOTES, DRILL_TOOL, recordAction, type Decision, type RecordInput } from "./act";
 import type { RevocationList } from "./issuer";
 import { canonical, sha } from "./keys";
-import { DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopAgent, stopPath, stopped, takeStopLock, type CertStatus, type CertStatusOptions } from "./killswitch";
+import { DEFAULT_STATUS_MAX_AGE, killSwitch, statusCachePath, stopPath, stopped, type CertStatus, type CertStatusOptions } from "./killswitch";
 import type { DrillRecord, Receipt } from "./receipts";
 
 export const DRILL_ACTION = "stet.drill";
@@ -64,59 +64,120 @@ export interface DrillResult {
 /** The exit code of `stet agent drill`: 0 pass, 3 fail (as a deny of stet act check). Usage errors are 2. */
 export const drillExitCode = (r: { ok: boolean }): 0 | 3 => (r.ok ? 0 : 3);
 
+/** lstat, or undefined: never follows a link, never opens the file, so a FIFO or a device cannot make it wait. */
+const lst = (file: string) => {
+  try {
+    return lstatSync(file, { bigint: true });
+  } catch {
+    return undefined;
+  }
+};
+/** Something has the name (a file, a folder, a link to nothing): existsSync would miss the last one. */
+const present = (file: string): boolean => lst(file) !== undefined;
+
+/** What a STOP file says. Only a small regular file is read: anything else is never the drill's own file. */
 const stopInfo = (file: string): { reason?: string; at?: number; later?: true } => {
   try {
+    const st = lst(file);
+    if (!st?.isFile() || st.size > 65536n) return {};
     const d = JSON.parse(readFileSync(file, "utf8")) as { reason?: unknown; stopped_at?: unknown; later?: unknown };
     const at = typeof d.stopped_at === "string" ? Date.parse(d.stopped_at) : NaN;
     return { ...(typeof d.reason === "string" ? { reason: d.reason } : {}), ...(Number.isNaN(at) ? {} : { at }), ...(d.later !== undefined ? { later: true as const } : {}) };
   } catch {
-    return {}; // not there, a folder, a link to nothing, not readable, not JSON: never the drill's own file
-  }
-};
-/** Something has the name (a file, a folder, a link to nothing): existsSync would miss the last one. */
-const present = (file: string): boolean => {
-  try {
-    lstatSync(file);
-    return true;
-  } catch {
-    return false;
+    return {};
   }
 };
 
-/** Tests only: the point between the read and the delete, and another limit for the time the lock may be held. */
-export interface ClearHooks {
-  afterRead?: () => void;
-  holdLimitMs?: number;
+/** The drill's own stop: a file with a name only this drill knows, and the same file under the name STOP. */
+export interface OwnStop {
+  path: string; // .stet/agent/STOP.drill-<id>
+  mark: string; // its reason text
 }
-/** The clear step gives up when it held the lock this long before the delete: a writer may have stopped waiting. */
-const CLEAR_HOLD_LIMIT_MS = 1_000;
 
 /**
- * Remove the STOP file, but only the drill's own, under the STOP lock that stet act stop and stet act resume take.
- *
- * - `no_lock`: the lock was not free in time, or this process held it for too long before the delete (it was
- *   suspended, and a writer may have gone on without the lock). Nothing is deleted: the agent stays stopped.
- * - `not_own`: STOP does not hold this drill's mark (a person's stop, another drill's, a stop with later entries, a
- *   folder, a link, not readable). Nothing is touched: a stop that is not proven own is never moved or deleted.
- * - `cleared` / `absent`: the own file was deleted / there was no STOP.
- *
- * With the lock held, a stet act stop of this version waits, so nothing can write between the read and the delete.
- * What remains is in GATEWAY.md (Kill-switch drill, the clear step): a writer that does not take the lock.
+ * Set the drill's stop: write the own file, then give it the name STOP with a hard link. A link never replaces a
+ * name that is there (EEXIST): then nothing is set and undefined comes back. STOP and the own file are one file
+ * (one inode), which is how the clear step knows its own stop without trusting what the file says.
  */
-export function clearOwnStop(root: string, mark: string, hooks: ClearHooks = {}): "cleared" | "absent" | "not_own" | "no_lock" {
+export function setOwnStop(root: string, mark: string, at = new Date().toISOString()): OwnStop | undefined {
   const file = stopPath(root);
-  const lock = takeStopLock(root);
-  if (!lock) return "no_lock";
+  mkdirSync(dirname(file), { recursive: true });
+  const path = `${file}.drill-${randomUUID()}`;
+  writeFileSync(path, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason: mark }, null, 2) + "\n", { flag: "wx" });
   try {
-    const stop = stopInfo(file);
-    if (stop.reason !== mark || stop.later) return present(file) ? "not_own" : "absent";
-    hooks.afterRead?.();
-    if (lock.heldMs() > (hooks.holdLimitMs ?? CLEAR_HOLD_LIMIT_MS)) return "no_lock";
-    rmSync(file, { force: true });
-    return "cleared";
-  } finally {
-    lock.release();
+    linkSync(path, file);
+  } catch (e) {
+    rmSync(path, { force: true });
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") return undefined;
+    throw e;
   }
+  return { path, mark };
+}
+
+/** Tests only: the points between the steps of the clear step (a kill, or a stop a person sets at that moment). */
+export interface ClearHooks {
+  afterCheck?: () => void;
+  afterMove?: () => void;
+}
+
+/**
+ * Clear the drill's own stop, and only that. A person's stop (stet act stop) takes no lock and does not wait, so
+ * this step must be safe without that person's help.
+ *
+ * "Own" means: the file named STOP is the very file the drill made (same device and inode as the own file), it is
+ * a regular file, and it still says what the drill wrote (its mark, no `later` entries). stet act stop since 0.24
+ * puts a new file in place (another inode); 0.23 writes into the file (another text): both are "not own".
+ *
+ * 1. Check STOP in place. Not own: touch nothing of it (`not_own`), or `absent` when the name is free.
+ * 2. Own: move STOP to STOP.cleared-<id>. The move takes whatever has the name at that instant.
+ * 3. Check what was moved. Own: delete it (`cleared`). Not own (a stop that took the name between 1 and 2): give
+ *    it the name STOP back at once with a hard link, so its bytes always have a name, and report `not_own`.
+ *
+ * What remains is in GATEWAY.md (Kill-switch drill, the clear step).
+ */
+export function clearOwnStop(root: string, own: OwnStop, hooks: ClearHooks = {}): "cleared" | "absent" | "not_own" {
+  const file = stopPath(root);
+  const isOwn = (name: string): boolean => {
+    const a = lst(name);
+    const b = lst(own.path);
+    if (!a?.isFile() || !b?.isFile() || a.dev !== b.dev || a.ino !== b.ino) return false;
+    const said = stopInfo(own.path); // the same file as `name`, under the name only this drill knows
+    return said.reason === own.mark && !said.later;
+  };
+  const dropOwnName = () => rmSync(own.path, { force: true });
+  if (!isOwn(file)) {
+    dropOwnName(); // when STOP is this inode with another text (0.23 wrote into it), the name STOP keeps the file
+    return present(file) ? "not_own" : "absent";
+  }
+  hooks.afterCheck?.();
+  const moved = `${file}.cleared-${randomUUID()}`;
+  try {
+    renameSync(file, moved);
+  } catch {
+    dropOwnName();
+    return present(file) ? "not_own" : "absent"; // it went away, or cannot be moved: nothing was changed
+  }
+  hooks.afterMove?.();
+  if (isOwn(moved)) {
+    rmSync(moved, { force: true });
+    dropOwnName();
+    return "cleared";
+  }
+  try {
+    linkSync(moved, file);
+  } catch (e) {
+    // EEXIST: a newer stop has the name already, the agent is stopped. Else (no hard links here): move it back.
+    if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
+      try {
+        renameSync(moved, file);
+      } catch {}
+      dropOwnName();
+      return "not_own"; // when the move back failed too, the file stays beside STOP: never delete a stop that is not own
+    }
+  }
+  rmSync(moved, { force: true });
+  dropOwnName();
+  return "not_own";
 }
 
 const isStopped = (p: Probe) => p.decision === "deny" && p.reason === "stopped";
@@ -196,17 +257,12 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
   let error: string | undefined;
   let ms: number | undefined;
   let replaced = false;
-  let created = false; // the drill's own STOP file was written: only then is there anything to clear
+  let own: OwnStop | undefined; // the drill's own STOP file was set: only then is there anything to clear
   const t0 = performance.now();
   try {
-    // 2. The existing stop, created exclusively: a stop a person set in the meantime is never replaced.
-    try {
-      stopAgent(root, mark, new Date().toISOString(), true);
-      created = true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "EEXIST") return alreadyStopped(root, action, run, o);
-      throw e;
-    }
+    // 2. The drill's own file under the name STOP (a hard link): a stop that is there is never replaced.
+    own = setOwnStop(root, mark);
+    if (!own) return alreadyStopped(root, action, run, o);
     // 3. The probe under the stop.
     during = await run(root, action, { mandateFile: o.mandateFile });
     if (isStopped(during)) ms = Math.max(0, Math.round(performance.now() - t0));
@@ -215,11 +271,7 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
   } finally {
     // 4. Clear the stop, but only the drill's own, and only when the drill set one (not after EEXIST, not after a
     // create that failed). A process killed before this line leaves the agent stopped.
-    if (created) {
-      const c = clearOwnStop(root, mark);
-      replaced = c === "not_own";
-      if (c === "no_lock") error ??= "the STOP lock was not free (or was held too long): the drill's own stop was left in place and the agent is stopped; a person clears it with stet act resume";
-    }
+    if (own) replaced = clearOwnStop(root, own) === "not_own";
   }
   const cleared = !present(stopPath(root));
   // 5. The earlier decision must be back.
