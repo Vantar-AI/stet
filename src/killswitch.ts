@@ -99,25 +99,44 @@ const MAX_LATER_STOPS = 100;
 
 const lst = (file: string) => {
   try {
-    return lstatSync(file);
+    return lstatSync(file, { bigint: true });
   } catch {
     return undefined;
   }
 };
+type Entry = ReturnType<typeof lst>;
+const sameEntry = (a: Entry, b: Entry) => a?.ino === b?.ino && a?.mtimeNs === b?.mtimeNs && a?.size === b?.size;
 
 /**
  * Write the STOP file as a new file that takes the name STOP in one step (rename), never into the file that is
  * there (since 0.24). So a STOP file is never half written, and a FIFO at STOP cannot make a stop wait.
  * When that fails but something has the name STOP, the agent is stopped all the same: then the error code comes
  * back (the text is not in STOP). It throws only when nothing has the name STOP.
+ * With `seen` (the entry STOP was when `text` was made; `entry` undefined: there was none) it writes nothing and
+ * gives CHANGED back when another stop came in the meantime. Then the caller reads STOP again.
  */
-function writeStop(file: string, text: string): string | undefined {
-  const tmp = `${file}.new-${randomUUID()}`;
+const CHANGED = "changed";
+const versionName = (file: string, e: NonNullable<Entry>) => `${file}.new-${e.ino}-${e.mtimeNs}`;
+function writeStop(file: string, text: string, seen?: { entry: Entry }): string | undefined {
+  // One name per version of STOP that is replaced: of two stops that read the same version only one can make it.
+  const tmp = seen?.entry ? versionName(file, seen.entry) : `${file}.new-${randomUUID()}`;
   try {
     writeFileSync(tmp, text, { flag: "wx" });
+    if (seen && !seen.entry) {
+      try {
+        linkSync(tmp, file); // unlike a rename, a link never takes the place of a STOP that came in the meantime
+        rmSync(tmp, { force: true });
+        return undefined;
+      } catch {} // STOP is there now, or no hard links on this disk
+    }
+    if (seen && !sameEntry(seen.entry, lst(file))) {
+      rmSync(tmp, { force: true });
+      return CHANGED;
+    }
     renameSync(tmp, file);
     return undefined;
   } catch (e) {
+    if (seen?.entry && ["EEXIST", "ENOENT"].includes(errCode(e))) return CHANGED; // the other stop's file, or taken away by its last try
     rmSync(tmp, { force: true });
     const there = lst(file);
     try {
@@ -150,7 +169,7 @@ export interface StopResult {
  */
 function keepOld(file: string): { kept_file?: string; not_kept?: string } {
   const st = lst(file);
-  if (!st?.isFile() || st.size === 0) return {}; // a FIFO, a folder, a link, `touch STOP`: no record
+  if (!st?.isFile() || st.size === 0n) return {}; // a FIFO, a folder, a link, `touch STOP`: no record
   const kept = `${file}.replaced-${randomUUID()}`;
   try {
     linkSync(file, kept);
@@ -160,33 +179,60 @@ function keepOld(file: string): { kept_file?: string; not_kept?: string } {
   }
 }
 
+interface StopDoc {
+  stopped_at: string;
+  reason?: unknown;
+  later?: unknown;
+}
+
+/** The stop record in the STOP file, or undefined (no file, or not a record). */
+function stopDoc(cur: ReturnType<typeof readStop>): StopDoc | undefined {
+  if (!("text" in cur)) return undefined;
+  try {
+    const d = JSON.parse(cur.text);
+    return d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const STOP_TRIES = 50; // about 2 ms in all; the agent is stopped from the first one that finds or makes a STOP
+
 /**
  * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason (the file
  * stays the same stop for every reader) and adds its own under `later`.
+ * Two people may stop at the same moment. Nobody waits and there is no lock: after the write the file is read again,
+ * and when this stop is not in it (another one took its place), it is added again, at most STOP_TRIES times in all.
  */
 export function stopAgent(root: string, reason?: string, at = new Date().toISOString()): StopResult {
   const file = stopPath(root);
   mkdirSync(dirname(file), { recursive: true });
-  const cur = readStop(file);
-  if ("text" in cur) {
-    let d: { type?: unknown; stopped_at?: unknown; later?: unknown } | undefined;
-    try {
-      d = JSON.parse(cur.text);
-    } catch {}
-    if (d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string") {
-      const later = [...(Array.isArray(d.later) ? d.later : []), { stopped_at: at, reason }].slice(-MAX_LATER_STOPS);
-      const failed = writeStop(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
-      return { file, stopped_at: d.stopped_at, already_stopped: true, ...(failed ? { not_recorded: failed } : {}) };
+  const own = { stopped_at: at, reason };
+  const isOwn = (x: unknown) => !!x && typeof x === "object" && (x as LaterStop).stopped_at === at && (x as LaterStop).reason === reason;
+  let old: ReturnType<typeof keepOld> = {};
+  for (let i = 1; ; i++) {
+    const entry = lst(file);
+    const cur = readStop(file);
+    const d = stopDoc(cur);
+    if (!d && !("absent" in cur) && !(old.kept_file && lst(old.kept_file)?.ino === entry?.ino)) old = { ...old, ...keepOld(file) };
+    const doc = d ? { ...d, later: [...(Array.isArray(d.later) ? d.later : []), own].slice(-MAX_LATER_STOPS) } : { v: 1, type: "stet-stop", ...own };
+    if (i === STOP_TRIES && entry) rmSync(versionName(file, entry), { force: true }); // left by a stop that was killed
+    let failed = writeStop(file, JSON.stringify(doc, null, 2) + "\n", i < STOP_TRIES ? { entry } : undefined); // the last try always writes
+    if (failed === CHANGED) continue;
+    if (!failed) {
+      const now = stopDoc(readStop(file));
+      if (!isOwn(now) && !(Array.isArray(now?.later) && now.later.some(isOwn))) {
+        if (i < STOP_TRIES) continue;
+        failed = "other stops at the same moment";
+      }
     }
+    if (old.kept_file && lst(old.kept_file)?.ino === lst(file)?.ino) {
+      // Still one file: STOP was not replaced, or it was written in place. The second name keeps nothing.
+      rmSync(old.kept_file, { force: true });
+      old = { not_kept: "written in place" };
+    }
+    return { file, stopped_at: d ? d.stopped_at : at, ...(d ? { already_stopped: true as const } : {}), ...(failed ? { not_recorded: failed } : old) };
   }
-  let old = keepOld(file);
-  const failed = writeStop(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
-  if (old.kept_file && lst(old.kept_file)?.ino === lst(file)?.ino) {
-    // Still one file: STOP was not replaced, or it was written in place. The second name keeps nothing.
-    rmSync(old.kept_file, { force: true });
-    old = { not_kept: "written in place" };
-  }
-  return { file, stopped_at: at, ...(failed ? { not_recorded: failed } : old) };
 }
 
 export function resumeAgent(root: string): { file: string; was_stopped: boolean } {

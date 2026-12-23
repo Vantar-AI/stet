@@ -467,3 +467,48 @@ test("V-003: a STOP file that is not a stop record (damaged, unreadable, too lar
   expect(stopAgent(empty, "x")).not.toHaveProperty("kept_file");
   expect(kept(empty)).toEqual([]);
 }, 20_000);
+
+test("V-004: two people who stop at the same moment: no reason is lost, and there is no moment without a STOP", async () => {
+  // Each round: two processes wait for the file `go`, then stop the same agent.
+  const code = `const { existsSync } = await import("node:fs"); const K = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "killswitch.ts"))}); const [d, me] = [process.argv.at(-2), process.argv.at(-1)]; console.log("ready"); for (let i = 0; i < 40; i++) { const go = d + "/go" + i; while (!existsSync(go)); K.stopAgent(d + "/r" + i, me); require("node:fs").writeFileSync(d + "/done" + i + me, ""); }`;
+  const ps = ["ANNA", "BEN"].map((me) => Bun.spawn(["bun", "-e", code, tmp, me], { stdin: "ignore", stdout: "pipe", stderr: "inherit", env: { ...(process.env as Record<string, string>), STET_TEST: "1" } }));
+  for (const p of ps) await p.stdout.getReader().read();
+  const lost: string[] = [];
+  let gone = 0;
+  for (let i = 0; i < 40; i++) {
+    const root = join(tmp, `r${i}`);
+    mkdirSync(agentDir(root), { recursive: true });
+    if (i % 2) stopAgent(root, "FIRST"); // every second round: the agent is stopped already
+    writeFileSync(join(tmp, `go${i}`), "");
+    let seen = false;
+    while (!["ANNA", "BEN"].every((me) => existsSync(join(tmp, `done${i}${me}`)))) {
+      const s = stopped(root, undefined);
+      if (s) seen = true;
+      else if (seen) gone++;
+      await Bun.sleep(0);
+    }
+    const text = readFileSync(stopPath(root), "utf8");
+    for (const who of ["ANNA", "BEN", ...(i % 2 ? ["FIRST"] : [])]) if (!text.includes(`"${who}"`)) lost.push(`${i}:${who}`);
+    expect(readdirSync(agentDir(root))).toEqual(["STOP"]);
+  }
+  for (const p of ps) p.kill();
+  expect({ lost, gone }).toEqual({ lost: [], gone: 0 });
+}, 20_000);
+
+test("V-004: what a killed stop left behind does not hold up the next stop, and goes away", () => {
+  for (const damaged of [false, true]) {
+    const root = join(tmp, String(damaged));
+    if (damaged) {
+      mkdirSync(agentDir(root), { recursive: true });
+      writeFileSync(stopPath(root), "FIRST, by hand");
+    } else stopAgent(root, "FIRST");
+    const st = lstatSync(stopPath(root), { bigint: true });
+    writeFileSync(`${stopPath(root)}.new-${st.ino}-${st.mtimeNs}`, "cut");
+    const t0 = performance.now();
+    const r = stopAgent(root, "SECOND");
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(r).not.toHaveProperty("not_recorded");
+    expect(stopped(root, undefined)).toContain("SECOND");
+    expect(readdirSync(agentDir(root)).sort()).toEqual(["STOP", ...(damaged ? [r.kept_file!.split("/").at(-1)!] : [])]);
+  }
+});
