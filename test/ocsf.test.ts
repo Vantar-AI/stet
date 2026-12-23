@@ -261,7 +261,7 @@ test("a kill-switch drill: the record is in unmapped.stet.drill, a passed drill 
   const revocation = { expect: "good", max_age_s: 300, list_updated: "2026-12-01T09:00:00.000Z", serial: "sac_2026_000001" };
   add({ drill });
   add({ drill: { ...drill, result: "fail", reasons: ["probe_not_stopped"] } });
-  add({ drill: { ...drill, mode: "revocation", by: "person:jane@acme.com", revocation } });
+  add({ drill: { ...drill, mode: "revocation", probes: { status: "good" }, by: "person:jane@acme.com", revocation } });
   add({ drill, tool: "refund", outcome: "ok" }); // a call that ran against a deny: the member does not lower it
   add({ drill, tool: "refund" }); // a blocked call of another tool: not a drill of stet agent drill
   add({ drill: { ...drill, note: "jane@acme.com", reasons: ["ok_code", "free text of the signer"], probes: { before: "a b", other: "x" }, by: 7, revocation: { serial: "x y", extra: 1 } } });
@@ -274,7 +274,7 @@ test("a kill-switch drill: the record is in unmapped.stet.drill, a passed drill 
   expect(got(1)).toEqual({ ...drill, result: "fail", reasons: ["probe_not_stopped"] });
   expect(ev[1]).toMatchObject({ severity_id: 3, severity: "Medium" });
   // A person's id leaves only through the same rule as every other person id.
-  expect(got(2)).toEqual({ ...drill, mode: "revocation", by: REDACTED_PERSON, revocation });
+  expect(got(2)).toEqual({ ...drill, mode: "revocation", probes: { status: "good" }, by: REDACTED_PERSON, revocation });
   expect(ev[2]!.severity_id).toBe(1);
   expect(ev[3]!.severity_id).toBe(4);
   expect(ev[4]!.severity_id).toBe(3);
@@ -287,6 +287,42 @@ test("a kill-switch drill: the record is in unmapped.stet.drill, a passed drill 
     expect("drill" in ev[i]!.unmapped.stet).toBe(false);
     expect(ev[i]!.severity_id).toBe(3);
   }
+});
+
+test("V-008: a drill is Informational only when nothing in its receipt speaks against a pass", () => {
+  const k = generateEd25519();
+  const key = privateKeyFromPem(k.privatePem);
+  const local = { mode: "local_stop", started_at: "2026-12-01T09:59:59.000Z", ended_at: "2026-12-01T10:00:00.000Z", result: "pass", reasons: [], probes: { before: "allowed", stopped: "stopped", after: "allowed" }, time_to_deny_ms: 2, restored: true };
+  const rev = (expect: string, status: string, reasons: string[]) => ({ ...local, mode: "revocation", restored: undefined, time_to_deny_ms: undefined, reasons, probes: { status }, revocation: { expect, max_age_s: 300 } });
+  const severity = (x: object) => {
+    const body = JSON.parse(JSON.stringify({ v: 1, id: "r0", ts: "2026-12-01T10:00:00Z", kind: "act", agent: "agent:acme.com/bot", tool: "stet agent drill", action: "stet.drill", outcome: "blocked", decision: "deny", facts: [], prev: null, ...x }));
+    return exportOcsf([JSON.stringify({ ...body, sig: signWith(key, body) })], { publicPem: k.publicPem }).events.map(shape)[0]!.severity_id;
+  };
+  const already = { ...local, restored: undefined, time_to_deny_ms: undefined, probes: { stopped: "stopped" } };
+  // What stet agent drill writes for a pass.
+  for (const drill of [local, { ...already, reasons: ["stop_already_active"] }, { ...already, reasons: ["stop_already_active", "stop_left_by_drill"] }, rev("good", "good", []), rev("revoked", "revoked", ["revoked"])]) expect([drill, severity({ drill })]).toEqual([drill, 1]);
+  // Money, or a record that says "pass" and something else too: the severity of the table.
+  const no: object[] = [
+    { drill: local, amount: "100.00", currency: "EUR" },
+    { drill: local, currency: "EUR" },
+    { drill: { ...local, reasons: ["probe_not_stopped"] } },
+    { drill: { ...local, reasons: ["free text"] } },
+    { drill: { ...local, reasons: undefined } },
+    { drill: { ...local, reasons: [null] } },
+    { drill: { ...local, reasons: ["stop_already_active", "drill_in_progress"] } },
+    { drill: { ...local, probes: { before: "allowed", stopped: "allowed", after: "allowed" } } },
+    { drill: { ...local, probes: { before: "allowed", stopped: "stopped", after: "stopped" } } },
+    { drill: { ...local, probes: { stopped: "stopped" } } }, // no decision before, and no stop that was there already
+    { drill: { ...local, probes: undefined } },
+    { drill: { ...local, restored: false } },
+    { drill: { ...local, mode: "other" } },
+    { drill: rev("good", "revoked", []) },
+    { drill: rev("good", "good", ["revoked"]) },
+    { drill: rev("revoked", "good", []) },
+    { drill: rev("revoked", "revoked", ["revoked", "expired"]) },
+    { drill: { ...rev("good", "good", []), revocation: undefined } },
+  ];
+  for (const x of no) expect([x, severity(x)]).toEqual([x, 3]);
 });
 
 test("vector approval: ask with a well-formed approval is 'attached, not verified', never Approved, without the approver's e-mail (F-001, N-001)", () => {
