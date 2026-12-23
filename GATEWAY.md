@@ -164,7 +164,7 @@ What remains, exactly, after this:
 - Leftovers: a drill killed between 2 and its delete leaves `STOP.cleared-<id>` and `STOP.drill-<id>` with the drill's mark. A drill killed while the stop is set leaves STOP and `STOP.drill-<id>` (the agent is stopped; `stet act resume` clears STOP). Files named `STOP.drill-…` or `STOP.cleared-…` stop nothing; look at a `STOP.cleared-…` file before you delete it (see "The loss").
 - A file system without hard links: step 2 of the drill fails, nothing is set, the drill fails with `drill_error`.
 
-After PR #89 (`stet act stop` on a stopped agent keeps the first entry and adds `later`): a person's stop during a drill is a new file whose first entry is the drill's and whose `later` list holds the person's. It is another inode and has `later` entries, so it is "not own" twice over and stays.
+A person's stop during a drill is a new file. It can keep the drill's entry as its first one and hold the person's stop in its `later` list. It is then another inode and has `later` entries, so it is "not own" twice over and stays. A later drill that finds such a file reports `stop_already_active` only: it is a person's stop, not a drill in progress and not a leftover.
 
 - A stop that was active before the drill (STOP file or `STET_STOP`) stays. The drill then only probes once, reports `stop_already_active` and passes when that probe is denied with `stopped`. Outside the cases above, it does not clear a stop it did not set. A STOP that is a folder, a link or a file that cannot be read is left as it is.
 - When the STOP file changes during the drill (a person ran `stet act stop`), the drill leaves it where it is, reports `stop_replaced` and fails with exit 3: the agent stays stopped.

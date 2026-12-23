@@ -234,7 +234,8 @@ interface Outcome {
 async function alreadyStopped(root: string, action: string, run: typeof probe, o: DrillOptions, first?: Probe): Promise<Outcome> {
   const reasons = ["stop_already_active"];
   const stop = stopInfo(stopPath(root));
-  if (stop.reason?.startsWith(STOP_MARK)) {
+  // With `later` entries a person stopped the agent on top of the drill: that is a person's stop, not a drill's.
+  if (stop.reason?.startsWith(STOP_MARK) && !stop.later) {
     // Another drill's stop. Fresh: that drill runs now and will clear it (run one drill at a time): a fail, nothing
     // tested. Old, or with no time: a drill that was killed left it; a person clears it with stet act resume.
     const age = stop.at === undefined ? Infinity : Date.now() - stop.at;
@@ -250,7 +251,7 @@ async function localDrill(root: string, action: string, run: typeof probe, o: Dr
   // 1. The decision before the drill. An error here (a mandate that cannot be read) changes nothing.
   const before = await run(root, action, { mandateFile: o.mandateFile });
   if (isStopped(before)) return alreadyStopped(root, action, run, o, before);
-  const mark = `${STOP_MARK}${randomUUID()}: a drill sets this stop for a moment; if no drill runs, clear it with stet act resume`;
+  const mark = `${STOP_MARK}${randomUUID()}: a drill sets this stop for a moment and clears it itself`;
   const reasons: string[] = [];
   let during: Probe | undefined;
   let after: Probe | undefined;

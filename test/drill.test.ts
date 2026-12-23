@@ -664,7 +664,7 @@ const personStop = (reason: string) => {
   stopAgent(root, reason);
   return { bytes: readFileSync(stopPath(root), "utf8"), dir: agentDir() };
 };
-const DRILL_MARK = (id = "0000") => `stet agent drill ${id}: a drill sets this stop for a moment; if no drill runs, clear it with stet act resume`;
+const DRILL_MARK = (id = "0000") => `stet agent drill ${id}: a drill sets this stop for a moment and clears it itself`;
 
 test("D-001: a person's stop is never moved or renamed: set during the drill, or just before the drill's own stop", async () => {
   // During the probe under the stop: the person's stop replaces the drill's. The clear step must not touch it.
@@ -953,6 +953,34 @@ test("STOP as a symlink, a folder or an unreadable file: the drill never changes
   } finally {
     chmodSync(stopPath(root), 0o600);
   }
+});
+
+test("a person's stop on top of a drill's stop: act check names it without the drill's hint, and the next drill reports a person's stop", async () => {
+  // The words of the drill's own stop, read while it is set: they never tell anyone to clear a stop.
+  let said = "";
+  const reading = async (r: string, action: string, o = {}): Promise<Probe> => {
+    if (existsSync(stopPath(r))) said = readFileSync(stopPath(r), "utf8");
+    return probe(r, action, o);
+  };
+  expect((await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate, probe: reading })).ok).toBe(true);
+  const mark = JSON.parse(said).reason as string;
+  expect(mark).toStartWith("stet agent drill ");
+  expect(mark).not.toContain("act resume");
+  expect(mark).not.toContain("if no drill runs");
+  // A killed drill left its stop; then a person stops the agent for a real incident.
+  stopAgent(root, mark);
+  expect(cli(["act", "stop", "--reason", "REAL INCIDENT"]).code).toBe(0);
+  const c = cli(["act", "check", "--action", "answer", "--mandate", mandate]);
+  expect(c.code).toBe(3);
+  expect(c.json.why).toContain("REAL INCIDENT");
+  expect(c.json.why).not.toContain("if no drill runs");
+  // The form of a STOP file that keeps the first stop and adds the person's under `later`: not a drill in progress
+  // and not a leftover, but a stop of a person.
+  writeFileSync(stopPath(root), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: new Date().toISOString(), reason: mark, later: [{ stopped_at: new Date().toISOString(), reason: "REAL INCIDENT" }] }));
+  const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
+  expect(r.drill.reasons).toEqual(["stop_already_active"]);
+  expect(r.stopped_now).toBe(true);
+  expect(readFileSync(stopPath(root), "utf8")).toContain("REAL INCIDENT");
 });
 
 test("D-006: a stop that holds another drill's mark: in progress when fresh (a fail, nothing touched), left over when old", async () => {
