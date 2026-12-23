@@ -961,6 +961,7 @@ test("X-001: a drill does not start when STOP.clearing is there, whatever it is"
   for (const [name, plant, extra] of cases) {
     plant();
     const before = lstatSync(clearingPath(root), { bigint: true });
+    expect([name, setOwnStop(root, DRILL_MARK("1111"))]).toEqual([name, undefined]); // it may hold a person's stop: no drill's STOP on top of it
     const r = await runDrill(root, { agent: AGENT, action: "answer", mandateFile: mandate });
     expect([name, r.drill.reasons.filter((x) => x !== "probe_not_stopped")]).toEqual([name, ["stop_already_active", ...extra]]);
     expect(agentFiles()).toEqual(["STOP.clearing"]);

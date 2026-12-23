@@ -96,12 +96,13 @@ export interface OwnStop {
 
 /**
  * Set the drill's stop: write the own file, then give it the name STOP with a hard link. A link never replaces a
- * name that is there (EEXIST): then nothing is set and undefined comes back. STOP and the own file are one file
+ * name that is there (EEXIST): then nothing is set and undefined comes back. The same when a STOP.clearing is there. STOP and the own file are one file
  * (one inode), which is how the clear step knows its own stop without trusting what the file says. `temporary` tells
  * stet act stop that this stop goes away again: a person's stop never relies on it (killswitch.ts, stopHolds).
  */
 export function setOwnStop(root: string, mark: string, at = new Date().toISOString()): OwnStop | undefined {
   const file = stopPath(root);
+  if (present(clearingPath(root))) return undefined;
   mkdirSync(dirname(file), { recursive: true });
   const path = `${file}.drill-${randomUUID()}`;
   const text = JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason: mark, temporary: true }, null, 2) + "\n";
@@ -255,7 +256,7 @@ async function alreadyStopped(root: string, action: string, run: typeof probe, o
 }
 
 async function localDrill(root: string, action: string, run: typeof probe, o: DrillOptions): Promise<Outcome> {
-  if (stopped(root) !== undefined || present(clearingPath(root))) return alreadyStopped(root, action, run, o);
+  if (stopped(root) !== undefined) return alreadyStopped(root, action, run, o);
   // 1. The decision before the drill. An error here (a mandate that cannot be read) changes nothing.
   const before = await run(root, action, { mandateFile: o.mandateFile });
   if (isStopped(before)) return alreadyStopped(root, action, run, o, before);
