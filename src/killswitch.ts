@@ -1,5 +1,6 @@
 // Kill switch for `stet act check` (RECEIPTS.md, "Kill switch"): a local stop file, STET_STOP=1, and the
 // status of the agent's certificate. Every unknown state denies (fail closed, as stet agent verify).
+import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AGENT_ID_RE, verifyCert, type AgentCert, type Reason } from "./agentcert";
@@ -97,6 +98,22 @@ function readStop(file: string): { absent: true } | { text: string } | { error: 
 const MAX_LATER_STOPS = 100;
 
 /**
+ * Write the STOP file as a new file that takes the name STOP in one step (rename), never into the file that is
+ * there (since 0.24). So a STOP file is never half written, and a FIFO at STOP cannot make a stop wait.
+ */
+function writeStop(file: string, text: string): void {
+  const tmp = `${file}.new-${randomUUID()}`;
+  try {
+    writeFileSync(tmp, text, { flag: "wx" });
+    renameSync(tmp, file);
+  } catch {
+    // The new file cannot take the name (STOP is a folder, no rename here): write as before 0.24, with its errors.
+    rmSync(tmp, { force: true });
+    writeFileSync(file, text);
+  }
+}
+
+/**
  * Stop every action of this agent until `stet act resume`. A second stop keeps the first time and reason (the file
  * stays the same stop for every reader) and adds its own under `later`.
  */
@@ -111,11 +128,11 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
     } catch {}
     if (d && typeof d === "object" && d.type === "stet-stop" && typeof d.stopped_at === "string") {
       const later = [...(Array.isArray(d.later) ? d.later : []), { stopped_at: at, reason }].slice(-MAX_LATER_STOPS);
-      writeFileSync(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
+      writeStop(file, JSON.stringify({ ...d, later }, null, 2) + "\n");
       return { file, stopped_at: d.stopped_at, already_stopped: true };
     }
   }
-  writeFileSync(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
+  writeStop(file, JSON.stringify({ v: 1, type: "stet-stop", stopped_at: at, reason }, null, 2) + "\n");
   return { file, stopped_at: at };
 }
 
@@ -139,22 +156,46 @@ export function resumeAgent(root: string): { file: string; was_stopped: boolean 
   return { file, was_stopped: true };
 }
 
+/** A stop set while the agent was stopped already (`later` in the STOP file). */
+export interface LaterStop {
+  stopped_at?: string;
+  reason?: string;
+}
+
+const SHOWN_LATER_STOPS = 5;
+const laterText = (s: LaterStop) => [s.stopped_at !== undefined ? ` at ${s.stopped_at}` : "", s.reason ? `: ${s.reason}` : ""].join("");
+
+/** The later stops of a STOP file, oldest first. Only for people to read: whatever is in it, the agent stays stopped. */
+function laterStops(v: unknown): LaterStop[] {
+  if (!Array.isArray(v)) return [];
+  return v
+    .filter((x): x is Record<string, unknown> => !!x && typeof x === "object")
+    .map((x) => ({ ...(typeof x.stopped_at === "string" ? { stopped_at: x.stopped_at } : {}), ...(typeof x.reason === "string" && x.reason ? { reason: x.reason } : {}) }))
+    .filter((x) => x.stopped_at !== undefined || x.reason !== undefined)
+    .slice(-MAX_LATER_STOPS);
+}
+
 /**
  * Whether the agent is stopped, with a code: `stopped` (STET_STOP, or a STOP file, also one whose text is not a
  * stop document) or `stop_unreadable` (the STOP path cannot be checked). Only a clean "does not exist" is undefined.
+ * `why` names the first stop and the newest later ones; `later_stops` has all later ones (left out when there is none).
  */
-export function stopState(root: string, env: string | undefined = process.env.STET_STOP): { code: "stopped" | "stop_unreadable"; why: string } | undefined {
+export function stopState(root: string, env: string | undefined = process.env.STET_STOP): { code: "stopped" | "stop_unreadable"; why: string; later_stops?: LaterStop[] } | undefined {
   if (env !== undefined && env.trim() !== "" && env.trim() !== "0") return { code: "stopped", why: "stopped by the operator (STET_STOP is set)" };
   const file = stopPath(root);
   const cur = readStop(file);
   if ("absent" in cur) return undefined;
   if ("error" in cur) return { code: "stop_unreadable", why: `stopped by the operator (stop_unreadable: the STOP file ${file} cannot be checked, ${cur.error}); ${cur.byHand ? "stet act resume cannot remove this: look at it and remove or repair it by hand" : "make it readable for this user, or run stet act resume as its owner"}` };
   let reason: string | undefined;
+  let later: LaterStop[] = [];
   try {
-    const d = JSON.parse(cur.text) as { reason?: unknown; stopped_at?: unknown };
+    const d = JSON.parse(cur.text) as { reason?: unknown; stopped_at?: unknown; later?: unknown };
     reason = [typeof d.stopped_at === "string" ? `since ${d.stopped_at}` : "", typeof d.reason === "string" && d.reason ? `: ${d.reason}` : ""].join("");
+    later = laterStops(d.later);
   } catch {}
-  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}); run stet act resume to go on` };
+  const more = later.length - SHOWN_LATER_STOPS;
+  const also = later.length ? `; stopped again${later.slice(-SHOWN_LATER_STOPS).map(laterText).join(";")}${more > 0 ? `; ${more} older ones, see .stet/agent/STOP` : ""}` : "";
+  return { code: "stopped", why: `stopped by the operator (STOP file${reason ? ` ${reason}` : ""}${also}); run stet act resume to go on`, ...(later.length ? { later_stops: later } : {}) };
 }
 
 /** Why the agent is stopped, or undefined (the text of stopState). */

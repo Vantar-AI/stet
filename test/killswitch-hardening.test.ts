@@ -1,6 +1,6 @@
 // Kill switch and revocation status hardening (K1 to K7): every unknown state denies.
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, issueIntoState, verifyCert } from "../src/agentcert";
@@ -286,6 +286,54 @@ test("K6: a second stop keeps the first reason and time; the file stays a valid 
   expect(stopped(tmp, undefined)).toContain("new");
   expect(resumeAgent(tmp).was_stopped).toBe(true);
   expect(stopped(tmp, undefined)).toBeUndefined();
+});
+
+// ---------- integration test findings (D-002, D-005) ----------
+
+test("D-005: stet act stop with a FIFO at STOP returns, puts a STOP file in its place, and the agent is stopped", () => {
+  mkdirSync(join(tmp, ".stet", "agent"), { recursive: true });
+  expect(Bun.spawnSync(["mkfifo", stopPath(tmp)]).exitCode).toBe(0);
+  const r = Bun.spawnSync(["bun", CLI, "act", "stop", "--reason", "incident 42", "--json"], { cwd: tmp, env: { ...(process.env as Record<string, string>), STET_TEST: "1" }, stdin: "ignore", timeout: 4000 });
+  expect(r.exitCode).toBe(0); // a hang is killed after 4 s: null
+  expect(JSON.parse(r.stdout.toString())).toMatchObject({ ok: true, stopped: true });
+  expect(lstatSync(stopPath(tmp)).isFile()).toBe(true);
+  expect(stopped(tmp, undefined)).toContain("incident 42");
+  expect(readdirSync(join(tmp, ".stet", "agent"))).toEqual(["STOP"]); // no temp file stays
+  // A second stop is a new file too, and keeps the first entry.
+  const ino = lstatSync(stopPath(tmp)).ino;
+  expect(stopAgent(tmp, "second")).toMatchObject({ already_stopped: true });
+  expect(lstatSync(stopPath(tmp)).ino).not.toBe(ino);
+  expect(JSON.parse(readFileSync(stopPath(tmp), "utf8"))).toMatchObject({ reason: "incident 42", later: [{ reason: "second" }] });
+  expect(readdirSync(join(tmp, ".stet", "agent"))).toEqual(["STOP"]);
+});
+
+test("D-002: a later stop is not hidden: stet act check names the first reason and the later ones, in `why` (also the text on a terminal) and in later_stops", () => {
+  const check = () => cli(["act", "check", "--action", "answer", "--mandate", join(tmp, "mandate.json")], tmp);
+  stopAgent(tmp, "maintenance", "2026-12-01T10:00:00.000Z");
+  // One stop: the output is as before, with no list.
+  expect(check().json).toEqual({ decision: "deny", why: "stopped by the operator (STOP file since 2026-12-01T10:00:00.000Z: maintenance); run stet act resume to go on", action: "answer", kill_switch: true, reason: "stopped" });
+  stopAgent(tmp, "REAL INCIDENT", "2026-12-02T11:00:00.000Z");
+  stopAgent(tmp, undefined, "2026-12-03T12:00:00.000Z"); // the newest has no reason: it does not hide the one before
+  const r = check();
+  expect(r.code).toBe(3);
+  expect(r.json.why).toContain("since 2026-12-01T10:00:00.000Z: maintenance");
+  expect(r.json.why).toContain("stopped again at 2026-12-02T11:00:00.000Z: REAL INCIDENT");
+  expect(r.json.why).toContain("at 2026-12-03T12:00:00.000Z");
+  expect(r.json.later_stops).toEqual([{ stopped_at: "2026-12-02T11:00:00.000Z", reason: "REAL INCIDENT" }, { stopped_at: "2026-12-03T12:00:00.000Z" }]);
+  // Many later stops: the text shows the newest five and says how many it leaves out; the JSON has them all.
+  for (let i = 0; i < 8; i++) stopAgent(tmp, `again-${i}`);
+  const many = check().json;
+  expect(many.why).toContain("maintenance");
+  expect(many.why).toContain("again-7");
+  expect(many.why).toContain("again-3");
+  expect(many.why).not.toContain("again-2");
+  expect(many.why).toContain("5 older ones, see .stet/agent/STOP");
+  expect(many.later_stops).toHaveLength(10);
+  // Entries that are not stops never break the check, and never clear the stop.
+  writeFileSync(stopPath(tmp), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T10:00:00.000Z", reason: "first", later: [null, 7, "x", { reason: 9 }, { reason: "kept" }] }));
+  expect(stopped(tmp, undefined)).toContain("first; stopped again: kept)");
+  writeFileSync(stopPath(tmp), JSON.stringify({ v: 1, type: "stet-stop", stopped_at: "2026-12-01T10:00:00.000Z", reason: "first", later: "x" }));
+  expect(stopped(tmp, undefined)).toBe("stopped by the operator (STOP file since 2026-12-01T10:00:00.000Z: first); run stet act resume to go on");
 });
 
 // ---------- K7 ----------

@@ -310,7 +310,7 @@ Since 0.24:
 - A cached list dated in the future (a cache written before 0.24) is ignored, not kept as the newest.
 - `--status-max-age` over 300 gives a warning (on stderr, and in the result's `cert.warnings`): a revocation then takes that long to stop the agent. Over 2678400 (31 days, the longest life of a revocation list) it is capped at that value.
 
-`stet act stop` on an agent that is stopped already keeps the first `stopped_at` and `reason` and adds the new ones under `later` (at most 100) in the STOP file (since 0.24). `stet act resume` deletes the file and leaves no record: keep the incident record elsewhere.
+`stet act stop` on an agent that is stopped already keeps the first `stopped_at` and `reason` and adds the new ones under `later` (at most 100) in the STOP file (since 0.24). `stet act check` names the first stop and the five newest later ones in `why`, and has all of them in `later_stops` in the JSON; a call that `stet gateway` blocks has the same `why`. A stop is written as a new file that takes the name STOP in one step (a rename), so a STOP file is never half written, and a FIFO at STOP cannot make `stet act stop` wait. When STOP is a symlink, `stet act stop` replaces the link with a file (0.23 wrote through the link): a setup that shares one stop file across folders by symlink stops only this folder. `stet act resume` deletes the file and leaves no record: keep the incident record elsewhere.
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
