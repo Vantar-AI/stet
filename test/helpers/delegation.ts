@@ -94,9 +94,9 @@ export const TEST_MANDATE_SHA = sha("test mandate A");
 export const vr = (root: unknown, checkedAt: Date = at(60)): VerifiedRoot => markRoot({ checked_at: Number.isNaN(checkedAt.getTime()) ? at(60).toISOString() : checkedAt.toISOString(), ...(root as object) }) as unknown as VerifiedRoot;
 /** TESTS ONLY: a chain result for decideChain from loose grants (no chain check behind it), good for a long time. */
 export const cr = (grants: unknown, mandateSha = TEST_MANDATE_SHA): ChainResult =>
-  markChain<ChainResult>({ valid: true, problems: [], links: [], grants: JSON.parse(JSON.stringify(grants)) as Grant[], valid_until: "2099-01-01T00:00:00Z", root_fresh_until: "2099-01-01T00:00:00.000Z", mandate_sha256: mandateSha });
+  markChain<ChainResult>({ valid: true, problems: [], links: [], grants: JSON.parse(JSON.stringify(grants)) as Grant[], valid_until: "2099-01-01T00:00:00Z", root_fresh_until: "2099-01-01T00:00:00.000Z", mandate_sha256: mandateSha, checked_at: "2026-12-23T10:00:00.000Z", valid_from: "2026-12-23T10:00:00Z" });
 /** TESTS ONLY: a mandate document for decideChain that no file was parsed for. */
-export const md = <T>(doc: T, mandateSha = TEST_MANDATE_SHA): MandateDoc => (doc && typeof doc === "object" ? (markMandate({ ...(doc as object) }, mandateSha) as MandateDoc) : (doc as unknown as MandateDoc));
+export const md = <T>(doc: T, mandateSha = TEST_MANDATE_SHA): MandateDoc => (doc && typeof doc === "object" ? (markMandate({ ...(doc as object) }, mandateSha, { ...(doc as object) }) as MandateDoc) : (doc as unknown as MandateDoc));
 
 export const audienceOf = (w: World) => keyFingerprint(w.root.gateway_key ?? w.root.receipt_key);
 

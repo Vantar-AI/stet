@@ -11,7 +11,7 @@ import { certSha, verifyCert, type AgentCert, type MandateLimit, type MandateSum
 import { parseTtl } from "./approval";
 import { checkArgs, parseArgRules, type ArgRule, type ArgRules } from "./argrules";
 import { compareDecimal } from "./deal";
-import { deepFreeze, isMarkedChain, isMarkedRoot, markChain, markMandate, markRoot, markedMandateSha } from "./delegation-internal";
+import { deepFreeze, isMarkedChain, isMarkedRoot, markChain, markMandate, markRoot, markedMandate } from "./delegation-internal";
 import { logHeadProblem, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { limitsProblems, parseApproval } from "./mandate";
@@ -430,7 +430,7 @@ export interface ChainSpent {
 }
 
 export type ChainDecided = Omit<Decided, "code"> & {
-  code?: "internal_error" | "mandate_deny" | "delegation_denied" | "delegation_expired";
+  code?: "internal_error" | "mandate_deny" | "delegation_denied" | "delegation_expired" | "delegation_not_yet_valid";
   /** Which layer gave the strictest decision: the root mandate, or the link at this position (1-based). */
   layer?: "root" | number;
   /** The decision of each layer: the root mandate first, then every link. */
@@ -446,20 +446,27 @@ export type ChainDecided = Omit<Decided, "code"> & {
  * NOT checked here (PR 3 must): that a link's sum is at most the sum of the layer above (sums over the whole
  * subtree), and the call request. Never throws; any failure is deny.
  */
-export function decideChain(root: MandateDoc, chain: ChainResult, a: ActInput, now: Date, spent: ChainSpent): ChainDecided {
+export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput, now: Date, spent: ChainSpent): ChainDecided {
   const fail = (why: string): ChainDecided => ({ decision: "deny", code: "internal_error", why: `the delegation check failed (${why}): denied`, decisions: [] });
   try {
     // Only the result of verifyChain, and only a valid one: the grants are the checked copy, not a caller's list.
     if (!isObj(chain) || !isMarkedChain(chain) || chain.valid !== true || chain.problems.length !== 0) return fail("the chain is not a valid result of verifyChain");
     // Only the mandate that the chain hangs on: the document rootMandate made from the bytes with the root's mandate hash.
-    const mandateSha = markedMandateSha(root);
-    if (mandateSha === undefined) return fail("the root mandate was not made by rootMandate");
-    if (typeof chain.mandate_sha256 !== "string" || mandateSha !== chain.mandate_sha256) return fail("the root mandate is not the mandate of the chain's root certificate (another sha256)");
+    const bound = markedMandate(handle);
+    if (bound === undefined) return fail("the root mandate was not made by rootMandate");
+    // The decision uses the private parse of the mandate bytes, never the object the caller holds (it may have changed).
+    const root = bound.doc as MandateDoc;
+    if (typeof chain.mandate_sha256 !== "string" || bound.sha256 !== chain.mandate_sha256) return fail("the root mandate is not the mandate of the chain's root certificate (another sha256)");
     // The result holds for a time only: until the first link ends, and while the root's certificate check is fresh.
     const t = now instanceof Date ? now.getTime() : NaN;
     if (Number.isNaN(t)) return fail("the time of the call is missing (now)");
     const until = Math.min(timeMs(chain.valid_until) ?? NaN, timeMs(chain.root_fresh_until) ?? NaN);
     if (Number.isNaN(until)) return fail("the chain result holds no time");
+    // And from a time on: not before the chain check, and not before every link has started (the same 60 s as for links).
+    // Without this a caller's early `now` would pass the mandate's expires and move the day of the daily sums.
+    const from = Math.max(timeMs(chain.checked_at) ?? NaN, timeMs(chain.valid_from) ?? NaN);
+    if (Number.isNaN(from)) return fail("the chain result holds no start time");
+    if (t < from - CLOCK_SKEW_MS) return { decision: "deny", code: "delegation_not_yet_valid", why: `the time of the call is before the chain result is good (chain checked at ${chain.checked_at}, links from ${chain.valid_from})`, decisions: [] };
     if (t > until) return { decision: "deny", code: "delegation_expired", why: `the chain result is no longer good (links until ${chain.valid_until}, root check fresh until ${chain.root_fresh_until}): check the chain again`, decisions: [] };
     const on = new Date(t).toISOString().slice(0, 10); // UTC day, as today() in spec.ts
     const grants = chain.grants;
@@ -850,7 +857,8 @@ export function rootMandate(bytes: Buffer | string): MandateDoc {
   try {
     const buf = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : bytes;
     if (!Buffer.isBuffer(buf)) throw new Error("the mandate bytes are missing");
-    return markMandate(mandateFromBytes(buf, "the root mandate"), sha(buf));
+    // Two parses of the same bytes: the caller gets one (frozen at the top), the decision uses the other.
+    return markMandate(mandateFromBytes(buf, "the root mandate"), sha(buf), mandateFromBytes(buf, "the root mandate"));
   } catch (e) {
     throw new DelegationError("delegation_root_invalid", `the root mandate cannot be read: ${errText(e)}`);
   }
@@ -908,6 +916,10 @@ export interface ChainResult {
   root_fresh_until?: string;
   /** Only when valid: the mandate hash of the root certificate. decideChain takes only that mandate. */
   mandate_sha256?: string;
+  /** Only when valid: the time of this chain check (ctx.now). decideChain refuses a call more than 60 s before it. */
+  checked_at?: string;
+  /** Only when valid: the highest not_before of the links. decideChain refuses a call more than 60 s before it. */
+  valid_from?: string;
 }
 
 /**
@@ -924,13 +936,15 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
   const infos: ChainResult["links"] = [];
   const bad = (code: DelegationCode, detail: string, link?: number, path?: string) => void problems.push({ code, ...(link !== undefined ? { link } : {}), ...(path !== undefined ? { path } : {}), detail });
   let freshUntil: string | undefined;
+  let checkedAtIso: string | undefined;
   const done = (checked?: DelegationLink[]): ChainResult => {
-    const ok = problems.length === 0 && checked !== undefined && checked.length > 0 && freshUntil !== undefined;
+    const ok = problems.length === 0 && checked !== undefined && checked.length > 0 && freshUntil !== undefined && checkedAtIso !== undefined;
     if (!ok && problems.length === 0) problems.push({ code: "delegation_bad_format", detail: "the check ended without a result" });
     if (!ok) return deepFreeze<ChainResult>({ valid: false, problems, links: infos });
     const grants = checked!.map((l) => l.grant);
+    const validFrom = checked!.reduce((a, l) => (Date.parse(l.not_before) > Date.parse(a) ? l.not_before : a), checked![0]!.not_before);
     const validUntil = checked!.reduce((a, l) => (Date.parse(l.not_after) < Date.parse(a) ? l.not_after : a), checked![0]!.not_after);
-    return markChain<ChainResult>({ valid: true, problems, links: infos, effective: grants[grants.length - 1]!, grants, valid_until: validUntil, root_fresh_until: freshUntil!, mandate_sha256: root.mandate_sha256 });
+    return markChain<ChainResult>({ valid: true, problems, links: infos, effective: grants[grants.length - 1]!, grants, valid_until: validUntil, root_fresh_until: freshUntil!, mandate_sha256: root.mandate_sha256, checked_at: checkedAtIso!, valid_from: validFrom });
   };
   try {
     const now = ctx?.now instanceof Date ? ctx.now.getTime() : NaN;
@@ -1000,6 +1014,7 @@ export function verifyChain(root: VerifiedRoot, links: unknown, ctx: VerifyConte
       return done();
     }
     freshUntil = new Date(checkedAt + ageLimit).toISOString();
+    checkedAtIso = new Date(now).toISOString();
     const extra = Object.keys(root.summary).filter((k) => !SUMMARY_KEYS.includes(k));
     if (extra.length) {
       bad("delegation_undecidable", `the root mandate summary has fields this check does not know: ${extra.join(", ")}`, undefined, "parent");
