@@ -44,9 +44,8 @@ afterAll(() => {
 });
 
 const jwkOf = (pem: string) => createPrivateKey(pem).export({ format: "jwk" }) as { kty: "OKP"; crv: "Ed25519"; x: string; d: string };
-async function signed(pem: string, url = "https://shop.example/refunds", extra: Record<string, string> = {}): Promise<Request> {
+async function signedAt(now: Date, pem: string, url = "https://shop.example/refunds", extra: Record<string, string> = {}): Promise<Request> {
   const req = new Request(url, { headers: extra });
-  const now = new Date();
   const f = await sign(req, { signer: await signerFromJWK(jwkOf(pem)), created: now, expires: new Date(now.getTime() + 60_000), nonce: generateNonce() });
   return new Request(url, { headers: { ...extra, signature: f.signature, "signature-input": f.signatureInput } });
 }
@@ -67,6 +66,8 @@ test("edge: signed + certified passes with Stet headers; forged headers, replay,
   writeFileSync(join(reg, "domains", "acme.example", "wba.json"), JSON.stringify(wbaDirectory([web.publicPem])));
 
   let clock = Date.now();
+  // Signed with the edge's own clock, which stands still here: a signature of the next real second is "in the future".
+  const signed = (pem: string, url?: string, extra?: Record<string, string>) => signedAt(new Date(clock), pem, url, extra);
   const seen: Headers[] = [];
   const edge = stetEdge({
     stet: { registry: base, roots: { roots: [root.publicPem], source: "override" }, on: "2026-12-10", wellKnown: (d) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d) => `${base}/domains/${d}/wba.json` },
@@ -154,11 +155,11 @@ test("edge: the lookup cache is bounded (review E-002)", async () => {
   const reg2 = Bun.serve({ port: 0, fetch: () => (gets++, new Response("not found", { status: 404 })) });
   const edge = stetEdge({ stet: { registry: `http://localhost:${reg2.port}`, roots: { roots: [root.publicPem], source: "override" } }, maxEntries: 3, origin: () => new Response("ok") });
   const keys = [0, 1, 2, 3].map(() => generateEd25519().privatePem);
-  for (const k of keys) expect((await edge(await signed(k))).status).toBe(200);
+  for (const k of keys) expect((await edge(await signedAt(new Date(), k))).status).toBe(200);
   const before = gets;
-  await edge(await signed(keys[3]!)); // newest: still cached
+  await edge(await signedAt(new Date(), keys[3]!)); // newest: still cached
   expect(gets).toBe(before);
-  await edge(await signed(keys[0]!)); // oldest: pushed out, looked up again
+  await edge(await signedAt(new Date(), keys[0]!)); // oldest: pushed out, looked up again
   expect(gets).toBeGreaterThan(before);
   reg2.stop(true);
 });
