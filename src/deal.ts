@@ -294,15 +294,18 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     else if (!Array.isArray(sum.actions)) add("action_not_in_mandate", `${p.agent}: its mandate actions are hidden; present mandate.summary.actions`);
     else {
       if (!sum.actions.includes(t.action)) add("action_not_in_mandate", `${p.agent}: ${t.action} is not in its mandate (${sum.actions.join(", ")})`);
-      const lim = sum.limits?.find((l) => l.action === t.action && l.max_per_action !== undefined);
-      if (lim && (typeof lim.max_per_action !== "string" || !AMOUNT_RE.test(lim.max_per_action))) add("bad_format", `${p.agent}: its limit for ${t.action} is not a decimal amount (${JSON.stringify(lim.max_per_action)})`);
-      else if (lim) {
-        if (lim.currency !== t.currency) add("currency_mismatch", `${p.agent}: limit is in ${lim.currency}, the deal in ${t.currency}`);
-        else if (compareDecimal(t.amount, lim.max_per_action!) > 0) add("over_mandate", `${p.agent}: ${t.amount} ${t.currency} is over its limit of ${lim.max_per_action} per ${t.action}`);
-      } else if (sum.actions.includes(t.action) && found.hidden > 0) {
+      // Every limit for the action must hold (since 0.24; a certificate from before 0.24 may carry two, the first
+      // one must not win).
+      const lims = sum.limits?.filter((l) => l.action === t.action && l.max_per_action !== undefined) ?? [];
+      for (const lim of lims) {
+        if (typeof lim.max_per_action !== "string" || !AMOUNT_RE.test(lim.max_per_action)) add("bad_format", `${p.agent}: its limit for ${t.action} is not a decimal amount (${JSON.stringify(lim.max_per_action)})`);
+        else if (lim.currency !== t.currency) add("currency_mismatch", `${p.agent}: limit is in ${lim.currency}, the deal in ${t.currency}`);
+        else if (compareDecimal(t.amount, lim.max_per_action) > 0) add("over_mandate", `${p.agent}: ${t.amount} ${t.currency} is over its limit of ${lim.max_per_action} per ${t.action}`);
+      }
+      if (!lims.length && sum.actions.includes(t.action) && found.hidden > 0) {
         // The limit may be one of the hidden fields. Fail closed until it is shown.
         add("limit_hidden", `${p.agent}: no visible limit for ${t.action} and ${found.hidden} hidden field(s); present mandate.summary.limits.${t.action} (or every hidden field if there is no limit)`);
-      } else if (sum.actions.includes(t.action)) warnings.push(`${p.agent}: no limit per action for ${t.action} in its mandate`);
+      } else if (!lims.length && sum.actions.includes(t.action)) warnings.push(`${p.agent}: no limit per action for ${t.action} in its mandate`);
     }
 
     // The certificate on the deal date. A revocation after the deal does not undo it.
