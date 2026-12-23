@@ -147,7 +147,7 @@ The probe gives a reason code: `stopped`, `cert_invalid`, `allowed`, `approval_r
 
 For these few milliseconds the agent is really stopped: a real call that arrives in that window is denied.
 
-A person's stop never waits. `stet act stop` takes no lock, reads no other file and writes at once; `stet act resume` and `stet act check` take no lock either. There is no lock file: a file named `STOP.lock` (or anything else planted in `.stet/agent`) is ignored by all of them and by the drill. Since 0.24 `stet act stop` writes a new file and gives it the name STOP in one step (a rename), so its stop is never in the file a drill made.
+A person's stop never waits. `stet act stop` takes no lock, reads no other file and writes at once; `stet act resume` and `stet act check` take no lock either. There is no lock file: a file named `STOP.lock` (or anything else planted in `.stet/agent`) is ignored by all of them and by the drill. Since 0.24 `stet act stop` writes a new file and gives it the name STOP in one step (a rename), so its stop is never in the file a drill made. When STOP is a symlink, `stet act stop` now replaces the link with a file (0.23 wrote through the link): a setup that shares one stop file across folders by symlink stops only this folder.
 
 The clear step (step 4) runs only when step 2 set the drill's own stop. It needs no help from the person who stops the agent:
 

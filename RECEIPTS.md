@@ -305,7 +305,7 @@ Cache: `.stet/cache/status.json` keeps the three files as fetched (also the issu
 
 A self-declared certificate has no registry: the check covers its signature, its dates and the receipt key.
 
-Since 0.24 `stet act stop` writes a new file and gives it the name STOP in one step (a rename), not into the file that is there: a STOP file is never half written. It takes no lock and waits for nothing.
+Since 0.24 `stet act stop` writes a new file and gives it the name STOP in one step (a rename), not into the file that is there: a STOP file is never half written. It takes no lock and waits for nothing. When STOP is a symlink, `stet act stop` now replaces the link with a file (0.23 wrote through the link): a setup that shares one stop file across folders by symlink stops only this folder.
 
 Test it (since 0.24): `stet agent drill` sets the stop, checks that a probe is denied, clears the stop and writes one signed receipt with the result; `stet agent drill --revocation --cert <ref>` verifies the signed revocation list and records its age. A stop that was active before stays. The receipt is the statement of whoever holds the signing key: Stet checks its signature and form, not that the stop was set. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024).
 
