@@ -584,3 +584,11 @@ test("V-002: the text of a stop is cleaned, quoted and cut where it is shown; th
   expect(stopAgent(fat, "SECOND")).toHaveProperty("kept_file");
   expect(stopped(fat, undefined)).toContain("SECOND");
 });
+
+test("V-003: a stop record that cannot be written again (nested too deep) is kept too, and the stop is not refused", () => {
+  mkdirSync(agentDir(tmp), { recursive: true });
+  writeFileSync(stopPath(tmp), `{"type":"stet-stop","stopped_at":"2026-12-01T10:00:00.000Z","reason":"FIRST","z":${"[".repeat(200_000)}${"]".repeat(200_000)}}`);
+  const r = stopAgent(tmp, "SECOND");
+  expect(readFileSync(r.kept_file!, "utf8")).toContain("FIRST");
+  expect(stopped(tmp, undefined)).toContain("SECOND");
+});

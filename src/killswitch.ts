@@ -244,10 +244,13 @@ export function stopAgent(root: string, reason?: string, at = new Date().toISOSt
     let d = stopDoc(cur);
     let text = "";
     if (d) {
-      text = JSON.stringify({ ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) }, null, 2) + "\n";
-      if (Buffer.byteLength(text) > MAX_STOP_BYTES) d = undefined; // it would be too large to read: a new record, the old one is kept
+      try {
+        text = JSON.stringify({ ...d, later_dropped: undefined, ...capLater([...(Array.isArray(d.later) ? d.later : []), own], d.later_dropped) }, null, 2) + "\n";
+      } catch {} // nested too deep
+      if (!text || Buffer.byteLength(text) > MAX_STOP_BYTES) d = undefined; // it would be too large to read: a new record, the old one is kept
     }
     if (!d) text = JSON.stringify({ v: 1, type: "stet-stop", ...own }, null, 2) + "\n";
+    if (!sameEntry(entry, lst(file)) && i < STOP_TRIES) continue; // it changed while it was read
     if (!d && !("absent" in cur) && !(old.kept_file && lst(old.kept_file)?.ino === entry?.ino)) old = { ...old, ...keepOld(file) };
     if (i === STOP_TRIES && entry) rmSync(versionName(file, entry), { force: true }); // left by a stop that was killed
     let failed = writeStop(file, text, i < STOP_TRIES ? { entry } : undefined); // the last try always writes
