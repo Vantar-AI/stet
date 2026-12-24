@@ -529,7 +529,7 @@ function requestKeyStorageCheck(req: AgentRequest): void {
 }
 
 /** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. `mandate`: the file's bytes (mandateDocCheck). */
-export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: Buffer; days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
+export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: Buffer; days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void; serial?: string } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   requestKeyStorageCheck(req);
   requestMandateShapeCheck(req);
@@ -539,11 +539,10 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: B
   const issued = opts.issued ?? nowIso();
   const day = issued.slice(0, 10);
   const mandateEnd = opts.mandate ? mandateDocCheck(req, opts.mandate, day) : undefined;
-  const { sig: _s, ...reqBody } = req;
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
-    serial: `self_${sha(canonical(reqBody)).slice(0, 16)}`,
+    serial: opts.serial ?? `self_${randomBytes(8).toString("hex")}`,
     level: "self_declared" as const,
     ...certBody(req),
     checks: [],

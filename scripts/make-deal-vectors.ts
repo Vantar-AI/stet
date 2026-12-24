@@ -5,7 +5,7 @@ import { createPrivateKey, createPublicKey } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certSha, selfDeclare, type AgentCert } from "../src/agentcert";
+import { buildRequest, certSha, selfDeclare, type AgentCert, type AgentRequest } from "../src/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
 import { DEAL_TOOLS, dealBody, dealSha, draftOf, signedBody, type Deal, type DealCancel, type DealParty } from "../src/deal";
 import { canonical, keyFingerprint, publicPemOf, sealWith, sha, signWith } from "../src/keys";
@@ -22,6 +22,9 @@ const testKey = (name: string) => createPrivateKey({ key: Buffer.concat([Buffer.
 const person = testKey("person");
 const BOSS = "person:jane@buyer.example";
 
+/** A real serial is random. Here it must be the same in each run. */
+const fixedSerial = ({ sig: _s, ...body }: AgentRequest) => `self_${sha(canonical(body)).slice(0, 16)}`;
+
 function agent(n: string, mandate: object, days?: number) {
   const [root, key, domain] = [join(tmp, n), testKey(n), `${n}.example`];
   mkdirSync(join(root, ".stet", "keys"), { recursive: true, mode: 0o700 });
@@ -31,7 +34,7 @@ function agent(n: string, mandate: object, days?: number) {
   const mandateFile = join(root, "mandate.json");
   writeFileSync(mandateFile, JSON.stringify({ v: 1, type: "stet-mandate", agent: id, actions: ["place_order"], limits: [{ action: "place_order", max_per_action: "1000.00", max_per_day: "2000.00", currency: "USD" }], ...mandate, signed_by: `person:jane@${domain}` }));
   const req = buildRequest(root, { id, operator: `${n} (test)`, domain, mandateFile }, "2026-12-01T08:00:00.000Z");
-  return { key, id, cert: selfDeclare(root, req, { issued: "2026-12-01T08:00:00.000Z", ...(days ? { days } : {}) }) };
+  return { key, id, cert: selfDeclare(root, req, { serial: fixedSerial(req), issued: "2026-12-01T08:00:00.000Z", ...(days ? { days } : {}) }) };
 }
 type Agent = ReturnType<typeof agent>;
 const buyer = agent("buyer", { human_approval_over: "250.00 USD", approvers: [{ id: BOSS, key: publicPemOf(person) }] });

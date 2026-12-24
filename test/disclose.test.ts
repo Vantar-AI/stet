@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { buildRequest, certShapeProblems, selfDeclare, type AgentCert } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { verifyDeal } from "../src/deal";
+import { canonical, sha } from "../src/keys";
 import { applyDisclosures, hideFields, present, type Presentation } from "../src/disclose";
 import { acceptDeal, offerDeal } from "./helpers/deals";
 
@@ -33,7 +34,7 @@ function agent(id: string, domain: string, limit: string, hide: string[] = []) {
     writeFileSync(f, JSON.stringify(v));
     return f;
   };
-  return { dir, cert, disclosures, file };
+  return { dir, req, cert, disclosures, file };
 }
 
 const HIDE = ["mandate.summary.limits.place_order", "operator.responsible_person", "agent.purpose"];
@@ -117,4 +118,15 @@ test("review F2/F3: a bad disclosure fails the deal; a disclosure with non-base6
   expect(verifyDeal(deal, { certs: [p, seller.cert] }).reasons).toContain("bad_disclosure");
   expect(applyDisclosures(buyer.cert, [twisted]).problems[0]).toMatch(/base64url/);
   expect(verifyDeal(deal, { certs: [present(buyer.cert, buyer.disclosures, ["mandate.summary.limits.place_order"]), seller.cert] }).status).toBe("valid");
+});
+
+test("the serial of a self-declared certificate is random, and a certificate with an older serial still verifies", async () => {
+  const a = agent("agent:acme.example/buyer", "acme.example", "500.00", HIDE);
+  const { sig: _s, ...body } = a.req;
+  const old = `self_${sha(canonical(body)).slice(0, 16)}`;
+  const serials = [1, 2, 3].map(() => selfDeclare(a.dir, a.req, { hide: HIDE, onDisclosures: () => {} }).serial);
+  expect(new Set([a.cert.serial, ...serials, old]).size).toBe(5);
+  for (const s of serials) expect(s).toMatch(/^self_[0-9a-f]{16}$/);
+  const before = selfDeclare(a.dir, a.req, { hide: HIDE, onDisclosures: () => {}, serial: old });
+  expect((await verifyTarget(a.file("old.json", before), { offline: true })).results[0]!.status).toBe("self_declared");
 });
