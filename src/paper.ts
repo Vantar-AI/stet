@@ -7,6 +7,9 @@ import type { LedgerResult } from "./ledger";
 import { questionById } from "./questions";
 import { clean, joined, md, ours, say, type Shown } from "./show";
 
+/** The names of the two certified levels stay as they are. "Self-declared" is a statement, so it needs the language of the reader. */
+const labelText = (label: string | null | undefined, l: Lang) => (l === "de" ? (label ?? "").replace(/^Self-declared, not checked by Stet/, "Selbstauskunft, nicht von Stet geprüft") : (label ?? ""));
+
 export type Lang = "en" | "de";
 const w = {
   en: { who: "Who says so", proof: "Proof", answer: "Answer", question: "Question", next: "Next", fits: "fits the rule", not: "does not fit the rule", missing: "missing", by: "by", on: "on" },
@@ -19,7 +22,7 @@ const source = (f: Finding, l: Lang) => (f.source ? `${SOURCE_LABEL[f.source][l]
 /** For a terminal. */
 export function sheetText(s: AnswerSheet, l: Lang, rule?: RuleResult): Shown {
   const out: Shown[] = [];
-  out.push(s.agent ? say`${s.agent} · ${s.operator?.legal_name} · ${s.label ?? ""}` : ours(l === "de" ? "kein gültiges Zertifikat" : "no valid certificate"));
+  out.push(s.agent ? say`${s.agent} · ${s.operator?.legal_name} · ${labelText(s.label, l)}` : ours(l === "de" ? "kein gültiges Zertifikat" : "no valid certificate"));
   for (const n of s.notes) out.push(say`  ! ${n[l]}`);
   for (const r of s.rows) {
     out.push(say`${ours(mark[r.answer])} ${r.no}. ${ours(r.question[l])} ${ours(ANSWER_LABEL[r.answer][l].toUpperCase())}`);
@@ -51,7 +54,7 @@ export function summary(s: AnswerSheet, l: Lang, rule?: RuleResult): string[] {
   const out: string[] = [];
   if (!s.agent) return [l === "de" ? "Es gibt kein gültiges Zertifikat. Verlassen Sie sich nicht auf diesen Agenten." : "There is no valid certificate. Do not rely on this agent."];
   const name = clean(s.operator?.legal_name);
-  out.push(l === "de" ? `${name} betreibt den Agenten ${clean(s.agent)}. ${clean(s.label)}.` : `${name} runs the agent ${clean(s.agent)}. ${clean(s.label)}.`);
+  out.push(l === "de" ? `${name} betreibt den Agenten ${clean(s.agent)}. ${clean(labelText(s.label, "de"))}.` : `${name} runs the agent ${clean(s.agent)}. ${clean(s.label)}.`);
   if (rule) out.push(rule.fits ? (l === "de" ? `Der Agent erfüllt die Regel "${rule.rule}".` : `The agent fits the rule "${rule.rule}".`) : l === "de" ? `Der Agent erfüllt die Regel "${rule.rule}" nicht. Es fehlen die Fragen ${rule.missing.map((m) => m.no).join(", ")}.` : `The agent does not fit the rule "${rule.rule}". Missing: questions ${rule.missing.map((m) => m.no).join(", ")}.`);
   const limits = row("amounts_limited");
   if (limits.answer === "yes") out.push(`${l === "de" ? "Grenzen" : "Limits"}: ${clean(limits.findings.find((f) => f.answer === "yes")!.why[l])}.`);
@@ -62,6 +65,9 @@ export function summary(s: AnswerSheet, l: Lang, rule?: RuleResult): string[] {
 }
 
 const cell = (v: string) => md(v);
+// The agent holds the key of its receipts, so also a currency can be any text.
+const money = (x: { amount: string; currency: string }) => cell(`${x.amount} ${x.currency}`);
+const lines = (n: number[]) => (n.length ? `${n.slice(0, 20).join(", ")}${n.length > 20 ? `, … (+${n.length - 20})` : ""}` : "-");
 const table = (head: string[], rows: string[][]) => [`| ${head.join(" | ")} |`, `|${head.map(() => "---").join("|")}|`, ...rows.map((r) => `| ${r.join(" | ")} |`), ""];
 
 /** The working paper of an auditor. It is a list of evidence, and it says itself that it is no audit opinion. */
@@ -83,7 +89,7 @@ export function workingPaper(s: AnswerSheet, r: AuditReport, l: Lang, x: { rule?
     ...table(de ? ["Punkt", "Inhalt"] : ["Item", "Content"], [
       [de ? "Unternehmen" : "Company", cell(s.operator ? `${s.operator.legal_name}, ${s.operator.domain}` : blank)],
       ["Agent", cell(s.agent ?? blank)],
-      [de ? "Zertifikat" : "Certificate", cell(s.serial ? `${s.serial}, ${s.label ?? ""}` : blank)],
+      [de ? "Zertifikat" : "Certificate", cell(s.serial ? `${s.serial}, ${labelText(s.label, l)}` : blank)],
       [de ? "Erlaubte Handlungen" : "Allowed actions", cell(c?.mandate?.actions.join(", ") ?? blank)],
       [de ? "Betroffene Konten und Abschlussposten" : "Accounts and items of the financial statements", blank],
       [de ? "Quellen der Daten" : "Sources of the data", blank],
@@ -107,14 +113,19 @@ export function workingPaper(s: AnswerSheet, r: AuditReport, l: Lang, x: { rule?
     o.push(...table(de ? ["Ergebnis", "Anzahl"] : ["Result", "Number"], [
       [de ? "Zahlungen im Zeitraum" : "Payments in the period", String(g.payments)],
       [de ? "Zahlungen außerhalb des Zeitraums (nicht verglichen)" : "Payments outside the period (not compared)", String(g.outside_period)],
+      [de ? "Zeilen in der anderen Richtung (nicht verglichen)" : "Lines in the other direction (not compared)", String(g.left_out.other_direction)],
+      [de ? "Zeilen mit Betrag 0 (nicht verglichen)" : "Lines with the amount 0 (not compared)", String(g.left_out.zero)],
+      [de ? "Zeilen mit einem Umbruch in einer Zelle (bitte ansehen)" : "Lines with a line break inside a cell (please look at them)", String(g.left_out.line_breaks)],
       [de ? "Zugeordnet" : "Matched", String(g.matched.length)],
       [de ? "Zahlung ohne Beleg" : "Payment without a receipt", String(g.no_receipt.length)],
       [de ? "Beleg ohne Zahlung" : "Receipt without a payment", String(g.no_payment.length)],
+      [de ? "Belege mit Betrag, deren Handlung laut Mandat kein Geld bewegt (nicht verglichen)" : "Receipts with an amount whose action moves no money by the mandate (not compared)", String(g.other_actions.length)],
+      [de ? "Belege mit unlesbarem Betrag" : "Receipts with an amount that cannot be read", String(g.unreadable_receipts)],
       [de ? "Unklare Fälle" : "Cases that are not clear", String(g.not_clear.length)],
     ]));
-    if (g.no_receipt.length) o.push(de ? "### Zahlungen ohne Beleg" : "### Payments without a receipt", "", ...table(de ? ["Zeile", "Datum", "Betrag", "Verwendungszweck"] : ["Line", "Day", "Amount", "Reference"], g.no_receipt.slice(0, 200).map((p) => [String(p.row), p.date, `${p.amount} ${p.currency}`, cell(p.ref ?? "-")])));
-    if (g.no_payment.length) o.push(de ? "### Belege ohne Zahlung" : "### Receipts without a payment", "", ...table(de ? ["Protokollzeile", "Datum", "Betrag", "Handlung"] : ["Log line", "Day", "Amount", "Action"], g.no_payment.slice(0, 200).map((p) => [String(p.line), p.date, `${p.amount} ${p.currency}`, cell(p.action)])));
-    if (g.not_clear.length) o.push(de ? "### Unklare Fälle" : "### Cases that are not clear", "", ...table(de ? ["Zahlungen (Zeilen)", "Belege (Protokollzeilen)", "Betrag"] : ["Payments (lines)", "Receipts (log lines)", "Amount"], g.not_clear.slice(0, 200).map((n) => [n.payments.map((p) => p.row).slice(0, 20).join(", ") || "-", n.receipts.map((p) => p.line).slice(0, 20).join(", ") || "-", `${(n.payments[0] ?? n.receipts[0])!.amount} ${(n.payments[0] ?? n.receipts[0])!.currency}`])));
+    if (g.no_receipt.length) o.push(de ? "### Zahlungen ohne Beleg" : "### Payments without a receipt", "", ...table(de ? ["Zeile", "Datum", "Betrag", "Verwendungszweck"] : ["Line", "Day", "Amount", "Reference"], g.no_receipt.slice(0, 200).map((p) => [String(p.row), p.date, money(p), cell(p.ref ?? "-")])));
+    if (g.no_payment.length) o.push(de ? "### Belege ohne Zahlung" : "### Receipts without a payment", "", ...table(de ? ["Protokollzeile", "Datum", "Betrag", "Handlung"] : ["Log line", "Day", "Amount", "Action"], g.no_payment.slice(0, 200).map((p) => [String(p.line), p.date, money(p), cell(p.action)])));
+    if (g.not_clear.length) o.push(de ? "### Unklare Fälle" : "### Cases that are not clear", "", ...table(de ? ["Zahlungen (Zeilen)", "Belege (Protokollzeilen)", "Betrag"] : ["Payments (lines)", "Receipts (log lines)", "Amount"], g.not_clear.slice(0, 200).map((n) => [lines(n.payments.map((p) => p.row)), lines(n.receipts.map((p) => p.line)), money((n.payments[0] ?? n.receipts[0])!)])));
     if (Math.max(g.no_receipt.length, g.no_payment.length, g.not_clear.length) > 200) o.push(de ? "Jede Liste zeigt die ersten 200 Einträge. Alle stehen in der JSON-Ausgabe." : "Each list shows the first 200 entries. The JSON output has all of them.", "");
   }
   if (r.sample) {

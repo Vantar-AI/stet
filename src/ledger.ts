@@ -2,7 +2,7 @@
 // An auditor needs both directions: a payment without a receipt went around the log, and a receipt without a payment
 // did not happen or stands elsewhere. A pair is "matched" only when no other pair is possible. The rest is "not clear".
 import type { ActRow } from "./audit";
-import { AMOUNT_RE } from "./bounds";
+import { AMOUNT_RE, CURRENCY_RE } from "./bounds";
 import { canonical, sha } from "./keys";
 
 export interface LedgerMap {
@@ -34,23 +34,37 @@ export interface LedgerResult {
   days: number;
   payments: number; // in the period
   outside_period: number;
-  receipts: number; // receipts with an amount that ran or may have run
+  /** Lines of the file that are no payment here. Every one is counted: nothing disappears without a number. */
+  left_out: LeftOut;
+  receipts: number; // receipts of money actions that ran or may have run
+  other_actions: ReceiptRef[]; // they name an amount, but by the mandate their action moves no money: they cover no payment
+  unreadable_receipts: number; // the amount or the currency is not in the form of Stet
   matched: { payment: Payment; receipt: ReceiptRef; by: "amount_and_day" | "reference" }[];
   no_receipt: Payment[];
   no_payment: ReceiptRef[];
   not_clear: { payments: Payment[]; receipts: ReceiptRef[]; why: string }[];
 }
 
+export interface LeftOut {
+  other_direction: number; // only=negative or only=positive
+  zero: number;
+  line_breaks: number; // compared like the others, but a cell in quotes goes over several lines
+}
 export const MAX_LEDGER_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_LEDGER_DAYS = 3;
 const MAX_ROWS = 200_000;
 
+const separator = (s: string) => {
+  const head = /^[^\r\n]*/.exec(s.replace(/^\uFEFF/, ""))![0].replace(/"[^"]*"/g, "");
+  const count = (c: string) => head.split(c).length - 1;
+  return [";", "\t", ","].sort((a, b) => count(b) - count(a))[0]!;
+};
+
 /** CSV as spreadsheets write it: quotes, line breaks inside quotes, "," or ";" or a tab between the cells. */
 export function parseCsv(text: string): { row: number; cells: string[] }[] {
-  const s = text.replace(/^\uFEFF/, "");
-  const head = /^[^\r\n]*/.exec(s)![0].replace(/"[^"]*"/g, "");
-  const count = (c: string) => head.split(c).length - 1;
-  const sep = [";", "\t", ","].sort((a, b) => count(b) - count(a))[0]!;
+  // A single CR ends a line too: other programs read it so, and a payment behind it must not disappear.
+  const s = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const sep = separator(s);
   const out: { row: number; cells: string[] }[] = [];
   let [cells, cell, inQuotes, line, start] = [[] as string[], "", false, 1, 1];
   const endRow = () => {
@@ -71,7 +85,7 @@ export function parseCsv(text: string): { row: number; cells: string[] }[] {
     else if (c === "\n") {
       endRow();
       start = line;
-    } else if (c !== "\r") cell += c;
+    } else cell += c;
   }
   if (inQuotes) throw new Error(`a quote that opens in the line ${start} never closes`);
   if (cell !== "" || cells.length) endRow();
@@ -138,7 +152,17 @@ export function readDate(v: string): string {
   return day!;
 }
 
-export function readPayments(text: string, m: LedgerMap): Payment[] {
+const reads = (f: () => unknown) => {
+  try {
+    f();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const readPayments = (text: string, m: LedgerMap): Payment[] => readLedger(text, m).payments;
+export function readLedger(text: string, m: LedgerMap): { payments: Payment[]; left_out: LeftOut } {
   const rows = parseCsv(text);
   if (!rows.length) throw new Error("the file is empty");
   const head = rows[0]!.cells.map((c) => c.trim());
@@ -157,8 +181,15 @@ export function readPayments(text: string, m: LedgerMap): Payment[] {
   if (c < 0 && !/^[A-Z]{3}$/.test(m.currency)) need(m.currency);
   const r = m.ref ? need(m.ref) : -1;
   const out: (Payment & { negative: boolean })[] = [];
+  const sep = separator(text);
+  let line_breaks = 0;
   for (const { row, cells } of rows.slice(1)) {
     try {
+      if (cells.slice(head.length).some((x) => x.trim() !== "")) throw new Error(`it has ${cells.length} cells, the first line has ${head.length}: a payment could hide there`);
+      const more = cells.flatMap((x) => x.split("\n").slice(1));
+      if (more.length) line_breaks++;
+      // A quote that swallows the next line hides a payment, and it is still a correct CSV file.
+      if (more.some((x) => { const v = x.split(sep); return v.some((d) => reads(() => readDate(d))) && v.some((a) => /\d/.test(a) && !reads(() => readDate(a)) && reads(() => readAmount(a, m.decimal ?? "."))); })) throw new Error("a cell in quotes goes over several lines, and one of them looks like a payment. Correct the quotes in the file");
       const { amount, negative } = readAmount(cells[a] ?? "", m.decimal);
       const currency = c < 0 ? m.currency : (cells[c] ?? "").trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(currency)) throw new Error(`"${currency}" is not a currency code`);
@@ -170,7 +201,8 @@ export function readPayments(text: string, m: LedgerMap): Payment[] {
   }
   const counted = out.filter((p) => p.amount !== "0");
   if (!m.only && counted.some((p) => p.negative) && counted.some((p) => !p.negative)) throw new Error("the file has amounts with and without a minus: add only=negative or only=positive to --map, for the payments that go out");
-  return counted.filter((p) => !m.only || p.negative === (m.only === "negative")).map(({ negative: _n, ...p }) => p);
+  const payments = counted.filter((p) => !m.only || p.negative === (m.only === "negative")).map(({ negative: _n, ...p }) => p);
+  return { payments, left_out: { other_direction: counted.length - payments.length, zero: out.length - counted.length, line_breaks } };
 }
 
 /** Arguments of calls that the company exports ({"id","args"} per line). They count only when their hash is in the receipt. */
@@ -235,18 +267,25 @@ function mostPairs(edges: number[][], receipts: number): number {
   return edges.reduce((n, _e, p) => n + (place(p) ? 1 : 0), 0);
 }
 
-/** `acts` must also hold the acts of the days around the period (LEDGER_EDGE days before and after). */
+/**
+ * `money`: the actions that move money by the mandate. Only their receipts can cover a payment: else a call that only
+ * reads an invoice could cover one. Without a mandate every receipt with an amount takes part, and answers.ts says no "yes".
+ * `acts` must also hold the acts of the days around the period (LEDGER_EDGE days before and after).
+ */
 export const LEDGER_EDGE = 32;
-export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string; to: string; days?: number; fileSha256: string; args?: Map<string, string[]> }): LedgerResult {
+export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string; to: string; days?: number; fileSha256: string; args?: Map<string, string[]>; money?: ReadonlySet<string>; leftOut?: LeftOut }): LedgerResult {
   const window = o.days ?? DEFAULT_LEDGER_DAYS;
   const inPeriod = (d: string) => d >= o.from && d <= o.to;
   // Payments and receipts just outside the period take part, so that each finds its partner. They are not reported.
   const payments = all.filter((p) => days(p.date, o.from) <= window + 1 && days(o.to, p.date) <= window + 1);
   const counted = payments.filter((p) => inPeriod(p.date));
-  const receipts: ReceiptRef[] = acts
-    .filter((x) => x.amount !== undefined && x.currency !== undefined && AMOUNT_RE.test(x.amount) && x.outcome !== "blocked" && !x.drill && x.signed_by !== "none")
+  const ran = acts.filter((x) => (x.amount !== undefined || x.currency !== undefined) && x.outcome !== "blocked" && !x.drill && x.signed_by !== "none");
+  const readable = ran.filter((x) => AMOUNT_RE.test(x.amount ?? "") && CURRENCY_RE.test(x.currency ?? ""));
+  const all_receipts: ReceiptRef[] = readable
     .map((x) => ({ id: x.id, line: x.index, date: x.ts.slice(0, 10), amount: trimmed(x.amount!), currency: x.currency!, action: x.action, ...(x.outcome === "error" ? { failed: true as const } : {}) }));
-  const res: LedgerResult = { file_sha256: o.fileSha256, days: window, payments: counted.length, outside_period: all.length - counted.length, receipts: receipts.filter((r) => !r.failed && inPeriod(r.date)).length, matched: [], no_receipt: [], no_payment: [], not_clear: [] };
+  const moves = (r: ReceiptRef) => !o.money || o.money.has(r.action);
+  const receipts = all_receipts.filter(moves);
+  const res: LedgerResult = { file_sha256: o.fileSha256, days: window, payments: counted.length, outside_period: all.length - counted.length, left_out: o.leftOut ?? { other_direction: 0, zero: 0, line_breaks: 0 }, other_actions: all_receipts.filter((r) => !moves(r) && inPeriod(r.date)), unreadable_receipts: ran.filter((x) => !readable.includes(x) && inPeriod(x.ts.slice(0, 10))).length, receipts: receipts.filter((r) => !r.failed && inPeriod(r.date)).length, matched: [], no_receipt: [], no_payment: [], not_clear: [] };
   const usedP = new Set<Payment>();
   const usedR = new Set<ReceiptRef>();
   const near = (p: Payment, r: ReceiptRef) => days(r.date, p.date) >= -1 && days(r.date, p.date) <= window;

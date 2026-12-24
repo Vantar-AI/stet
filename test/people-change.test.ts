@@ -1,7 +1,7 @@
 // People change (plan-people-and-keys.md, step 2): a new key, a person who leaves, a stolen key. The holder of an old
 // key writes the dates in its signatures, so only the listed signatures count, never "signed before".
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "yaml";
@@ -195,4 +195,22 @@ describe("the file", () => {
       expect(cli(["person", ...c], { STET_AGENT: "agent:example.com/x" })).toMatchObject({ code: 2, json: { error: { code: "PERSON_ONLY" } } });
     expect(readFileSync(people(), "utf8")).toBe(before);
   });
+});
+
+// Independent review of 0.26: whoever writes in the folder must not be able to hold up a revocation without a word.
+test("a pipe, a folder or a lock from the future at the place of the lock: an error with the path, or taken over", () => {
+  const lock = join(root, ".stet", "people.lock");
+  const go = () => cli(["person", "revoke", BOB]);
+  for (const make of [() => Bun.spawnSync(["mkfifo", lock]), () => mkdirSync(lock), () => mkdirSync(`${lock}.break`)]) {
+    make();
+    const t = Date.now();
+    const r = go();
+    expect([r.code, r.out.includes("is not a normal file"), Date.now() - t < 5000]).toEqual([2, true, true]);
+    rmSync(lock, { recursive: true, force: true });
+    rmSync(`${lock}.break`, { recursive: true, force: true });
+  }
+  writeFileSync(lock, "1 1 x");
+  utimesSync(lock, new Date("2099-01-01"), new Date("2099-01-01"));
+  const r = go();
+  expect(`${r.code} ${r.out}`).toStartWith("0 ");
 });

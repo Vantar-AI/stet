@@ -3,7 +3,7 @@
 import { keepEnv } from "./helpers/env";
 keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { answerSheet, type AnswerInput, type Finding } from "../src/answers";
@@ -13,14 +13,14 @@ import type { CertCheck } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { applyRule, ruleProblems, RULES, type BuyerRule } from "../src/buyrule";
 import { addKey } from "../src/evidence";
-import { delegate, statePaths } from "../src/issuer";
+import { delegate, refreshRevocations, revokeKey, statePaths } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, signWith } from "../src/keys";
 import { signMandate } from "../src/mandatesig";
 import { summary } from "../src/paper";
 import { addPerson } from "../src/people";
 import { QUESTION_IDS, QUESTIONS } from "../src/questions";
 import { writeReceipt } from "../src/receipts";
-import { makeSheet } from "../src/sheet";
+import { makeSheet, signedAnswers } from "../src/sheet";
 import { buildRequest, issueIntoState, selfDeclare, type Check } from "./helpers/agentcert";
 
 const ON = "2026-12-10";
@@ -105,6 +105,10 @@ test("the same facts in a self-declared certificate are only the word of the com
   const s = answerSheet({ on: ON, cert: await verify(f) });
   for (const r of s.rows) for (const x of r.findings) expect([r.id, x.source === undefined || x.source === "company"]).toEqual([r.id, true]);
   expect(applyRule(s, RULES.payments!).fits).toBe(false);
+  // A German reader gets the label in German too.
+  expect(summary(s, "de").join(" ")).toContain("Selbstauskunft, nicht von Stet geprüft.");
+  expect(summary(s, "de").join(" ")).not.toContain("Self-declared");
+  expect(summary(s, "en").join(" ")).toContain("Self-declared, not checked by Stet.");
 });
 
 test("a certificate that does not count answers nothing: changed, expired, foreign root", async () => {
@@ -263,6 +267,67 @@ test("the auditors of the rule count, and a file from the reader is enough for i
   process.env.STET_TODAY = ON;
   expect((await go(rule)).rule!.fits).toBe(false);
   expect((await go({ ...rule, auditors: ["wp.example"] })).rule!.fits).toBe(true);
+});
+
+// ---------- independent review of 0.26 ----------
+
+test("an issuing key that the root revoked does not speak for Stet, also with an older issuer document", async () => {
+  const second = generateEd25519();
+  delegate(state, priv(root), { publicPem: second.publicPem, role: "issuing", keyId: "iss-2", validFrom: "2026-01-01", validUntil: "2027-12-31", ts: "2026-11-02T00:00:00.000Z" });
+  const checks: Check[] = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, ...(id === "mandate_signed" ? { key_sha256: keyFingerprint(jane.publicPem) } : {}) }));
+  const f = join(tmp, "by-2.json");
+  writeFileSync(f, JSON.stringify(issueIntoState(state, setup(), { level: "verified", checks, priv: priv(second) })));
+  const old = join(tmp, "issuer-old.json");
+  copyFileSync(p().issuer, old);
+  const before = await verify(f);
+  const d = signed(before, "stet", issuing, REVIEW, "iss-1");
+  expect(checkAnswers(d, ctx(before)).findings).toHaveLength(1);
+  revokeKey(state, priv(root), "iss-1", "key_compromise", "2026-12-07T00:00:00.000Z");
+  refreshRevocations(state, priv(second), "2026-12-07T01:00:00.000Z", 24 * 7, { rebuildFromLog: true });
+  const cert = await verify(f, { issuerFile: old });
+  expect(cert.valid).toBe(true); // the certificate itself is of the good key
+  expect(checkAnswers(d, ctx(cert))).toMatchObject({ findings: [], problem: expect.stringContaining("iss-1") });
+});
+
+test("a signed yes ends with the time that the question names, for the signer and for the reader", async () => {
+  const cert = await verify();
+  const old: SignedAnswer[] = [{ id: "stop_tested", answer: "yes", on: "2026-01-10" }];
+  expect(() => signed(cert, "org:wp.example", auditor, old)).toThrow("more than 90 days");
+  // A signer with a program of their own: the reader does not count it either.
+  const d = resign(signed(cert, "org:wp.example", auditor), { answers: old }, auditor);
+  const r = checkAnswers(d, ctx(cert, { auditors: ["wp.example"] }));
+  const s = answerSheet({ on: ON, cert, signed: r.findings });
+  expect(row(s, "stop_tested").answer).toBe("not_checked");
+  expect(applyRule(s, { v: 1, type: "stet-rule", name: "r", need: [{ id: "stop_tested", accept: ["independent"] }] }).fits).toBe(false);
+});
+
+test("an approval over an amount that no call can reach is a no", async () => {
+  const f = join(tmp, "never.json");
+  for (const [over, answer] of [["999999999 EUR", "no"], ["500 EUR", "no"], ["499.99 EUR", "yes"], ["250 USD", "yes"]] as const) {
+    writeFileSync(f, JSON.stringify(own({ ...MANDATE(), human_approval_over: over })));
+    expect([over, row(answerSheet({ on: ON, cert: await verify(f) }), "person_approves").answer]).toEqual([over, answer]);
+  }
+});
+
+test("a company that the reader did not name takes no question off the list, and its address is not asked", async () => {
+  const cert = await verify();
+  const d = signed(cert, "org:wp.example", auditor, [{ id: "log_complete", answer: "does_not_apply", on: "2026-12-05" }]);
+  const go = (auditors?: string[]) => answerSheet({ on: ON, cert, signed: checkAnswers(d, ctx(cert, { auditors })).findings });
+  expect([row(go(), "log_complete").answer, row(go(["wp.example"]), "log_complete").answer]).toEqual(["not_checked", "does_not_apply"]);
+  const f = join(tmp, "wp.json");
+  writeFileSync(f, JSON.stringify(d));
+  const asked: string[] = [];
+  const net = (auditors?: string[]) => signedAnswers(cert, { files: [f], on: ON, auditors, answersUrl: () => "http://127.0.0.1:9/none", keysAt: (x) => (asked.push(x), "http://127.0.0.1:9/none") });
+  expect((await net()).notes.map((n) => n.en).join()).toContain("--auditors wp.example");
+  expect(asked).toEqual([]);
+  await net(["wp.example"]);
+  expect(asked).toEqual(["wp.example"]);
+});
+
+test("without a revocation list the answers say so", async () => {
+  const s = answerSheet({ on: ON, cert: await verify(file, { revokedFile: undefined }) });
+  expect(s.notes.map((n) => n.en).join()).toContain("revoked");
+  expect(answerSheet({ on: ON, cert: await verify() }).notes.map((n) => n.en).join()).not.toContain("no revocation list");
 });
 
 // ---------- the list, the summary, the draft of a model ----------

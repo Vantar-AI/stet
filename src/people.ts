@@ -141,7 +141,7 @@ function changePeople<T>(root: string, change: (o: Opened) => T): T {
     const near = join(stetDir(root), "people.lock");
     makeDir(root, stetDir(root));
     refuseLinks(root, near);
-    const mineNear = takeLock(near, `${busy}. If that lasts, look who made ${near}`);
+    const mineNear = takeLock(near, `${busy}. If that lasts, look who made ${near} or ${near}.break`);
     try {
       return change(openPeople(root));
     } finally {

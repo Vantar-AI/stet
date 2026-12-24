@@ -10,7 +10,7 @@ import { certCheckFacts, certSha, type CertCheck } from "./agentcert";
 import { EVIDENCE_DOMAIN_RE, keysDocProblems, operatorControlled, registrableDomain, type EvidenceKeys } from "./evidence";
 import { signedByTrusted } from "./issuer";
 import { canonical, keyFingerprint, publicPemOf, sha, signWith, verifyWith, type SigningKey } from "./keys";
-import { QUESTION_IDS, questionsRef } from "./questions";
+import { QUESTION_IDS, questionById, questionsRef } from "./questions";
 import { addDays } from "./spec";
 import { DEFAULT_REGISTRY } from "./trust";
 
@@ -103,6 +103,10 @@ export function draftAnswers(i: { cert: CertCheck; signer: string; keyId?: strin
     JSON.stringify({ v: 1, type: "stet-answers", subject: { agent: f.cert.agent.id, cert_sha256: certSha(f.cert) }, questions: questionsRef(), signer: i.signer, key_id: i.keyId, answers: i.answers, issued, expires: i.expires ?? end, key_sha256: keyFingerprint(i.publicPem) }),
   ) as Omit<AnswersDoc, "sig">;
   const p = answersProblems({ ...body, sig: "" });
+  for (const a of body.answers ?? []) {
+    const max = questionById(a.id)?.max_age_days;
+    if (a.answer === "yes" && max !== undefined && day(a.on) && a.on < addDays(issued.slice(0, 10), -max)) p.push(`${a.id}: the check of ${a.on} is more than ${max} days ago, so it is no yes to this question`);
+  }
   if (body.expires > f.cert.expires) p.push(`the certificate ends on ${f.cert.expires}: answers cannot live longer`);
   if (p.length) throw new Error(p.join("; "));
   return body;
@@ -139,7 +143,7 @@ export function checkAnswers(v: unknown, c: AnswersContext): { problem?: string;
   let source: Finding["source"];
   if (d.signer === "stet") {
     // Only an issuing key. A status key signs lists, and a licensed auditor signs with the key of their own domain.
-    const why = signedByTrusted(d, d.key_id!, f.issuer, f.roots, { roles: ["issuing"], on: d.issued.slice(0, 10) });
+    const why = signedByTrusted(d, d.key_id!, f.issuer, f.roots, { roles: ["issuing"], on: d.issued.slice(0, 10), stops: f.stops });
     if (why) return none(why, d.signer);
     source = "stet";
   } else if (d.signer.startsWith("person:")) {

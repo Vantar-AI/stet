@@ -2,10 +2,10 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { certCheckFacts, requestPath, selfDeclare, type AgentRequest, type CertCheck } from "./agentcert";
+import { certCheckFacts, certSha, requestPath, selfDeclare, type AgentRequest, type CertCheck } from "./agentcert";
 import { verifyDocument, type AgentVerifyOptions } from "./agentverify";
 import { checkHead, readHead } from "./anchor";
-import { answerSheet, type AnswerInput, type AnswerSheet, type Finding, type Text } from "./answers";
+import { answerSheet, logIsOf, type AnswerInput, type AnswerSheet, type Finding, type Text } from "./answers";
 import { checkAnswers, MAX_ANSWER_DOCS, MAX_NOTE, type SignedAnswer } from "./answersdoc";
 import { buildAuditReport, type AuditReport } from "./audit";
 import { applyRule, RULES, ruleProblems, type BuyerRule, type RuleResult } from "./buyrule";
@@ -68,6 +68,9 @@ export async function signedAnswers(cert: CertCheck | undefined, o: SignedOption
   const domains = new Set(docs.map((d) => (d.doc as { signer?: unknown } | null)?.signer).filter((s): s is string => typeof s === "string" && /^org:[a-z0-9.-]{4,253}$/.test(s)).map((s) => s.slice(4)));
   await Promise.all(
     [...domains].filter((d) => !keys.has(d) && !operatorControlled(d, domain)).map(async (d) => {
+      // The file of the company names this domain. Only a domain that the reader named is asked: else the company
+      // would choose the addresses that a buyer's machine calls.
+      if (!o.auditors?.includes(d)) return void keysErrors.set(d, `you did not name this company. If you trust it: --auditors ${d}`);
       if (o.offline) return void keysErrors.set(d, "offline");
       try {
         const text = await readText((o.keysAt ?? keysUrl)(d), { publicOnly: !o.keysAt, max: 256 * 1024, timeoutMs: 10_000, headers: { accept: "application/json" } });
@@ -102,27 +105,60 @@ export function logInput(report: AuditReport, lines: string[], cert: CertCheck |
   return { report, cert, facts: evidenceFacts({ report, totalLines: lines.length, all: parsed, period: inPeriod, cert, stopFile: false }) };
 }
 
+/** What `--answers-draft` writes: it names its certificate, so nobody signs it for another one by mistake. */
+export interface RecordsDraft {
+  agent: string;
+  cert_sha256: string;
+  answers: SignedAnswer[];
+}
 /** The answers that were calculated from the log, for the person who calculated them to sign. */
-export function draftFromRecords(sheet: AnswerSheet, report: AuditReport): SignedAnswer[] {
+export function draftFromRecords(sheet: AnswerSheet, report: AuditReport, cert: CertCheck | undefined, log: AnswerInput["log"]): RecordsDraft {
+  if (!cert || !logIsOf(cert, log)) throw new Error("the log does not belong to this certificate as a whole, or a signature in it fails: there is nothing to sign about this agent. The report names the lines");
+  const c = certCheckFacts(cert)!.cert;
   const head = report.log.head?.last_sha256;
-  return sheet.rows.flatMap((row) => {
+  const answers = sheet.rows.flatMap((row) => {
     const f = row.findings.find((x) => x.source === "records" && (x.answer === "yes" || x.answer === "no"));
     // One "no" of any other source stays a "no" of that source: this is only what the log shows.
     if (!f) return [];
     const proof = [...(f.proof ?? []), ...(head ? [head] : [])];
     return [{ id: row.id, answer: f.answer as "yes" | "no", on: f.on ?? sheet.on, note: `${report.period.from} to ${report.period.to}: ${f.why.en}`.slice(0, MAX_NOTE), ...(proof.length ? { proof } : {}) }];
   });
+  if (!answers.length) throw new Error("the log gives no answer to sign");
+  return { agent: c.agent.id, cert_sha256: certSha(c), answers };
+}
+/** The file for `stet answers sign`: a list, or a draft that names its certificate. */
+export function answersToSign(doc: unknown, cert: CertCheck): SignedAnswer[] {
+  if (Array.isArray(doc)) return doc as SignedAnswer[];
+  const d = doc as Partial<RecordsDraft> | null;
+  if (!d || typeof d !== "object" || !Array.isArray(d.answers) || Object.keys(d).some((k) => !["agent", "cert_sha256", "answers"].includes(k))) throw new Error("the file must be a list of answers, or what --answers-draft wrote");
+  const c = certCheckFacts(cert)!.cert;
+  if (d.cert_sha256 !== certSha(c) || d.agent !== c.agent.id) throw new Error(`these answers were calculated for another certificate (${typeof d.agent === "string" ? d.agent : "no agent"}), not for this one of ${c.agent.id}`);
+  return d.answers;
 }
 
 export interface SheetResult {
   sheet: AnswerSheet;
   rule?: RuleResult;
 }
-export async function makeSheet(i: { on: string; cert?: CertCheck; log?: AnswerInput["log"]; ledger?: LedgerResult; notes?: Text[]; rule?: BuyerRule; signed: Omit<SignedOptions, "on"> }): Promise<SheetResult> {
+export async function makeSheet(i: { on: string; cert?: CertCheck; log?: AnswerInput["log"]; ledger?: LedgerResult; notes?: Text[]; rule?: BuyerRule; forOthers?: boolean; signed: Omit<SignedOptions, "on"> }): Promise<SheetResult> {
   const s = await signedAnswers(i.cert, { ...i.signed, on: i.on, auditors: [...(i.signed.auditors ?? []), ...(i.rule?.auditors ?? [])] });
   const sheet = answerSheet({ on: i.on, cert: i.cert, log: i.log, ledger: i.ledger, signed: s.signed, notes: [...(i.notes ?? []), ...s.notes] });
-  return { sheet, ...(i.rule ? { rule: applyRule(sheet, i.rule) } : {}) };
+  if (!i.rule) return { sheet };
+  return { sheet, rule: i.forOthers ? asOthersSee(sheet, answerSheet({ on: i.on, cert: i.cert, signed: s.signed }), i.rule) : applyRule(sheet, i.rule) };
 }
+
+/** `stet ready`: a buyer has no log, so what only the own log shows does not meet a rule. A "no" in the own log still counts. */
+function asOthersSee(own: AnswerSheet, others: AnswerSheet, rule: BuyerRule): RuleResult {
+  const r = applyRule(others, rule);
+  const mine = (id: string) => own.rows.find((x) => x.id === id)!;
+  const bad = r.met.map(mine).filter((x) => x.answer === "no");
+  const missing = [
+    ...r.missing.map((m) => (mine(m.id).findings.some((f) => f.source === "records" && f.answer === "yes") && others.rows.find((x) => x.id === m.id)!.answer !== "no" ? { ...m, why: ONLY_LOG } : m)),
+    ...bad.map((x) => ({ id: x.id, no: x.no, question: x.question, why: x.findings.find((f) => f.answer === "no")!.why })),
+  ].sort((a, b) => a.no - b.no);
+  return { ...r, fits: missing.length === 0, met: r.met.filter((id) => !bad.some((x) => x.id === id)), missing };
+}
+const ONLY_LOG: Text = { en: "your log shows it, but others do not see your log: Stet or an auditor calculates it and signs", de: "Ihr Protokoll zeigt es, aber andere sehen Ihr Protokoll nicht: Stet oder ein Prüfer rechnet es nach und unterschreibt" };
 
 export interface ReadyResult extends SheetResult {
   certificate: "stet" | "self_declared" | "draft" | "none";
@@ -176,7 +212,7 @@ export async function ready(root: string, o: { rule?: BuyerRule; offline?: boole
     need(!!req.mandate?.signature, "the signature of the mandate: stet mandate sign, then stet agent init again", "die Unterschrift unter dem Mandat: stet mandate sign, dann stet agent init wiederholen");
   }
   need(!lines.length || !!log?.facts.log_verified, "a receipt log without problems: stet receipts verify", "ein Protokoll ohne Fehler: stet receipts verify");
-  const s = await makeSheet({ on, cert, log, notes, rule: o.rule, signed: { ...o.signed, offline: o.offline } });
+  const s = await makeSheet({ on, cert, log, notes, rule: o.rule, forOthers: true, signed: { ...o.signed, offline: o.offline } });
   return { ...s, certificate, order: { ready: missing.length === 0, missing } };
 }
 

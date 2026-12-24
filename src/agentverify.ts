@@ -448,9 +448,9 @@ export async function verifyDocument(doc: unknown, opts: AgentVerifyOptions = {}
  * withdraws a statement only by its keys file, so blocking that file must not help. And a receipt log that does not
  * have the last receipt which the certificate names: a log of the gateway that was started again looks like that.
  */
-export function applyStrict(report: AgentVerifyReport): AgentVerifyReport {
+export function applyStrict(report: AgentVerifyReport, what = /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/): AgentVerifyReport {
   for (const r of report.results) {
-    const unchecked = r.warnings.filter((w) => /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/.test(w));
+    const unchecked = r.warnings.filter((w) => what.test(w));
     if (!unchecked.length) continue;
     r.valid = false;
     r.label = null;

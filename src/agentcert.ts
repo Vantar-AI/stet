@@ -31,6 +31,7 @@ import {
   loadIssuer,
   loadRevocations,
   logKeyStops,
+  type KeyStops,
   isStopped,
   refuseLater,
   revokeLineCounts,
@@ -1176,6 +1177,7 @@ export interface CertCheckFacts {
   cert: AgentCert; // since 0.26 (answers.ts): the certificate that was checked, as given. Nothing in it is trusted before the fields above say so
   issuer?: IssuerDoc; // since 0.26: the issuer document and the roots of this check, to judge an answer that Stet signed
   roots: string[];
+  stops: KeyStops; // the keys that the root stopped, from the log of this check: an older issuer document does not bring one back
 }
 const CHECK_FACTS = new WeakMap<CertCheck, CertCheckFacts>();
 export const certCheckFacts = (c: CertCheck): CertCheckFacts | undefined => CHECK_FACTS.get(c);
@@ -1554,6 +1556,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     cert,
     issuer: o.issuer,
     roots: o.roots,
+    stops: logKeyStops(o.log, o.issuer, o.roots, o.seen?.keyLines),
   };
   const withFacts = (c: CertCheck): CertCheck => {
     CHECK_FACTS.set(c, facts);
@@ -1651,7 +1654,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Since 0.24 a revoked key is learned from the log too: an older issuer document does not bring it back. Every
   // certificate of a revoked key fails, whatever the reason: its key holder writes `issued`, so "signed before the
   // revocation" is not provable from the certificate.
-  const stops = logKeyStops(o.log, o.issuer, o.roots, o.seen?.keyLines);
+  const stops = facts.stops;
   const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10), roles: CERT_ROLES, stops });
   if (!key.ok) add("untrusted_issuer", key.why);
   const pub = key.ok ? key.key.public_key : key.key?.public_key;

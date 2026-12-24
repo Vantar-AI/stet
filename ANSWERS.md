@@ -35,11 +35,11 @@ The questions follow what auditors and standards ask (IDW PS 861, IDW PH 9.315DE
 
 ```bash
 stet ready                       # the 16 answers from this folder, and what closes each gap
-stet ready --rule payments       # and: would a buyer with this rule accept the agent
+stet ready --rule payments       # and: what a buyer with this rule would still miss
 stet ready --lang de
 ```
 
-It reads the certificate, or the request when there is no certificate yet, the receipts of the last 90 days and the signed answers of the company. It writes nothing. It also says if everything for the level Verified is there.
+It reads the certificate, or the request when there is no certificate yet, the receipts of the last 90 days and the signed answers of the company. It writes nothing. The rule is judged as a buyer sees the agent, without your log: what only your log shows is missing there until Stet or an auditor signs it. It also says if everything for the level Verified is there.
 
 ## A buyer: rules
 
@@ -65,7 +65,9 @@ Exit 0 only when the certificate is valid **and** the rule is met. `payments`, `
 ```
 
 - `accept`: whose word is enough for this question.
-- `max_age_days`: the answer must have a date, and not be older.
+- `max_age_days`: the answer must have a date, and not be older. A signed "yes" to questions 11 and 15 ends after 90 and 92 days also without it, because the question names that time.
+- With a rule, a certificate counts only when its revocation was looked up. Offline without a revocation list the rule is not met.
+- `--rule` and `--require` are the same flag, in `ready`, `agent verify` and `report --audit`.
 - `auditors`: domains whose signed answers count as `independent` for you. Nobody else can put a domain there.
 - An unknown question, source or field is an error (exit 2), never a rule that is met. One `no` of any source fails the point.
 
@@ -87,11 +89,11 @@ stet answers sign answers.json --by person:jane@acme.example --key jane.pem
 |---|---|---|
 | `person:<email>` | the key that signed the mandate in the certificate, by the same person | `company` |
 | `stet` | an issuing key, delegated by the Stet root (`--key-id`) | `stet` |
-| `org:<domain>` | a key in `https://<domain>/.well-known/stet-evidence-keys.json`. Not a domain of the company, not a domain of Stet | `independent` when the reader names the domain, else `other` |
+| `org:<domain>` | a key in `https://<domain>/.well-known/stet-evidence-keys.json`. Not a domain of the company, not a domain of Stet | `independent` when the reader names the domain. Else `other`, and only when the reader gives the keys with `--evidence-keys`: Stet asks no address that only the company chose |
 
 The file ([schema](schema/answers.v1.schema.json)) names the certificate by its hash, lives at most 90 days, and never longer than the certificate. It stands beside the certificate, so the format of the certificate does not change and older verifiers go on.
 
-The company publishes its answers as a list at `https://<its domain>/.well-known/stet-answers.json`. `stet agent verify --require` reads it for a valid Stet certificate. For a self-declared certificate Stet asks no address, and you pass the file with `--answers`.
+The company publishes its answers as a list at `https://<its domain>/.well-known/stet-answers.json`. `stet agent verify --require` reads it for a valid Stet certificate. For a self-declared certificate Stet does not ask the company's domain: you pass the file with `--answers`. The keys of another company are read from its domain only when you name it (`--auditors`, or `auditors` in your rule).
 
 A signed answer is a promise of the signer about facts. Stet checks who signed, not whether it is true.
 
@@ -115,3 +117,5 @@ A document can hold text that gives orders to the model. So a proposal counts on
 - The answers about the log hold only for what is in the log. Question 10 is the one that finds what is missing, and only with the books of the company.
 - "The company is known" is what Stet checked on the day of the certificate.
 - The names of approvers and their keys come from the mandate. That two keys belong to two people is a statement of the company.
+- The company chooses which signed answers it publishes. An auditor who later signs a "no" must tell the buyers: the company can leave that file out. Ask the auditor when it matters.
+- A signer cannot take a signed answer back. It ends with its last day (at most 90 days), with the certificate, or when the signer takes the key off its domain.

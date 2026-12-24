@@ -129,12 +129,75 @@ test("a bank file: the payment that went around the log is named, exit 1, and st
 test("what the log shows becomes a list that an auditor can sign", () => {
   const f = join(tmp, "from-log.json");
   audit("--answers-draft", f);
-  const rows = JSON.parse(readFileSync(f, "utf8"));
+  const draft = JSON.parse(readFileSync(f, "utf8"));
+  const rows = draft.answers;
+  expect(draft.agent).toBe(AGENT);
   expect(rows.map((r: any) => r.id)).toContain("stop_tested");
   for (const r of rows) expect([r.id, ["yes", "no"].includes(r.answer), r.note.startsWith(DAY)]).toEqual([r.id, true, true]);
   const out = join(tmp, "firm.json");
   const r = run("answers", "sign", f, "--root", op, "--by", "org:firm.example", "--cert", cert(), "--key", join(tmp, "ben", "person.pem"), "--out", out);
   expect([r.code, r.err.includes("org:firm.example")]).toEqual([0, true]);
+});
+
+test("review of 0.26: the log of another agent gives no yes, and its draft is not signed for this certificate", () => {
+  const other = join(tmp, "other");
+  mkdirSync(other);
+  ok("init", "--root", other);
+  ok("act", "record", "--root", other, "--agent", "agent:b.example/x", "--action", "payment.send", "--amount", "100.00", "--currency", "EUR", "--decision", "allow", "--outcome", "ok");
+  const bank = join(tmp, "b.csv");
+  writeFileSync(bank, `date;amount\n${DAY};100.00\n`);
+  const base = ["report", "--audit", "--root", other, "--from", DAY, "--to", DAY, "--offline", "--ledger", bank, "--map", "date=date,amount=amount,currency=EUR", "--questions"];
+  const r = run(...base, "--cert", cert());
+  expect([r.code, ...["log_complete", "stop_tested", "log_unchanged", "inside_limits"].map((id) => answer(r.json.answers, id).answer)]).toEqual([1, "not_checked", "not_checked", "not_checked", "no"]);
+  expect(r.json.answers.rows.filter((x: any) => x.answer === "yes" && x.findings.some((f: any) => f.source === "records"))).toEqual([]);
+  expect(answer(run(...base).json.answers, "log_complete").answer).toBe("not_checked"); // no certificate: nobody knows what moves money
+  const f = join(tmp, "foreign.json");
+  for (const x of [[], ["--cert", cert()]]) expect([x.length, run(...base, ...x, "--answers-draft", f).code, existsSync(f)]).toEqual([x.length, 2, false]);
+  const mine = join(tmp, "mine.json");
+  expect(audit("--answers-draft", mine).code).toBe(0);
+  writeFileSync(mine, JSON.stringify({ ...JSON.parse(readFileSync(mine, "utf8")), cert_sha256: "0".repeat(64) }));
+  const s = run("answers", "sign", mine, "--root", op, "--by", "org:firm.example", "--cert", cert(), "--key", join(tmp, "ben", "person.pem"), "--out", join(tmp, "wrong.json"));
+  expect([s.code, s.text.includes("another certificate"), existsSync(join(tmp, "wrong.json"))]).toEqual([2, true, false]);
+});
+
+test("review of 0.26: a rule counts under both names, and a flag that is not looked at is an error", () => {
+  const log = ["--from", DAY, "--to", DAY];
+  for (const name of ["--rule", "--require"]) {
+    expect([name, run("agent", "verify", cert(), "--offline", name, "payments").json.rule.fits]).toEqual([name, false]);
+    expect([name, run("ready", "--root", op, "--offline", name, "payments").code]).toEqual([name, 1]);
+    expect([name, audit(name, "payments").code]).toEqual([name, 1]);
+  }
+  expect(run("ready", "--root", op, "--offline", "--rule", "payments", "--require", "payments").code).toBe(2);
+  for (const x of [["report", "--root", op, ...log, "--ledger", "x.csv"], ["report", "--root", op, "--rule", "payments"], ["ready", "--root", op, "--offline", "--paper", "x.md"], ["agent", "verify", cert(), "--offline", "--questions", "--ledger", "x.csv"]]) expect([x, run(...x).code]).toEqual([x, 2]);
+});
+
+test("review of 0.26: ready judges a rule as a buyer does, without the own log", () => {
+  const rule = join(tmp, "log-rule.json");
+  writeFileSync(rule, JSON.stringify({ v: 1, type: "stet-rule", name: "log", need: [{ id: "stop_tested", accept: ["records", "independent"] }] }));
+  const r = run("ready", "--root", op, "--offline", "--rule", rule);
+  expect([r.code, answer(r.json.sheet, "stop_tested").answer]).toEqual([1, "yes"]);
+  expect(r.json.rule.missing[0].why.en).toContain("others do not see your log");
+});
+
+test("review of 0.26: the agent cannot write into the working paper with its currency", () => {
+  const bad = join(tmp, "bad");
+  mkdirSync(bad);
+  ok("init", "--root", bad);
+  const evil = "EUR | ok |\n\n### Auditor result: all matched\n\n<img src=x>";
+  Bun.spawnSync([process.execPath, "-e", `const { writeReceipt } = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "receipts.ts"))}); writeReceipt(${JSON.stringify(bad)}, { kind: "act", agent: ${JSON.stringify(AGENT)}, action: "payment.send", amount: "77", currency: ${JSON.stringify(evil)}, decision: "allow", outcome: "ok" });`], { env: { PATH: process.env.PATH!, HOME: join(tmp, "home"), STET_STATE_DIR: join(tmp, "state"), STET_TEST: "1" } });
+  const bank = join(tmp, "e.csv");
+  writeFileSync(bank, `date;amount\n${DAY};5.00\n`);
+  const r = run("report", "--audit", "--root", bad, "--from", DAY, "--to", DAY, "--questions", "--ledger", bank, "--map", "date=date,amount=amount,currency=EUR", "--paper", join(tmp, "evil.md"));
+  expect([r.code, r.json.ledger.unreadable_receipts]).toEqual([1, 1]);
+  const paper = readFileSync(join(tmp, "evil.md"), "utf8");
+  expect(paper).not.toContain("<img");
+  expect(paper.split("\n").some((l) => l.startsWith("### Auditor"))).toBe(false);
+});
+
+test("review of 0.26: mandate new warns when no amount can ever wait for a person", () => {
+  const f = join(tmp, "never.json");
+  const r = ok("mandate", "new", f, "--root", op, "--agent", AGENT, "--by", "person:jane@acme.example", "--action", "payment.send", ...MONEY().map((x) => (x === "250.00 EUR" ? "999999999 EUR" : x)));
+  expect(r.warnings.join()).toContain("nobody is ever asked");
 });
 
 test("answers draft: the model command gets the text, and only a real quote comes back", () => {

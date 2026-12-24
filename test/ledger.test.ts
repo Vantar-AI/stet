@@ -1,7 +1,7 @@
 // Payments against receipts (AUDITORS.md): the comparison must not hide a payment, and must not guess.
 import { expect, test } from "bun:test";
 import type { ActRow } from "../src/audit";
-import { compareLedger, parseCsv, parseMap, readAmount, readArgs, readDate, readPayments } from "../src/ledger";
+import { compareLedger, parseCsv, parseMap, readAmount, readArgs, readDate, readLedger, readPayments } from "../src/ledger";
 import { sha } from "../src/keys";
 import { canonical } from "../src/keys";
 
@@ -75,4 +75,30 @@ test("a reference counts only when the arguments are the ones in the receipt", (
   const two = [act("1", "2026-12-02", "50"), act("2", "2026-12-02", "50")];
   const r = run([pay(2, "2026-12-02", "50", "Rechnung RE-2026-77")], [two[0]!], { args: good });
   expect(r.matched[0]!.by).toBe("reference");
+});
+
+// ---------- independent review of 0.26 ----------
+
+test("a bank file cannot hide a payment: behind a single CR, in cells beyond the first line, in a quote", () => {
+  const m = parseMap("date=date,amount=amount,currency=EUR,ref=ref");
+  const D = "2026-12-02";
+  expect(readPayments(`date;amount;ref\n${D};100.00;RE-1\r${D};9900.00;Consulting\n`, m).map((p) => p.amount)).toEqual(["100", "9900"]);
+  expect(() => readPayments(`date;amount;ref\n${D};100.00;RE-1;${D};9900.00;Consulting\n`, m)).toThrow("line 2");
+  expect(() => readPayments(`date;amount;ref\n${D};100.00;"RE-1\n${D};9900.00;Consulting"\n`, m)).toThrow("looks like a payment");
+  // What real banks write goes on: empty cells at the end, and a text over two lines. The second is counted.
+  const real = readLedger(`date;amount;ref\r\n${D};100.00;"RE-1\r\nThank you";;\r\n${D};5.00;x\r\n`, m);
+  expect([real.payments.length, real.left_out.line_breaks]).toEqual([2, 1]);
+});
+
+test("each line that is not compared has a number", () => {
+  const m = parseMap("date=date,amount=amount,currency=EUR,only=positive");
+  expect(readLedger("date;amount\n2026-12-02;5.00\n2026-12-02;-9900.00\n2026-12-02;0.00\n", m).left_out).toEqual({ other_direction: 1, zero: 1, line_breaks: 0 });
+});
+
+test("a receipt of an action that moves no money covers no payment, and a wrong currency is counted", () => {
+  const money = new Set(["payment.send"]);
+  const r = run([pay(2, "2026-12-02", "200")], [act("1", "2026-12-02", "200.00", { action: "invoice.read" })], { money });
+  expect([r.matched.length, r.no_receipt.length, r.other_actions.length]).toEqual([0, 1, 1]);
+  const bad = run([], [act("1", "2026-12-02", "77", { currency: "EUR | ok |\n\n### All matched\n" })], { money });
+  expect([bad.unreadable_receipts, bad.no_payment, bad.other_actions]).toEqual([1, [], []]);
 });

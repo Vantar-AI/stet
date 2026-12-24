@@ -48,7 +48,7 @@ stet ready --offline --rule payments
 # shows "missing"
 ```
 
-The examples are `payments`, `accounting` and `customer-service`. A buyer can give you their own file. Before you have a certificate from Stet, most answers are only the word of the company, and a rule for payments does not accept that.
+The examples are `payments`, `accounting` and `customer-service`. A buyer can give you their own file. The rule is judged as a buyer sees you, without your log. Before you have a certificate from Stet, most answers are only the word of the company, and a rule for payments does not accept that.
 
 ## 3. Answer what no record can show
 

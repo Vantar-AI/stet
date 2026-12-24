@@ -6,9 +6,11 @@
 // This file runs in the browser too: no files, no network.
 import { certCheckFacts, type CertCheck, type CertCheckFacts } from "./agentcert";
 import type { AuditReport } from "./audit";
+import { compareDecimal } from "./deal";
 import type { EvidenceFacts } from "./frameworkmap";
 import { keyFingerprint } from "./keys";
 import type { LedgerResult } from "./ledger";
+import { parseApproval } from "./mandate";
 import { QUESTIONS, questionsRef, type Question } from "./questions";
 
 export type Answer = "yes" | "no" | "not_checked" | "does_not_apply";
@@ -110,6 +112,8 @@ interface Ctx {
   log?: NonNullable<AnswerInput["log"]>;
   /** Every line of the log belongs to this certificate and its signature holds. */
   tied: boolean;
+  /** There is a certificate, and the log is not its log: then the log says nothing about this agent. */
+  foreign: boolean;
 }
 
 const no = (source: Source, why: Text, more: Partial<Finding> = {}): Finding => ({ answer: "no", source, why, ...more });
@@ -123,6 +127,20 @@ const NO_MANDATE = (hidden: number) =>
   hidden
     ? t(`the company hides ${many(hidden, "field")} of the certificate: ask for them`, `das Unternehmen verbirgt ${many(hidden, "Feld", "Felder")} des Zertifikats: bitte anfordern`)
     : t("the certificate has no mandate in a form that Stet can read", "das Zertifikat enthält kein Mandat in einer für Stet lesbaren Form");
+
+/**
+ * The mandate asks a person over an amount that no call can reach: then nobody is ever asked. An amount in another
+ * currency than the limit always waits for a person (act.ts), so only the same currency can be out of reach.
+ */
+export function neverAsks(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string }[]; amount_actions?: string[] }): boolean {
+  const h = m.human_approval_over === undefined ? undefined : parseApproval(m.human_approval_over);
+  const acts = [...new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])])];
+  if (!h || !acts.length) return false;
+  return acts.every((a) => {
+    const ls = (m.limits ?? []).filter((l) => l.action === a);
+    return ls.length > 0 && ls.every((l) => l.currency === h.currency && [l.max_per_action, l.max_per_day].some((x) => x !== undefined && compareDecimal(x, h.amount) <= 0));
+  });
+}
 
 /** Actions that move money, as far as the mandate says so. */
 const amountActions = (m: NonNullable<CertCheck["mandate"]>) => new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])]);
@@ -178,6 +196,7 @@ const RULES: Record<string, Rule> = {
     if (!m.human_approval_over && !rules) return amountActions(m).size ? no(cert.by, t("no action waits for a person", "keine Handlung wartet auf einen Menschen")) : open(NO_MONEY);
     const en = [m.human_approval_over ? `over ${m.human_approval_over}` : "", rules ? `by a rule for the arguments of ${many(rules, "action")}` : ""].filter(Boolean).join(", and ");
     const de = [m.human_approval_over ? `über ${m.human_approval_over}` : "", rules ? `durch eine Regel für die Argumente von ${many(rules, "Handlung", "Handlungen")}` : ""].filter(Boolean).join(" und ");
+    if (!rules && neverAsks(m)) return no(cert.by, t(`a person must approve ${en}, but the limits allow no amount over that: nobody is ever asked`, `ein Mensch muss freigeben (${de}), aber die Grenzen lassen keinen höheren Betrag zu: niemand wird je gefragt`));
     if (!m.approvers?.length) return no(cert.by, t(`a person must approve ${en}, but the mandate names no key of an approver: a typed name is enough`, `ein Mensch muss freigeben (${de}), aber das Mandat nennt keinen Schlüssel dafür: ein getippter Name genügt`));
     const who = m.approvers.map((a) => a.id);
     return yes(cert.by, t(`${en}: signed by ${who.join(" or ")}`, `${de}: unterschrieben von ${who.join(" oder ")}`));
@@ -227,20 +246,25 @@ const RULES: Record<string, Rule> = {
     const self = x.acts - x.ctx_cert_gateway_acts;
     return yes("records", t(`${many(x.acts, "action")} compared with the mandate${self ? `. The agent itself signed ${self} of them` : ""}`, `${many(x.acts, "Handlung", "Handlungen")} mit dem Mandat verglichen${self ? `. ${self} davon hat der Agent selbst unterschrieben` : ""}`));
   },
-  log_unchanged: ({ log }) => {
+  log_unchanged: ({ log, foreign }) => {
     if (!log) return undefined;
     const g = log.report.integrity;
     if (g.truncated) return no("records", t("lines are missing at the end", "am Ende fehlen Zeilen"));
     if (!g.ok || !g.signatures_and_chain) return no("records", t("a signature or the chain is broken", "eine Unterschrift oder die Kette ist gebrochen"));
+    if (foreign) return open(NOT_TIED);
     if (!log.facts.lines) return open(t("the log is empty", "das Protokoll ist leer"));
     if (g.head_checked === "none") return open(t("signatures and chain hold. Only the last line of an earlier report shows that nothing is missing at the end", "Unterschriften und Kette sind in Ordnung. Nur die letzte Zeile eines früheren Berichts zeigt, dass am Ende nichts fehlt"));
     return yes("records", t(`${many(log.facts.lines, "line")}: signatures, chain and the last known line hold`, `${many(log.facts.lines, "Zeile", "Zeilen")}: Unterschriften, Kette und letzte bekannte Zeile stimmen`));
   },
-  log_complete: ({ i, log }) => {
+  log_complete: ({ i, log, tied, cert, mandate: m, hidden }) => {
     const l = i.ledger;
     if (!l || !log) return undefined;
     if (l.no_receipt.length) return no("records", t(`${l.no_receipt.length} of ${many(l.payments, "payment")} without a receipt: the agent paid outside the log, or somebody else paid`, `${l.no_receipt.length} von ${many(l.payments, "Zahlung", "Zahlungen")} ohne Beleg im Protokoll: der Agent hat am Protokoll vorbei gezahlt, oder jemand anderes hat gezahlt`), { proof: [l.file_sha256] });
-    if (!log.facts.log_verified) return open(NOT_TIED);
+    if (!log.facts.log_verified || (cert && !tied)) return open(NOT_TIED);
+    if (!cert) return open(t("only the mandate in a certificate says which actions move money: add --cert", "nur das Mandat in einem Zertifikat sagt, welche Handlungen Geld bewegen: --cert angeben"));
+    if (!m) return open(NO_MANDATE(hidden));
+    if (!amountActions(m).size) return open(t("the mandate does not say which actions move money (limits or amount_actions)", "das Mandat sagt nicht, welche Handlungen Geld bewegen (limits oder amount_actions)"));
+    if (l.unreadable_receipts) return open(t(`${many(l.unreadable_receipts, "receipt")} with an amount that cannot be read: a person must look`, `${many(l.unreadable_receipts, "Beleg", "Belege")} mit einem Betrag, der nicht lesbar ist: ein Mensch muss prüfen`));
     if (!l.payments) return open(t("the file holds no payment in the period", "die Datei enthält keine Zahlung im Zeitraum"));
     if (l.not_clear.length || l.no_payment.length)
       return open(
@@ -249,11 +273,12 @@ const RULES: Record<string, Rule> = {
           `${l.matched.length} von ${many(l.payments, "Zahlung", "Zahlungen")} zugeordnet, ${many(l.not_clear.length, "Fall", "Fälle")} unklar, ${many(l.no_payment.length, "Beleg", "Belege")} ohne Zahlung: ein Mensch muss prüfen`,
         ),
       );
-    return yes("records", t(`each of ${many(l.payments, "payment")} has one receipt`, `zu jeder der ${many(l.payments, "Zahlung", "Zahlungen")} gibt es genau einen Beleg`), { proof: [l.file_sha256] });
+    const other = l.left_out.other_direction;
+    return yes("records", t(`each of ${many(l.payments, "payment")} has one receipt${other ? `. ${many(other, "line")} of the file in the other direction not compared` : ""}`, `zu jeder der ${many(l.payments, "Zahlung", "Zahlungen")} gibt es genau einen Beleg${other ? `. ${many(other, "Zeile", "Zeilen")} der Datei in der anderen Richtung nicht verglichen` : ""}`), { proof: [l.file_sha256] });
   },
-  stop_tested: ({ i, log, tied }) => {
+  stop_tested: ({ i, log, foreign }) => {
     if (!log) return undefined;
-    if (!log.facts.log_verified || (log.cert && !tied)) return open(NOT_TIED);
+    if (!log.facts.log_verified || foreign) return open(NOT_TIED);
     const d = log.report.kill_switch_drill;
     const last = d.last_stop_attempt;
     if (last && last.result !== "pass") return no("records", t(`the last test of the stop failed on ${last.ts.slice(0, 10)}`, `der letzte Test des Stopps schlug am ${last.ts.slice(0, 10)} fehl`));
@@ -331,20 +356,50 @@ const NEXT: Record<string, Text> = {
   people_review: t("Write down who reviews samples and who acts when the agent fails. Then: stet answers sign", "Festhalten, wer Stichproben prüft und wer bei Fehlern handelt. Dann: stet answers sign"),
 };
 
-const worst = (f: Finding[]): Answer => (f.some((x) => x.answer === "no") ? "no" : f.some((x) => x.answer === "yes") ? "yes" : f.some((x) => x.answer === "does_not_apply") ? "does_not_apply" : "not_checked");
+/** What the check of the certificate left open. A reader of the answers must see it. */
+const UNCHECKED: [RegExp, Text][] = [
+  [/^revocation not checked/, t("nobody looked if the certificate was revoked: there was no revocation list", "niemand hat geprüft, ob das Zertifikat widerrufen ist: es gab keine Sperrliste")],
+  [/^log not checked/, t("the certificate was not looked up in the log of Stet", "das Zertifikat wurde nicht im Protokoll von Stet gesucht")],
+  [/^domain not checked/, t("the domain of the company was not asked today", "die Domain des Unternehmens wurde heute nicht abgefragt")],
+  [/^status_stale/, t("the revocation list is old: a newer revocation can be missing", "die Sperrliste ist alt: ein neuer Widerruf kann fehlen")],
+  [/^(?:rollback not checked|status_rollback)/, t("an older copy of the registry cannot be excluded", "eine ältere Kopie des Registers ist nicht ausgeschlossen")],
+];
+/** What a rule needs besides the answers: without it, a revoked certificate would fit. */
+export const RULE_NEEDS = /^(?:revocation|log|rollback) not checked|^status_rollback/;
+
+/** The log belongs to this certificate as a whole: checked with exactly it, every line, every signature. */
+export function logIsOf(cert: CertCheck | undefined, log: AnswerInput["log"]): boolean {
+  const [c, w] = [usable(cert), log?.cert ? certCheckFacts(log.cert) : undefined];
+  return !!c && !!w && w.cert.serial === c.f.cert.serial && w.cert.sig === c.f.cert.sig && log!.facts.log_verified && log!.facts.cert_tied;
+}
+/** The actions that move money by the mandate of this certificate, or undefined when it does not say. */
+export function moneyActions(cert: CertCheck | undefined): Set<string> | undefined {
+  const c = usable(cert);
+  const m = c && !c.f.hidden_fields ? c.c.mandate : undefined;
+  const acts = m && amountActions(m);
+  return acts?.size ? acts : undefined;
+}
+
+/** A signed "yes" counts only as long as the question allows: "tested in the last 90 days" is not true for ever. */
+const inTime = (q: Question, f: Finding, on: string): Finding => {
+  if (f.answer !== "yes" || q.max_age_days === undefined || (f.on !== undefined && dayDiff(f.on, on) <= q.max_age_days)) return f;
+  return { ...f, answer: "not_checked", why: t(`the signed yes is from ${f.on}, more than ${q.max_age_days} days ago`, `das unterschriebene Ja ist vom ${f.on}, vor mehr als ${q.max_age_days} Tagen`) };
+};
+
+const worst = (f: Finding[]): Answer => (f.some((x) => x.answer === "no") ? "no" : f.some((x) => x.answer === "yes") ? "yes" : // A company that the reader did not name cannot take a question off the list.
+  f.some((x) => x.answer === "does_not_apply" && x.source !== "other") ? "does_not_apply" : "not_checked");
 
 export function answerSheet(i: AnswerInput): AnswerSheet {
   const cert = usable(i.cert);
   const hidden = cert?.f.hidden_fields ?? 0;
-  const withLog = i.log?.cert ? certCheckFacts(i.log.cert) : undefined;
-  // The log was checked with exactly this certificate, not with another one of the agent.
-  const same = !!cert && !!withLog && withLog.cert.serial === cert.f.cert.serial && withLog.cert.sig === cert.f.cert.sig;
-  const ctx: Ctx = { i, cert, hidden, mandate: cert && !hidden ? cert.c.mandate : undefined, log: i.log, tied: same && i.log!.facts.log_verified && i.log!.facts.cert_tied };
+  const tied = logIsOf(i.cert, i.log);
+  const ctx: Ctx = { i, cert, hidden, mandate: cert && !hidden ? cert.c.mandate : undefined, log: i.log, tied, foreign: !!(i.cert || i.log?.cert) && !tied };
   const notes = [...(i.notes ?? [])];
   if (i.cert && !cert) notes.push(t(`the certificate does not count: ${i.cert.reasons.join(", ") || "it could not be checked"}`, `das Zertifikat zählt nicht: ${i.cert.reasons.join(", ") || "es konnte nicht geprüft werden"}`));
+  if (cert) notes.push(...UNCHECKED.filter(([re]) => cert.c.warnings.some((w) => re.test(w))).map(([, text]) => text));
   const rows = QUESTIONS.map((q: Question): AnswerRow => {
     const got = RULES[q.id]!(ctx);
-    const found: Finding[] = [...(got === undefined ? [] : Array.isArray(got) ? got : [got]), ...(i.signed ?? []).filter((s) => s.id === q.id).map((s) => s.finding)];
+    const found: Finding[] = [...(got === undefined ? [] : Array.isArray(got) ? got : [got]), ...(i.signed ?? []).filter((s) => s.id === q.id).map((s) => inTime(q, s.finding, i.on))];
     const findings = found.length ? found : [open(q.how === "person" ? t("a person or a document must show it", "eine Person oder ein Dokument muss es zeigen") : !cert && !i.log ? t("no valid certificate and no log", "kein gültiges Zertifikat und kein Protokoll") : !i.log ? NO_LOG : t("nothing in the records shows it", "die Aufzeichnungen zeigen es nicht"))];
     const answer = worst(findings);
     return { no: q.no, id: q.id, question: q.text, answer, findings, ...(answer === "yes" || answer === "does_not_apply" ? {} : { next: NEXT[q.id] }) };

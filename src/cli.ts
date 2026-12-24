@@ -779,6 +779,7 @@ async function main() {
       case "report": {
         if (flags.audit === true) return auditReportCommand(root, flags);
         if (flags.framework !== undefined) fail("BAD_ARGS", "--framework works only with report --audit", flags);
+        for (const k of [...REPORT_ONLY, "questions", "rule", "require", "answers"]) if (flags[k] !== undefined) fail("BAD_ARGS", `--${k} works only with report --audit`, flags);
         const r = buildReport(root);
         const html = str(flags, "html");
         if (html) {
@@ -1737,7 +1738,10 @@ const langOf = (flags: Flags): "en" | "de" => {
   const l = str(flags, "lang") ?? "en";
   return l === "en" || l === "de" ? l : fail("BAD_ARGS", "--lang must be en or de", flags);
 };
-function ruleOf(flags: Flags, S: typeof import("./sheet"), name = "rule"): import("./buyrule").BuyerRule | undefined {
+/** --rule and --require are one flag with two names: a rule that Stet does not look at would read as a rule that is met. */
+function ruleOf(flags: Flags, S: typeof import("./sheet")): import("./buyrule").BuyerRule | undefined {
+  if (flags.rule !== undefined && flags.require !== undefined) return fail("BAD_ARGS", "--rule and --require are the same: give one of them", flags);
+  const name = flags.rule !== undefined ? "rule" : "require";
   const v = flags[name];
   if (v === undefined) return undefined;
   if (typeof v !== "string" || !v) return fail("BAD_ARGS", `--${name} needs the name of a rule or a file`, flags);
@@ -1747,11 +1751,16 @@ function ruleOf(flags: Flags, S: typeof import("./sheet"), name = "rule"): impor
     return fail("BAD_ARGS", e as Error, flags);
   }
 }
+const REPORT_ONLY = ["ledger", "map", "ledger-days", "ledger-args", "paper", "answers-draft"];
+const reportOnly = (flags: Flags) => {
+  for (const k of REPORT_ONLY) if (flags[k] !== undefined) fail("BAD_ARGS", `--${k} works only with stet report --audit`, flags);
+};
 const signedFlags = (flags: Flags) => ({ files: list(flags, "answers")?.map((f) => resolve(f)), keysFiles: list(flags, "evidence-keys"), auditors: str(flags, "auditors")?.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean), offline: flags.offline === true });
 
 /** `stet ready`: the questions a buyer or an auditor will ask, answered from this folder. Writes nothing. */
 async function readyCommand(root: string, pos: string[], flags: Flags) {
   for (const k of ["rule", "lang", "answers", "auditors", "registry", "evidence-keys"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  reportOnly(flags);
   if (pos.length) fail("BAD_ARGS", "usage: stet ready [--rule payments|accounting|customer-service|<file>] [--lang en|de] [--answers <file>] [--offline]", flags);
   const S = await import("./sheet");
   const P = await import("./paper");
@@ -1808,7 +1817,10 @@ async function newMandate(file: string, flags: Flags) {
   } catch (e) {
     return fail("BAD_ARGS", (e as NodeJS.ErrnoException).code === "EEXIST" ? `${file} exists: not overwriting a mandate` : (e as Error), flags);
   }
-  const warnings = approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : [];
+  const warnings = [
+    ...(approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : []),
+    ...((await import("./answers")).neverAsks(doc) ? [`the limits allow no amount over ${over}: nobody is ever asked to approve. Take a smaller amount for --approval-over`] : []),
+  ];
   return out({ ok: true, file: resolve(file), mandate_sha256: sha(Buffer.from(text)), ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${file}\n${block(text)}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  Next: ${by} reads it and runs:\n    ${command(`stet mandate sign ${shellWord(file, "mandate.json", [file])} --by ${shellWord(by!, "person:<email>", [file])} --key <private.pem>`)}`, flags);
 }
 
@@ -1849,8 +1861,7 @@ async function answersCommand(root: string, pos: string[], flags: Flags) {
     const cert = (await verifyTarget(ref!, { registry: str(flags, "registry"), offline: flags.offline === true, issuerFile: str(flags, "issuer"), logFile: str(flags, "log"), revokedFile: str(flags, "revoked") })).results[0]!;
     if (!cert.valid && cert.status !== "self_declared") return fail("BAD_CERT", `the certificate does not count: ${cert.reasons.join(", ")}`, flags);
     const facts = (await import("./agentcert")).certCheckFacts(cert)!;
-    const answers = parseStrictJson(readFileSync(resolve(file!), "utf8")) as import("./answersdoc").SignedAnswer[];
-    if (!Array.isArray(answers)) throw new Error("the file must be a list of answers");
+    const answers = (await import("./sheet")).answersToSign(parseStrictJson(readFileSync(resolve(file!), "utf8")), cert);
     const mandateKey = facts.cert.mandate.signature?.key;
     if (by!.startsWith("person:") && (facts.cert.mandate.signed_by !== by || !cert.mandate_signature)) throw new Error(`the answers of the company are signed by the person who signed the mandate in the certificate${facts.cert.mandate.signed_by ? ` (${facts.cert.mandate.signed_by}${cert.mandate_signature ? "" : ", not signed yet: stet mandate sign"})` : ""}`);
     const listed = by!.startsWith("person:") && mandateKey ? [mandateKey] : undefined;
@@ -1961,11 +1972,12 @@ async function auditReportCommand(root: string, flags: Flags) {
   // Since 0.26: the questions of an auditor (ANSWERS.md), and payments against receipts (AUDITORS.md).
   const paper = str(flags, "paper");
   const draftFile = str(flags, "answers-draft");
-  const withSheet = flags.questions === true || paper !== undefined || draftFile !== undefined || str(flags, "rule") !== undefined || str(flags, "answers") !== undefined;
+  const withSheet = flags.questions === true || paper !== undefined || draftFile !== undefined || flags.rule !== undefined || flags.require !== undefined || str(flags, "answers") !== undefined;
   const lang = langOf(flags);
   const rule = ruleOf(flags, await import("./sheet"));
   for (const k of ["map", "ledger-days", "ledger-args"]) if (flags[k] !== undefined && flags.ledger === undefined) fail("BAD_ARGS", `--${k} goes with --ledger <payments.csv>`, flags);
   const certRef = str(flags, "cert");
+  if (draftFile !== undefined && !certRef) fail("BAD_ARGS", "--answers-draft needs --cert <certificate>: the answers are about one agent, and the log must be its log", flags);
   if (certRef) {
     // stet agent verify reads the receipts from a file: give it the exact lines this report reads.
     const { mkdtempSync, rmSync } = await import("node:fs");
@@ -1990,7 +2002,11 @@ async function auditReportCommand(root: string, flags: Flags) {
         on: to! < today() ? to! : today(),
       };
       const rep = await verifyTarget(certRef, { ...how, receiptsFile: tmpFile });
-      if (withSheet) certAlone = (await verifyTarget(certRef, how)).results[0];
+      if ((withSheet || flags.ledger !== undefined) && rep.results.length === 1) {
+        const alone = await verifyTarget(certRef, how);
+        if (rule) applyStrict(alone, (await import("./answers")).RULE_NEEDS);
+        if (alone.results.length === 1) certAlone = alone.results[0];
+      }
       if (rep.results.length !== 1) certError = `${certRef} gave ${rep.results.length} certificates: pass one certificate file or serial`;
       else cert = rep.results[0];
     } catch (e) {
@@ -2035,7 +2051,8 @@ async function auditReportCommand(root: string, flags: Flags) {
       }));
       const argsFile = str(flags, "ledger-args");
       const wide = A.buildAuditReport({ lines, publicPem, gatewayPem, from: addDays(from!, -L.LEDGER_EDGE), to: addDays(to!, L.LEDGER_EDGE), source, folderProblem }).acts;
-      ledger = L.compareLedger(L.readPayments(text, map), wide, { from: from!, to: to!, days: d === undefined ? undefined : Number(d), fileSha256: sha(bytes), args: argsFile ? L.readArgs(readFileSync(resolve(argsFile), "utf8"), (id) => hashes.get(id)) : undefined });
+      const book = L.readLedger(text, map);
+      ledger = L.compareLedger(book.payments, wide, { leftOut: book.left_out, money: (await import("./answers")).moneyActions(certAlone), from: from!, to: to!, days: d === undefined ? undefined : Number(d), fileSha256: sha(bytes), args: argsFile ? L.readArgs(readFileSync(resolve(argsFile), "utf8"), (id) => hashes.get(id)) : undefined });
     } catch (e) {
       return fail("BAD_ARGS", `--ledger: ${(e as Error).message}`, flags);
     }
@@ -2051,10 +2068,14 @@ async function auditReportCommand(root: string, flags: Flags) {
     }
     if (draftFile) {
       // What this person calculated from the log, ready for stet answers sign: a buyer never sees the log itself.
-      const rows = S.draftFromRecords(answers.sheet, r);
-      if (!rows.length) return fail("BAD_ARGS", "--answers-draft: the log gives no answer to sign", flags);
+      let draft: import("./sheet").RecordsDraft;
       try {
-        writeFileSync(resolve(draftFile), JSON.stringify(rows, null, 2) + "\n", { flag: "wx" });
+        draft = S.draftFromRecords(answers.sheet, r, certAlone, S.logInput(r, lines, cert));
+      } catch (e) {
+        return fail("BAD_ARGS", `--answers-draft: ${(e as Error).message}`, flags);
+      }
+      try {
+        writeFileSync(resolve(draftFile), JSON.stringify(draft, null, 2) + "\n", { flag: "wx" });
       } catch (e) {
         return fail("BAD_ARGS", `cannot write --answers-draft ${draftFile}: ${(e as NodeJS.ErrnoException).code === "EEXIST" ? "the file already exists (pick a new name)" : (e as Error).message}`, flags);
       }
@@ -2083,6 +2104,8 @@ async function auditReportCommand(root: string, flags: Flags) {
     out({ ...r, ...(ledger ? { ledger } : {}), ...(answers ? { answers: answers.sheet, ...(answers.rule ? { rule: answers.rule } : {}) } : {}) }, () => [
       raw(A.renderAuditText(r)),
       ledger ? say`\nPayments: ${ledger.payments} in the period, ${ledger.matched.length} matched, ${ledger.no_receipt.length} without a receipt, ${ledger.no_payment.length} receipts without a payment, ${ledger.not_clear.length} not clear` : undefined,
+      ledger ? say`  Not compared: ${ledger.outside_period} outside the period, ${ledger.left_out.other_direction} in the other direction, ${ledger.left_out.zero} with the amount 0, ${ledger.other_actions.length} receipts of actions that move no money by the mandate, ${ledger.unreadable_receipts} receipts with an amount that cannot be read` : undefined,
+      ledger?.left_out.line_breaks ? say`  ! ${ledger.left_out.line_breaks} lines of the file have a line break inside a cell: look at them` : undefined,
       ...(ledger?.no_receipt ?? []).slice(0, 20).map((p) => say`  ✗ line ${p.row}: ${p.date} ${p.amount} ${p.currency}${p.ref ? say` ${show(p.ref, 100)}` : ""}: no receipt`),
       answers ? say`\n${P!.sheetText(answers.sheet, lang, answers.rule)}` : undefined,
       csv ? say`\nWrote ${resolve(csv)}` : undefined,
@@ -3032,12 +3055,14 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       });
       if (flags.strict === true) applyStrict(report);
       // Since 0.26: the rule of a buyer. The answers come from the certificate and from signed answers, not from a log.
-      if (flags.require !== undefined || flags.questions === true || flags.answers !== undefined) {
+      if (flags.require !== undefined || flags.rule !== undefined || flags.questions === true || flags.answers !== undefined) {
         for (const k of ["answers", "auditors", "lang"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
         const S = await import("./sheet");
         const P = await import("./paper");
         const lang = langOf(flags);
-        const rule = ruleOf(flags, S, "require");
+        reportOnly(flags);
+        const rule = ruleOf(flags, S);
+        if (rule) applyStrict(report, (await import("./answers")).RULE_NEEDS);
         if (report.results.length !== 1) return fail("BAD_ARGS", `${target} gives ${report.results.length} certificates: name one of them for --require`, flags);
         if (flags.receipts !== undefined) fail("BAD_ARGS", "--require and --questions look at the certificate. With the log, use: stet report --audit --questions --receipts <file> --key <public.pem>", flags);
         let a: import("./sheet").SheetResult;
