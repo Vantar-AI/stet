@@ -209,7 +209,7 @@ export async function openLink(link: string, o: { registry?: string }): Promise<
   try {
     got = await json(`${site}/api/v1/shared/${id}`, !local, 32 << 20, { "x-stet-open": await P.shareProof(key, id) });
   } catch (e) {
-    if ((e as { status?: number }).status === 404) throw new PageError("not_found", "There is nothing behind this link: it ended, the company took it back, or it never existed.");
+    if ((e as { status?: number }).status === 404) throw new PageError("not_found", "There is nothing behind this link: it ended, the company took it back, it never existed, or the part after the # is not the right one.");
     throw e;
   }
   const shared = await P.openShare(String(got.sealed), key, { site, id, agent: String(got.agent), until: String(got.until) });
