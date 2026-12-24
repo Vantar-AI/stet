@@ -88,7 +88,7 @@ const outputs = () => Object.fromEntries((existsSync(join(tmp, "output")) ? read
 /** Run one step's script, as the runner does (bash -e), in `cwd`. gh and npm are stand-ins that write down their calls. */
 function step(s: Step, cwd: string, env: Record<string, string> = {}, gh = "[]") {
   const bin = join(tmp, "bin");
-  write(join(bin, "gh"), `#!/bin/bash\nprintf '%s\\n' "$*" >> ${tmp}/gh.log\nif [ "$2" = list ]; then while [ "$1" != --jq ]; do shift; done; echo ${JSON.stringify(gh).replace(/\$/g, "\\$")} | jq -r "$2"; fi\nif [ "$2" = create ]; then while [ "$1" != --body-file ]; do shift; done; cp "$2" ${tmp}/body.txt; fi\n`, 0o755);
+  write(join(bin, "gh"), `#!/bin/bash\nprintf '%s\\n' "$*" >> ${tmp}/gh.log\nif [ "$1" = api ]; then [ -z "$GH_FAILS" ] || exit 1; while [ "$1" != --jq ]; do shift; done; echo ${JSON.stringify(gh).replace(/\$/g, "\\$")} | jq -r "$2"; fi\nif [ "$2" = create ]; then while [ "$1" != --body-file ]; do shift; done; cp "$2" ${tmp}/body.txt; fi\n`, 0o755);
   write(join(bin, "npm"), `#!/bin/bash\nprintf '%s %s\\n' "$PWD" "$*" >> ${tmp}/npm.log\nmkdir -p node_modules/@stetdev/stet/dist && cp ${built}/cli.js node_modules/@stetdev/stet/dist/ && echo '{"type":"module"}' > node_modules/@stetdev/stet/package.json\n`, 0o755);
   const r = spawnSync("bash", ["-e", "-c", s.run!], {
     cwd, encoding: "utf8", timeout: 60_000,
@@ -104,7 +104,7 @@ const git = (cwd: string, ...a: string[]) => {
 const fact = (o: Record<string, string>, text: string) => `---\nstet:\n${Object.entries({ status: "checked", source: "https://acme.example/a", checked_by: "agent:a", checked_on: "2026-01-01", expires: "2026-11-01", risk: "low", ...o }).map(([k, v]) => `  ${k}: ${v}`).join("\n")}\n---\n${text}\n`;
 
 const hasJq = spawnSync("jq", ["--version"]).status === 0;
-test.skipIf(!hasJq)("F140: the daily report edits only an issue of the github-actions app with exactly its title", () => {
+test.skipIf(!hasJq)("F140: the daily report edits only an issue of the github-actions app with exactly its title, the oldest one", () => {
   const { steps } = template("stet-daily-report.yml").jobs.report!;
   const w = join(tmp, "checkout");
   write(join(w, "brain", "a.md"), fact({}, "Old."));
@@ -114,12 +114,13 @@ test.skipIf(!hasJq)("F140: the daily report edits only an issue of the github-ac
   expect(step(steps.find((s) => s.id === "report")!, w).code).toBe(0);
   expect(outputs().status).toBe("1");
   const issue = steps.find((s) => s.name === "Open or update the issue")!;
-  const run = (list: object[], status = "1") => {
+  const run = (list: object[], status = "1") => { // newest first, as GitHub sends it
     rmSync(join(tmp, "gh.log"), { force: true });
-    const r = step(issue, w, { STATUS: status }, JSON.stringify(list));
+    const r = step(issue, w, { STATUS: status, GH_REPO: "o/r" }, JSON.stringify(list));
     expect([r.text, r.code]).toEqual([r.text, 0]);
     const log = readFileSync(join(tmp, "gh.log"), "utf8").trim().split("\n");
-    expect(log[0]).toContain("issue list --app github-actions --state open");
+    // The issue list, not the search (`gh issue list --app`), which missed new issues.
+    expect(log[0]).toContain("api --paginate repos/o/r/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100");
     return log.slice(1).map((l) => l.split(" --")[0]);
   };
   const T = "Stet: facts that need action";
@@ -128,6 +129,12 @@ test.skipIf(!hasJq)("F140: the daily report edits only an issue of the github-ac
   expect(run([{ number: 4, title: `Re: ${T}` }])).toEqual(["issue create"]);
   expect(run([{ number: 5, title: T }], "0")).toEqual(["issue close 5"]);
   expect(run([], "0")).toEqual([]);
+  expect(run([{ number: 9, title: T }, { number: 5, title: T }])).toEqual(["issue edit 5"]);
+  expect(run([{ number: 9, title: T, pull_request: {} }])).toEqual(["issue create"]);
+  // The list does not open: the job fails and opens no second issue.
+  rmSync(join(tmp, "gh.log"));
+  expect(step(issue, w, { STATUS: "1", GH_REPO: "o/r", GH_FAILS: "1" }).code).not.toBe(0);
+  expect(readFileSync(join(tmp, "gh.log"), "utf8")).not.toContain("issue create");
   // No report (exit 2): the job fails and touches no issue.
   expect(step(steps.find((s) => s.id === "report")!, w, { FACTS_ROOT: "none" }).code).not.toBe(0);
 }, 60_000);
