@@ -2,6 +2,7 @@
 // Text that Stet did not write is data: it never moves the cursor, never starts a line and never becomes markup or a
 // part of a command. Machines get the exact value (JSON), people get a visible form of it.
 
+import { closeSync, openSync, writeSync } from "node:fs";
 import { write as fsWrite } from "node:fs";
 import type { Readable } from "node:stream";
 
@@ -287,6 +288,24 @@ const write = (to: 1 | 2, x: Shown | (Shown | undefined)[]) => {
 export const print = (x: Shown | (Shown | undefined)[]): void => write(1, x);
 /** A line on stderr. */
 export const warn = (x: Shown): void => write(2, x);
+/**
+ * What a person is about to sign (since 0.25): on the terminal itself, where the question for the password stands too.
+ * stderr can lead to a file, or to another program that would keep the text for itself. Without a terminal: stderr.
+ */
+export function tellPerson(x: Shown): void {
+  let tty: number;
+  try {
+    tty = openSync("/dev/tty", "w");
+  } catch {
+    return warn(x);
+  }
+  try {
+    const all = Buffer.from(`${lay(x, process.stderr.columns || process.stdout.columns || 80)}\n`);
+    for (let at = 0; at < all.length; ) at += writeSync(tty, all, at);
+  } finally {
+    closeSync(tty);
+  }
+}
 export const printJson = (data: unknown): void => void process.stdout.write(`${json(data)}\n`);
 /** One value: exact in a pipe, visible on a terminal. */
 export const printValue = (v: string): void => (process.stdout.isTTY ? write(1, say`${v}`) : void process.stdout.write(`${v}\n`));

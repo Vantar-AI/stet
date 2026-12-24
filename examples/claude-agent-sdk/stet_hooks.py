@@ -134,7 +134,7 @@ class StetGuard:
         p = await asyncio.create_subprocess_exec(*self.base, *args, "--json", cwd=self.cwd,
                                                  env={**os.environ, "STET_AGENT": who} if who else None,
                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(p.communicate(), timeout=30)
+        out, err = await asyncio.wait_for(p.communicate(), timeout=300 if who else 30)  # a person reads, then types a password
         return p.returncode if p.returncode is not None else -1, out.decode(errors="replace"), err.decode(errors="replace")
 
     def _flags(self, action: str, tool_input: Dict[str, Any]) -> List[str]:

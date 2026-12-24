@@ -113,13 +113,15 @@ revoked:                      # keys that never count, wherever they stand
 - A signature by a former key counts only when `sha256(signature + "\n" + meta_signature)` (base64 text, an empty string when there is none) is in `signatures`. The dates in a signature are written by its signer, so "signed before the person left" proves nothing.
 - `stet person replace` and `stet person leave` show the facts first, with a code. `--confirm <code>` does exactly that change: when a fact or the file changed since then, nothing is written.
 - `stet person revoke` works at once: every key of the person stops, also a former one, and what it signed is `bad_signer`. The key cannot be added again.
-- A former key approves no call and signs no mandate. A mandate names people itself (`signed_by`, `approvers`), so it needs a new version when they change.
+- One key stands for one person. A private key is refused as `--pub`, and a people file with one in it serves nothing.
+- In this folder a revoked key approves no call, also when a mandate still lists it. Another gateway, or a copy without this people file, does not know that.
+- A former key signs no mandate, and approves no call by the people file. A mandate names people itself (`signed_by`, `approvers`), so it needs a new version when they change.
 - `stet person add` refuses another key for a person who is listed (up to 0.24 it took the place of the old one, and all that the person signed failed).
 - Stet before 0.25 reads only `people`: there, what a former key signed is `bad_signer`. When 0.24 changes the file it drops the other two lists.
 
 ### A key with a password (since 0.25)
 
-`stet person keygen` on a terminal, and `stet person lock`, write `-----BEGIN STET ENCRYPTED PRIVATE KEY-----`: base64 of a JSON object with the public key, a salt, and the PKCS#8 PEM under AES-256-GCM. The key for it comes from the password (Unicode NFKC, 12 characters or more) with scrypt, N 131072, r 8, p 1. The open fields are authenticated. The password is read from the terminal only. Stet signs the bytes that it showed: a fact or a mandate that changed in between is refused.
+`stet person keygen` on a terminal, and `stet person lock`, write `-----BEGIN STET ENCRYPTED PRIVATE KEY-----`: base64 of a JSON object with the public key, a salt, and the PKCS#8 PEM under AES-256-GCM. The key for it comes from the password (Unicode NFKC, 12 characters or more) with scrypt, N 131072, r 8, p 1. The open fields are authenticated. The password is read from the terminal only. Before the question Stet writes the whole text and each point that the signature covers to the same terminal, uncut. It signs the bytes that it showed: a fact or a mandate that changed in between is refused.
 
 ### Pinned policy
 

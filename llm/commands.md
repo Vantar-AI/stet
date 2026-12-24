@@ -50,8 +50,8 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
-  person replace person:<email> --pub <new public.pem> [--confirm <code>]   A new key for the same person. What they signed stays valid
-  person leave person:<email> [--confirm <code>]   The person signs nothing new. What they signed stays valid until it expires
+  person replace person:<email> --pub <new public.pem> [--confirm <code>]   A new key for the same person. The facts that they signed stay valid
+  person leave person:<email> [--confirm <code>]   The person signs nothing new. The facts that they signed stay valid until they expire
                                Both show first what would happen, and the code that does it.
   person revoke person:<email>   The key was stolen: it stops at once, also for what it signed before
   person list                  Who may sign, with key fingerprints

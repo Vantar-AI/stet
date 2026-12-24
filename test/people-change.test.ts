@@ -140,7 +140,7 @@ describe("a person leaves", () => {
     writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:example.com/x", actions: ["pay"], signed_by: JANE, approvers: [{ id: JANE, key: readFileSync(pub("jane"), "utf8") }] }));
     const plan = ok("person", "leave", JANE, "--mandate", mandate);
     expect(plan).toMatchObject({ written: false, signers_left: [], mandates: [{ file: mandate, signed_by: true, approver: true, only_approver: true }] });
-    expect(plan.warnings.join(" ")).toMatch(/nobody is left who can sign.*There is no other approver.*the old key can still approve/s);
+    expect(plan.warnings.join(" ")).toMatch(/nobody is left who can sign.*Stet denies each call under it until a new mandate.*can still approve calls.*There is no other approver/s);
   });
 });
 

@@ -35,7 +35,7 @@ stet act approve --agent agent:example.com/support-bot --action refund --amount 
 ```
 
 - A password for a key that the person has already: `stet person lock --key <old file> --out <new folder>`. It stays the same key. The person tries the new file, then deletes the old one.
-- Before the question Stet shows what the person signs. When the file changes while the person types, nothing is signed.
+- Before the question Stet shows the whole text and each point that is signed, on the terminal itself. `NOT SHOWN` means: Stet has only the hash of the arguments. Then open the file and compare. When the file changes while the person types, nothing is signed.
 - Nobody can open the key without the password. So list a second person who can sign.
 - The password is typed on a terminal of macOS or Linux. There is no flag, no variable and no file for it.
 
@@ -89,11 +89,12 @@ An account of the agent that may call the service can sign too. Give that right 
 
 | What happened | What the person does |
 |---|---|
-| New computer | Take the same key along, or make a new one: `stet person replace person:<email> --pub <new public.pem>`. What they signed stays valid |
+| New computer | Take the same key along, or make a new one: `stet person replace person:<email> --pub <new public.pem>`. The facts that they signed stay valid |
 | Key or password lost, not stolen | A new key and `stet person replace`, run by a person who may change `.stet/people.yml` |
-| A person leaves | `stet person leave person:<email>`. What they signed stays valid until it expires. Look at the list that it shows first |
+| A person leaves | `stet person leave person:<email>`. The facts that they signed stay valid until they expire. Look at the list that it shows first |
 | Key stolen | `stet act stop`, then `stet person revoke person:<email>`: the key stops at once, also for what it signed before. Another person signs these facts again. Approvals that were given live 24 hours at most |
-| The person is in `approvers` or `signed_by` of a mandate | A new mandate, a new signature, and a new certificate when there is one. Until then the old key can approve calls under the old mandate |
+| The person is in `signed_by` of a mandate | Stet denies each call under it. New key: the person signs it again. The person left: a new mandate with another person |
+| The person is in `approvers` of a mandate | The old key can approve until there is a new mandate, signed again. After `revoke` it approves nothing in this folder. An agent with a certificate needs a new one for a new mandate |
 | Only one person is listed | `stet person list` warns. List a second one before you need it |
 | No internet | Checks go on until the revocation list is due (`next_update`). Then each check with `--cert` denies, on purpose |
 

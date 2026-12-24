@@ -7,6 +7,7 @@ import { generateEd25519, isLocked, keyFingerprint, privateKeyFromPem, publicPem
 import { loadPrivateKey } from "../src/loadkey";
 import { mandateSigPath } from "../src/mandatesig";
 import { lockedPublicKey, lockKey, unlockKey, WrongPassword } from "../src/secretkey";
+import { onTerminal, type Typed } from "./helpers/terminal";
 
 const PW = "correct horse battery";
 let tmp: string;
@@ -55,39 +56,8 @@ describe("the file", () => {
   });
 });
 
-/** The Node build on a terminal of its own. `type`: what the person types, each after the text that Stet shows. */
-const PTY = `
-import json, os, pty, select, sys, termios, time
-job = json.load(sys.stdin)
-r, w = os.pipe()
-pid, fd = pty.fork()
-if pid == 0:
-    os.close(w)
-    if job.get("stdin") is not None: os.dup2(r, 0)
-    os.chdir(job["cwd"]); os.execvpe(job["cmd"][0], job["cmd"], {**os.environ, **job["env"]})
-os.close(r)
-if job.get("stdin") is not None: os.write(w, job["stdin"].encode())
-os.close(w)
-out, at, end, echo, steps = b"", 0, time.time() + 25, [], job["type"]
-while time.time() < end:
-    if select.select([fd], [], [], 0.05)[0]:
-        try: d = os.read(fd, 65536)
-        except OSError: break
-        if not d: break
-        out += d
-    if steps and steps[0][0].encode() in out[at:]:
-        time.sleep(0.15)
-        for name, content in (steps[0][2] if len(steps[0]) > 2 else {}).items(): open(name, "w").write(content)
-        echo.append(bool(termios.tcgetattr(fd)[3] & termios.ECHO))
-        at = len(out); os.write(fd, steps.pop(0)[1].encode())
-_, st = os.waitpid(pid, 0)
-print(json.dumps({"text": out.decode("utf8", "replace"), "code": os.waitstatus_to_exitcode(st), "echo": echo, "left": len(steps)}))
-`;
-async function terminal(args: string[], type: [string, string, Record<string, string>?][], stdin?: string, sh?: string) {
-  const env = { HOME: join(tmp, "home"), STET_STATE_DIR: join(tmp, "state"), STET_AGENT: "" };
-  const p = Bun.spawn(["python3", "-I", "-c", PTY], { stdin: new Blob([JSON.stringify({ cmd: [...(sh ? ["/bin/sh", "-c", sh, "sh"] : []), "node", join(tmp, "dist", "cli.js"), ...args], cwd: join(tmp, "f"), env, type, stdin })]), stdout: "pipe", stderr: "inherit" });
-  return JSON.parse(await new Response(p.stdout).text()) as { text: string; code: number; echo: boolean[]; left: number };
-}
+const terminal = (args: string[], type: Typed, stdin?: string, sh?: string) =>
+  onTerminal({ cmd: [...(sh ? ["/bin/sh", "-c", sh, "sh"] : []), "node", join(tmp, "dist", "cli.js"), ...args], cwd: join(tmp, "f"), env: { HOME: join(tmp, "home"), STET_STATE_DIR: join(tmp, "state"), STET_AGENT: "" }, type, stdin });
 const APPROVE = ["act", "approve", "--agent", "agent:example.com/pay", "--action", "pay", "--amount", "900.00", "--currency", "USD", "--by", "person:jane@example.com"];
 
 describe("on a terminal", () => {
@@ -196,15 +166,17 @@ describe("the file changes while the person types", () => {
     writeFileSync(m, doc(["read"]));
     const ok = await terminal(args, [["Password for the key", `${PW}\r`]]);
     expect(ok.code).toBe(0);
-    expect(ok.text.slice(0, ok.text.indexOf("Password for the key"))).toContain('"actions":["read"]');
+    expect(ok.text.slice(0, ok.text.indexOf("Password for the key"))).toContain('"read"');
     expect(existsSync(mandateSigPath(m))).toBe(true);
   }, 60_000);
 
-  test("no password is asked when the person cannot see what it is for", async () => {
-    const r = await terminal(SIGN(), [], undefined, `exec "$@" 2>${join(tmp, "err.log")}`);
-    expect(r.code).toBe(2);
-    expect(r.text).not.toContain("Password");
-    expect(readFileSync(join(tmp, "err.log"), "utf8") + r.text).toContain("2>");
+  test("the text comes on the terminal of the question, also when stderr goes to another place", async () => {
+    const err = join(tmp, "err.log");
+    writeFileSync(file(), readFileSync(file(), "utf8").replace("is 49", "is 50"));
+    const r = await terminal(["act", "approve", "--agent", "agent:example.com/x", "--action", "pay", "--amount", "9000.00", "--currency", "USD", "--by", JANE, "--key", join(tmp, "j.pem"), "--out", join(tmp, "e.json")], [["Password for the key", `${PW}\r`]], undefined, `exec "$@" 2>${err}`);
+    expect(r.code).toBe(0);
+    expect(r.text.slice(0, r.text.indexOf("Password for the key"))).toContain("9000.00 USD");
+    expect(readFileSync(err, "utf8")).toBe("");
   }, 30_000);
 });
 

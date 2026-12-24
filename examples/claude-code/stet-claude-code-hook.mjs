@@ -9,6 +9,7 @@
 // problem here ends with 2, and the command in managed-settings.json ends with `|| exit 2`.
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 
 const block = (why) => {
   process.stderr.write(`stet: ${why}\n`);
@@ -22,7 +23,9 @@ try {
   if (typeof call.tool_name !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(call.tool_name)) block("this tool has no plain name");
   const stet = (...args) => {
     // This Node and a fixed file: a program called stet or node in the PATH of the user has no part in it.
-    const r = spawnSync(process.execPath, [cli, "act", ...args, `--action=${call.tool_name}`, "--args-file=-", `--agent=${agent}`, `--mandate=${mandate}`, `--root=${root}`, "--json"], { input: JSON.stringify(call.tool_input ?? {}), encoding: "utf8", timeout: 20_000 });
+    // And only this environment: STET_TODAY or another state folder in the shell of the user would change the answer.
+    const env = { HOME: homedir(), PATH: "/usr/bin:/bin", ...(process.env.STET_STOP ? { STET_STOP: process.env.STET_STOP } : {}) };
+    const r = spawnSync(process.execPath, [cli, "act", ...args, `--action=${call.tool_name}`, "--args-file=-", `--agent=${agent}`, `--mandate=${mandate}`, `--root=${root}`, "--json"], { input: JSON.stringify(call.tool_input ?? {}), encoding: "utf8", timeout: 20_000, env });
     let said = {};
     try {
       said = JSON.parse(r.stdout);

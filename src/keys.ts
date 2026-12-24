@@ -178,6 +178,15 @@ export function verifyBytes(key: KeyObject, data: Buffer | Uint8Array, sig: Buff
   }
 }
 
+/**
+ * A public key that somebody hands to Stet, as SPKI PEM (since 0.25). Node also takes a private key where it wants a
+ * public one. Then the private key went as it was into .stet/people.yml, a file that people commit.
+ */
+export function publicPem(text: string): string {
+  if (/PRIVATE KEY/.test(text)) throw new Error("this is a private key: give the public one (person.pub.pem). Never put a private key into a file that others can read");
+  return createPublicKey(text).export({ type: "spki", format: "pem" }).toString();
+}
+
 /** Stable id of a public key: sha256 (hex) of its SPKI DER bytes. Throws on a bad PEM. */
 export function keyFingerprint(publicPem: string): string {
   return sha(createPublicKey(publicPem).export({ type: "spki", format: "der" }));

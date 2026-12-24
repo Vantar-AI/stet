@@ -7,7 +7,7 @@ import { createCipheriv, createDecipheriv, createPrivateKey, createPublicKey, ra
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readSync, writeSync } from "node:fs";
 import { LOCKED_BEGIN as BEGIN } from "./keys";
-import { say, warn } from "./show";
+import { say, tellPerson } from "./show";
 
 const END = "-----END STET ENCRYPTED PRIVATE KEY-----";
 const KDF = { name: "scrypt", N: 131_072, r: 8, p: 1 } as const;
@@ -99,14 +99,10 @@ export function askPassword(prompt: string): string {
   } catch {
     throw new Error("this needs a password, and there is no terminal to ask on: a person runs it in a terminal");
   }
-  if (!process.stderr.isTTY) {
-    closeSync(tty);
-    throw new Error("the text of what you sign goes to a file or a program, not to your screen: run the command again without 2>");
-  }
   const set = (...args: string[]) => spawnSync(stty, args, { stdio: [tty, "pipe", "ignore"], encoding: "utf8" });
   const before = set("-g");
   try {
-    // -isig: Ctrl-C arrives as a character, so the terminal is always put back in order before Stet ends.
+    // -isig: Ctrl-C arrives as a character, so Stet puts the terminal back in order before it ends. After kill -9 a person types: stty sane
     if (before.status !== 0 || set("-echo", "-icanon", "-isig", "min", "1", "time", "0").status !== 0) throw new Error("Stet cannot hide what is typed on this terminal, so it does not ask for the password");
     writeSync(tty, prompt);
     const typed: number[] = [];
@@ -139,7 +135,7 @@ export function askAndUnlock(text: string, name: string): string {
       return unlockKey(text, askPassword(`Password for the key ${name}: `));
     } catch (e) {
       if (!(e instanceof WrongPassword) || left === 0) throw e;
-      warn(say`wrong password, try again`);
+      tellPerson(say`wrong password, try again`);
     }
   }
 }

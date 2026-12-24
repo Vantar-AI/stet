@@ -17,11 +17,11 @@ We tried to run a forbidden command in a container, with Claude Code 2.1.358 on 
 | Part | Without it |
 |---|---|
 | `\|\| exit 2` after the hook | The hook file is missing or broken: **the command runs**. Claude Code stops a tool only for exit code 2 |
-| `"env": { "NODE_OPTIONS": "" }` | A user sets `NODE_OPTIONS` to a file that ends the hook early: **the command runs** |
+| `"NODE_OPTIONS": ""` in `"env"` | A user sets `NODE_OPTIONS` to a file that ends the hook early: **the command runs**. The other four variables there are a precaution: `BASH_ENV` had no effect in our test, and we did not try the two for libraries |
 | Full paths for `node` and `stet` | A user puts another program called `stet` first in the `PATH`: **the command runs** |
 | A `timeout` longer than the 20 seconds that the hook gives Stet | The hook is cut off: **the command runs** |
 
-What did not help the user: `disableAllHooks` in the user settings or in `--settings`, `--dangerously-skip-permissions`, `--bare`, a hook of their own that answers "allow", their own `STET_MANDATE`, another `HOME`, no `stet` on the computer, and a second call next to an allowed one.
+What did not help the user: `disableAllHooks` in the user settings or in `--settings`, `--dangerously-skip-permissions`, `--bare`, a hook of their own that answers "allow", their own `STET_MANDATE`, a changed date for Stet (`STET_TODAY`), another `HOME`, no `stet` on the computer, and a second call next to an allowed one.
 
 ## Limits
 

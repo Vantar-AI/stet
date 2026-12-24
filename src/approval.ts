@@ -102,6 +102,7 @@ function approverProblem(x: unknown): string | undefined {
   if (typeof a.id !== "string" || !/^person:.+/.test(a.id)) return "id must be person:<email>";
   if (typeof a.key !== "string") return "key must be an Ed25519 public key (SPKI PEM)";
   try {
+    if (/PRIVATE KEY/.test(a.key)) return "this is a private key: the mandate must have the public one, and this key is not secret any more";
     if (createPublicKey(a.key).asymmetricKeyType !== "ed25519" || publicKeyAlg(a.key) !== "ed25519") return "key must be Ed25519, not of small order";
   } catch {
     return "key is not a valid public key PEM";

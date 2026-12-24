@@ -185,8 +185,10 @@ export function rootArg(root: string): string {
  */
 export function policyHash(root: string): string {
   const people = join(stetDir(root), "people.yml");
-  const text = existsSync(people) ? readFileSync(people, "utf8") : "";
-  const cfg = loadConfig(root);
+  return policyHashOf(existsSync(people) ? readFileSync(people, "utf8") : "", loadConfig(root));
+}
+/** The same for a people file and a config that the caller has read. */
+export function policyHashOf(text: string, cfg: ReturnType<typeof loadConfig>): string {
   return sha(`stet-policy-v1\n${text}\n${JSON.stringify(cfg.risk.high_paths)}${cfg.mandate.require_signature ? "\nmandate.require_signature" : ""}`);
 }
 
@@ -197,12 +199,12 @@ interface Pin {
 }
 
 /** Record the current policy as the trusted one. Run by `stet person add` and `stet pin` (a person, not an agent). */
-export function writePin(root: string): { path: string; policy_sha256: string } | undefined {
+export function writePin(root: string, policy = policyHash(root)): { path: string; policy_sha256: string } | undefined {
   const k = folderKey(root);
   const id = folderId(root);
   if (!id) return undefined;
   const p = recordPath("pins", root);
-  const pin = { policy_sha256: policyHash(root), pinned_at: new Date().toISOString() };
+  const pin = { policy_sha256: policy, pinned_at: new Date().toISOString() };
   writeRecord(p, { v: 2, path: realRoot(root), key_sha256: k.sha256, proven: k.proven, ...pin });
   // Stet up to 0.23 on this machine reads the version 1 file. Only the folder that holds the private key may write it.
   if (k.proven) writeRecord(join(stateDir(), "pins", `${id}.json`), { v: 1, folder: id, ...pin });

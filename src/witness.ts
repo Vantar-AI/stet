@@ -300,17 +300,17 @@ function tryLock(lock: string): string | null {
   }
 }
 
-function takeLock(lock: string): string {
+export function takeLock(lock: string, busy?: string): string {
   for (let i = 0; i < LOCK_TRIES; i++) {
     const mine = tryLock(lock);
     if (mine) return mine;
     sleepMs(10 + Math.floor(Math.random() * 20));
   }
-  throw new Error(`witness: ${lock} exists (another append is running)`);
+  throw new Error(busy ?? `witness: ${lock} exists (another append is running)`);
 }
 
 /** Remove the lock only when it is still ours. */
-function releaseLock(lock: string, mine: string) {
+export function releaseLock(lock: string, mine: string) {
   if (readLock(lock) === mine) rmSync(lock, { force: true });
 }
 
