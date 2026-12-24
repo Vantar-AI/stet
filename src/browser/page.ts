@@ -6,6 +6,8 @@ export { esc, clean } from "../show";
 export { parseStrictJson } from "../strict-json";
 export { ANSWER_LABEL, SOURCE_LABEL } from "../answers";
 export { EVIDENCE_DOMAIN_RE, statementUrl, keysUrl } from "../evidence";
+export { certSha } from "../agentcert";
+export { keyFingerprint } from "../keys";
 export { SERIAL_RE } from "../issuer";
 export { PINNED_ROOTS, DEFAULT_REGISTRY } from "../trust";
 export const STET_VERSION = "__STET_VERSION__";
