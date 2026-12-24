@@ -2,7 +2,7 @@
 
 What it is for: show the certificates and the 16 answers of your agents on a page, and open more of them for one buyer.
 
-A page server is a separate service. The person names its address with `--to`, or in `STET_PAGE_SITE`. Stet knows no address by itself and sends nothing without a command.
+A page server is a separate service. The one of Stet is `https://trust.vantar.xyz`. `--to` or `STET_PAGE_SITE` names another one. Stet sends nothing without a command. Who sends a page accepts the terms of the server: `<server>/terms`. Show the person this address.
 
 You can prepare a page. A person publishes it. A page does not say that Stet checked the company: each certificate keeps its level, and each answer keeps its source.
 
@@ -49,18 +49,18 @@ stet page publish --to https://pages.example
 # shows "server_only"
 ```
 
-By default the page shows no name of a person, no amount and no reason from a signed answer. `--show people,limits,notes` opens them. The contact address of the certificate is public. `--answers signed.json` adds signed answers, see `ready.md`. For a job that renews a certificate, the person can write the command with `--yes` into the job.
+By default the page shows no name of a person, no amount and no reason from a signed answer. `--show people,limits,notes` opens them. The contact address of the certificate is public, and `--no-contact` turns it off. `--answers signed.json` adds signed answers, see `ready.md`. For a job that renews a certificate, the person can write the command with `--yes` into the job.
 
 ## 4. Later
 
 | Command | What it does |
 |---|---|
-| `stet page publish --to <server>` | The same again after a renewal. The old certificate keeps a line on the page |
-| `stet page share --to <server> --for "<receiver>" --days 30 --reveal all` | A private link. It opens closed fields for one receiver. The link is shown once |
-| `stet page links --to <server>` | Each link, how often it was opened, and the last day |
-| `stet page unshare <id> --to <server>` | Ends a link at once |
-| `stet page search on --to <server>` | The public search of the server may name the agent. Off by default, and off again when another key publishes |
-| `stet page withdraw --to <server>` | Takes the page off. The serial, the level, the dates and the state stay |
+| `stet page publish` | The same again after a renewal. The old certificate keeps a line on the page |
+| `stet page share --for "<receiver>" --days 30 --reveal all` | A private link. It opens closed fields for one receiver. The link is shown once |
+| `stet page links` | Each link, how often it was opened, and the last day |
+| `stet page unshare <id>` | Ends a link at once |
+| `stet page search on` | The public search of the server may name the agent. Off by default, and off again when another key publishes |
+| `stet page withdraw` | Takes the page off. A line with the serial, the level, the dates and the state stays until one year after the last day of the certificate |
 
 ## You got a private link
 

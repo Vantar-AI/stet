@@ -17,6 +17,9 @@ import { parseStrictJson } from "./strict-json";
 import { trustRoots } from "./trust";
 import { wbaDirectoryUrl } from "./wba";
 
+/** The page server of Stet. --to and STET_PAGE_SITE name another one: any server that follows PAGES.md works. */
+export const DEFAULT_SITE = "https://trust.vantar.xyz";
+
 export interface Kept {
   cert: AgentCert;
   disclosures: string[]; // of a presentation, or the file in the folder

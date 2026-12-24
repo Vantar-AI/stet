@@ -32,13 +32,17 @@ afterAll(() => {
 const stet = async (args: string[], env: Record<string, string> = {}, cwd = bot.root) => {
   const { STET_AGENT: _a, STET_PAGE_SITE: _s, ...own } = process.env;
   const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), "page", ...args], { cwd, env: { ...own, STET_STATE_DIR: join(tmp, "state"), ...env } as Record<string, string>, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const text = await new Response(p.stdout).text();
-  return { code: await p.exited, json: JSON.parse(text || "null") };
+  const [text, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { code: await p.exited, err, json: JSON.parse(text || "null") };
 };
 
-test("the entry for the domain, and no server that nobody named", async () => {
+test("the entry for the domain, and the server: --to, then STET_PAGE_SITE, then the one of Stet", async () => {
   expect((await stet(["domain"])).json.entry).toEqual(bot.entry());
-  expect((await stet(["publish", "--yes"])).json.error.message).toContain("--to <https://…> is required");
+  // Without --yes nothing is sent, so these ask no server at all.
+  const at = async (args: string[], env?: Record<string, string>) => (await stet(["publish", ...args], env)).json.terms;
+  expect(await at([])).toBe("https://trust.vantar.xyz/terms");
+  expect(await at([], { STET_PAGE_SITE: "https://pages.example" })).toBe("https://pages.example/terms");
+  expect(await at(["--to", site], { STET_PAGE_SITE: "https://pages.example" })).toBe(`${site}/terms`);
   expect((await stet(["publish", "--yes", "--to", "http://pages.example"])).json.error.message).toContain("https://");
   expect((await stet(["publish", "--yes", "--to", "https://pages.example/x"])).json.error.message).toContain("host name");
 });
@@ -63,6 +67,34 @@ test("publish sends one signed request for this server, without a closed field",
   expect((await stet(["publish", "--yes", "--to", site, "--show", "files"])).json.ok).toBe(true);
   expect((got.pop()!.body as { show: string[] }).show).toEqual(["people", "limits", "notes", "files"]);
   expect((await stet(["publish", "--yes", "--to", site, "--show", "all"])).json.error.message).toContain("--show");
+});
+
+test("the person sees the terms before something is sent, also with --yes", async () => {
+  const line = `By sending you accept the terms: ${site}/terms`;
+  for (const a of [["publish"], ["share", "--for", "Buyer Ltd"]]) {
+    const no = await stet([...a, "--to", site]);
+    expect([no.json.sent, no.json.terms, no.err.includes(line)]).toEqual([false, `${site}/terms`, true]);
+    answer = Response.json({ ok: false, code: "older_request", error: "x" }, { status: 409 }); // also when the server says no
+    expect((await stet([...a, "--yes", "--to", site])).err).toContain(line);
+    answer = undefined;
+    const yes = await stet([...a, "--yes", "--to", site]);
+    expect([yes.json.ok, yes.json.terms, yes.err.includes(line)]).toEqual([true, `${site}/terms`, true]);
+  }
+  got.length = 0;
+});
+
+test("--no-contact: the contact address is not on the page, and the list says that the server gets it", async () => {
+  const contact = bot.cert.operator.contact!;
+  const r = await stet(["publish", "--to", site, "--no-contact"]);
+  expect([JSON.stringify(r.json.everybody).includes(contact), JSON.stringify(r.json.server_only).includes(contact)]).toEqual([false, true]);
+  expect((await stet(["publish", "--yes", "--to", site, "--no-contact"])).json.ok).toBe(true);
+  const doc = got.pop()!;
+  expect(checkPageRequest(doc, { site, now: new Date() }).ok).toBe(true);
+  expect(doc.body).toMatchObject({ hide: ["contact"] });
+  // The files have the address in them.
+  expect((await stet(["publish", "--yes", "--to", site, "--no-contact", "--show", "files"])).json.error.message).toContain("--no-contact");
+  expect((await stet(["share", "--for", "x", "--yes", "--to", site, "--no-contact"])).json.error.message).toContain("--no-contact");
+  expect(got).toEqual([]);
 });
 
 test("a link: the server gets no name, no closed field and no key", async () => {

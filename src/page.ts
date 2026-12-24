@@ -34,6 +34,7 @@ export interface PublishBody {
   certificate: AgentCert;
   answers: AnswersDoc[];
   show: Show[];
+  hide?: "contact"[]; // the contact address is on the page unless the company says no
 }
 export interface ShareBody {
   id: string;
@@ -115,7 +116,7 @@ export function pageRequestProblems(v: unknown): string[] {
   if (!obj(v.body)) return [...p, "body must be an object"];
   const b = v.body;
   if (v.do === "publish") {
-    p.push(...extra(b, ["certificate", "answers", "show"], "body."));
+    p.push(...extra(b, ["certificate", "answers", "show", "hide"], "body."));
     const c = certShapeProblems(b.certificate);
     if (c.length) p.push(...c.slice(0, 5).map((x) => `certificate: ${x}`));
     else {
@@ -129,6 +130,8 @@ export function pageRequestProblems(v: unknown): string[] {
     else b.answers.forEach((a, i) => answersProblems(a).slice(0, 3).forEach((x) => p.push(`answers[${i}]: ${x}`)));
     if (!Array.isArray(b.show) || new Set(b.show).size !== b.show.length || !b.show.every((s) => SHOW.includes(s as Show))) p.push(`show must be a list of ${SHOW.join(", ")}`);
     else if (b.show.includes("files") && b.show.length !== SHOW.length) p.push("show: files includes people, limits and notes, so name them all");
+    if (b.hide !== undefined && !(Array.isArray(b.hide) && b.hide.length === 1 && b.hide[0] === "contact")) p.push('hide can only be ["contact"]');
+    else if (b.hide && Array.isArray(b.show) && b.show.includes("files")) p.push("hide: the contact address is in the files, so a page with files cannot hide it");
   } else if (v.do === "share") {
     p.push(...extra(b, ["id", "until", "sealed", "proof_sha256"], "body."));
     if (typeof b.proof_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(b.proof_sha256)) p.push("body.proof_sha256 must be a sha256 hex digest");
@@ -304,6 +307,7 @@ export interface Published {
   certificate: AgentCert;
   answers: AnswersDoc[];
   show: Show[];
+  hide?: "contact"[];
   disclosures?: string[]; // only in a private link
 }
 
@@ -504,7 +508,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
       ...(cert.operator.jurisdiction ? { jurisdiction: cert.operator.jurisdiction } : {}),
       ...(view.operator.registration_id ? { registration_id: view.operator.registration_id } : {}),
     },
-    ...(view.operator.contact ? { contact: view.operator.contact } : {}),
+    ...(view.operator.contact && !p.hide?.includes("contact") ? { contact: view.operator.contact } : {}),
     ...(view.agent.runtime?.model ? { model: view.agent.runtime.model.replace(/^declared: /, "") } : {}),
     ...(view.agent.runtime?.host ? { host: view.agent.runtime.host.replace(/^declared: /, "") } : {}),
     actions: Array.isArray(m?.actions) ? m.actions : [],

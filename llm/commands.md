@@ -216,18 +216,18 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                against receipts, and the answers from the log as a file for stet answers sign
 ```
 
-## Trust pages (see PAGES.md,). --to <https://…> or STET_PAGE_SITE names the page server
+## Trust pages (see PAGES.md). --to <https://…> or STET_PAGE_SITE names another page server than https://trust.vantar.xyz
 
 ```text
   page domain [--cert <cert.json>]   The entry for https://<domain>/.well-known/stet-agent.json that lets this folder speak for the agent
-  page publish --to <server> [--cert <cert.json>] [--answers a.json,b.json] [--show people,limits,notes|files] [--yes]
+  page publish [--to <server>] [--cert <cert.json>] [--answers a.json,b.json] [--show people,limits,notes|files] [--no-contact] [--yes]
                                Shows what everybody can read and what the server gets, asks, then sends. --yes: for a job that renews
-  page withdraw --to <server>   Take the page off. The serial, the level, the dates and the state stay
-  page search on|off --to <server>   May the public search of the server name this agent? Off until you say on
-  page share --to <server> --for "<receiver>" [--days 30] [--reveal <field,…>|all] [--answers f] [--yes]
+  page withdraw [--to <server>]   Take the page off. A line with the serial, the level, the dates and the state stays for a year
+  page search on|off [--to <server>]   May the public search of the server name this agent? Off until you say on
+  page share [--to <server>] --for "<receiver>" [--days 30] [--reveal <field,…>|all] [--answers f] [--yes]
                                A private link with an end date. This computer seals the text: the server cannot read it
-  page links --to <server>      Each link with its end, how often it was opened, and the last day
-  page unshare <id> --to <server>   End a link now
+  page links [--to <server>]      Each link with its end, how often it was opened, and the last day
+  page unshare <id> [--to <server>]   End a link now
   page open '<link>' [--registry r]   Open a private link and check it here, without a script of the server
 ```
 

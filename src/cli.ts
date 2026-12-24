@@ -222,16 +222,16 @@ Questions of buyers and auditors (see ANSWERS.md, since 0.26):
              [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
                                against receipts, and the answers from the log as a file for stet answers sign
 
-Trust pages (see PAGES.md, since 0.27). --to <https://…> or STET_PAGE_SITE names the page server:
+Trust pages (see PAGES.md). --to <https://…> or STET_PAGE_SITE names another page server than https://trust.vantar.xyz:
   page domain [--cert <cert.json>]   The entry for https://<domain>/.well-known/stet-agent.json that lets this folder speak for the agent
-  page publish --to <server> [--cert <cert.json>] [--answers a.json,b.json] [--show people,limits,notes|files] [--yes]
+  page publish [--to <server>] [--cert <cert.json>] [--answers a.json,b.json] [--show people,limits,notes|files] [--no-contact] [--yes]
                                Shows what everybody can read and what the server gets, asks, then sends. --yes: for a job that renews
-  page withdraw --to <server>   Take the page off. The serial, the level, the dates and the state stay
-  page search on|off --to <server>   May the public search of the server name this agent? Off until you say on
-  page share --to <server> --for "<receiver>" [--days 30] [--reveal <field,…>|all] [--answers f] [--yes]
+  page withdraw [--to <server>]   Take the page off. A line with the serial, the level, the dates and the state stays for a year
+  page search on|off [--to <server>]   May the public search of the server name this agent? Off until you say on
+  page share [--to <server>] --for "<receiver>" [--days 30] [--reveal <field,…>|all] [--answers f] [--yes]
                                A private link with an end date. This computer seals the text: the server cannot read it
-  page links --to <server>      Each link with its end, how often it was opened, and the last day
-  page unshare <id> --to <server>   End a link now
+  page links [--to <server>]      Each link with its end, how often it was opened, and the last day
+  page unshare <id> [--to <server>]   End a link now
   page open '<link>' [--registry r]   Open a private link and check it here, without a script of the server
 
 Certified agents (see AGENT-CERT.md):
@@ -1956,7 +1956,7 @@ async function pageCommand(root: string, pos: string[], flags: Flags) {
       const file = { v: 1, type: "stet-agent-list", domain, agents: [C.domainEntry(k.cert)] };
       return out({ url: `https://${domain}/.well-known/stet-agent.json`, entry: file.agents[0], file }, () => [say`Serve this file at https://${domain}/.well-known/stet-agent.json`, say`It is there already? Then add only the entry in agents: one for each agent.`, paste(JSON.stringify(file, null, 2)), say`Whoever has the key of this folder can then change the page of this agent, and no other page. Take the entry out to stop that.`], flags);
     }
-    const site = (str(flags, "to") ?? process.env.STET_PAGE_SITE ?? fail("BAD_ARGS", "--to <https://…> is required: the address of the page server (or STET_PAGE_SITE)", flags)).replace(/\/+$/, "");
+    const site = (str(flags, "to") ?? (process.env.STET_PAGE_SITE || C.DEFAULT_SITE)).replace(/\/+$/, "");
     const bad = P.siteProblem(site);
     if (bad) fail("BAD_ARGS", `--to ${bad}`, flags);
     if (sub !== "links") personOnly("stet page " + sub, flags, "");
@@ -1974,12 +1974,14 @@ async function pageCommand(root: string, pos: string[], flags: Flags) {
       const open = reveal.includes("all") ? closed : reveal;
       const missing = open.find((x) => !closed.includes(x));
       if (missing !== undefined) fail("BAD_ARGS", `--reveal: there is no closed field ${missing}${closed.length ? ` (closed: ${closed.join(", ")})` : ""}`, flags);
+      const noContact = flags["no-contact"] === true;
+      if (noContact && (share || asked.includes("files"))) fail("BAD_ARGS", share ? "--no-contact is for the public page. A private link shows the whole certificate" : "--no-contact: the files have the contact address in them, so leave out --show files", flags);
       const receiver = share ? (str(flags, "for") ?? fail("BAD_ARGS", '--for "<receiver>" is required: who gets the link. The name goes into the sealed text and into .stet/agent/links.json, not to the server', flags)) : "";
       const days = num(flags, "days") ?? 30;
       if (share && (!Number.isInteger(days) || days < 1 || days > P.MAX_SHARE_DAYS)) fail("BAD_ARGS", `--days must be 1 to ${P.MAX_SHARE_DAYS}`, flags);
       const until = new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
       const show = share ? [...P.SHOW] : asked.includes("files") ? [...P.SHOW] : ([...new Set(asked)] as Show[]);
-      const what = { certificate: k.cert, answers: k.answers, show, ...(share && open.length ? { disclosures: k.disclosures.filter((d) => open.includes(C.pathOf(d))) } : {}) };
+      const what = { certificate: k.cert, answers: k.answers, show, ...(noContact ? { hide: ["contact" as const] } : {}), ...(share && open.length ? { disclosures: k.disclosures.filter((d) => open.includes(C.pathOf(d))) } : {}) };
       const v = C.preview(what, await C.context(what, { registry: str(flags, "registry") }));
       if (!["current", "not_yet_valid"].includes(v.public.state)) fail("PAGE_NOT_SENT", `nothing was sent: ${v.public.state_label}. ${v.public.state_note ?? ""}`.trim(), flags);
       const rows = (r: [string, string][]) => r.map(([a, b]) => say`  ${a}: ${b}`);
@@ -1991,18 +1993,21 @@ async function pageCommand(root: string, pos: string[], flags: Flags) {
         ...(v.hidden_fields ? [say`Closed in the certificate, and it stays closed: ${v.hidden_fields} ${ours(v.hidden_fields === 1 ? "field" : "fields")}`] : []),
       ];
       const shown = flags.json === true || !process.stdout.isTTY;
-      if (!shown) print(lists);
+      const terms = `${site}/terms`;
+      const accept = say`By sending you accept the terms: ${terms}`;
+      if (!shown) print([...lists, accept]);
+      else warn(accept); // before something is sent, and not in the JSON alone
       if (!(await mayI(flags, share ? `Make the link for ${receiver}?` : "Send this?"))) {
-        out({ ok: false, sent: false, everybody: v.everybody, server_only: share ? [] : v.server_only, hidden_fields: v.hidden_fields, next: "a person reads this list, then runs the command again with --yes" }, () => say`Nothing was sent.`, flags);
+        out({ ok: false, sent: false, everybody: v.everybody, server_only: share ? [] : v.server_only, hidden_fields: v.hidden_fields, terms, next: "a person reads this list, then runs the command again with --yes" }, () => say`Nothing was sent.`, flags);
         process.exitCode = 1;
         return;
       }
       if (share) {
         const r = await C.makeLink(root, k, { site, for: receiver, until, reveal: open });
-        return out({ ok: true, ...r, for: receiver, until }, () => [say`The link for ${receiver}, until ${until}:`, paste(r.link), say`It is shown only now: nobody can make it again from the server. Send the whole link, also the part after the #. End it with:\n  ${command(`stet page unshare ${shellWord(r.id, "<id>")} --to ${shellWord(site, "<server>")}`)}`], flags);
+        return out({ ok: true, ...r, for: receiver, until, terms }, () => [say`The link for ${receiver}, until ${until}:`, paste(r.link), say`It is shown only now: nobody can make it again from the server. Send the whole link, also the part after the #. End it with:\n  ${command(`stet page unshare ${shellWord(r.id, "<id>")} --to ${shellWord(site, "<server>")}`)}`], flags);
       }
-      const r = await send("publish", { certificate: k.cert, answers: k.answers, show });
-      return out({ ok: true, ...r }, () => [say`The page is there: ${r.agent_page}`, say`All agents of the domain: ${r.page}`, say`Texts and badges for your trust center: ${`${String(r.page)}/-/kit`}`], flags);
+      const r = await send("publish", { certificate: k.cert, answers: k.answers, show, ...(noContact ? { hide: ["contact"] } : {}) });
+      return out({ ok: true, ...r, terms }, () => [say`The page is there: ${r.agent_page}`, say`All agents of the domain: ${r.page}`, say`Texts and badges for your trust center: ${`${String(r.page)}/-/kit`}`], flags);
     }
     if (sub === "withdraw") {
       if (!(await mayI(flags, `Take the page of ${agent} off? Its private links end too.`))) fail("PAGE_NOT_SENT", "nothing was sent: a person runs this with --yes", flags);
@@ -2010,12 +2015,12 @@ async function pageCommand(root: string, pos: string[], flags: Flags) {
       return out({ ok: true, ...r }, () => say`The page is off. This stays there: ${r.stays}`, flags);
     }
     if (sub === "search") {
-      if (pos[1] !== "on" && pos[1] !== "off") fail("BAD_ARGS", "usage: stet page search on|off --to <server>", flags);
+      if (pos[1] !== "on" && pos[1] !== "off") fail("BAD_ARGS", "usage: stet page search on|off [--to <server>]", flags);
       const r = await send("search", { on: pos[1] === "on" });
       return out({ ok: true, ...r }, () => say`${ours(r.search ? "The search of the server may name this agent." : "The search of the server does not name this agent.")}${r.note ? say` ${r.note}` : ""}`, flags);
     }
     if (sub === "unshare") {
-      const id = pos[1] ?? fail("BAD_ARGS", "usage: stet page unshare <id> --to <server>. stet page links shows the ids", flags);
+      const id = pos[1] ?? fail("BAD_ARGS", "usage: stet page unshare <id> [--to <server>]. stet page links shows the ids", flags);
       await send("unshare", { id });
       return out({ ok: true, ended: id }, () => say`Ended. The link opens nothing any more, and the server deleted the sealed text.`, flags);
     }

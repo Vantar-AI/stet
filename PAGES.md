@@ -1,15 +1,15 @@
 # Trust pages
 
-A company can show its agents on a page: the certificates, the 16 answers ([ANSWERS.md](ANSWERS.md)), the end dates, and who signed what. Buyers get a link in place of files. This file describes what the company sends to a page server, what the page shows, and what the server may not do. A page server is a separate service. Any server that follows this file works with `stet page`.
+A company can show its agents on a page: the certificates, the 16 answers ([ANSWERS.md](ANSWERS.md)), the end dates, and who signed what. Buyers get a link in place of files. This file describes what the company sends to a page server, what the page shows, and what the server may not do. A page server is a separate service. Any server that follows this file works with `stet page`: `--to` or `STET_PAGE_SITE` names it. Without them the command asks `https://trust.vantar.xyz`.
 
 A page is not a check. **That a company has a page does not mean that Stet checked it.** Each certificate keeps its own level, and each answer keeps its source.
 
 ## Four rules
 
-1. **The company decides.** Stet sends nothing without a command. `stet page publish` first shows what everybody can read and what only the server gets.
+1. **The company decides.** Stet sends nothing without a command. `stet page publish` first shows what everybody can read, what only the server gets, and the address of the terms (`<site>/terms`).
 2. **The domain decides.** A page belongs to a domain, not to a name. The file on the domain must name the agent and its key.
 3. **The levels stay apart.** Self-declared, verified and audited have other words, and self-declared is never green.
-4. **A bad state stays.** An expired or revoked certificate stays on the page. A replaced or withdrawn one leaves a line.
+4. **A bad state stays.** An expired or revoked certificate stays on the page. A replaced or withdrawn one leaves a line, until one year after its last day.
 
 ## The domain names the key
 
@@ -33,8 +33,8 @@ There is no account and no password. Each change is one document, signed with th
 
 | `do` | `body` | What it does |
 |---|---|---|
-| `publish` | `certificate`, `answers`, `show` | Makes the page, or replaces what is on it |
-| `withdraw` | empty | Takes the page off and ends its private links. A line stays |
+| `publish` | `certificate`, `answers`, `show`, and `hide` when the contact address stays off the page | Makes the page, or replaces what is on it |
+| `withdraw` | empty | Takes the page off and deletes its private links. A line stays until one year after the last day of the certificate |
 | `search` | `on` | May the public search of the server name this agent? `false` until the company says `true` |
 | `share` | `id`, `until`, `sealed`, `proof_sha256` | Stores a sealed text for a private link |
 | `unshare` | `id` | Ends a link and deletes the sealed text |
@@ -59,7 +59,7 @@ Always: agent, serial, level, state, dates. The state is calculated when somebod
 
 The headline is the agent id. A name of the agent is a text of the company, and stands below as "name given by the company".
 
-By default also: the company name and who checked it, the purpose, the actions, the contact address of the certificate (a buyer without a link needs it, so give an address that may be public), the model and host as the company declares them, the 16 answers with their sources, and who signed what. **A person is shown as a role**, for example "the person who signed the mandate".
+By default also: the company name and who checked it, the purpose, the actions, the contact address of the certificate (a buyer without a link needs it, so give an address that may be public, or turn it off with `--no-contact`), the model and host as the company declares them, the 16 answers with their sources, and who signed what. **A person is shown as a role**, for example "the person who signed the mandate".
 
 The company opens more with `--show`:
 
@@ -84,16 +84,18 @@ Fields that are closed in the certificate (`--hide`, see AGENT-CERT.md) stay clo
 
 A server reads the domain again before it answers when its last reading is older than one hour. A file that is gone (404) or that does not name the agent counts at once. Only when the website cannot be reached, the last reading counts for 3 hours. After that the names and texts stay for 7 days without "Current", and then the page shows only the certificate line. The files of testers follow the same hours. A server may keep a finished page or badge for one minute.
 
+The person who runs a server can hide one agent or one domain, for example after a report. The page and the badge then say that they are hidden, and show no state.
+
 A server never leaves out something in silence: when a page does not list all lines, it says how many are missing. Lines of revoked certificates come first.
 
-A certificate of the domain that the registry of Stet lists as revoked gets a line on the page also when the company never sent it.
+A certificate of the domain that the registry of Stet lists as revoked gets a line on the page also when the company never sent it, until one year after its last day.
 
 ## Private links
 
 A buyer gets more than the public page through a link that the company makes for this buyer:
 
 ```bash
-stet page share --to https://pages.example --for "Buyer Ltd" --days 30 --reveal all
+stet page share --for "Buyer Ltd" --days 30 --reveal all
 ```
 
 - The command seals the certificate, the chosen closed fields and the answers on this computer (AES-256-GCM, a new random key for each link). The server stores the sealed text and cannot read it. The key stands in the link after the `#`. A browser does not send this part.
@@ -110,7 +112,7 @@ The page takes the key out of the address bar after it opened the text, so a scr
 
 The page of a link must have: no public title, `noindex`, `no-store`, `Referrer-Policy: no-referrer`, no script from another place.
 
-There is no form to ask for access. A buyer without a link sees the contact address of the certificate.
+There is no form to ask for access. A buyer without a link sees the contact address of the certificate, or the domain when the company turned the address off.
 
 ## The search
 
