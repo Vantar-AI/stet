@@ -68,7 +68,7 @@ describe("a key that Stet cannot use says why", () => {
   const ssh = "-----BEGIN OPENSSH PRIVATE KEY-----\nc2VjcmV0c2VjcmV0\n-----END OPENSSH PRIVATE KEY-----\n";
   const cases: [string, string, string][] = [
     ["an SSH key", ssh, "this is an SSH key"],
-    ["a key with a password", locked, "this key has a password"],
+    ["a key with a password", locked, "this key has a password of another program"],
     ["an old key with a password", oldLocked, "this key has a password"],
     ["a public key", generateEd25519().publicPem, "this is a public key"],
     ["nothing", " \n", "no key arrived"],

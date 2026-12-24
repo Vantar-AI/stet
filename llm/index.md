@@ -38,6 +38,10 @@ An LLM must not run these for the person, also when it has the key or the shell.
 |---|---|
 | `stet sign` | a high-risk fact is right |
 | `stet person add` | who may sign |
+| `stet person replace` | a person gets a new key, what the old one signed stays valid |
+| `stet person leave` | a person signs nothing new |
+| `stet person revoke` | a key was stolen |
+| `stet person lock` | a password for a key of a person |
 | `stet pin` | the list of signers and the risk rules are right |
 | `stet mandate sign` | what the agent may do |
 | `stet act approve` | one call may run |

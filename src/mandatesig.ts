@@ -4,11 +4,10 @@
 // person in the folder's .stet/people.yml.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import type { KeyObject } from "node:crypto";
 import { failure, message, said } from "./show";
 import { policyProblem } from "./anchor";
 import { loadConfig } from "./config";
-import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
+import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { parseMandate } from "./mandate";
 import { loadPeople, requireOwnKey } from "./people";
 import { writeInside } from "./safefs";
@@ -53,9 +52,17 @@ export function mandateFileProblem(mandateFile: string): string | undefined {
 }
 
 /** The responsible person signs the mandate with the key listed for them in root's .stet/people.yml. */
-export function signMandate(root: string, mandateFile: string, by: string, priv: KeyObject, now = new Date()): { file: string; sig: MandateSig } {
+/** The bytes of a mandate that a person is about to sign, after the strict parser. Show them, then give them to signMandate. */
+export const mandateToSign = (mandateFile: string): Buffer => readMandate(mandateFile).bytes;
+
+/** `seen`: the bytes that the person was shown (mandateToSign). Only these are signed. */
+export function signMandate(root: string, mandateFile: string, by: string, priv: SigningKey, now = new Date(), seen?: Buffer): { file: string; sig: MandateSig } {
   if (!by.startsWith("person:")) throw new Error("--by must be person:<email>");
-  const { bytes, signedBy } = readMandate(mandateFile);
+  const { bytes, signedBy } = readMandate(mandateFile, seen);
+  const same = () => {
+    if (seen && !readFileSync(resolve(mandateFile)).equals(seen)) throw new Error(`${mandateFile} changed after it was shown: look at the new text and sign again. Nothing was signed`);
+  };
+  same();
   if (!signedBy) throw new Error(`${mandateFile} has no signed_by: add "signed_by": "${by}" to the mandate first`);
   if (signedBy.toLowerCase() !== by.toLowerCase()) throw new Error(`the mandate names ${signedBy} as signed_by, not ${by}`);
   const changed = policyProblem(root);
@@ -72,6 +79,7 @@ export function signMandate(root: string, mandateFile: string, by: string, priv:
     signed_at: now.toISOString().replace(/\.\d{3}Z$/, "Z"),
     key_sha256: keyFingerprint(pub),
   });
+  same(); // a device can take a minute
   const file = mandateSigPath(mandateFile);
   // A mandate in the fact folder: no link below the folder. Elsewhere it is the person's own place.
   const top = statSync(root);

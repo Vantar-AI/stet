@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, certShapeProblems, issueCert, issueIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { delegate, loadIssuer, readLogLines, revokeKey, statePaths, verifyLog, type IssuerDoc, type RevocationList } from "../src/issuer";
-import { generateEd25519, keyFingerprint, loadPrivateKey, privateKeyFromPem, samePublicKey, signWith, verifyWith } from "../src/keys";
+import { generateEd25519, keyFingerprint, privateKeyFromPem, samePublicKey, signWith, verifyWith } from "../src/keys";
+import { loadPrivateKey } from "../src/loadkey";
 import { trustRoots, PINNED_ROOTS } from "../src/trust";
 import { generateKeyPairSync } from "node:crypto";
 

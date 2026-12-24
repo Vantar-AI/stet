@@ -33,6 +33,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "cert",
   "certs",
   "checks",
+  "confirm", // person leave, person replace (since 0.25)
   "contact",
   "csv",
   "currency",
@@ -102,6 +103,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "model",
   "name",
   "next-update",
+  "no-password", // person keygen (since 0.25)
   "no-receipt",
   "nonce",
   "nonce-dir",
@@ -115,6 +117,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "out",
   "outcome",
   "owner",
+  "password", // person keygen (since 0.25)
   "peer-certs",
   "principal",
   "prompts",
@@ -154,6 +157,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "sample",
   "seed",
   "session-idle",
+  "sign-cmd", // sign, mandate sign, act approve (since 0.25)
   "since", // receipts export --format ocsf
   "skip-uncertified",
   "local-sources", // sources, renew --sources (since 0.24)
@@ -229,7 +233,7 @@ export const DECISION_COMMANDS = [
 /** Flags that are a switch: they take no value. The others need one. test/flag-values.test.ts compares this with cli.ts. */
 export const NO_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "expect-revoked", "headers", "help", "hide-unmapped",
-  "issuing", "json", "local-sources", "mandate-not-checked", "no-receipt", "observe", "offline", "online", "rebuild-from-log", "record-nonce", "replace",
+  "issuing", "json", "local-sources", "mandate-not-checked", "no-password", "no-receipt", "observe", "offline", "online", "password", "rebuild-from-log", "record-nonce", "replace",
   "require-presence", "reserve", "revocation", "skip-uncertified", "sources", "stats", "status", "strict", "term-state",
   "trust-local-keys", "unkeyed", "version", "watch",
 ]);

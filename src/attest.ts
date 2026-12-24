@@ -1,8 +1,7 @@
 import { command, said, say, shellWord, type Shown } from "./show";
 import { constants } from "node:fs";
 import { relative, sep } from "node:path";
-import type { KeyObject } from "node:crypto";
-import { publicPemOf } from "./keys";
+import { publicPemOf, type SigningKey } from "./keys";
 import { loadPeople, personSignature, requireOwnKey } from "./people";
 import { parseDocument } from "yaml";
 import { factMeta, metaHash, metaSignature } from "./meta";
@@ -25,7 +24,7 @@ export interface AttestInput {
   value?: string;
   source_sha256?: string; // from sourceFingerprint(); replaces any old fingerprint
   source_quote?: string;
-  key?: KeyObject; // the person's own private key, when .stet/people.yml exists
+  key?: SigningKey; // the person's own private key, when .stet/people.yml exists
   seen?: string; // factText() from before the source was loaded: a later change is CHANGED
   asked?: string; // askedPath(): the name the caller used, which can be high risk too
 }
@@ -138,7 +137,8 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
 
 const relPath = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
 
-export function sign(root: string, abs: string, by: string, note?: string, key?: KeyObject): Certificate {
+/** `seen`: the text that the person was shown (readFactText). When the file has another one, it is CHANGED and nothing is signed. */
+export function sign(root: string, abs: string, by: string, note?: string, key?: SigningKey, seen?: string): Certificate {
   if (!by.startsWith("person:")) throw new StetError("sign needs --by person:<email>. Agents use `stet attest`.", "BAD_ARGS");
   const cfg = loadConfig(root);
   const on = today();
@@ -152,7 +152,7 @@ export function sign(root: string, abs: string, by: string, note?: string, key?:
     }
   }
   const file = relPath(root, abs);
-  const text = factText(root, abs);
+  const text = seen ?? factText(root, abs);
   const hash = contentHash(splitFrontmatter(text).body);
   return writeCertificate(root, abs, (old, _high, meta_sha256) => {
     if (!old) throw new StetError("no certificate yet: an agent must attest it first", "NO_CERT");

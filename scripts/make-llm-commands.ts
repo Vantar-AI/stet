@@ -10,6 +10,10 @@ const REPO = resolve(import.meta.dir, "..");
 export const PERSON_ONLY: [string, string][] = [
   ["stet sign", "a person confirms a high-risk fact with their own key"],
   ["stet person add", "decides who may sign"],
+  ["stet person replace", "a new key for the same person; what the old one signed stays valid"],
+  ["stet person leave", "a person signs nothing new"],
+  ["stet person revoke", "a stolen key stops at once"],
+  ["stet person lock", "a password for the key of a person"],
   ["stet pin", "accepts the list of signers and the risk rules after a review"],
   ["stet mandate sign", "the responsible person signs what the agent may do"],
   ["stet act approve", "a person allows one call"],

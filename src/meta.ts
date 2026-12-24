@@ -2,9 +2,8 @@
 // `stet publish` puts them on the web page. Since 0.24 attest and sign store a hash of them, and a person's key signs
 // it, so they go out only as they were checked. An older Stet ignores both fields: the certificate itself is the same.
 import { command, RENAME_FIRST, shellFile, shellWord } from "./show";
-import type { KeyObject } from "node:crypto";
-import { canonical, sha, signWith, verifyWith } from "./keys";
-import { loadPeople } from "./people";
+import { canonical, sha, signWith, verifyWith, type SigningKey } from "./keys";
+import { loadPeople, signerKey } from "./people";
 import type { FactFile } from "./scan";
 import type { Certificate } from "./spec";
 import { rootOf } from "./validity";
@@ -29,7 +28,7 @@ export const metaHash = (m: FactMeta | undefined): string | undefined => (m ? sh
 // With the main signature inside, it belongs to this fact and this check only.
 const payload = (file: string, c: Pick<Certificate, "meta_sha256" | "signature">) => ({ v: 1, type: "stet-sign-meta", file, meta_sha256: c.meta_sha256, signature: c.signature });
 
-export const metaSignature = (key: KeyObject, file: string, c: Pick<Certificate, "meta_sha256" | "signature">): string | undefined => (c.meta_sha256 ? signWith(key, payload(file, c)) : undefined);
+export const metaSignature = (key: SigningKey, file: string, c: Pick<Certificate, "meta_sha256" | "signature">): string | undefined => (c.meta_sha256 ? signWith(key, payload(file, c)) : undefined);
 
 export interface MetaNote {
   file: string;
@@ -55,9 +54,8 @@ export function checkedMeta(f: FactFile): { meta: FactMeta; note?: MetaNote } {
   }
   if (c.meta_sha256 !== metaHash(m)) return no("title or jsonld was changed after the check");
   const root = rootOf(f);
-  const people = high && root ? loadPeople(root) : null;
-  if (people) {
-    const key = people.get(String(c.checked_by).toLowerCase());
+  if (high && root && loadPeople(root)) {
+    const key = signerKey(root, f.path, c); // the same key as for the text
     if (!key || !verifyWith(key, payload(f.path, c), c.meta_signature)) return no("title and jsonld are not signed by the person who signed the fact");
   }
   return { meta: m };

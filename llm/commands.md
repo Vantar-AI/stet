@@ -10,6 +10,10 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
 |---|---|
 | `stet sign` | a person confirms a high-risk fact with their own key |
 | `stet person add` | decides who may sign |
+| `stet person replace` | a new key for the same person; what the old one signed stays valid |
+| `stet person leave` | a person signs nothing new |
+| `stet person revoke` | a stolen key stops at once |
+| `stet person lock` | a password for the key of a person |
 | `stet pin` | accepts the list of signers and the risk rules after a review |
 | `stet mandate sign` | the responsible person signs what the agent may do |
 | `stet act approve` | a person allows one call |
@@ -37,14 +41,19 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   sources [--local-sources]    Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
                                It reads files inside the folder and public addresses. --local-sources: also other files and
                                intranet pages. Use it only when you trust everyone who can write a fact there.
-  sign <file> --by person:<email> --key <private.pem>|- [--note "..."] [--unkeyed]   A person confirms a high-risk fact
+  sign <file> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd> [--note "..."] [--unkeyed]   A person confirms a high-risk fact
                                (needs .stet/people.yml with the person's key; --unkeyed signs a typed name only, check warns UNKEYED_SIGN)
-  person keygen --out <dir>    A personal signing key, outside the fact folder
-  mandate sign <mandate.json> --by person:<email> --key <private.pem>|-   The responsible person signs the mandate (writes <mandate>.sig.json)
+  person keygen --out <dir> [--password | --no-password]   A personal signing key, outside the fact folder. On a terminal it asks for a password
+  person lock --key <private.pem>|- --out <dir>   The same key again, with a password
+  mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
+  person replace person:<email> --pub <new public.pem> [--confirm <code>]   A new key for the same person. What they signed stays valid
+  person leave person:<email> [--confirm <code>]   The person signs nothing new. What they signed stays valid until it expires
+                               Both show first what would happen, and the code that does it.
+  person revoke person:<email>   The key was stolen: it stops at once, also for what it signed before
   person list                  Who may sign, with key fingerprints
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
   search <query> [--mode ..] [--limit N]           Search facts; verified mode serves only valid facts
@@ -131,10 +140,12 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                mandate's approvers (no mandate: .stet/people.yml). If not, the receipt is still written
                                without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- [--args-sha256 h] | --args-sha256 h]
-             --by person:<email> --key <person.pem>|- [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
+             --by person:<email> (--key <person.pem>|- | --sign-cmd <cmd> [--pub <public.pem>]) [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
              [--tool <name>] [--executor-key <public.pem|certificate.json|sha256>]   only for this tool, only through this
                                gateway or agent folder; needed when the mandate has approval_binds
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
+                               --sign-cmd (also for sign and mandate sign): a program with an absolute path that signs with a
+                               YubiKey, an HSM or a cloud KMS. Bytes on stdin, base64 Ed25519 signature on stdout
   act request --requester agent:<id> --agent agent:<id> --action <name> (--args-file f|- [--canonical] | --args-sha256 h)
              --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
                                The requester signs one call that another agent makes for it, with this folder's
