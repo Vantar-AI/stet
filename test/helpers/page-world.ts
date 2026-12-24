@@ -83,7 +83,7 @@ export function pageWorld(dir: string, name = "pages") {
     }
     const renew = (ts = at(0)) => renewIntoState(w.state, cert.serial, buildRequest(root, input), { level: "verified", checks: checks(), ...common, issued: ts, reason: "scheduled" } as never).cert;
     /** A new self-declared certificate of the same agent. */
-    const again = (ts = at(0)) => selfDeclare(root, buildRequest(root, { ...input, purpose: `${o.purpose ?? "x"} ${ts}` }), { mandate: readFileSync(mandate), issued: ts, days: 90 });
+    const again = (ts = at(0)) => selfDeclare(root, buildRequest(root, { ...input, purpose: o.purpose ?? "Answers questions of customers" }), { mandate: readFileSync(mandate), issued: ts, days: 90 });
     return { root, id, domain, short, key, jane, cert, disclosures: () => disclosures, renew, again, entry: (c: AgentCert = cert) => ({ id, serial: c.serial, key_sha256: keyFingerprint(c.agent.receipt_key) }) };
   }
   type Agent = ReturnType<typeof agent>;
