@@ -1199,6 +1199,7 @@ export interface CertCheckFacts {
   receipts_given: boolean;
   accepted: Map<string, "agent" | "gateway">; // sha256 of each receipt line whose signature verified, and with which of the certificate's keys; "gateway" only for an act receipt with checked_by gateway (the rule of checkReceipts)
   hidden_fields: number; // mandate or other fields that are hidden and were not disclosed for this check
+  opened?: AgentCert; // since 0.27: the certificate with the disclosed fields in their places (disclose.ts)
   revocation: { given: boolean; verified: boolean; listed: boolean; updated?: string; next_update?: string }; // verified: signature, issuer and log head hold
   log: { given: boolean; verified: boolean; issue_entry: boolean; revoke_entry: boolean; renewed_on?: string }; // issue_entry: an entry for this serial and certificate hash
   cert: AgentCert; // since 0.26 (answers.ts): the certificate that was checked, as given. Nothing in it is trusted before the fields above say so
@@ -1206,6 +1207,8 @@ export interface CertCheckFacts {
   roots: string[];
   stops: KeyStops; // the keys that the root stopped, from the log of this check: an older issuer document does not bring one back
 }
+/** The warnings that say: a step could not run, or not with files of today. `stet agent verify --strict` and a trust page refuse them. */
+export const openWarnings = (r: CertCheck): string[] => r.warnings.filter((w) => /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/.test(w));
 const CHECK_FACTS = new WeakMap<CertCheck, CertCheckFacts>();
 export const certCheckFacts = (c: CertCheck): CertCheckFacts | undefined => CHECK_FACTS.get(c);
 

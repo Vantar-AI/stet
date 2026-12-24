@@ -15,6 +15,7 @@ import { chosenRegistry, PATHS, readRegistryFile } from "./registry";
 import { writeSecret } from "./safefs";
 import { parseStrictJson } from "./strict-json";
 import { trustRoots } from "./trust";
+import { wbaDirectoryUrl } from "./wba";
 
 export interface Kept {
   cert: AgentCert;
@@ -72,11 +73,19 @@ export async function context(p: P.Published, o: { registry?: string; domain?: P
     ...(o.domain ? { domain: o.domain } : {}),
   };
   const need = P.outsideNeeds(p, c);
-  if (!need.statements.length && !need.keys.length) return c;
+  if (!need.statements.length && !need.keys.length && !need.wba) return c;
   // The same reading as `stet agent verify`: public addresses only. The other signers count like testers here.
   const orgs = p.answers.filter((a) => a.signer.startsWith("org:")).map((a) => ({ kind: "other", issuer: a.signer, sha256: "", expires: "" }) as unknown as CertEvidence);
-  const got = await resolveEvidence([...(self ? [] : (p.certificate.evidence ?? [])), ...orgs], p.certificate.operator.domain, {});
-  return { ...c, statements: Object.fromEntries(got.statements), keys: Object.fromEntries(got.keys) };
+  const got = await resolveEvidence([...(p.certificate.evidence ?? []), ...orgs], p.certificate.operator.domain, {});
+  // A file that is there and is no key file stays in: agentPage says then that the statement does not hold.
+  const keys = { ...Object.fromEntries([...got.keysInvalid.keys()].map((d) => [d, null])), ...Object.fromEntries(got.keys) };
+  const wba: Record<string, unknown> = {};
+  if (need.wba) {
+    try {
+      wba[need.wba] = JSON.parse(new TextDecoder().decode((await readUrl(wbaDirectoryUrl(need.wba), { publicOnly: true, max: 256 << 10, headers: { accept: "application/json" } })).body));
+    } catch {}
+  }
+  return { ...c, statements: Object.fromEntries(got.statements), keys, wba };
 }
 
 // ---------- before something is sent ----------
@@ -178,8 +187,8 @@ export async function makeLink(root: string, k: Kept, o: { site: string; for: st
   const id = P.newId();
   const open = o.reveal.length ? k.disclosures.filter((d) => o.reveal.includes(pathOf(d))) : [];
   const shared: P.Shared = { v: 1, type: "stet-page-share", for: o.for, agent: k.cert.agent.id, until: o.until, made: new Date().toISOString(), certificate: k.cert, disclosures: open, answers: k.answers };
-  const { sealed, key } = await P.sealShare(shared, { site: o.site, id });
-  await send(root, { site: o.site, agent: k.cert.agent.id, do: "share", body: { id, until: o.until, sealed } });
+  const { sealed, key, proof_sha256 } = await P.sealShare(shared, { site: o.site, id });
+  await send(root, { site: o.site, agent: k.cert.agent.id, do: "share", body: { id, until: o.until, sealed, proof_sha256 } });
   saveLinkNote(root, { id, for: o.for, until: o.until, made: shared.made.slice(0, 10), site: o.site, agent: shared.agent });
   return { link: `${o.site}/s/${id}#${key}`, id };
 }
@@ -195,10 +204,10 @@ export const pathOf = (disclosure: string): string => {
 export async function openLink(link: string, o: { registry?: string }): Promise<{ page: P.AgentPage; shared: P.Shared; domain_problem?: string }> {
   const { site, id, key } = P.parseShareLink(link);
   const local = site.startsWith("http://"); // parseShareLink allows this only for the own computer
-  const json = async (url: string, publicOnly: boolean, max: number) => JSON.parse(new TextDecoder().decode((await readUrl(url, { publicOnly, max, headers: { accept: "application/json", "x-stet-open": "1" } })).body)) as Record<string, unknown>;
+  const json = async (url: string, publicOnly: boolean, max: number, more: Record<string, string> = {}) => JSON.parse(new TextDecoder().decode((await readUrl(url, { publicOnly, max, headers: { accept: "application/json", ...more } })).body)) as Record<string, unknown>;
   let got: Record<string, unknown>;
   try {
-    got = await json(`${site}/api/v1/shared/${id}`, !local, 32 << 20);
+    got = await json(`${site}/api/v1/shared/${id}`, !local, 32 << 20, { "x-stet-open": await P.shareProof(key, id) });
   } catch (e) {
     if ((e as { status?: number }).status === 404) throw new PageError("not_found", "There is nothing behind this link: it ended, the company took it back, or it never existed.");
     throw e;

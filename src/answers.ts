@@ -167,7 +167,7 @@ const RULES: Record<string, Rule> = {
   },
   person_responsible: ({ cert, hidden }) => {
     if (!cert) return undefined;
-    const p = cert.f.cert.operator.responsible_person;
+    const p = (cert.f.opened ?? cert.f.cert).operator.responsible_person;
     if (cert.by === "stet") return yes("stet", p ? t(`Stet checked the responsible person: ${p}`, `Stet hat die verantwortliche Person geprüft: ${p}`) : t("Stet checked the responsible person", "Stet hat die verantwortliche Person geprüft"), { on: cert.c.not_before });
     return p ? yes("company", t(`the company names ${p}`, `das Unternehmen nennt ${p}`)) : hidden ? open(NO_MANDATE(hidden)) : no("company", t("the certificate names no person", "das Zertifikat nennt keine Person"));
   },

@@ -118,7 +118,8 @@
             "required": [
               "id",
               "until",
-              "sealed"
+              "sealed",
+              "proof_sha256"
             ],
             "additionalProperties": false,
             "properties": {
@@ -133,6 +134,10 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_-]+$",
                 "maxLength": 262144
+              },
+              "proof_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
               }
             }
           }

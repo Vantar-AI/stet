@@ -35,6 +35,8 @@ stet page domain
 
 The person puts the file on the website. When there is one already, add only the new entry. After each new certificate the entry gets the new `serial`.
 
+The page is "Current" only while the website serves this file: a page server reads it each hour. When the file is gone, or does not name the agent, the page says so at once.
+
 ## 3. Look at the list, then a person publishes
 
 Without `--yes` and without a terminal, nothing is sent. The answer lists what everybody can read (`everybody`) and what the server gets and does not show (`server_only`). It ends with exit 1, because nothing was published. Show both lists to the person.
@@ -47,7 +49,7 @@ stet page publish --to https://pages.example
 # shows "server_only"
 ```
 
-By default the page shows no name of a person, no amount and no reason from a signed answer. `--show people,limits,notes` opens them. `--answers signed.json` adds signed answers, see `ready.md`. For a job that renews a certificate, the person can write the command with `--yes` into the job.
+By default the page shows no name of a person, no amount and no reason from a signed answer. `--show people,limits,notes` opens them. The contact address of the certificate is public. `--answers signed.json` adds signed answers, see `ready.md`. For a job that renews a certificate, the person can write the command with `--yes` into the job.
 
 ## 4. Later
 
@@ -57,7 +59,7 @@ By default the page shows no name of a person, no amount and no reason from a si
 | `stet page share --to <server> --for "<receiver>" --days 30 --reveal all` | A private link. It opens closed fields for one receiver. The link is shown once |
 | `stet page links --to <server>` | Each link, how often it was opened, and the last day |
 | `stet page unshare <id> --to <server>` | Ends a link at once |
-| `stet page search on --to <server>` | The public search of the server may name the agent. Off by default |
+| `stet page search on --to <server>` | The public search of the server may name the agent. Off by default, and off again when another key publishes |
 | `stet page withdraw --to <server>` | Takes the page off. The serial, the level, the dates and the state stay |
 
 ## You got a private link
@@ -68,5 +70,7 @@ Put the link in quotes: a shell cuts it at the `#`. The command opens it on this
 # NOT RUN IN THE TEST: needs a link
 stet page open 'https://pages.example/s/<id>#<key>'
 ```
+
+In a browser the key goes out of the address bar after the text is open. To open it again, use the link from the message.
 
 Do not send the link to another tool or a web service: whoever has it can read it.

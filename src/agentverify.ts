@@ -2,7 +2,7 @@
 import { applyDisclosures, isPresentation, unwrapCertificate } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
-import { AGENT_ID_RE, isLookup, supersededSerials, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
+import { AGENT_ID_RE, certCheckFacts, isLookup, openWarnings, supersededSerials, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
 import { isStopped, logHeadProblem, logKeyStops, revokeLineCounts, SERIAL_RE, STALE_GRACE_MS, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
 import { readText, type Net } from "./net";
 import { chosenRegistry, getText, isUrl, namedRegistry, parseJson, PATHS, readRegistryFile, type RegistryIndex, type WbaKeyDoc } from "./registry";
@@ -256,6 +256,8 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
     r.status = "invalid";
     r.label = null;
   }
+  const f = certCheckFacts(r);
+  if (f && !a.problems.length) Object.assign(f, { opened: a.view, hidden_fields: a.hidden }); // for the questions of ANSWERS.md
   r.mandate = a.view.mandate.summary;
   r.disclosed = { revealed: a.revealed, hidden: a.hidden };
   if (a.hidden) r.warnings.push(`${a.hidden} field${a.hidden === 1 ? " is" : "s are"} hidden by the operator; ask for a presentation if you need them`);
@@ -437,7 +439,6 @@ export async function verifyDocument(doc: unknown, opts: AgentVerifyOptions = {}
  * withdraws a statement only by its keys file, so blocking that file must not help. And a receipt log that does not
  * have the last receipt which the certificate names: a log of the gateway that was started again looks like that.
  */
-const openWarnings = (r: CertCheck) => r.warnings.filter((w) => /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/.test(w));
 export function applyStrict(report: AgentVerifyReport, what: (r: CertCheck) => string[] = openWarnings): AgentVerifyReport {
   for (const r of report.results) {
     const unchecked = what(r);

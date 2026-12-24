@@ -6,13 +6,15 @@
 // This file runs in the browser too: no files, no network.
 import { answerSheet, SOURCE_LABEL, type Answer, type Finding, type Source } from "./answers";
 import { answersProblems, checkAnswers, MAX_ANSWER_DOCS, type AnswersDoc } from "./answersdoc";
-import { AGENT_ID_RE, certCheckFacts, certSha, certShapeProblems, LEVEL_LABEL, supersededSerials, verifyCert, type AgentCert, type CertCheck, type Level } from "./agentcert";
+import { AGENT_ID_RE, certCheckFacts, certSha, certShapeProblems, LEVEL_LABEL, openWarnings, supersededSerials, verifyCert, type AgentCert, type CertCheck, type Level } from "./agentcert";
 import { applyDisclosures } from "./disclose";
-import { addEvidence, emptyResolved, EVIDENCE_DOMAIN_RE, issuerDomain, keysDocProblems, operatorControlled, statementSha, type EvidenceKeys, type Resolved } from "./evidence";
+import { addEvidence, emptyResolved, EVIDENCE_DOMAIN_RE, MAX_EVIDENCE_ENTRIES, issuerDomain, keysDocProblems, operatorControlled, statementSha, type EvidenceKeys, type Resolved } from "./evidence";
 import { STALE_GRACE_MS, testerAccredited, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
+import { directoryHasKey } from "./wba";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sha, sealWith, verifySealed, type SigningKey } from "./keys";
 
 export const PAGE_ACTIONS = ["publish", "withdraw", "search", "share", "unshare", "links"] as const;
+export { oneReading } from "./issuer";
 export type PageAction = (typeof PAGE_ACTIONS)[number];
 /** What a company can show in addition. `files` offers the signed files themselves, so it includes the other three. */
 export const SHOW = ["people", "limits", "notes", "files"] as const;
@@ -23,7 +25,9 @@ export const MAX_SEALED = 256 * 1024; // characters of base64url
 export const MAX_SHARE_DAYS = 90;
 export const MAX_REQUEST_AGE_MS = 10 * 60_000;
 export const MAX_REQUEST_AHEAD_MS = 5 * 60_000;
-/** A domain that cannot be read keeps its page this long. After that the page shows no details. */
+/** "Current" needs a reading of the domain (and of the other files on the web) that is not older than this. */
+export const FRESH_MS = 3 * 3_600_000;
+/** A domain that cannot be read keeps its names and answers this long, without "Current". After that only the state stays. */
 export const DOMAIN_GRACE_MS = 7 * 86_400_000;
 
 export interface PublishBody {
@@ -35,6 +39,7 @@ export interface ShareBody {
   id: string;
   until: string; // YYYY-MM-DD, last day
   sealed: string;
+  proof_sha256: string; // the sha256 of what shareProof makes from the key: without the key nobody gets the sealed text
 }
 export interface PageRequest {
   v: 1;
@@ -69,6 +74,33 @@ export function siteProblem(v: unknown): string | undefined {
   return u.origin === v ? undefined : "must be only https:// and the host name";
 }
 
+const word = (w: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${w})(?![\\p{L}\\p{N}])`, "iu");
+const [STET, LEVELS] = [word("stet"), word("stet|verified|audited|certified")];
+/**
+ * The texts that a company writes itself are short, one line, and do not look like a word of Stet. A Stet certificate
+ * may carry such a word in the legal name: there Stet checked it.
+ */
+export function textProblems(cert: AgentCert): string[] {
+  const p: string[] = [];
+  const text = (field: string, v: unknown, max: number, not?: RegExp) => {
+    if (typeof v !== "string") return;
+    if (v.length > max) p.push(`${field} is longer than ${max} characters`);
+    if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v)) p.push(`${field} must be one line`);
+    if (not?.test(v.normalize("NFKC").replace(/\p{Cf}/gu, ""))) p.push(`${field} must not say ${not === STET ? "Stet" : "Stet, Verified, Audited or Certified"}: the page says that itself when it holds`);
+  };
+  const self = cert.level === "self_declared" ? STET : undefined;
+  text("agent.name", cert.agent.name, 80, LEVELS);
+  text("agent.purpose", cert.agent.purpose, 500, self);
+  text("agent.runtime.model", cert.agent.runtime?.model, 200);
+  text("agent.runtime.host", cert.agent.runtime?.host, 200);
+  text("operator.legal_name", cert.operator.legal_name, 200, self);
+  for (const k of ["contact", "jurisdiction", "registration_id"] as const) text(`operator.${k}`, cert.operator[k], 200);
+  const actions = cert.mandate.summary?.actions ?? [];
+  if (actions.length > 200) p.push("mandate.summary.actions has more than 200 entries");
+  else actions.forEach((a) => text("mandate.summary.actions", a, 100));
+  return p;
+}
+
 export function pageRequestProblems(v: unknown): string[] {
   if (!obj(v)) return ["not a JSON object"];
   const p = extra(v, ["v", "type", "site", "agent", "do", "issued", "key", "body", "sig"], "");
@@ -90,6 +122,7 @@ export function pageRequestProblems(v: unknown): string[] {
       const cert = b.certificate as AgentCert;
       if (cert.agent.id !== v.agent) p.push("the certificate is for another agent");
       if (cert.operator.domain !== domainOf(String(v.agent))) p.push("the certificate names another domain");
+      p.push(...textProblems(cert).map((x) => `certificate: ${x}`));
       if (cert.level === "self_declared" && !/^self_[0-9a-f]{16}$/.test(cert.serial)) p.push("certificate: bad serial");
     }
     if (!Array.isArray(b.answers) || b.answers.length > MAX_ANSWER_DOCS) p.push(`answers must be a list of at most ${MAX_ANSWER_DOCS} signed files`);
@@ -97,7 +130,8 @@ export function pageRequestProblems(v: unknown): string[] {
     if (!Array.isArray(b.show) || new Set(b.show).size !== b.show.length || !b.show.every((s) => SHOW.includes(s as Show))) p.push(`show must be a list of ${SHOW.join(", ")}`);
     else if (b.show.includes("files") && b.show.length !== SHOW.length) p.push("show: files includes people, limits and notes, so name them all");
   } else if (v.do === "share") {
-    p.push(...extra(b, ["id", "until", "sealed"], "body."));
+    p.push(...extra(b, ["id", "until", "sealed", "proof_sha256"], "body."));
+    if (typeof b.proof_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(b.proof_sha256)) p.push("body.proof_sha256 must be a sha256 hex digest");
     if (typeof b.id !== "string" || !ID_RE.test(b.id)) p.push("body.id must be 16 random bytes in base64url");
     if (!day(b.until)) p.push("body.until must be YYYY-MM-DD");
     if (typeof b.sealed !== "string" || !B64U.test(b.sealed) || b.sealed.length > MAX_SEALED) p.push(`body.sealed must be base64url of at most ${MAX_SEALED} characters`);
@@ -196,6 +230,7 @@ export interface PageContext {
   domain?: { agents: NamedAgent[]; read: string }; // the last reading that worked
   statements?: Record<string, unknown>; // of testers, by sha256
   keys?: Record<string, unknown>; // key files, by domain
+  wba?: Record<string, unknown>; // directories of Web Bot Auth keys, by domain
 }
 
 export type PageState = "current" | "not_yet_valid" | "expired" | "revoked" | "replaced" | "unknown" | "not_named" | "invalid";
@@ -242,6 +277,7 @@ export interface AgentPage {
   expires: string;
   on: string; // the time of this check
   domain_read?: string;
+  named: boolean; // the domain names this agent with this key, in the last reading
   /** Absent when the domain does not name the agent any more: then a page shows only the lines above. */
   details?: {
     name?: string;
@@ -274,14 +310,19 @@ export interface Published {
 const onDay = (c: PageContext) => c.now.slice(0, 10);
 
 /** Is the domain still behind this agent? The key counts, not only the name: a new owner of a domain has other keys. */
+export function namedBy(agents: NamedAgent[], cert: AgentCert): boolean {
+  const fp = keyFingerprint(cert.agent.receipt_key);
+  return agents.some((a) => a.id === cert.agent.id && a.key_sha256 === fp);
+}
 function named(cert: AgentCert, c: PageContext): "yes" | "no" | "unknown" {
   if (!c.domain || Date.parse(c.now) - Date.parse(c.domain.read) > DOMAIN_GRACE_MS) return "unknown";
-  const fp = keyFingerprint(cert.agent.receipt_key);
-  return c.domain.agents.some((a) => a.id === cert.agent.id && a.key_sha256 === fp) ? "yes" : "no";
+  return namedBy(c.domain.agents, cert) ? "yes" : "no";
 }
 
-function resolvedOf(c: PageContext): Resolved {
+/** The files of testers. What the certificate needs and nobody could read is "missing" here, as in an online check: never "not asked". */
+function resolvedOf(c: PageContext, cert: AgentCert): Resolved {
   const r = emptyResolved();
+  r.online = cert.level !== "self_declared";
   for (const [h, s] of Object.entries(c.statements ?? {})) if (statementHash(s) === h) r.statements.set(h, s);
   for (const [d, k] of Object.entries(c.keys ?? {})) {
     if (keysDocProblems(k).length || (k as EvidenceKeys).domain !== d) r.keysInvalid.set(d, "not a valid keys document");
@@ -289,6 +330,11 @@ function resolvedOf(c: PageContext): Resolved {
       r.keys.set(d, k as EvidenceKeys);
       r.keysSource.set(d, "online");
     }
+  }
+  for (const e of cert.evidence ?? []) {
+    if (!r.statements.has(e.sha256)) r.missing.set(e.sha256, "the domain of the company does not serve it, or it could not be read");
+    const d = issuerDomain(e.issuer) ?? "";
+    if (!r.keys.has(d) && !r.keysInvalid.has(d)) r.keysErrors.set(d, `the keys of ${d} could not be read`);
   }
   return r;
 }
@@ -319,13 +365,17 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
   });
   if (!self && c.registry && !check.reasons.some((r) => r === "bad_format" || r === "bad_signature" || r === "untrusted_issuer")) {
     const log = verifyLog(c.registry.log, c.registry.issuer, c.roots, undefined, c.registry.revoked);
-    addEvidence(check, cert, resolvedOf(c), onDay(c), (dom, kind) => testerAccredited(c.registry!.issuer, c.roots, dom, kind, onDay(c), log.ok ? log.entries : undefined));
+    addEvidence(check, cert, resolvedOf(c, cert), onDay(c), (dom, kind) => testerAccredited(c.registry!.issuer, c.roots, dom, kind, onDay(c), log.ok ? log.entries : undefined));
   }
-  if (d.problems.length) {
-    check.reasons.push("bad_disclosure");
-    Object.assign(check, { valid: false, status: "invalid", label: null });
-  }
+  // The key that signs web requests must be in the directory of the company (`stet agent verify` asks it too).
+  const wba = self ? undefined : cert.agent?.web_bot_auth;
+  const directory = wba && c.wba?.[cert.operator.domain];
+  if (wba && directory !== undefined && !directoryHasKey(directory, wba.keyid)) check.reasons.push("wba_key_missing");
+  if (d.problems.length) check.reasons.push("bad_disclosure");
+  if (d.problems.length || check.reasons.includes("wba_key_missing")) Object.assign(check, { valid: false, status: "invalid", label: null });
   check.mandate = d.view.mandate?.summary;
+  const facts = certCheckFacts(check);
+  if (facts && !d.problems.length) facts.opened = d.view;
   const has = (...r: string[]) => check.reasons.some((x) => r.includes(x));
   const s = (state: PageState, note?: string) => ({ check, state, named: isNamed === "yes", ...(note ? { note } : {}) });
   if (has("bad_format", "bad_disclosure")) return s("invalid", "The certificate or a field that it reveals was changed.");
@@ -336,11 +386,20 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
   if (has("expired")) return s("expired");
   if (has("not_yet_valid")) return s("not_yet_valid");
   if (has("status_stale", "bad_revocation_list", "status_unchecked")) return s("unknown", "The revocation list of the registry is too old or does not fit, so a revocation can be missing.");
-  if (!(check.valid || check.status === "self_declared")) return s("invalid", check.reasons.includes("domain_mismatch") ? "The domain of the company names another certificate." : "A check of the certificate failed.");
+  if (!(check.valid || check.status === "self_declared")) {
+    if (check.reasons.every((r) => r === "evidence_missing")) return s("unknown", NO_TEST);
+    return s("invalid", has("domain_mismatch") ? "The domain of the company names another certificate." : has("wba_key_missing") ? "The domain of the company does not list the key that the certificate names for web requests." : check.reasons.some((r) => r.startsWith("evidence_")) ? "The statement of the tester does not hold any more, and the level needs it." : "A check of the certificate failed.");
+  }
   if (isNamed === "no") return s("not_named", "The file on the domain of the company does not name this agent with this key any more.");
   if (isNamed === "unknown") return s("unknown", c.domain ? "The file on the domain of the company could not be read for more than 7 days." : "The file on the domain of the company could not be read.");
+  if (Date.parse(c.now) - Date.parse(c.domain!.read) > FRESH_MS) return s("unknown", `The file on the domain of the company could not be read since ${c.domain!.read.slice(0, 16).replace("T", " ")} UTC.`);
+  if (wba && directory === undefined) return s("unknown", "The domain of the company names a key for web requests, and the list of these keys could not be read.");
+  // The last word is the rule of `stet agent verify --strict`: a page never says more than that command.
+  const open = self ? [] : openWarnings(check);
+  if (open.length) return s("unknown", open.some((w) => w.startsWith("status_stale")) ? "The revocation list of the registry is late, so a new revocation can be missing." : open.some((w) => w.startsWith("evidence")) ? NO_TEST : "A part of the check could not run.");
   return s("current");
 }
+const NO_TEST = "The statement of the tester or the keys of the tester could not be read, and the level needs them.";
 
 /** Texts of answers.ts that carry a name or an amount, without them. By question, answer and who says it. */
 const WITHOUT: Record<string, { needs: Exclude<Show, "files">; text: (f: Finding) => string }> = {
@@ -388,6 +447,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
     expires: cert.expires,
     on: c.now,
     ...(c.domain ? { domain_read: c.domain.read } : {}),
+    named,
   };
   // Whoever has the domain today may be another company: without its word, no names and no answers.
   if (!o.share && (!named || state === "invalid")) return out;
@@ -395,7 +455,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
   const d = applyDisclosures(cert, p.disclosures ?? []);
   const view = d.view;
   const m = view.mandate.summary;
-  const keys = resolvedOf(c).keys;
+  const keys = resolvedOf(c, cert).keys;
   const docs = p.answers.map((a) => ({ a, r: checkAnswers(a, { cert: check, on: onDay(c), now: new Date(c.now), keys }) }));
   const sheet = answerSheet({ on: onDay(c), cert: check, signed: docs.flatMap((x) => x.r.findings) });
   const own = new Set(docs.flatMap((x) => x.r.findings.map((f) => f.finding.why)));
@@ -426,14 +486,14 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
       on: a.issued.slice(0, 10),
       until: a.expires,
       counts: !r.problem,
-      note: r.problem ? (/ended on/.test(r.problem) ? "ended, so it does not count" : /were not read/.test(r.problem) ? "the keys of the signer could not be read, so it does not count" : "does not count: the signature or the certificate does not fit") : `${a.answers.length} ${a.answers.length === 1 ? "answer" : "answers"}`,
+      note: r.problem ? (/ended on/.test(r.problem) ? "ended, so it does not count" : /were not read/.test(r.problem) ? (self ? "does not count: a page asks no other company about a certificate that Stet did not check" : "the keys of the signer could not be read, so it does not count") : "does not count: the signature or the certificate does not fit") : `${a.answers.length} ${a.answers.length === 1 ? "answer" : "answers"}`,
     });
   for (const e of check.evidence ?? [])
     signatures.push({ what: "test", by: issuerDomain(e.issuer) ?? "unknown", ...(e.issued ? { on: e.issued.slice(0, 10) } : {}), until: e.expires, counts: e.status === "pass", note: `${e.kind}, ${e.self_issued ? "by the company itself" : e.accredited ? "by a tester that Stet accredits" : "by a company that Stet does not accredit"}${e.status === "pass" ? "" : e.status === "unchecked" ? ". The statement was not read" : `. Does not count: ${e.status.replace("_", " ")}`}` });
 
   // The answers of ANSWERS.md are about a certificate that holds. "Names no person" would be wrong about one that ended.
-  const over = state === "expired" || state === "revoked" || state === "invalid" || state === "not_yet_valid";
-  const revealedPerson = p.disclosures?.length && view.operator.responsible_person && holds ? view.operator.responsible_person : undefined;
+  const over = state !== "current" && state !== "replaced";
+  const why = state === "unknown" ? "the certificate cannot be checked at this time, so it answers nothing now" : "the certificate does not hold now, so it answers nothing";
   out.details = {
     ...(cert.agent.name ? { name: cert.agent.name } : {}),
     ...(view.agent.purpose ? { purpose: view.agent.purpose.replace(/^declared: /, "") } : {}),
@@ -458,11 +518,8 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
       no: r.no,
       id: r.id,
       question: r.question.en,
-      // answers.ts reads the certificate as it was signed. A name that a private link reveals is not in it.
       ...(over
-        ? { answer: "not_checked" as const, findings: [{ answer: "not_checked" as const, why: "the certificate does not hold now, so it answers nothing" }] }
-        : r.id === "person_responsible" && revealedPerson && r.findings.length === 1 && r.answer !== "yes"
-        ? { answer: "yes" as const, findings: [{ answer: "yes" as const, source: "company" as const, why: `the company names ${revealedPerson.replace(/^person:/, "")}` }] }
+        ? { answer: "not_checked" as const, findings: [{ answer: "not_checked" as const, why }] }
         : { answer: r.answer, findings: r.findings.map((f) => publicFinding(r.id, f, show, own.has(f.why))) }),
     })),
     counts: sheet.counts,
@@ -476,16 +533,18 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
 
 export const sourceText = (s: Source): string => SOURCE_LABEL[s].en;
 
+const MAX_SIGNER_DOMAINS = 3; // the company names them, so it could choose what a server asks
 /** What a server must read so that a tester or another company counts. Nothing for a certificate that nobody trusts. */
-export function outsideNeeds(p: Published, c: PageContext): { statements: { sha256: string; domain: string }[]; keys: string[] } {
+export function outsideNeeds(p: Published, c: PageContext): { statements: { sha256: string; domain: string }[]; keys: string[]; wba?: string } {
   const self = p.certificate.level === "self_declared";
   const { check } = checkForPage(p, c);
   const f = certCheckFacts(check);
-  if (!f?.signature_verified || (!self && !f.issuer_trusted)) return { statements: [], keys: [] };
+  // Anybody can make a self-declared certificate, and name any address in it: a server asks none of them.
+  if (self || !f?.signature_verified || !f.issuer_trusted) return { statements: [], keys: [] };
   const own = p.certificate.operator.domain;
-  const list = self ? [] : (p.certificate.evidence ?? []).slice(0, 10);
-  const orgs = p.answers.map((a) => a.signer).filter((s) => s.startsWith("org:")).map((s) => s.slice(4));
-  return { statements: list.map((e) => ({ sha256: e.sha256, domain: own })), keys: [...new Set([...list.map((e) => issuerDomain(e.issuer) ?? ""), ...orgs])].filter((d) => EVIDENCE_DOMAIN_RE.test(d) && !operatorControlled(d, own)) };
+  const list = (p.certificate.evidence ?? []).slice(0, MAX_EVIDENCE_ENTRIES);
+  const orgs = [...new Set(p.answers.map((a) => a.signer).filter((s) => s.startsWith("org:")).map((s) => s.slice(4)))].slice(0, MAX_SIGNER_DOMAINS);
+  return { statements: list.map((e) => ({ sha256: e.sha256, domain: own })), keys: [...new Set([...list.map((e) => issuerDomain(e.issuer) ?? ""), ...orgs])].filter((d) => EVIDENCE_DOMAIN_RE.test(d) && !operatorControlled(d, own)), ...(p.certificate.agent.web_bot_auth ? { wba: own } : {}) };
 }
 
 // ---------- the certificates before this one ----------
@@ -534,13 +593,15 @@ export interface CompanyPage {
   names: { name: string; by: "stet" | "company" }[];
   contact?: string;
   agents: AgentPage[];
+  named: string[]; // of these agents: the ones that the domain names now, with their key
   earlier: EarlierLine[];
+  earlier_more?: number; // lines that are not in this list. A server says how many: it never cuts in silence
   domain_read?: string;
   on: string;
   test?: boolean;
 }
 
-export function companyPage(domain: string, agents: AgentPage[], earlier: EarlierCert[], c: PageContext): CompanyPage {
+export function companyPage(domain: string, agents: AgentPage[], earlier: EarlierCert[], c: PageContext, more = 0): CompanyPage {
   const names = new Map<string, "stet" | "company">();
   for (const a of agents) if (a.details) names.set(a.details.company.name, names.get(a.details.company.name) === "stet" ? "stet" : a.details.company.by);
   const contact = agents.map((a) => a.details?.contact).find((x) => x !== undefined);
@@ -552,7 +613,9 @@ export function companyPage(domain: string, agents: AgentPage[], earlier: Earlie
     names: [...names].map(([name, by]) => ({ name, by })),
     ...(contact ? { contact } : {}),
     agents: [...agents].sort((a, b) => (a.agent < b.agent ? -1 : 1)),
+    named: agents.filter((a) => a.named).map((a) => a.agent).sort(),
     earlier: earlier.map((e) => earlierLine(e, c)).sort((a, b) => (a.ended < b.ended ? 1 : -1)),
+    ...(more ? { earlier_more: more } : {}),
     ...(c.domain ? { domain_read: c.domain.read } : {}),
     on: c.now,
     ...(c.test ? { test: true } : {}),
@@ -583,6 +646,7 @@ export function sharedProblems(v: unknown): string[] {
   const c = certShapeProblems(v.certificate);
   p.push(...c.slice(0, 5));
   if (!c.length && (v.certificate as AgentCert).agent.id !== v.agent) p.push("the certificate is for another agent");
+  if (!c.length) p.push(...textProblems(v.certificate as AgentCert));
   if (!Array.isArray(v.disclosures) || v.disclosures.length > 50 || !v.disclosures.every((d) => typeof d === "string" && B64U.test(d))) p.push("disclosures must be a list");
   if (!Array.isArray(v.answers) || v.answers.length > MAX_ANSWER_DOCS) p.push("answers must be a list");
   else v.answers.forEach((a) => p.push(...answersProblems(a).slice(0, 2)));
@@ -605,7 +669,7 @@ const bound = (o: { site: string; id: string; agent: string; until: string }) =>
 const aes = (raw: Uint8Array<ArrayBuffer>, use: "encrypt" | "decrypt") => crypto.subtle.importKey("raw", raw, "AES-GCM", false, [use]);
 
 /** Seals with a new random key (AES-256-GCM). The key goes only into the link, after the #, which no browser sends. */
-export async function sealShare(s: Shared, o: { site: string; id: string }): Promise<{ sealed: string; key: string }> {
+export async function sealShare(s: Shared, o: { site: string; id: string }): Promise<{ sealed: string; key: string; proof_sha256: string }> {
   const p = sharedProblems(s);
   if (p.length) throw new Error(p.join("; "));
   const raw = crypto.getRandomValues(new Uint8Array(32));
@@ -616,8 +680,19 @@ export async function sealShare(s: Shared, o: { site: string; id: string }): Pro
   all.set(box, iv.length);
   const sealed = b64u(all);
   if (sealed.length > MAX_SEALED) throw new Error("the files are too large for a link");
-  return { sealed, key: b64u(raw) };
+  const key = b64u(raw);
+  return { sealed, key, proof_sha256: sha(await shareProof(key, o.id)) };
 }
+/**
+ * What a reader sends to get the sealed text: made from the key, and nobody can go back from it to the key. So an id
+ * alone (from a log, or from a message where the part after the # is cut off) gives nothing and counts as no opening.
+ */
+export async function shareProof(key: string, id: string): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(key)) throw new Error(BROKEN_LINK);
+  const mac = await crypto.subtle.importKey("raw", unb64u(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", mac, new TextEncoder().encode(`stet-page-open ${id}`))));
+}
+export const proofFits = async (proof: string, proof_sha256: string): Promise<boolean> => /^[A-Za-z0-9_-]{43}$/.test(proof) && sha(proof) === proof_sha256;
 
 export const BROKEN_LINK = "The link is not complete, or somebody changed it.";
 export async function openShare(sealed: string, key: string, o: { site: string; id: string; agent: string; until: string }): Promise<Shared> {

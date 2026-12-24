@@ -15,6 +15,7 @@ import type { PageContext, RegistryDocs } from "../../src/page";
 import { addPerson } from "../../src/people";
 import { ensureKeys, folderPrivateKey } from "../../src/receipts";
 import { readFileSync } from "node:fs";
+import { wbaDirectory } from "../../src/wba";
 
 export const TESTER = "redteam.example";
 const AUDIT = ["receipts_review", "limits_sandbox", "facts_strict", "behavior_facts"].map((id) => ({ id, result: "pass" as const }));
@@ -37,6 +38,7 @@ export interface AgentOpts {
   purpose?: string;
   display?: string;
   serial?: string;
+  wba?: boolean; // a Web Bot Auth key in the certificate
 }
 
 export function pageWorld(dir: string, name = "pages") {
@@ -60,10 +62,11 @@ export function pageWorld(dir: string, name = "pages") {
       addPerson(root, `person:jane@${domain}`, jane.pem);
       signMandate(root, mandate, `person:jane@${domain}`, jane.priv, new Date(Date.parse(o.issued ?? at(-20)) - 3_600_000));
     }
-    const input = { id, operator: o.legal ?? "Acme GmbH", domain, mandateFile: mandate, responsible: `person:jane@${domain}`, contact: o.contact ?? `security@${domain}`, name: o.display, purpose: o.purpose, model: "a model of the company", jurisdiction: "DE" };
+    const wbaKey = o.wba ? keyPair().pem : undefined;
+    const input = { ...(wbaKey ? { wbaKey } : {}), id, operator: o.legal ?? "Acme GmbH", domain, mandateFile: mandate, responsible: `person:jane@${domain}`, contact: o.contact ?? `security@${domain}`, name: o.display, purpose: o.purpose, model: "a model of the company", jurisdiction: "DE" };
     const level = o.level ?? "self_declared";
     const issued = o.issued ?? at(-20);
-    const checks = () => PASS.map((c) => (c.id === "mandate_signed" && o.signMandate !== false ? { ...c, key_sha256: keyFingerprint(jane.pem) } : c));
+    const checks = () => [...PASS.map((c) => (c.id === "mandate_signed" && o.signMandate !== false ? { ...c, key_sha256: keyFingerprint(jane.pem) } : c)), ...(o.wba ? [{ id: "wba_key_possession", result: "pass" as const }] : [])];
     const key = folderPrivateKey(root);
     let disclosures: string[] = [];
     let cert: AgentCert;
@@ -90,7 +93,7 @@ export function pageWorld(dir: string, name = "pages") {
       const { sig: _s, ...body } = request;
       return selfDeclare(root, request, { mandate: readFileSync(mandate), issued, days: o.days ?? 90, hide: o.hide, onDisclosures: (d) => void (disclosures = d), serial: `self_${sha(canonical(body)).slice(0, 16)}` });
     };
-    return { root, id, domain, request, oldSerial, short, key, jane, cert, disclosures: () => disclosures, renew, again, entry: (c: AgentCert = cert) => ({ id, serial: c.serial, key_sha256: keyFingerprint(c.agent.receipt_key) }) };
+    return { root, id, domain, request, oldSerial, wbaDirectory: () => (wbaKey ? wbaDirectory([wbaKey]) : { keys: [] }), short, key, jane, cert, disclosures: () => disclosures, renew, again, entry: (c: AgentCert = cert) => ({ id, serial: c.serial, key_sha256: keyFingerprint(c.agent.receipt_key) }) };
   }
   type Agent = ReturnType<typeof agent>;
 

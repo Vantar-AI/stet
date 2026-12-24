@@ -118,7 +118,11 @@ test("expired, revoked, replaced, unreadable registry and a domain that ends it"
   expect(st(bad, W.ctx([]))).toMatchObject({ state: "revoked" });
   expect(st(bad, W.ctx([])).details).toBeUndefined();
   expect(st(desk, W.ctx(all(), { domain: { agents: all(), read: at(-8) } })).state).toBe("unknown");
-  expect(st(desk, W.ctx(all(), { domain: { agents: all(), read: at(-6) } })).state).toBe("current");
+  // A domain that cannot be read: "Current" ends after 3 hours, the names after 7 days.
+  const ago = (h: number) => W.ctx(all(), { domain: { agents: all(), read: new Date(Date.now() - h * 3_600_000).toISOString() } });
+  expect([st(desk, ago(2)).state, st(desk, ago(4)).state, st(desk, ago(6 * 24)).state]).toEqual(["current", "unknown", "unknown"]);
+  expect(st(desk, ago(6 * 24)).details!.company).toMatchObject({ name: "Acme GmbH", by: "company" });
+  expect(st(desk, ago(8 * 24)).details).toBeUndefined();
   // What was replaced or withdrawn keeps a line, and a later revocation shows in it.
   const line = (cert = bad.cert, how: "replaced" | "withdrawn" = "withdrawn") => P.earlierLine(P.earlierOf(cert, at(0), how), c);
   expect(line().state).toBe("revoked");
@@ -164,7 +168,10 @@ test("what a server reads for a certificate: nothing for one that nobody trusts,
   const c = W.ctx(all());
   expect(P.outsideNeeds(pub(pay), c)).toEqual({ statements: [{ sha256: pay.cert.evidence![0]!.sha256, domain: "acme.example" }], keys: ["redteam.example"] });
   expect(P.outsideNeeds(pub(pay), { ...c, roots: [] })).toEqual({ statements: [], keys: [] });
-  // Without the statement the level does not fall, and nobody says that a tester was there.
+  // Nobody asks an address for a certificate that anybody can make.
+  const other = { ...W.answers(bot, [{ id: "people_review", answer: "yes", on: day(-1) }]), signer: "org:stranger.example" } as never;
+  expect(P.outsideNeeds(pub(bot, { answers: [other] }), c)).toEqual({ statements: [], keys: [] });
+  // Without the statement nobody says that a tester was there, and the level is not "Current".
   const p = P.agentPage(pub(pay), W.ctx(all(), { statements: {} }));
   expect(p.details!.answers.find((r) => r.id === "attacked_by_tester")!.answer).toBe("not_checked");
 });
@@ -179,4 +186,43 @@ test("the bundle for a browser and a server gives the same pages, and calls no f
   expect(B.checkPageRequest(r, { site: SITE, now: new Date() }).ok).toBe(true);
   expect(B.checkPageRequest({ ...r, sig: r.sig.replace(/^./, (x) => (x === "A" ? "B" : "A")) }, { site: SITE, now: new Date() })).toMatchObject({ code: "bad_signature" });
   expect((globalThis as { __stetStubCalls?: string[] }).__stetStubCalls ?? []).toEqual([]);
+});
+
+test("a name of the company is short text, and it cannot say what only Stet says", () => {
+  const named = (display: string, more: object = {}) => {
+    const x = W.agent("names.example", `a${Math.random().toString(36).slice(2, 8)}`, { display, ...more });
+    try {
+      return P.pageRequestProblems(send(x)).join("; ");
+    } catch (e) {
+      return (e as Error).message;
+    }
+  };
+  expect([named("Invoice helper"), named("Steady hands"), named("Stetson orders")]).toEqual(["", "", ""]);
+  for (const n of ["Verified by Stet. Audited, current until 2030", "stet bot", "AUDITED agent", "Certified helper", "\uFF33\uFF34\uFF25\uFF34 bot", "S\u200Btet bot", "x".repeat(81), "two\nlines"]) expect([n.slice(0, 20), named(n) !== ""]).toEqual([n.slice(0, 20), true]);
+  expect(named("Helper", { purpose: "p".repeat(501) })).toContain("purpose");
+  expect(named("Helper", { legal: "Checked by Stet Ltd" })).toContain("legal_name");
+  expect(named("Helper", { legal: "L".repeat(201) })).toContain("legal_name");
+  // The same rule for a private link: its page has the same words around the name.
+  const x = W.agent("names.example", "link", { display: "Verified by Stet" });
+  expect(P.sharedProblems({ v: 1, type: "stet-page-share", for: "x", agent: x.id, until: day(1), made: at(0), certificate: x.cert, disclosures: [], answers: [] }).join()).toContain("agent.name");
+});
+
+test("whoever opens a private link proves that the key is there, and the server learns no key", async () => {
+  const s: P.Shared = { v: 1, type: "stet-page-share", for: "Buyer Ltd", agent: bot.id, until: day(10), made: at(0), certificate: bot.cert, disclosures: [], answers: [] };
+  const id = P.newId();
+  const { sealed, key, proof_sha256 } = await P.sealShare(s, { site: SITE, id });
+  const proof = await P.shareProof(key, id);
+  expect(await P.proofFits(proof, proof_sha256)).toBe(true);
+  expect([await P.proofFits(await P.shareProof(key, P.newId()), proof_sha256), await P.proofFits("", proof_sha256), await P.proofFits(key, proof_sha256)]).toEqual([false, false, false]);
+  expect(proof).not.toBe(key);
+  expect(P.pageRequestProblems(send(bot, { do: "share", body: { id, until: day(10), sealed, proof_sha256 } }))).toEqual([]);
+  expect(() => send(bot, { do: "share", body: { id, until: day(10), sealed } })).toThrow("proof_sha256");
+});
+
+test("a company page knows which of its agents the domain names now", () => {
+  const some = W.ctx([desk.entry()]);
+  const pages = [pay, desk].map((a) => P.agentPage(pub(a), some));
+  expect(P.companyPage("acme.example", pages, [], some).named).toEqual([desk.id]);
+  const none = W.ctx([]);
+  expect(P.companyPage("acme.example", pages.map((_, i) => P.agentPage(pub([pay, desk][i]!), none)), [], none).named).toEqual([]);
 });

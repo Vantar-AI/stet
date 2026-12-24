@@ -72,7 +72,7 @@ test("page requests pass their schema, and a changed shape does not", () => {
   const key = privateKeyFromPem(generateEd25519().privatePem);
   const make = (d: PageAction, body: object) => signPageRequest(key, { site: "https://pages.example", agent: "agent:acme.example/bot", do: d, body: body as never });
   const id = newId();
-  for (const [d, body] of [["withdraw", {}], ["links", {}], ["search", { on: true }], ["unshare", { id }], ["share", { id, until: "2026-12-31", sealed: "AAAA" }]] as [PageAction, object][]) {
+  for (const [d, body] of [["withdraw", {}], ["links", {}], ["search", { on: true }], ["unshare", { id }], ["share", { id, until: "2026-12-31", sealed: "AAAA", proof_sha256: "0".repeat(64) }]] as [PageAction, object][]) {
     ok(v, make(d, body), d);
     expect(v({ ...make(d, body), extra: 1 })).toBe(false);
     expect(v({ ...make(d, body), body: { ...body, extra: 1 } })).toBe(false);

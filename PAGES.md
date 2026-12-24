@@ -36,7 +36,7 @@ There is no account and no password. Each change is one document, signed with th
 | `publish` | `certificate`, `answers`, `show` | Makes the page, or replaces what is on it |
 | `withdraw` | empty | Takes the page off and ends its private links. A line stays |
 | `search` | `on` | May the public search of the server name this agent? `false` until the company says `true` |
-| `share` | `id`, `until`, `sealed` | Stores a sealed text for a private link |
+| `share` | `id`, `until`, `sealed`, `proof_sha256` | Stores a sealed text for a private link |
 | `unshare` | `id` | Ends a link and deletes the sealed text |
 | `links` | empty | Lists the links of this agent |
 
@@ -44,17 +44,22 @@ A server must refuse a request:
 
 - for another `site`, so a request to one server cannot be used at another one
 - older than 10 minutes, or more than 5 minutes in the future
-- not newer than the last accepted request of this agent. This stops a replay, also of two copies at the same time
-- when the domain does not name the agent with this key, and for `publish` with this serial. To end a link, or to say `search` `false`, the key of the last publish is enough, so this works while the website is down
+- not newer than the last accepted request of this agent, or the same as an accepted one. This stops a replay, also of two copies at the same time
+- when the domain does not name the agent with this key, and for `publish` with this serial. To end a link, or to say `search` `false`, the key of the last publish is enough, so this works while the website is down. Such a request does not count as the last one, so it cannot make a newer request of the company too old. When the domain names only another key for the agent, the old key can send nothing
+- when a text of the company is too long, has a line break, or looks like a word of Stet: `agent.name` up to 80 characters and without the words Stet, Verified, Audited and Certified, the legal name up to 200, the purpose up to 500
 - with a certificate that is expired, revoked, changed or older than one that was there before. A certificate of Stet needs the registry: when it cannot be read, nothing is accepted
 
-A server reads the file of a domain at most once a minute, over https, from public addresses only, without redirects, with a limit for time and size.
+A server reads the file of a domain at most once a minute, over https, from public addresses only, without redirects, with a limit for time and size. It counts per hour how often one sender makes it read something, and how often one website is read. For a self-declared certificate it reads nothing but this file: anybody can make such a certificate and name any address in it. It keeps what it read only when that is a valid file.
+
+Two requests of one agent at the same time: one is first, and the other one then counts for what the first one left. No line gets lost, and a link is stored only when the page is there. When another key publishes than before, the search is off again: another owner decides again.
 
 ## What a page shows
 
 Always: agent, serial, level, state, dates. The state is calculated when somebody reads the page, never when it is stored.
 
-By default also: the company name and who checked it, the purpose, the actions, the contact address, the model and host as the company declares them, the 16 answers with their sources, and who signed what. **A person is shown as a role**, for example "the person who signed the mandate".
+The headline is the agent id. A name of the agent is a text of the company, and stands below as "name given by the company".
+
+By default also: the company name and who checked it, the purpose, the actions, the contact address of the certificate (a buyer without a link needs it, so give an address that may be public), the model and host as the company declares them, the 16 answers with their sources, and who signed what. **A person is shown as a role**, for example "the person who signed the mandate".
 
 The company opens more with `--show`:
 
@@ -67,12 +72,19 @@ The company opens more with `--show`:
 
 Fields that are closed in the certificate (`--hide`, see AGENT-CERT.md) stay closed. The command has no way to open them on a public page. The server gets the whole certificate, because it must check it. So it gets names and amounts that the page does not show, and the command lists them under "The server gets this and does not show it".
 
+**The state is never better than the answer of `stet agent verify --strict`** with the same files. Where a part of the check could not run, the state is "cannot be checked", never "Current". Then the page says no name as checked, and the 16 questions have no answer.
+
 | State | Meaning |
 |---|---|
-| Current | The certificate holds now, and the domain names it |
+| Current | The certificate holds now, and the domain named it in the last hour (up to 3 hours when the website cannot be read) |
 | Expired, revoked | It does not hold any more. It stays on the page |
 | Not named by the domain | The file on the domain does not name this agent with this key now. The page shows no details |
-| Not known now | The registry, or for more than 7 days the domain, could not be read |
+| Cannot be checked | The registry could not be read, or its revocation list is late. The domain could not be read for more than 3 hours. The statement or the keys of the tester could not be read (audited). The directory of the web request keys could not be read (certificates with `web_bot_auth`) |
+| Not valid | A signature or a file does not fit, a tester does not list the key any more, or the directory of the company does not list the web request key |
+
+A server reads the domain again before it answers when its last reading is older than one hour. A file that is gone (404) or that does not name the agent counts at once. Only when the website cannot be reached, the last reading counts for 3 hours. After that the names and texts stay for 7 days without "Current", and then the page shows only the certificate line. The files of testers follow the same hours. A server may keep a finished page or badge for one minute.
+
+A server never leaves out something in silence: when a page does not list all lines, it says how many are missing. Lines of revoked certificates come first.
 
 A certificate of the domain that the registry of Stet lists as revoked gets a line on the page also when the company never sent it.
 
@@ -88,10 +100,13 @@ stet page share --to https://pages.example --for "Buyer Ltd" --days 30 --reveal 
 - The sealed text is bound to the server, the id, the agent and the end date. The browser checks the opened fields against the signed certificate.
 - The name of the receiver is in the sealed text and in `.stet/agent/links.json`. The server does not know it.
 - A link ends after 1 to 90 days, or at once with `stet page unshare`. The server then deletes the sealed text. A link that ended, was taken back or never existed gives the same answer.
+- To get the sealed text, the browser shows that it has the key: it sends a value that is made from the key, and nobody can calculate the key from it. The id alone gives nothing, and does not count as opened.
 - `stet page links` shows how often a link was opened, and the last day. The server stores no address, no browser and no time. A mail scanner that runs scripts counts too.
 - `stet page open '<link>'` opens a link without the script of the server. Use it when you do not want to trust the server.
 
 **Whoever has the link can read it.** A link cannot be called back from a buyer who saved the text. Do not put into a certificate or an answer what may never leave the company.
+
+The page takes the key out of the address bar after it opened the text, so a screenshot or a shared screen does not show it. To open it again, use the link from the message.
 
 The page of a link must have: no public title, `noindex`, `no-store`, `Referrer-Policy: no-referrer`, no script from another place.
 
@@ -99,7 +114,7 @@ There is no form to ask for access. A buyer without a link sees the contact addr
 
 ## The search
 
-A server can have a public search. It names an agent only after `stet page search on`. The server must say on the page how the results are sorted, and the order may not follow the level or a payment. A server whose search is off gives no list, no number and no sitemap.
+A server can have a public search. It names an agent only after `stet page search on`. Search engines may list the page of a company only when every agent on it has the search on, and only while the domain names one of them. The server must say on the page how the results are sorted, and the order may not follow the level or a payment. A server whose search is off gives no list, no number and no sitemap.
 
 ## The badge and the frame
 
@@ -107,6 +122,7 @@ A server can have a public search. It names an agent only after `stet page searc
 
 ## What this does not protect against
 
+- A closed field whose value is easy to guess, when a hash in the certificate covers it too ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)).
 - A server that lies. It can show a wrong page. Check the certificate with `stet agent verify`, and a private link with `stet page open`.
 - Somebody who controls the website and the folder of the agent. That is the company, for Stet.
 - A lookalike domain. The page shows the domain first and large, and letters of another alphabet in their technical form (`xn--`). Read it.
