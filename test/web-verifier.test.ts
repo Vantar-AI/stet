@@ -10,6 +10,8 @@ import { verifyCert, type AgentCert, type VerifyOptions } from "../src/agentcert
 import type { IssuerDoc, RevocationList } from "../src/issuer";
 import { verifyDocument, verifyTarget } from "../src/agentverify";
 import { canonical, keyFingerprint, lowS, P256_N, verifyWith } from "../src/keys";
+import { answerSheet } from "../src/answers";
+import { applyRule, RULES } from "../src/buyrule";
 import { bundle } from "../scripts/build-web-verifier";
 
 const VEC = join(import.meta.dir, "vectors", "agent-cert");
@@ -29,6 +31,7 @@ type Web = {
   verifyText: (t: string) => Promise<unknown>;
   verifyLookup: (t: string) => Promise<unknown>;
   verifyTarget: typeof verifyTarget;
+  answers: typeof import("../src/browser/verify").answers;
 };
 let web: Web;
 let dir: string;
@@ -381,4 +384,22 @@ test("parity: signed-mandate vectors (0.20) give the same CertCheck in Node and 
   }
   expect(verifyCert(JSON.parse(t("signed.json")), opts).mandate_signature).toBeDefined();
   expect(stubCalls()).toEqual([]); // no node:* stub was called on the verify path
+});
+
+test("the 16 questions on the page are the ones of the CLI, and nothing on the way needs Node", () => {
+  const day = new Date().toISOString().slice(0, 10);
+  for (const f of CERTS) {
+    const c = vec(f);
+    const o = fullOpts({ domainSerials: [...domainSerials(), c.serial] });
+    const page = web.answers({ target: "document", valid: true, results: [web.verifyCert(c, o)] }, { rule: "payments" });
+    const cli = answerSheet({ on: day, cert: verifyCert(c, o) });
+    expect([f, page.sheet, page.rule]).toEqual([f, cli, applyRule(cli, RULES.payments!)]);
+    expect(page.rule!.fits).toBe(false);
+    expect(page.summary.de.length).toBeGreaterThan(0);
+  }
+  const rep = { target: "document", valid: true, results: [web.verifyCert(vec("valid.json"), fullOpts())] };
+  expect(() => web.answers(rep, { rule: "constructor" })).toThrow("no rule");
+  expect(() => web.answers(rep, { signed: "{" })).toThrow("not JSON");
+  expect(web.answers(rep, { signed: '[{"v":1}]' }).sheet.notes[0]!.en).toContain("do not count");
+  expect(stubCalls()).toEqual([]);
 });
