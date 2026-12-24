@@ -431,6 +431,8 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
   for (const e of check.evidence ?? [])
     signatures.push({ what: "test", by: issuerDomain(e.issuer) ?? "unknown", ...(e.issued ? { on: e.issued.slice(0, 10) } : {}), until: e.expires, counts: e.status === "pass", note: `${e.kind}, ${e.self_issued ? "by the company itself" : e.accredited ? "by a tester that Stet accredits" : "by a company that Stet does not accredit"}${e.status === "pass" ? "" : e.status === "unchecked" ? ". The statement was not read" : `. Does not count: ${e.status.replace("_", " ")}`}` });
 
+  // The answers of ANSWERS.md are about a certificate that holds. "Names no person" would be wrong about one that ended.
+  const over = state === "expired" || state === "revoked" || state === "invalid" || state === "not_yet_valid";
   const revealedPerson = p.disclosures?.length && view.operator.responsible_person && holds ? view.operator.responsible_person : undefined;
   out.details = {
     ...(cert.agent.name ? { name: cert.agent.name } : {}),
@@ -457,7 +459,9 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
       id: r.id,
       question: r.question.en,
       // answers.ts reads the certificate as it was signed. A name that a private link reveals is not in it.
-      ...(r.id === "person_responsible" && revealedPerson && r.findings.length === 1 && r.answer !== "yes"
+      ...(over
+        ? { answer: "not_checked" as const, findings: [{ answer: "not_checked" as const, why: "the certificate does not hold now, so it answers nothing" }] }
+        : r.id === "person_responsible" && revealedPerson && r.findings.length === 1 && r.answer !== "yes"
         ? { answer: "yes" as const, findings: [{ answer: "yes" as const, source: "company" as const, why: `the company names ${revealedPerson.replace(/^person:/, "")}` }] }
         : { answer: r.answer, findings: r.findings.map((f) => publicFinding(r.id, f, show, own.has(f.why))) }),
     })),
