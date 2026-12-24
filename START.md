@@ -35,8 +35,9 @@ npx @stetdev/stet@latest check     # or run it without installing (@latest: npx 
 | Check another company's agent before you trust it | [4. Verify an agent](#4-verify-another-agent) |
 | Give your agent a certificate others can check | [5. Certificate](#5-a-certificate-for-your-agent) |
 | Understand a code or a denial, and repair it | [llm/errors.md](llm/errors.md) |
-| Update from 0.24 | [llm/upgrade-0.25.md](llm/upgrade-0.25.md) |
-| Update from 0.23 | [llm/upgrade-0.24.md](llm/upgrade-0.24.md), then the page above |
+| Update from 0.26 | [llm/upgrade-0.27.md](llm/upgrade-0.27.md) |
+| Update from 0.24 (0.25 was not published) | [llm/upgrade-0.25.md](llm/upgrade-0.25.md), [llm/upgrade-0.26.md](llm/upgrade-0.26.md), then the page above |
+| Update from 0.23 | [llm/upgrade-0.24.md](llm/upgrade-0.24.md), then the pages above |
 
 **Only a person** runs these: `stet sign`, `stet person add`, `stet pin`, `stet mandate sign`, `stet act approve`, `stet act resume`, `stet receipts accept-head`, `stet agent forget-registry`, `stet evidence sign` and all `stet issuer` commands. An agent shows the command, says why, and waits.
 
@@ -73,6 +74,8 @@ stet person keygen --out ~/.stet-person                     # once per person, o
 stet person add person:anna@example.com --pub ~/.stet-person/person.pub.pem   # commit .stet/people.yml through a reviewed PR
 stet sign pricing/pro-plan.md --by person:anna@example.com --key ~/.stet-person/person.pem
 ```
+
+`stet person keygen` asks for a new password of 12 characters or more, two times. With a shorter one nothing is written: run it again. `stet sign` asks for the same password each time. Other ways to keep the key: [llm/keys.md](llm/keys.md).
 
 Without `.stet/people.yml`, `stet sign` refuses (exit 2, `NEEDS_PEOPLE`): any name could be typed. `--unkeyed` signs anyway, and `stet check` then warns `UNKEYED_SIGN`.
 
@@ -140,7 +143,7 @@ Two calls at the same moment: `stet act check --reserve` holds the amount, and `
 **Sign the mandate** (since 0.20). `signed_by` alone is a name. The person it names signs the mandate with the key listed for them in `.stet/people.yml`:
 
 ```bash
-stet person keygen --out ~/.stet-owner             # the owner's own key, once
+stet person keygen --out ~/.stet-owner             # the owner's own key, once; it asks for a password
 stet person add person:owner@example.com --pub ~/.stet-owner/person.pub.pem
 stet mandate sign mandate.json --by person:owner@example.com --key ~/.stet-owner/person.pem
 # writes mandate.json.sig.json; the mandate file itself does not change
