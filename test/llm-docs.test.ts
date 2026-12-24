@@ -8,7 +8,7 @@ import { commandsMd, LINKING, LLM_URL, PERSON_ONLY, withLinks, withVersion } fro
 import { blocks, llmFiles, readLlm, REPO, runBlocks, wrong } from "./helpers/llm-docs";
 import { at, world } from "./helpers/registry-world";
 
-const FILES = ["certificate.md", "commands.md", "errors.md", "facts.md", "gateway.md", "hooks.md", "index.md", "upgrade-0.24.md", "verify.md"];
+const FILES = ["certificate.md", "commands.md", "errors.md", "facts.md", "gateway.md", "hooks.md", "index.md", "keys.md", "upgrade-0.24.md", "verify.md"];
 
 /** Blocks that need the network, a registry or a certificate from Stet: file and first command. */
 const NOT_RUN = [
@@ -29,6 +29,7 @@ const PERSON = [
   "gateway.md: stet person add person:owner@example.com --pub ~/.stet-person/person.pub.pem",
   "gateway.md: stet person keygen --out ~/.stet-person",
   "hooks.md: stet act check --action refund --amount 40.00 --currency USD --agent agent:example.com/support-bot --reserve --approved-by person:owner@example.com > check.json",
+  "keys.md: stet person keygen --out ~/.stet-person",
 ];
 
 let tmp: string;
@@ -37,7 +38,7 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 const all = () => FILES.filter((f) => f !== "commands.md").flatMap((f) => blocks(f));
 
 describe("the command blocks", () => {
-  for (const f of ["certificate.md", "facts.md", "gateway.md", "hooks.md", "errors.md", "upgrade-0.24.md"]) {
+  for (const f of ["certificate.md", "facts.md", "gateway.md", "hooks.md", "errors.md", "keys.md", "upgrade-0.24.md"]) {
     test(`${f}: each block gives what the file says`, async () => {
       expect(wrong(await runBlocks(join(tmp, f), blocks(f)))).toEqual([]);
     }, 120_000);

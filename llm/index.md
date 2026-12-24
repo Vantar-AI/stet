@@ -15,6 +15,7 @@ Read this page, then only the file for your task. The same files are in the npm 
 - [Facts](https://www.vantar.xyz/stet/llm/facts.md): check, correct, serve and publish the Markdown facts that agents read. Read facts of another company.
 - [Gateway](https://www.vantar.xyz/stet/llm/gateway.md): stop an agent from doing what it may not do. Mandate, limits per call and per day, approvals, kill switch. The check runs outside the agent, in front of an MCP server.
 - [Hooks](https://www.vantar.xyz/stet/llm/hooks.md): the same check inside your own agent code: Claude Agent SDK, OpenAI Agents SDK, PraisonAI, or any program that can start a command.
+- [Keys of people](https://www.vantar.xyz/stet/llm/keys.md): where a person keeps the key that signs for them, keys from a password manager, a new computer, a stolen key, computers of a company.
 - [Certificate](https://www.vantar.xyz/stet/llm/certificate.md): make the two files to order a certificate for an agent, or sign one yourself. Renew it.
 - [Verify](https://www.vantar.xyz/stet/llm/verify.md): check the certificate, the receipts or the deal of another agent before you rely on them.
 - [Errors](https://www.vantar.xyz/stet/llm/errors.md): each code and message, what it means, the next command, and who may run it. Read it after a denial.
@@ -26,7 +27,7 @@ Read this page, then only the file for your task. The same files are in the npm 
 - **Output.** JSON when the output goes to a pipe or a file, or with `--json`. Text on a terminal. Warnings go to stderr.
 - **Exit codes.** 0: ok, or allowed. 1: the check found a problem. 2: wrong input or usage, nothing was decided. 3: denied. 4: a person must approve.
 - **Folder.** A command works on the current folder. `--root <dir>` names another one. `stet init` makes the folder `.stet/` with the signing key and the configuration.
-- **Who you are.** Set `STET_AGENT=agent:<you>` in your environment. Stet then refuses the commands for a person in the list below (`PERSON_ONLY`). It does not refuse `stet act approve` and `stet issuer`: the rule holds for them all the same.
+- **Who you are.** Set `STET_AGENT=agent:<you>` in your environment. Stet then refuses the commands for a person in the list below (`PERSON_ONLY`). It does not refuse `stet issuer`: the rule holds for it all the same.
 - **Next step.** Most answers name it, in `next`, `fix`, `why` or `command`. Do that step first. When it is a step for a person, stop.
 
 ## Only a person may do this

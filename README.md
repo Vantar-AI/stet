@@ -214,6 +214,7 @@ stet act check --action delete_customer --agent agent:acme.com/helper --args-fil
 - PraisonAI hooks: [examples/praisonai](examples/praisonai/)
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
 - OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
+- Claude Code on the computers of a company, with settings that a user cannot change: [examples/claude-code](examples/claude-code/)
 
 ## Run the check outside the agent
 
@@ -254,6 +255,8 @@ stet sign pricing/pro-plan.md --by person:anna@acme.com --key ~/.stet-person/per
 ```
 
 With `.stet/people.yml` in the folder, a high-risk fact is valid only with a signature from the listed key. A hand edit of the price or the expiry date breaks it.
+
+Keep the key where no agent can read it: [llm/keys.md](llm/keys.md) has the lines for password managers and what to do when a key is lost or a person leaves.
 
 The same personal key signs approvals for agent actions (`stet act approve`, see [Guard every tool call](#guard-every-tool-call)).
 

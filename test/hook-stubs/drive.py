@@ -243,8 +243,12 @@ async def servers(kind):
 
     g = C.StetGuard(A, "m.json", stet=CLI, cwd=f.d, approve=answer, servers=["shop"])
     args = {"amount": "150.00", "currency": "USD"}
-    runs, why = await g.before("mcp__shop__issue_refund", args, "1")
-    await g.after("mcp__shop__issue_refund", args, "1", result="x")
+    os.environ["STET_AGENT"] = A  # as llm/index.md says: the person's yes still counts, given through the program
+    try:
+        runs, why = await g.before("mcp__shop__issue_refund", args, "1")
+        await g.after("mcp__shop__issue_refund", args, "1", result="x")
+    finally:
+        del os.environ["STET_AGENT"]
     last = f.receipts()[-1]
     out["bound"] = [runs, last["action"], last["tool"], last.get("approved_by"), last["approval"].get("tool")]
     return out

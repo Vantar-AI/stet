@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:example.com/dev",
+  "actions": ["Read", "Glob", "Grep", "Bash"],
+  "arg_rules": {
+    "Bash": {
+      "command": { "one_of": ["git status", "npm test", "ls"] },
+      "description": { "any": true, "optional": true },
+      "timeout": { "any": true, "optional": true }
+    }
+  },
+  "expires": "2030-12-31"
+}

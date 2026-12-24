@@ -1,0 +1,47 @@
+#!/usr/bin/env node
+// Claude Code asks this hook before and after each tool call. It asks `stet act check` with the mandate of the company
+// and writes a receipt. It only takes away: a call that the mandate allows still needs the normal permission.
+//
+//   /usr/local/bin/node stet-claude-code-hook.mjs pre|post --stet <path of dist/cli.js> --agent agent:<id> --mandate <file> --root <folder with .stet>
+//
+// The action is the name of the tool, for example "Bash", "Read" or "mcp__shop__refund". The rules for the arguments
+// are the arg_rules of the mandate. Claude Code runs the tool when a hook fails with any exit code but 2, so each
+// problem here ends with 2, and the command in managed-settings.json ends with `|| exit 2`.
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+const block = (why) => {
+  process.stderr.write(`stet: ${why}\n`);
+  process.exit(2);
+};
+try {
+  const [step, ...rest] = process.argv.slice(2);
+  const flag = (name) => rest[rest.indexOf(`--${name}`) + 1] ?? "";
+  const [cli, agent, mandate, root] = ["stet", "agent", "mandate", "root"].map((n) => (rest.includes(`--${n}`) ? flag(n) : block(`the hook needs --${n}`)));
+  const call = JSON.parse(readFileSync(0, "utf8"));
+  if (typeof call.tool_name !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(call.tool_name)) block("this tool has no plain name");
+  const stet = (...args) => {
+    // This Node and a fixed file: a program called stet or node in the PATH of the user has no part in it.
+    const r = spawnSync(process.execPath, [cli, "act", ...args, `--action=${call.tool_name}`, "--args-file=-", `--agent=${agent}`, `--mandate=${mandate}`, `--root=${root}`, "--json"], { input: JSON.stringify(call.tool_input ?? {}), encoding: "utf8", timeout: 20_000 });
+    let said = {};
+    try {
+      said = JSON.parse(r.stdout);
+    } catch {}
+    return { code: r.status, why: said.why ?? said.error?.message ?? r.error?.message ?? "no answer from stet" };
+  };
+  if (step === "pre") {
+    const r = stet("check");
+    if (r.code === 4) {
+      // A person decides in the window of Claude Code. The yes is a click, not a signature: use stet gateway for signed approvals.
+      console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: `stet: ${r.why}` } }));
+    } else if (r.code !== 0) {
+      stet("record", "--decision=deny", "--outcome=blocked");
+      block(`${r.why}. Do not try it another way: tell the person`);
+    }
+  } else if (step === "post") {
+    const r = stet("record", "--decision=allow", "--outcome=ok");
+    if (r.code !== 0) process.stderr.write(`stet: no receipt: ${r.why}\n`);
+  } else block(`unknown step ${step}`);
+} catch (e) {
+  block(`the check failed: ${e.message}`);
+}

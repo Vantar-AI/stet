@@ -93,10 +93,24 @@ export type SigningKey = KeyObject | Signer;
 export const isSigner = (k: SigningKey): k is Signer => typeof (k as Signer).signRaw === "function";
 
 /**
+ * Why a text is no key that Stet can use, for the kinds that people give by mistake. It looks at the header lines only
+ * and never repeats the text. It runs before the parser: Bun keeps the error of a key with a password for the next key.
+ */
+function wrongKind(pem: string): string | undefined {
+  if (!pem.trim()) return "no key arrived: the file is empty, or the program before the pipe gave nothing";
+  if (/^-----BEGIN OPENSSH PRIVATE KEY-----/m.test(pem)) return "this is an SSH key, and Stet does not read SSH keys: make a key for Stet with stet person keygen --out <dir>";
+  if (/^-----BEGIN ENCRYPTED PRIVATE KEY-----/m.test(pem) || /^Proc-Type: 4,ENCRYPTED/m.test(pem)) return "this key has a password, and Stet does not ask for it: open it with another program and give the key on stdin (openssl pkey -in <file> | stet ... --key -)";
+  if (/^-----BEGIN PUBLIC KEY-----/m.test(pem) && !/^-----BEGIN [A-Z ]*PRIVATE KEY-----/m.test(pem)) return "this is a public key: give the private key";
+  return undefined;
+}
+
+/**
  * Parse a private key PEM and make sure it is Ed25519. Throws on anything else.
  * `allowP256`: also accept a P-256 key (only for the folder key and the gateway key, since 0.13).
  */
 export function privateKeyFromPem(pem: string, opts: { allowP256?: boolean } = {}): KeyObject {
+  const wrong = wrongKind(pem);
+  if (wrong) throw new Error(wrong);
   let key: KeyObject;
   try {
     key = createPrivateKey(pem);

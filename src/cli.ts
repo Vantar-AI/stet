@@ -1293,7 +1293,8 @@ async function main() {
           if (existsSync(priv)) fail("BAD_ARGS", `${priv} exists: not overwriting a key`, flags);
           writeFileSync(priv, k.privatePem, { mode: 0o600 });
           writeFileSync(pub, k.publicPem);
-          return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem) }, () => say`Wrote ${priv} (keep it private) and ${pub}\n  Next: ${paste(`stet person add person:<email> --pub ${shellWord(pub, "file")}`)}`, flags);
+          const warning = "the key file has no password: an agent that runs as you can read it and sign for you. Keep the key where no agent runs, or put it into a password manager and delete the file (see llm/keys.md)";
+          return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem), warnings: [warning] }, () => say`Wrote ${priv} (keep it private) and ${pub}\n  warning: ${warning}\n  Next: ${paste(`stet person add person:<email> --pub ${shellWord(pub, "file")}`)}`, flags);
         }
         if (sub === "add") {
           personOnly("stet person add", flags);
@@ -1915,6 +1916,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
     if (pos[0] === "approve") {
       const { makeApproval } = await import("./approval");
       const { loadPrivateKey, publicPemOf, sha, samePublicKey } = await import("./keys");
+      personOnly("stet act approve", flags, ""); // --agent names the agent of the call
       const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
       const keyPath = str(flags, "key") ?? fail("BAD_ARGS", "--key <person.pem>|- is required (the approver's own key, from stet person keygen)", flags);
       const priv = loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath));
