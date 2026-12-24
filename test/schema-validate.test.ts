@@ -5,6 +5,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import Ajv2020 from "ajv/dist/2020";
 import { delegate } from "../src/issuer";
+import { newId, signPageRequest, type PageAction } from "../src/page";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -63,4 +64,17 @@ test("a gateway act receipt with status passes the receipt schema; a bad status 
   ok(receipt, { ...act, status }, "act receipt with status");
   expect(receipt({ ...act, status: { ...status, extra: 1 } })).toBe(false);
   expect(receipt({ ...act, status: { ...status, source: "peer" } })).toBe(false);
+});
+
+// The requests of `stet page` (PAGES.md).
+test("page requests pass their schema, and a changed shape does not", () => {
+  const v = validator("page-request.v1.schema.json");
+  const key = privateKeyFromPem(generateEd25519().privatePem);
+  const make = (d: PageAction, body: object) => signPageRequest(key, { site: "https://pages.example", agent: "agent:acme.example/bot", do: d, body: body as never });
+  const id = newId();
+  for (const [d, body] of [["withdraw", {}], ["links", {}], ["search", { on: true }], ["unshare", { id }], ["share", { id, until: "2026-12-31", sealed: "AAAA" }]] as [PageAction, object][]) {
+    ok(v, make(d, body), d);
+    expect(v({ ...make(d, body), extra: 1 })).toBe(false);
+    expect(v({ ...make(d, body), body: { ...body, extra: 1 } })).toBe(false);
+  }
 });

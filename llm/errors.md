@@ -292,6 +292,26 @@ The answer is `{ "error": { "code", "message" } }`. Nothing was checked, so exit
 | `WITNESS` | The witness refused the log | Read the message. The log may be older than the last one | Person |
 | `LINES_NOT_COVERED` | For an issuer: log lines that nobody compared yet | The issuer compares them | Issuer |
 
+### Pages (`stet page`)
+
+The server refused, and nothing changed there. `PAGE_REFUSED` has the code of the server in `reason`.
+
+| Code | Meaning | Next step | Who |
+|---|---|---|---|
+| `PAGE_REFUSED` | The page server said no, or did not answer | Look at `reason` in this table | You |
+| `PAGE_NOT_SENT` | Stet sent nothing: the certificate is not good, or it has the key of another folder | Read the message. Run it in the folder of the agent | You |
+| `not_authorized` | The file on the domain does not name this agent with this key and serial | `stet page domain` prints the entry. A person puts it on the website. Wait one minute, then try again | Person |
+| `bad_certificate` | The certificate is expired, revoked or changed | Renew it, then publish again | Person |
+| `older_certificate` | A newer certificate was on the page before | Send the newest one | You |
+| `older_request` | The server has seen this request, or a newer one | Run the command again | You |
+| `wrong_time` | The clock of this computer is wrong by minutes | Correct the clock | Person |
+| `wrong_site` | The request was made for another server | `--to` must be the address that the server says | You |
+| `cannot_check` | The server could not read the registry | Try again later | You |
+| `too_many` | A limit of the server | Wait a minute, or end links that nobody needs | You |
+| `not_found` | There is no page or no open link. For a private link: it ended, or the company took it back | Ask the company for a new link | You |
+| `bad_request` | The server does not understand the request | Install the newest Stet | You |
+| `not_reached` `not_a_page_server` | `--to` leads to no page server | Correct `--to` | You |
+
 ## 8. Test of the kill switch (`stet agent drill`)
 
 A drill stops the agent for a moment. Run it only when a person asks for it.

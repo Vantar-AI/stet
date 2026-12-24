@@ -432,6 +432,8 @@ The operator serves `https://<domain>/.well-known/stet-agent.json`:
 
 `stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`.
 
+Since 0.27 an entry can have `key_sha256`, the fingerprint of the `receipt_key` in the certificate. `stet agent verify` does not need it. A page server does: only this key can then change the page of the agent ([PAGES.md](PAGES.md)). `stet page domain` prints the entry.
+
 ## Web Bot Auth
 
 [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) (IETF webbotauth, used by Cloudflare for signed agents) lets an agent sign its HTTP requests (RFC 9421) with an Ed25519 key. The key is published at `https://<domain>/.well-known/http-message-signatures-directory` (a JWKS) and named by its RFC 7638 JWK thumbprint (`keyid`). A website then knows **who sends** a request. It does not know who owns the agent, what it may do, or what it did.

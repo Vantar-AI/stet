@@ -338,7 +338,7 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
   if (has("status_stale", "bad_revocation_list", "status_unchecked")) return s("unknown", "The revocation list of the registry is too old or does not fit, so a revocation can be missing.");
   if (!(check.valid || check.status === "self_declared")) return s("invalid", check.reasons.includes("domain_mismatch") ? "The domain of the company names another certificate." : "A check of the certificate failed.");
   if (isNamed === "no") return s("not_named", "The file on the domain of the company does not name this agent with this key any more.");
-  if (isNamed === "unknown") return s("not_named", "The file on the domain of the company could not be read for more than 7 days.");
+  if (isNamed === "unknown") return s("unknown", c.domain ? "The file on the domain of the company could not be read for more than 7 days." : "The file on the domain of the company could not be read.");
   return s("current");
 }
 

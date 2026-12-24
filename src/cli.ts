@@ -42,6 +42,7 @@ import { mandateFileProblem, mandateSigStatus, mandateToSign, signMandate } from
 import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
 import { hardwarePath } from "./hwkeys";
 import { buildRegistry, isUrl, verifyRegistry } from "./registry";
+import type { PageAction, PageRequest, Show } from "./page";
 import { trustRoots } from "./trust";
 import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
@@ -220,6 +221,18 @@ Questions of buyers and auditors (see ANSWERS.md, since 0.26):
   report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
              [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
                                against receipts, and the answers from the log as a file for stet answers sign
+
+Trust pages (see PAGES.md, since 0.27). --to <https://…> or STET_PAGE_SITE names the page server:
+  page domain [--cert <cert.json>]   The entry for https://<domain>/.well-known/stet-agent.json that lets this folder speak for the agent
+  page publish --to <server> [--cert <cert.json>] [--answers a.json,b.json] [--show people,limits,notes|files] [--yes]
+                               Shows what everybody can read and what the server gets, asks, then sends. --yes: for a job that renews
+  page withdraw --to <server>   Take the page off. The serial, the level, the dates and the state stay
+  page search on|off --to <server>   May the public search of the server name this agent? Off until you say on
+  page share --to <server> --for "<receiver>" [--days 30] [--reveal <field,…>|all] [--answers f] [--yes]
+                               A private link with an end date. This computer seals the text: the server cannot read it
+  page links --to <server>      Each link with its end, how often it was opened, and the last day
+  page unshare <id> --to <server>   End a link now
+  page open '<link>' [--registry r]   Open a private link and check it here, without a script of the server
 
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
@@ -1457,6 +1470,8 @@ async function main() {
         return await readyCommand(root, pos, flags);
       case "answers":
         return await answersCommand(root, pos, flags);
+      case "page":
+        return await pageCommand(root, pos, flags);
       case "agent":
         return await agentCommand(root, pos, flags);
       case "evidence":
@@ -1888,6 +1903,127 @@ async function answersCommand(root: string, pos: string[], flags: Flags) {
     writeFileSync(target, JSON.stringify(doc, null, 2) + "\n", { flag: "wx" });
     return out({ ok: true, file: target, sha256: D.answersSha(doc), signer: doc.signer, expires: doc.expires, answers: doc.answers.length }, () => [say`Wrote ${target}: ${doc.answers.length} answers by ${doc.signer}, valid until ${doc.expires}`, say`  Publish them as a list at ${ours("https://<your domain>/.well-known/stet-answers.json")}, or send the file to the reader`], flags);
   } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+}
+
+// ---------- trust pages (PAGES.md, since 0.27) ----------
+
+const PAGE_COMMANDS = ["domain", "publish", "withdraw", "search", "share", "links", "unshare", "open"];
+
+/** A person must see what leaves this computer. Without a terminal and without --yes nothing is sent. */
+async function mayI(flags: Flags, question: string): Promise<boolean> {
+  if (flags.yes === true) return true;
+  if (!process.stdin.isTTY || !process.stdout.isTTY || flags.json === true) return false;
+  warn(say`${question} (yes/no)`);
+  const rl = (await import("node:readline")).createInterface({ input: process.stdin });
+  try {
+    for await (const line of rl) return /^y(?:es)?$/i.test(line.trim());
+    return false; // the end of the input is no yes
+  } finally {
+    rl.close();
+  }
+}
+
+async function pageCommand(root: string, pos: string[], flags: Flags) {
+  const sub = pos[0] ?? "";
+  if (!PAGE_COMMANDS.includes(sub)) fail("BAD_ARGS", `page commands: ${PAGE_COMMANDS.join(", ")}. Run stet help.`, flags);
+  for (const k of ["to", "cert", "answers", "show", "for", "days", "reveal", "disclosures", "registry"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  const C = await import("./pagecmd");
+  const P = await import("./page");
+  try {
+    if (sub === "open") {
+      const r = await C.openLink(pos[1] ?? fail("BAD_ARGS", "usage: stet page open '<link>' (in quotes: a shell cuts it at the #)", flags), { registry: str(flags, "registry") });
+      const d = r.page.details!;
+      out({ ok: r.page.state === "current", for: r.shared.for, until: r.shared.until, ...(r.domain_problem ? { domain_problem: r.domain_problem } : {}), page: r.page }, () => [
+        say`${r.page.agent}, opened for ${r.shared.for} until ${r.shared.until}`,
+        say`  state: ${r.page.state_label}${r.page.state_note ? say`. ${r.page.state_note}` : ""}`,
+        say`  level: ${r.page.label}`,
+        say`  company: ${d.company.name}${ours(d.company.by === "stet" ? ", checked by Stet" : ", nobody checked the name")}`,
+        ...(d.people?.responsible ? [say`  responsible person: ${d.people.responsible}`] : []),
+        ...(d.limits ?? []).map((l) => say`  limit for ${l.action}: ${l.per_action ?? "no limit"} ${l.currency} each, ${l.per_day ?? "no limit"} ${l.currency} per day`),
+        ...(d.hidden_fields ? [say`  ${d.hidden_fields} ${ours(d.hidden_fields === 1 ? "field is" : "fields are")} still closed: ask the company`] : []),
+        ...d.answers.map((a) => say`${a.no}. ${ours(a.question)} ${ours(a.answer.toUpperCase().replaceAll("_", " "))}${joined(a.findings.map((f) => say`\n     ${f.why}${f.source ? say` (${ours(P.sourceText(f.source))})` : ""}`), "")}`),
+      ], flags);
+      process.exitCode = r.page.state === "current" ? 0 : 1;
+      return;
+    }
+    const k = C.kept(root, { cert: str(flags, "cert"), answers: list(flags, "answers"), disclosures: str(flags, "disclosures") });
+    const agent = k.cert.agent.id;
+    const domain = P.domainOf(agent);
+    if (sub === "domain") {
+      const file = { v: 1, type: "stet-agent-list", domain, agents: [C.domainEntry(k.cert)] };
+      return out({ url: `https://${domain}/.well-known/stet-agent.json`, entry: file.agents[0], file }, () => [say`Serve this file at https://${domain}/.well-known/stet-agent.json`, say`It is there already? Then add only the entry in agents: one for each agent.`, paste(JSON.stringify(file, null, 2)), say`Whoever has the key of this folder can then change the page of this agent, and no other page. Take the entry out to stop that.`], flags);
+    }
+    const site = (str(flags, "to") ?? process.env.STET_PAGE_SITE ?? fail("BAD_ARGS", "--to <https://…> is required: the address of the page server (or STET_PAGE_SITE)", flags)).replace(/\/+$/, "");
+    const bad = P.siteProblem(site);
+    if (bad) fail("BAD_ARGS", `--to ${bad}`, flags);
+    if (sub !== "links") personOnly("stet page " + sub, flags, "");
+    if (!C.holdsKey(root, k.cert)) fail("PAGE_NOT_SENT", "the certificate names another receipt key than the key of this folder: run this in the folder of the agent", flags);
+    const send = (action: PageAction, body: PageRequest["body"]) => C.send(root, { site, agent, do: action, body });
+
+    if (sub === "publish" || sub === "share") {
+      const asked = str(flags, "show")?.split(",").map((x) => x.trim()) ?? [];
+      const wrong = asked.find((x) => !(P.SHOW as readonly string[]).includes(x));
+      if (wrong !== undefined) fail("BAD_ARGS", `--show: ${wrong} is not one of ${P.SHOW.join(", ")}`, flags);
+      const share = sub === "share";
+      if (share && asked.length) fail("BAD_ARGS", "--show is for the public page. A private link shows the whole certificate; --reveal opens its closed fields", flags);
+      const reveal = str(flags, "reveal")?.split(",").map((x) => x.trim()) ?? [];
+      const closed = k.disclosures.map(C.pathOf);
+      const open = reveal.includes("all") ? closed : reveal;
+      const missing = open.find((x) => !closed.includes(x));
+      if (missing !== undefined) fail("BAD_ARGS", `--reveal: there is no closed field ${missing}${closed.length ? ` (closed: ${closed.join(", ")})` : ""}`, flags);
+      const receiver = share ? (str(flags, "for") ?? fail("BAD_ARGS", '--for "<receiver>" is required: who gets the link. The name goes into the sealed text and into .stet/agent/links.json, not to the server', flags)) : "";
+      const days = num(flags, "days") ?? 30;
+      if (share && (!Number.isInteger(days) || days < 1 || days > P.MAX_SHARE_DAYS)) fail("BAD_ARGS", `--days must be 1 to ${P.MAX_SHARE_DAYS}`, flags);
+      const until = new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+      const show = share ? [...P.SHOW] : asked.includes("files") ? [...P.SHOW] : ([...new Set(asked)] as Show[]);
+      const what = { certificate: k.cert, answers: k.answers, show, ...(share && open.length ? { disclosures: k.disclosures.filter((d) => open.includes(C.pathOf(d))) } : {}) };
+      const v = C.preview(what, await C.context(what, { registry: str(flags, "registry") }));
+      if (!["current", "not_yet_valid"].includes(v.public.state)) fail("PAGE_NOT_SENT", `nothing was sent: ${v.public.state_label}. ${v.public.state_note ?? ""}`.trim(), flags);
+      const rows = (r: [string, string][]) => r.map(([a, b]) => say`  ${a}: ${b}`);
+      const lists = [
+        say`${ours(share ? "Whoever has the link can read this until" : "Everybody can read this at")} ${share ? until : `${site}/c/${domain}/${P.nameOf(agent)}`}:`,
+        ...rows(v.everybody),
+        ...(share ? [say`The server gets only sealed text. It cannot read it.`] : v.server_only.length ? [say`The server gets this and does not show it:`, ...rows(v.server_only)] : []),
+        ...(v.in_registry ? [say`Already public in the registry of Stet: the whole certificate.`] : []),
+        ...(v.hidden_fields ? [say`Closed in the certificate, and it stays closed: ${v.hidden_fields} ${ours(v.hidden_fields === 1 ? "field" : "fields")}`] : []),
+      ];
+      const shown = flags.json === true || !process.stdout.isTTY;
+      if (!shown) print(lists);
+      if (!(await mayI(flags, share ? `Make the link for ${receiver}?` : "Send this?"))) {
+        out({ ok: false, sent: false, everybody: v.everybody, server_only: share ? [] : v.server_only, hidden_fields: v.hidden_fields, next: "a person reads this list, then runs the command again with --yes" }, () => say`Nothing was sent.`, flags);
+        process.exitCode = 1;
+        return;
+      }
+      if (share) {
+        const r = await C.makeLink(root, k, { site, for: receiver, until, reveal: open });
+        return out({ ok: true, ...r, for: receiver, until }, () => [say`The link for ${receiver}, until ${until}:`, paste(r.link), say`It is shown only now: nobody can make it again from the server. Send the whole link, also the part after the #. End it with:\n  ${command(`stet page unshare ${shellWord(r.id, "<id>")} --to ${shellWord(site, "<server>")}`)}`], flags);
+      }
+      const r = await send("publish", { certificate: k.cert, answers: k.answers, show });
+      return out({ ok: true, ...r }, () => [say`The page is there: ${r.agent_page}`, say`All agents of the domain: ${r.page}`, say`Texts and badges for your trust center: ${`${String(r.page)}/-/kit`}`], flags);
+    }
+    if (sub === "withdraw") {
+      if (!(await mayI(flags, `Take the page of ${agent} off? Its private links end too.`))) fail("PAGE_NOT_SENT", "nothing was sent: a person runs this with --yes", flags);
+      const r = await send("withdraw", {});
+      return out({ ok: true, ...r }, () => say`The page is off. This stays there: ${r.stays}`, flags);
+    }
+    if (sub === "search") {
+      if (pos[1] !== "on" && pos[1] !== "off") fail("BAD_ARGS", "usage: stet page search on|off --to <server>", flags);
+      const r = await send("search", { on: pos[1] === "on" });
+      return out({ ok: true, ...r }, () => say`${ours(r.search ? "The search of the server may name this agent." : "The search of the server does not name this agent.")}${r.note ? say` ${r.note}` : ""}`, flags);
+    }
+    if (sub === "unshare") {
+      const id = pos[1] ?? fail("BAD_ARGS", "usage: stet page unshare <id> --to <server>. stet page links shows the ids", flags);
+      await send("unshare", { id });
+      return out({ ok: true, ended: id }, () => say`Ended. The link opens nothing any more, and the server deleted the sealed text.`, flags);
+    }
+    const names = new Map(C.linkNotes(root).map((n) => [n.id, n.for]));
+    const got = (await send("links", {})) as { links?: { id: string; until: string; open: boolean; opened: number; last_day: string | null }[] };
+    const links = (got.links ?? []).map((l) => ({ ...l, for: names.get(l.id) ?? null }));
+    return out({ links, note: "opened counts how often a browser read the sealed text. A mail scanner can do that too" }, () => (links.length ? links.map((l) => say`${l.id}  ${l.for ?? say`(made on another computer)`}  ${ours(l.open ? "until" : "ended, was until")} ${l.until}  opened ${l.opened}${l.last_day ? say`, last on ${l.last_day}` : ""}`) : say`No links.`), flags);
+  } catch (e) {
+    if (e instanceof C.PageError) return fail("PAGE_REFUSED", e, flags, { reason: e.code });
     return fail("BAD_ARGS", e as Error, flags);
   }
 }

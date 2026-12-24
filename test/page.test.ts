@@ -117,7 +117,7 @@ test("expired, revoked, replaced, unreadable registry and a domain that ends it"
   }
   expect(st(bad, W.ctx([]))).toMatchObject({ state: "revoked" });
   expect(st(bad, W.ctx([])).details).toBeUndefined();
-  expect(st(desk, W.ctx(all(), { domain: { agents: all(), read: at(-8) } })).state).toBe("not_named");
+  expect(st(desk, W.ctx(all(), { domain: { agents: all(), read: at(-8) } })).state).toBe("unknown");
   expect(st(desk, W.ctx(all(), { domain: { agents: all(), read: at(-6) } })).state).toBe("current");
   // What was replaced or withdrawn keeps a line, and a later revocation shows in it.
   const line = (cert = bad.cert, how: "replaced" | "withdrawn" = "withdrawn") => P.earlierLine(P.earlierOf(cert, at(0), how), c);
