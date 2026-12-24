@@ -88,3 +88,21 @@ test("a no of the server has its reason; a page that is no page server is named"
   expect(got.length).toBe(before + 1);
   answer = undefined;
 });
+
+test("a certificate from before 0.27 that hides a field: the owner reads a warning before it goes out", async () => {
+  const f = join(bot.root, ".stet/agent/request.json");
+  const err = async (args: string[]) => {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args], { cwd: bot.root, env: { ...process.env, STET_STATE_DIR: join(tmp, "state") } as Record<string, string>, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+    const t = await new Response(p.stderr).text();
+    await p.exited;
+    return t;
+  };
+  expect(await err(["page", "domain"])).toContain("nothing here shows which version");
+  writeFileSync(f, JSON.stringify(bot.request));
+  expect(await err(["page", "domain"])).toBe("");
+  const old = join(tmp, "old.json");
+  writeFileSync(old, JSON.stringify(bot.oldSerial()));
+  expect(await err(["page", "domain", "--cert", old])).toContain("was made from the request, with its hidden fields");
+  writeFileSync(join(tmp, "d.json"), JSON.stringify(bot.disclosures()));
+  expect(await err(["agent", "present", "--cert", old, "--disclosures", join(tmp, "d.json"), "--out", join(tmp, "p.json")])).toContain("Make a new certificate");
+});

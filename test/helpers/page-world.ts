@@ -9,7 +9,7 @@ import { verifyCert } from "../../src/agentcert";
 import { buildManifest, writeManifest } from "../../src/build";
 import { addKey, signStatement, statementSha, storeStatement } from "../../src/evidence";
 import { addTester, type IssuerDoc, type RevocationList } from "../../src/issuer";
-import { keyFingerprint } from "../../src/keys";
+import { canonical, keyFingerprint, sha } from "../../src/keys";
 import { signMandate } from "../../src/mandatesig";
 import type { PageContext, RegistryDocs } from "../../src/page";
 import { addPerson } from "../../src/people";
@@ -68,13 +68,14 @@ export function pageWorld(dir: string, name = "pages") {
     let disclosures: string[] = [];
     let cert: AgentCert;
     const common = { priv: w.iss.priv, registry: "https://stet.vantar.xyz", issued, days: o.days ?? 90, hide: o.hide, onDisclosures: (d: string[]) => void (disclosures = d), ...(o.serial ? { serial: o.serial } : {}) };
-    if (level === "self_declared") cert = selfDeclare(root, buildRequest(root, input), { mandate: readFileSync(mandate), issued, days: o.days ?? 90, hide: o.hide, onDisclosures: (d) => void (disclosures = d) });
+    const request = buildRequest(root, input, issued);
+    if (level === "self_declared") cert = selfDeclare(root, request, { mandate: readFileSync(mandate), issued, days: o.days ?? 90, hide: o.hide, onDisclosures: (d) => void (disclosures = d) });
     else if (level === "verified") cert = issueIntoState(w.state, buildRequest(root, input), { level, checks: checks(), ...common });
     else {
       writeFileSync(join(root, "prompts", "s.md"), "Answer questions.\n");
       const f = join(root, ".stet", "agent", "build.json");
-      const sha = buildRequest(root, input).mandate.sha256;
-      writeManifest(root, buildManifest(root, { model: { provider: "example", id: "example-model-20261001" }, prompts: ["prompts/s.md"] }, sha), f);
+      const mandateSha = buildRequest(root, input).mandate.sha256;
+      writeManifest(root, buildManifest(root, { model: { provider: "example", id: "example-model-20261001" }, prompts: ["prompts/s.md"] }, mandateSha), f);
       const b = buildRequest(root, { ...input, buildFile: f }).agent.build!;
       const s = signStatement(tester.priv, { agent: id, build: b.material_sha256, prompts: b.prompts_sha256, kind: "redteam", by: `org:${TESTER}`, reportBytes: Buffer.from("report"), expires: day(200), summary: { tests: 40, pass: 38, fail: 2, framework_ids: [] } }, new Date(Date.parse(issued) - 86_400_000));
       statements[statementSha(s)] = s;
@@ -84,7 +85,12 @@ export function pageWorld(dir: string, name = "pages") {
     const renew = (ts = at(0)) => renewIntoState(w.state, cert.serial, buildRequest(root, input), { level: "verified", checks: checks(), ...common, issued: ts, reason: "scheduled" } as never).cert;
     /** A new self-declared certificate of the same agent. */
     const again = (ts = at(0)) => selfDeclare(root, buildRequest(root, { ...input, purpose: o.purpose ?? "Answers questions of customers" }), { mandate: readFileSync(mandate), issued: ts, days: 90 });
-    return { root, id, domain, short, key, jane, cert, disclosures: () => disclosures, renew, again, entry: (c: AgentCert = cert) => ({ id, serial: c.serial, key_sha256: keyFingerprint(c.agent.receipt_key) }) };
+    /** The certificate as a stet before 0.27 made it: the serial is a hash of the request. */
+    const oldSerial = () => {
+      const { sig: _s, ...body } = request;
+      return selfDeclare(root, request, { mandate: readFileSync(mandate), issued, days: o.days ?? 90, hide: o.hide, onDisclosures: (d) => void (disclosures = d), serial: `self_${sha(canonical(body)).slice(0, 16)}` });
+    };
+    return { root, id, domain, request, oldSerial, short, key, jane, cert, disclosures: () => disclosures, renew, again, entry: (c: AgentCert = cert) => ({ id, serial: c.serial, key_sha256: keyFingerprint(c.agent.receipt_key) }) };
   }
   type Agent = ReturnType<typeof agent>;
 

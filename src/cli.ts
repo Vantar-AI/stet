@@ -23,7 +23,7 @@ import { checkHead, folderId, folderKeySha, keepPin, pathPinned, pinWarning, pol
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
-import { buildRequest, issueIntoState, renewIntoState, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, guessWarnings, issueIntoState, renewIntoState, serialOfRequest, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyDocument, verifyTarget, applyStrict } from "./agentverify";
 import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffManifests, dirtyWhy, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, KEY_STILL_GOOD, keepHead, keygen, keyRevocationNotes, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, UncoveredLines, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
@@ -1951,6 +1951,7 @@ async function pageCommand(root: string, pos: string[], flags: Flags) {
     const k = C.kept(root, { cert: str(flags, "cert"), answers: list(flags, "answers"), disclosures: str(flags, "disclosures") });
     const agent = k.cert.agent.id;
     const domain = P.domainOf(agent);
+    if (sub === "domain" || sub === "publish" || sub === "share") warnSerial(root, k.cert);
     if (sub === "domain") {
       const file = { v: 1, type: "stet-agent-list", domain, agents: [C.domainEntry(k.cert)] };
       return out({ url: `https://${domain}/.well-known/stet-agent.json`, entry: file.agents[0], file }, () => [say`Serve this file at https://${domain}/.well-known/stet-agent.json`, say`It is there already? Then add only the entry in agents: one for each agent.`, paste(JSON.stringify(file, null, 2)), say`Whoever has the key of this folder can then change the page of this agent, and no other page. Take the entry out to stop that.`], flags);
@@ -3143,6 +3144,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         }
       };
       const cert = declare({ mandate: mandateFile ? readFileSync(mandateFile) : undefined, days: num(flags, "days"), hide, onDisclosures: (d) => saveDisclosures(root, d) });
+      if (hide.length) for (const w of guessWarnings(hide, cert, mandateFile ? readFileSync(mandateFile) : undefined)) warn(say`stet: warning: ${w}`);
       const path = join(stetDir(root), "agent", "self-declared.json");
       writeInside(root, path, JSON.stringify(cert, null, 2) + "\n");
       return out({ ok: true, certificate: path, serial: cert.serial, expires: cert.expires, label: LEVEL_LABEL.self_declared }, () => say`Wrote ${path} (${LEVEL_LABEL.self_declared}), expires ${cert.expires}`, flags);
@@ -3161,6 +3163,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       } catch (e) {
         return fail("BAD_ARGS", e as Error, flags);
       }
+      warnSerial(root, pres.certificate);
       const file = resolve(str(flags, "out") ?? join(stetDir(root), "agent", "presentation.json"));
       writeResult(root, file, JSON.stringify(pres, null, 2) + "\n", flags);
       return out({ ok: true, file, revealed: reveal }, () => say`Wrote ${file}: the certificate with ${reveal.length ? joined(reveal) : "no hidden field"} revealed. Others check it with: ${paste(`stet agent verify ${shellWord(file, "file")}`)}`, flags);
@@ -3219,6 +3222,17 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
     default:
       fail("BAD_ARGS", "agent commands: init, self-declare, verify, show, forget-registry. Run stet help.", flags);
   }
+}
+
+/** For the owner, who has the request: a certificate from before 0.27 with hidden fields has a serial made from them. */
+function warnSerial(root: string, cert: AgentCert): void {
+  let req: AgentRequest | undefined;
+  try {
+    req = JSON.parse(readFileSync(requestPath(root), "utf8")) as AgentRequest;
+  } catch {}
+  const made = serialOfRequest(cert, req);
+  if (made === "no") return;
+  warn(say`stet: warning: ${cert.serial}: ${made === "yes" ? say`the serial of this certificate was made from the request, with its hidden fields` : say`a stet before 0.27 made the serial from the request, with its hidden fields, and nothing here shows which version made this one`}. A guess for a hidden value can be checked against it. Make a new certificate with stet agent self-declare and the same --hide. Whoever has the old one can still guess the old values.`);
 }
 
 async function issuerCommand(pos: string[], flags: Flags) {
@@ -3309,6 +3323,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         reveal: names("reveal"),
         onDisclosures: (d) => saveTo(str(flags, "disclosures-out") ?? fail("BAD_ARGS", "--hide needs --disclosures-out <file> (send that file to the operator, never publish it)", flags), d),
       });
+      if (names("hide").length) for (const w of guessWarnings(names("hide"), cert, str(flags, "mandate") ? readFileSync(str(flags, "mandate")!) : undefined)) warn(say`stet: warning: ${w}`);
       return out({ ok: true, serial: cert.serial, level: cert.level, agent: cert.agent.id, expires: cert.expires, ...(cert.hardware ? { hardware: cert.hardware } : {}), ...(cert.inference ? { inference: cert.inference } : {}) }, () => say`Issued ${cert.serial} (${LEVEL_LABEL[cert.level]}${cert.hardware ? say`, attested ${cert.hardware.platform}` : ""}${cert.inference ? inferenceIssueText(cert.inference) : ""}) for ${cert.agent.id}, expires ${cert.expires}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "renew": {
@@ -3337,6 +3352,7 @@ async function issuerCommand(pos: string[], flags: Flags) {
         ...attestTrust(flags),
         recordNonce: flags["record-nonce"] === true,
       });
+      if (hidden.length) for (const w of guessWarnings(hidden, cert, str(flags, "mandate") ? readFileSync(str(flags, "mandate")!) : undefined)) warn(say`stet: warning: ${w}`);
       return out({ ok: true, serial: cert.serial, renews: oldSerial, change, level: cert.level, expires: cert.expires, ...(hidden.length ? { hidden_fields: hidden, disclosures: resolve(disclosuresOut!) } : {}), ...(cert.inference ? { inference: cert.inference } : {}) }, () => say`Renewed ${oldSerial} as ${cert.serial} (${change} build change, ${LEVEL_LABEL[cert.level]}${cert.hardware ? say`, attested ${cert.hardware.platform}` : ""}${cert.inference ? inferenceIssueText(cert.inference) : ""}), expires ${cert.expires}${hidden.length ? say`\n  Hidden: ${joined(hidden)}. Send ${resolve(disclosuresOut!)} to the operator, never publish it.` : ""}\n  Next: stet issuer registry build --state <dir> --out <registry dir>`, flags);
     }
     case "revoke": {

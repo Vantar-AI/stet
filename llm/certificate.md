@@ -103,6 +103,8 @@ stet agent verify .stet/agent/self-declared.json --offline
 # shows "status": "self_declared"
 ```
 
+With `--hide f1,f2` a field stays out of the certificate. Before you hide something about the mandate, put 32 random characters into `comment` of the mandate file: the certificate shows its hash, and without them a guess can be checked against it. The command warns when they are not there.
+
 Exit 1 is right here: nobody checked this certificate. It never shows the Stet mark. Say "self-declared" when you talk about it.
 
 Your own checks refuse it too, until you say that it is enough:

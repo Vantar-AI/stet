@@ -542,6 +542,7 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: B
   const body = {
     v: 1 as const,
     type: "stet-agent-cert" as const,
+    // Random since 0.27. Before, it was a hash of the request (serialOfRequest).
     serial: opts.serial ?? `self_${randomBytes(8).toString("hex")}`,
     level: "self_declared" as const,
     ...certBody(req),
@@ -553,6 +554,33 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: B
     issuer: { name: `${req.operator.legal_name} (self-declared)`, key_id: "self" },
   };
   return clean(sealWith(priv, withHidden(body, opts))) as AgentCert;
+}
+
+/**
+ * Before 0.27 the serial was a hash of the whole request, so with its hidden fields: a guess for such a field can be
+ * checked against it. Only the owner has the request. "unknown": there is no request, or it is newer than the certificate.
+ */
+export function serialOfRequest(cert: AgentCert, req: AgentRequest | undefined): "yes" | "no" | "unknown" {
+  if (cert.level !== "self_declared" || !(cert as { _sd?: unknown[] })._sd?.length) return "no";
+  if (!req) return "unknown";
+  const { sig: _s, ...body } = req;
+  if (cert.serial === `self_${sha(canonical(body)).slice(0, 16)}`) return "yes";
+  return Date.parse(req.created) <= Date.parse(cert.issued) ? "no" : "unknown";
+}
+
+/** Hidden fields that something else in the certificate gives away: a hash without a salt, or the same name in another field. */
+export function guessWarnings(hide: string[], cert: Pick<AgentCert, "agent" | "mandate">, mandate: Buffer | undefined): string[] {
+  const out: string[] = [];
+  let notes: unknown[] = [];
+  try {
+    const m = JSON.parse(mandate?.toString("utf8") ?? "{}") as { comment?: unknown; description?: unknown };
+    notes = [m.comment, m.description];
+  } catch {}
+  const fields = hide.filter((h) => h.startsWith("mandate."));
+  if (fields.length && !notes.some((n) => typeof n === "string" && /[A-Za-z0-9_-]{22}/.test(n))) out.push(`${fields.join(", ")}: the certificate shows the sha256 of the mandate file, and a guess for a hidden value can be checked against it. Put 32 random characters into "comment" of the mandate, sign it again, and make the request again`);
+  if (hide.includes("agent.runtime") && cert.agent.build) out.push("agent.runtime: the certificate shows the hashes of the build, and the name of the model is in them, so a guess for it can be checked");
+  if (hide.includes("operator.responsible_person") && cert.mandate.signed_by) out.push("operator.responsible_person: mandate.signed_by still names a person, and that field cannot be hidden");
+  return out;
 }
 
 // ---------- issuer side ----------
