@@ -39,7 +39,7 @@
     "build:web": "bun scripts/build-web-verifier.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "bun run build && bun test"
+    "prepublishOnly": "bun run build && sh scripts/test-before-publish.sh"
   },
   "keywords": [
     "ai-agents",
