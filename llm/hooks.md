@@ -139,7 +139,7 @@ options = ClaudeAgentOptions(
 - Put every tool into `allowed_tools`. The hook only takes away: it never gives a permission.
 - The action is the tool name without `mcp__shop__`, but only for the servers that `matcher` or `servers=["shop"]` names.
 - `observe=True` blocks nothing and writes down the real decision. Set `observe=False` when the receipts look right.
-- `sign_approval()` in the files for the Claude and the OpenAI SDK signs an approval with the key of a person, and Stet does not refuse it. The host program may call it only after a real person said yes to this call. Never give the model a tool that calls it.
+- `sign_approval()` in the files for the Claude and the OpenAI SDK signs an approval with the key of a person, also when `STET_AGENT` names the agent of the program. The host program may call it only after a real person said yes to this call. Never give the model a tool that calls it.
 - A tool that fails has the outcome `unknown`. `failed_outcome="error"` does not count it. Use that only for tools that never do half of a job.
 - `cert=` or `STET_CERT`: each check then also looks at the certificate of the agent. A self-declared one needs `STET_ALLOW_SELF_DECLARED=1`.
 

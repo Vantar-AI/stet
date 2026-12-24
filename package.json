@@ -1,7 +1,7 @@
 {
   "name": "@stetdev/stet",
   "mcpName": "xyz.vantar/stet",
-  "version": "0.24.0",
+  "version": "0.26.0",
   "description": "Certificates for the facts your AI agents use, and certified agents. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
   "type": "module",
@@ -20,6 +20,7 @@
     "SECURITY.md",
     "LIMITS.md",
     "DEALS.md",
+    "ANSWERS.md",
     "EVIDENCE.md",
     "INFERENCE.md",
     "GATEWAY.md",
@@ -35,7 +36,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
+    "build": "bun build src/main.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
     "build:web": "bun scripts/build-web-verifier.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",

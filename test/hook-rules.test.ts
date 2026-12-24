@@ -99,6 +99,14 @@ test.skipIf(!hasPython)("a call that the SDK refuses after Stet's check leaves n
   expect(r.warnings).toEqual([expect.stringMatching(/^stet: mcp__shop__issue_refund did not run\. .*allowed_tools.*answer_allow=True.*README/)]);
 }, 120_000);
 
+test.skipIf(!hasPython)("a failed signature names its reason, not the text that the person was shown", () => {
+  for (const kind of ["claude", "openai"]) {
+    const why = (drive(kind) as unknown as { signing_error: string }).signing_error;
+    expect(why).toMatch(/^stet act approve failed: .*none\.pem/);
+    expect(why).not.toContain("You sign");
+  }
+}, 120_000);
+
 test.skipIf(!hasPython)("G8-007: a call that the OpenAI SDK's own timeout ended has outcome unknown", () => {
   expect(drive("openai").timeout).toEqual({ text: "Tool 'issue_refund' timed out after 5 seconds.", receipts: [["50.00", "allow", "unknown"]] });
 }, 120_000);

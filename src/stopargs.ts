@@ -5,8 +5,8 @@ import { KNOWN_FLAGS, NO_VALUE_FLAGS, suggestFlag } from "./flags";
 
 /** The commands of the CLI. `stet search act stop` is a search. A command that is missing here stops too much, never too little. */
 export const COMMANDS: ReadonlySet<string> = new Set([
-  "act", "agent", "attest", "behave", "brief", "check", "deal", "evidence", "fetch", "gateway", "get", "help", "init", "issuer", "keys", "mandate", "mcp",
-  "person", "pin", "publish", "receipts", "renew", "report", "search", "sign", "sources", "value", "version", "witness",
+  "act", "agent", "answers", "attest", "behave", "brief", "check", "deal", "evidence", "fetch", "gateway", "get", "help", "init", "issuer", "keys", "mandate", "mcp",
+  "person", "pin", "publish", "ready", "receipts", "renew", "report", "search", "sign", "sources", "value", "version", "witness",
 ]);
 const OTHER_ACT = new Set(["check", "record", "approve", "request", "resume"]);
 

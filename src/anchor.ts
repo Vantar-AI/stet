@@ -185,8 +185,10 @@ export function rootArg(root: string): string {
  */
 export function policyHash(root: string): string {
   const people = join(stetDir(root), "people.yml");
-  const text = existsSync(people) ? readFileSync(people, "utf8") : "";
-  const cfg = loadConfig(root);
+  return policyHashOf(existsSync(people) ? readFileSync(people, "utf8") : "", loadConfig(root));
+}
+/** The same for a people file and a config that the caller has read. */
+export function policyHashOf(text: string, cfg: ReturnType<typeof loadConfig>): string {
   return sha(`stet-policy-v1\n${text}\n${JSON.stringify(cfg.risk.high_paths)}${cfg.mandate.require_signature ? "\nmandate.require_signature" : ""}`);
 }
 
@@ -197,12 +199,12 @@ interface Pin {
 }
 
 /** Record the current policy as the trusted one. Run by `stet person add` and `stet pin` (a person, not an agent). */
-export function writePin(root: string): { path: string; policy_sha256: string } | undefined {
+export function writePin(root: string, policy = policyHash(root)): { path: string; policy_sha256: string } | undefined {
   const k = folderKey(root);
   const id = folderId(root);
   if (!id) return undefined;
   const p = recordPath("pins", root);
-  const pin = { policy_sha256: policyHash(root), pinned_at: new Date().toISOString() };
+  const pin = { policy_sha256: policy, pinned_at: new Date().toISOString() };
   writeRecord(p, { v: 2, path: realRoot(root), key_sha256: k.sha256, proven: k.proven, ...pin });
   // Stet up to 0.23 on this machine reads the version 1 file. Only the folder that holds the private key may write it.
   if (k.proven) writeRecord(join(stateDir(), "pins", `${id}.json`), { v: 1, folder: id, ...pin });
@@ -256,21 +258,21 @@ export type PinStatus = { state: "none"; other?: string } | { state: "ok" } | { 
 
 const pinCache = new Map<string, { key: string; status: PinStatus }>();
 
-/** STET_POLICY_SHA256 (e.g. a CI secret) wins over the pin file. No pin and no env: nothing is enforced, or with STET_REQUIRE_PIN=1 nothing is served. */
-export function pinStatus(root: string): PinStatus {
+/** `policy`: judge this one, which the caller has read, and not what stands on the disk by now. STET_POLICY_SHA256 (e.g. a CI secret) wins over the pin file. No pin and no env: nothing is enforced, or with STET_REQUIRE_PIN=1 nothing is served. */
+export function pinStatus(root: string, policy?: string): PinStatus {
   const env = process.env.STET_POLICY_SHA256?.trim();
   const f = env ? undefined : lookup<Pin>("pins", root);
   const k = env ? undefined : folderKey(root);
   const required = process.env.STET_REQUIRE_PIN === "1"; // set outside the folder, like STET_POLICY_SHA256
   const key = [env, required, f?.via, f?.file, f && mtime(f.file), k?.sha256, k?.proven, mtime(join(stetDir(root), "people.yml")), mtime(join(stetDir(root), "config.yml"))].join("|");
-  const hit = pinCache.get(root);
+  const hit = policy === undefined ? pinCache.get(root) : undefined;
   if (hit && hit.key === key) return hit.status;
-  const none = (other?: string): PinStatus => (required ? { state: "changed", expected: "a pin", actual: policyHash(root), why: "unpinned" } : other ? { state: "none", other } : { state: "none" });
+  const none = (other?: string): PinStatus => (required ? { state: "changed", expected: "a pin", actual: policy ?? policyHash(root), why: "unpinned" } : other ? { state: "none", other } : { state: "none" });
   const status = ((): PinStatus => {
     if (!env && !f) return none();
     // A pin file without its hash was overwritten by something: that is a changed policy, not "no pin".
     const expected = env || f!.rec?.policy_sha256;
-    const actual = policyHash(root);
+    const actual = policy ?? policyHash(root);
     if (!expected) return { state: "changed", expected: "unreadable pin", actual, why: "unreadable" };
     if (f && !f.key) return { state: "changed", expected, actual, why: "key" };
     if (expected !== actual) return { state: "changed", expected, actual };
@@ -278,7 +280,7 @@ export function pinStatus(root: string): PinStatus {
     if (f && (f.rec!.inherited || (f.via !== "path" && !k!.proven))) return none(f.rec!.path ?? f.copyOf);
     return { state: "ok" };
   })();
-  pinCache.set(root, { key, status });
+  if (policy === undefined) pinCache.set(root, { key, status });
   return status;
 }
 
@@ -290,8 +292,8 @@ export const keyProblem = (root: string): Shown =>
   say`policy_changed (key_changed): this path was pinned with another folder key than the one in .stet/keys now (deleted and made new, restored without private.pem, or replaced). Put the old key files back, or accept the folder as it is: ${repin(root)}`;
 
 /** Why the signing policy cannot be trusted now, with the command that repairs it. Undefined: nothing is wrong. */
-export function policyProblem(root: string): Shown | undefined {
-  const s = pinStatus(root);
+export function policyProblem(root: string, policy?: string): Shown | undefined {
+  const s = pinStatus(root, policy);
   if (s.state !== "changed") return undefined;
   if (s.why === "key") return keyProblem(root);
   if (process.env.STET_POLICY_SHA256?.trim()) return say`policy_changed: .stet/people.yml or the signing policy is not the one of STET_POLICY_SHA256. A person reviews it, then sets STET_POLICY_SHA256=${s.actual}`;

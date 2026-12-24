@@ -11,7 +11,7 @@ import { delegate } from "../src/issuer";
 import type { IssuerDoc, RevocationList } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith } from "../src/keys";
 import { signMandate } from "../src/mandatesig";
-import { addPerson } from "../src/people";
+import { addPerson, leavePerson, planLeave } from "../src/people";
 import { folderPrivateKey, writeReceipt } from "../src/receipts";
 
 const VEC = join(import.meta.dir, "vectors", "mandate-sig");
@@ -181,7 +181,8 @@ test("G-002: a renew with a mandate signed by another key is material and needs 
   const { op, jane, req, state, priv, checks } = signedSetup();
   const cert = issueIntoState(state, req, { level: "verified", checks: checks(keyFingerprint(jane.publicPem)), priv });
   const mallory = generateEd25519();
-  addPerson(op, "person:jane@acme.example", mallory.publicPem);
+  // The key changes with stet person replace (since 0.25; person add refuses another key).
+  leavePerson(op, "person:jane@acme.example", planLeave(op, "person:jane@acme.example", mallory.publicPem).confirm, mallory.publicPem);
   signMandate(op, join(op, "mandate.json"), "person:jane@acme.example", privateKeyFromPem(mallory.privatePem));
   const req2 = buildRequest(op, { id: "agent:acme.example/support-bot", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: join(op, "mandate.json"), responsible: "person:jane@acme.example" });
   expect(req2.mandate.signature!.key).not.toBe(req.mandate.signature!.key);

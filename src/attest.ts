@@ -1,8 +1,7 @@
 import { command, said, say, shellWord, type Shown } from "./show";
 import { constants } from "node:fs";
 import { relative, sep } from "node:path";
-import type { KeyObject } from "node:crypto";
-import { publicPemOf } from "./keys";
+import { publicPemOf, type SigningKey } from "./keys";
 import { loadPeople, personSignature, requireOwnKey } from "./people";
 import { parseDocument } from "yaml";
 import { factMeta, metaHash, metaSignature } from "./meta";
@@ -25,7 +24,7 @@ export interface AttestInput {
   value?: string;
   source_sha256?: string; // from sourceFingerprint(); replaces any old fingerprint
   source_quote?: string;
-  key?: KeyObject; // the person's own private key, when .stet/people.yml exists
+  key?: SigningKey; // the person's own private key, when .stet/people.yml exists
   seen?: string; // factText() from before the source was loaded: a later change is CHANGED
   asked?: string; // askedPath(): the name the caller used, which can be high risk too
 }
@@ -66,10 +65,7 @@ function certifiedText(text: string, update: (old: Certificate | undefined, wasH
   const fm0 = (doc.toJS() ?? {}) as Record<string, unknown>;
   const raw = fm0.stet;
   const old = raw ? parseCertificate(raw).cert : undefined;
-  // A block with a mistake in it is not "no certificate": what may have been a high risk stays one.
-  const broken: [string, unknown][] = raw && !old ? (typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [["risk", raw]]) : [];
-  const wasHigh = old?.risk === "high" || broken.some(([k, v]) => k.trim().toLowerCase() === "risk" && v !== "low");
-  const next = update(old, wasHigh, metaHash(factMeta(fm0)));
+  const next = update(old, wasHighRisk(raw, old), metaHash(factMeta(fm0)));
   next.content_sha256 = contentHash(body); // the certificate covers exactly this text
   for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
   const { cert, errors } = parseCertificate(next);
@@ -78,6 +74,14 @@ function certifiedText(text: string, update: (old: Certificate | undefined, wasH
   const fm = doc.toString({ lineWidth: 0 }).replace(/\n+$/, ""); // lineWidth 0: never re-wrap other keys
   return { cert, next: `---\n${fm}\n---\n${body}` }; // body exactly as it was, blank lines included
 }
+
+/** A block with a mistake in it is not "no certificate": what may have been a high risk stays one. */
+export function wasHighRisk(raw: unknown, old: Certificate | undefined): boolean {
+  const broken: [string, unknown][] = raw && !old ? (typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [["risk", raw]]) : [];
+  return old?.risk === "high" || broken.some(([k, v]) => k.trim().toLowerCase() === "risk" && v !== "low");
+}
+/** The risk that attest() writes: risk.high_paths always wins. `asked`: askedPath(). */
+export const attestRisk = (root: string, file: string, asked: string | undefined, given: Risk | undefined, wasHigh: boolean): Risk => (highRiskPath(root, file, asked) ? "high" : (given ?? (wasHigh ? "high" : "low")));
 
 export function attest(root: string, abs: string, input: AttestInput): Certificate {
   if (!/^(agent|person):.+/.test(input.by)) throw new StetError("--by must be agent:<id> or person:<id>", "BAD_ARGS");
@@ -96,7 +100,7 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       if (!input.key) throw new StetError("this folder has .stet/people.yml: lowering risk needs your own key (--key)", "NEEDS_KEY");
       requireOwnKey(people, input.by, publicPemOf(input.key));
     }
-    const risk: Risk = highRiskPath(root, file, input.asked) ? "high" : (input.risk ?? (wasHigh ? "high" : "low")); // risk.high_paths always wins
+    const risk = attestRisk(root, file, input.asked, input.risk, wasHigh);
     const source = input.source ?? old?.source;
     if (input.result !== "refuted" && !source) throw new StetError("no source on file: pass --source <url-or-path>", "NO_SOURCE");
     const base = {
@@ -138,7 +142,8 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
 
 const relPath = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
 
-export function sign(root: string, abs: string, by: string, note?: string, key?: KeyObject): Certificate {
+/** `seen`: the text that the person was shown (readFactText). When the file has another one, it is CHANGED and nothing is signed. */
+export function sign(root: string, abs: string, by: string, note?: string, key?: SigningKey, seen?: string): Certificate {
   if (!by.startsWith("person:")) throw new StetError("sign needs --by person:<email>. Agents use `stet attest`.", "BAD_ARGS");
   const cfg = loadConfig(root);
   const on = today();
@@ -152,7 +157,7 @@ export function sign(root: string, abs: string, by: string, note?: string, key?:
     }
   }
   const file = relPath(root, abs);
-  const text = factText(root, abs);
+  const text = seen ?? factText(root, abs);
   const hash = contentHash(splitFrontmatter(text).body);
   return writeCertificate(root, abs, (old, _high, meta_sha256) => {
     if (!old) throw new StetError("no certificate yet: an agent must attest it first", "NO_CERT");

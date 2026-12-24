@@ -1,9 +1,9 @@
 // Signed approvals (RECEIPTS.md, "Signed approvals"): a person signs one tool call with their own key
 // before it runs. The `act` receipt carries the full approval, so a verifier checks who approved, not a typed name.
 // SECURITY CODE: the checks here decide whether an `ask` action counts as approved.
-import { randomBytes, createPublicKey, type KeyObject } from "node:crypto";
+import { randomBytes, createPublicKey } from "node:crypto";
 import { AMOUNT_RE, MAX_NAME, isBounded } from "./bounds";
-import { keyFingerprint, publicKeyAlg, publicPemOf, signWith, verifyWith } from "./keys";
+import { keyFingerprint, publicKeyAlg, publicPemOf, signWith, verifyWith, type SigningKey } from "./keys";
 
 export interface Approver {
   id: string; // person:<email>
@@ -102,6 +102,7 @@ function approverProblem(x: unknown): string | undefined {
   if (typeof a.id !== "string" || !/^person:.+/.test(a.id)) return "id must be person:<email>";
   if (typeof a.key !== "string") return "key must be an Ed25519 public key (SPKI PEM)";
   try {
+    if (/PRIVATE KEY/.test(a.key)) return "this is a private key: the mandate must have the public one, and this key is not secret any more";
     if (createPublicKey(a.key).asymmetricKeyType !== "ed25519" || publicKeyAlg(a.key) !== "ed25519") return "key must be Ed25519, not of small order";
   } catch {
     return "key is not a valid public key PEM";
@@ -120,7 +121,7 @@ export function approversShapeProblems(v: unknown): string[] {
 }
 
 /** Sign an approval with the person's key. Checks the input; does not check that the key is listed anywhere. */
-export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()): Approval {
+export function makeApproval(priv: SigningKey, i: ApprovalInput, now = new Date()): Approval {
   if (!i.agent?.startsWith("agent:")) throw new Error("--agent must be agent:<id>");
   if (!i.action) throw new Error("--action is required");
   if (!/^person:.+/.test(i.by ?? "")) throw new Error("--by must be person:<email>");

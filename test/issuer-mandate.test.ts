@@ -213,8 +213,8 @@ test("agent init: the request shows what --hide hides, so it is only for this us
   for (const p of files) expect(statSync(p).mode & 0o777).toBe(0o600);
   expect(readFileSync(gi, "utf8").split("\n")).toContain("agent/request.json");
   const text = again.out + again.err;
-  // The two files to send, and why they stay out of git.
+  // The two files, and why they stay out of git. Nobody signed this mandate, so it does not say to send them (0.26).
   for (const p of files) expect(text).toContain(p);
-  expect(text).toMatch(/[Ss]end (these )?two files/);
+  expect(text).toContain("nobody signed the mandate");
   expect(text).toMatch(/--hide/);
 }, 60_000);

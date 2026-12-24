@@ -4,8 +4,6 @@
 // algorithm comes from the SPKI public key, never from the signed data. Both give exactly 64 bytes: for P-256
 // the raw r||s (IEEE P1363) with low S (s <= n/2), so every signature has one encoding (RECEIPTS.md, Signature).
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { readStdin } from "./stdin";
 
 /** Canonical JSON: keys sorted by code point, undefined fields dropped, no whitespace. See RECEIPTS.md. */
 export function canonical(v: unknown): string {
@@ -92,11 +90,30 @@ export type SigningKey = KeyObject | Signer;
 
 export const isSigner = (k: SigningKey): k is Signer => typeof (k as Signer).signRaw === "function";
 
+/** A key file with a password, as secretkey.ts writes it (since 0.25). */
+export const LOCKED_BEGIN = "-----BEGIN STET ENCRYPTED PRIVATE KEY-----";
+export const isLocked = (text: string): boolean => text.trimStart().startsWith(LOCKED_BEGIN);
+
+/**
+ * Why a text is no key that Stet can use, for the kinds that people give by mistake. It looks at the header lines only
+ * and never repeats the text. It runs before the parser: Bun keeps the error of a key with a password for the next key.
+ */
+function wrongKind(pem: string): string | undefined {
+  if (!pem.trim()) return "no key arrived: the file is empty, or the program before the pipe gave nothing";
+  if (/^-----BEGIN OPENSSH PRIVATE KEY-----/m.test(pem)) return "this is an SSH key, and Stet does not read SSH keys: make a key for Stet with stet person keygen --out <dir>";
+  if (/^-----BEGIN ENCRYPTED PRIVATE KEY-----/m.test(pem) || /^Proc-Type: 4,ENCRYPTED/m.test(pem)) return "this key has a password of another program, and Stet cannot open it: open it there, give it on stdin (--key -), and lock it for Stet with stet person lock";
+  if (isLocked(pem)) return "this key has a password: only a command that a person runs in a terminal can open it";
+  if (/^-----BEGIN PUBLIC KEY-----/m.test(pem) && !/^-----BEGIN [A-Z ]*PRIVATE KEY-----/m.test(pem)) return "this is a public key: give the private key";
+  return undefined;
+}
+
 /**
  * Parse a private key PEM and make sure it is Ed25519. Throws on anything else.
  * `allowP256`: also accept a P-256 key (only for the folder key and the gateway key, since 0.13).
  */
 export function privateKeyFromPem(pem: string, opts: { allowP256?: boolean } = {}): KeyObject {
+  const wrong = wrongKind(pem);
+  if (wrong) throw new Error(wrong);
   let key: KeyObject;
   try {
     key = createPrivateKey(pem);
@@ -107,16 +124,6 @@ export function privateKeyFromPem(pem: string, opts: { allowP256?: boolean } = {
   if (alg === "p256" && opts.allowP256) return key;
   if (alg !== "ed25519") throw new Error(`private key must be Ed25519${opts.allowP256 ? " or ECDSA P-256" : ""}, got ${key.asymmetricKeyType}${key.asymmetricKeyDetails?.namedCurve ? ` ${key.asymmetricKeyDetails.namedCurve}` : ""}`);
   return key;
-}
-
-/**
- * Load a private key from a file path, or from stdin when the path is "-".
- * stdin lets a key go from a password manager to Stet without touching disk:
- *   op read "op://Vault/item/private.pem" | stet issuer issue ... --key -
- */
-export function loadPrivateKey(pathOrDash: string, opts: { allowP256?: boolean } = {}): KeyObject {
-  const pem = pathOrDash === "-" ? readStdin().toString("utf8") : readFileSync(pathOrDash, "utf8");
-  return privateKeyFromPem(pem, opts);
 }
 
 /** SPKI PEM of the public half of a private key (or of a hardware Signer). */
@@ -169,6 +176,15 @@ export function verifyBytes(key: KeyObject, data: Buffer | Uint8Array, sig: Buff
   } catch {
     return false;
   }
+}
+
+/**
+ * A public key that somebody hands to Stet, as SPKI PEM (since 0.25). Node also takes a private key where it wants a
+ * public one. Then the private key went as it was into .stet/people.yml, a file that people commit.
+ */
+export function publicPem(text: string): string {
+  if (/PRIVATE KEY/.test(text)) throw new Error("this is a private key: give the public one (person.pub.pem). Never put a private key into a file that others can read");
+  return createPublicKey(text).export({ type: "spki", format: "pem" }).toString();
 }
 
 /** Stable id of a public key: sha256 (hex) of its SPKI DER bytes. Throws on a bad PEM. */

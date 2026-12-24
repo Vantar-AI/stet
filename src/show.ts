@@ -112,6 +112,8 @@ export function say(own: TemplateStringsArray, ...values: unknown[]): Shown {
   });
   return new Shown(o.list);
 }
+/** A value of others with all of its letters, where a person must see each one before they sign. show() cuts after 2000 and closes runs of spaces. */
+export const whole = (v: unknown): Shown => new Shown([{ kind: "value", text: clean(v), exact: plain(v) }]);
 /** A list of values or of lines. `sep` is ours, and so is `none`, for an empty list. */
 export function joined(items: Iterable<unknown>, sep = ", ", none = ""): Shown {
   const o = new Parts();

@@ -61,6 +61,52 @@ Whoever writes the log chooses the receipt text. If they know the seed in advanc
 
 For one call, the operator runs `stet receipts prove <id>`. This gives a Merkle proof for a checkpoint that the operator's receipt key signs. You check it without the whole log: `stet receipts verify-proof <proof.json> --key public.pem`. Compare the checkpoint size with the head in your report.
 
+## Payments against receipts
+
+Since 0.26. A log can only show what is in it. A payment that the agent made outside Stet is missing, and nothing in the log says so. The books of the company show it:
+
+```bash
+stet report --audit --from 2026-10-01 --to 2026-12-31 --receipts receipts.jsonl --key public.pem --cert certificate.json \
+  --ledger bank.csv --map "date=Buchungstag,amount=Betrag,currency=Währung,ref=Verwendungszweck,decimal=comma,only=negative" \
+  --questions --lang de --paper working-paper.md
+```
+
+- `--ledger`: a CSV file in UTF-8 of the bank or the ERP. Get it yourself, not through the people who run the agent: a file that somebody shortened hides the same payments.
+- It must hold only the payments of the agent, for example of its account or its ERP user. A payment of a person has no receipt and is listed too.
+- `--map`: which column is what. `currency` is a column or a code such as `EUR`. `decimal` is needed when a number can be read in two ways: Stet does not guess. `only=negative` leaves out money that came in.
+- A payment fits a receipt when amount and currency are equal, and it is at most one day before and 3 days after the receipt (`--ledger-days`). Receipts from the days around the period take part.
+- `--ledger-args`: one JSON object `{"id","args"}` per line with the arguments of the calls. They count only when their checksum is the one in the receipt. Then a reference in the payment, such as an invoice number, decides between equal amounts.
+
+| Result | What it means |
+|---|---|
+| `matched` | One payment, one receipt. By amount and day, or by the reference |
+| `no_receipt` | A payment without a receipt. The agent paid outside the log, or somebody else paid. The command exits 1 |
+| `no_payment` | A receipt without a payment |
+| `other_actions` | A receipt with an amount for an action that moves no money by the mandate (`limits`, `amount_actions`). It covers no payment. When it has the amount of a payment, that payment is `not_clear`: the mandate should say if this action moves money |
+| `left_out`, `outside_period` | How many lines of the file were not compared: the other direction, the amount 0, days outside the period |
+| `not_clear` | Several with the same amount in these days, a failed call with a payment, or the end of the period. A person looks |
+
+A file is refused when a line has a cell that belongs to no column of the first line. A line break inside a cell is correct CSV, but a wrong quote can swallow a payment there. So Stet names these lines (`left_out.line_breaks`), and question 10 stays "not checked" until a person has looked at them.
+
+Question 10 is "yes" only with `--cert`, when the whole log belongs to that certificate and its mandate says which actions move money.
+
+`matched` by amount and day is a hint, not a proof: two payments of the same amount to two suppliers look the same without the reference.
+
+## Questions, working paper and signed answers
+
+`--questions` adds the 16 questions of [ANSWERS.md](ANSWERS.md), answered from this log. `--rule accounting` says which of them are missing for a rule. `--paper <file.md>` writes a working paper in English or German (`--lang de`): a description of the agent with blank fields for the company, the answers with their source, the payments, the sample with a field for your result, and the last line of the log for the next period. The paper lists evidence. It is not an audit opinion, and it says so.
+
+A buyer never sees the log. When you have checked it, you can sign what it shows:
+
+```bash
+stet report --audit … --answers-draft from-the-log.json
+stet answers sign from-the-log.json --by org:audit-firm.example --cert certificate.json --key firm.pem
+```
+
+The draft names its certificate, so it cannot be signed for another one, and it needs the log of this certificate: its agent and its keys in every line, and its mandate in the period. After a renewal with a new mandate, make one report for the days of each certificate.
+
+Your public key stands in `https://audit-firm.example/.well-known/stet-evidence-keys.json`. The buyer names your domain in the rule. Check with your own professional rules whether you may sign such a statement.
+
 ## Where this fits in the standards
 
 | Standard | Topic | Stet evidence |

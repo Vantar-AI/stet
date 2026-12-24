@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, type Shown } from "./show";
+import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, whole, type Shown } from "./show";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { attest, factText, sign, StetError, type AttestResult } from "./attest";
+import { attest, attestRisk, factText, sign, StetError, wasHighRisk, type AttestResult } from "./attest";
+import { tellPerson } from "./terminal";
 import { check, stats, type Finding } from "./check";
 import { ignoreKeys, ignoreLines, loadConfig, stetDir, writeDefaultConfig } from "./config";
 import { acceptLog, ensureKeys, readReceiptLines, readReceipts, receiptText, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
@@ -17,7 +18,7 @@ import { checkSources, drifted, sourceFingerprint } from "./sources";
 import { AGENT_RULES, withRules } from "./rules";
 import { appendInside, makeDir, openInside, readKey, refuseLinks, writeInside, writeSecret } from "./safefs";
 import { factMeta, metaHash } from "./meta";
-import { askedPath, factPath, readFact, scan } from "./scan";
+import { askedPath, factPath, readFact, readFactText, scan } from "./scan";
 import { checkHead, folderId, folderKeySha, keepPin, pathPinned, pinWarning, policyProblem, readHead, writePin } from "./anchor";
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
@@ -30,12 +31,14 @@ import { randomBytes, X509Certificate } from "node:crypto";
 import { attestPolicyProblems, minTcbWarning, splitPem } from "./tee";
 import { inferenceHostDataWarnings, inferenceIssueText, inferenceMinTcbWarnings, inferencePolicyProblems, MAX_REQUEST_BYTES, parseStrictJson } from "./inference";
 import { isPinnedArk } from "./tee-roots";
-import { canonical, generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, publicPemOf, samePublicKey, sha, type SigningKey } from "./keys";
+import { canonical, generateEd25519, generateP256, keyFingerprint, publicKeyAlg, publicPem, publicPemOf, samePublicKey, sha, type SigningKey } from "./keys";
+import { loadPrivateKey } from "./loadkey";
 import { addPerson, loadPeople, peoplePath } from "./people";
+import { gatewayPemOfFolder, publicKeyPemOfFolder } from "./folderkeys";
 import { DECISION_COMMANDS, flagValueProblems, KNOWN_FLAGS, NO_VALUE_FLAGS, suggestFlag } from "./flags";
 import { readStdin } from "./stdin";
 import { missedStop, stopRequest } from "./stopargs";
-import { mandateFileProblem, mandateSigStatus, signMandate } from "./mandatesig";
+import { mandateFileProblem, mandateSigStatus, mandateToSign, signMandate } from "./mandatesig";
 import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
 import { hardwarePath } from "./hwkeys";
 import { buildRegistry, isUrl, verifyRegistry } from "./registry";
@@ -44,7 +47,7 @@ import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.24.0";
+const VERSION = "0.26.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -65,14 +68,22 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   sources [--local-sources]    Re-read every source (URL or file) and list facts whose source changed. Exit 1 on changes.
                                (0.24) It reads files inside the folder and public addresses. --local-sources: also other files and
                                intranet pages. Use it only when you trust everyone who can write a fact there.
-  sign <file> --by person:<email> --key <private.pem>|- [--note "..."] [--unkeyed]   A person confirms a high-risk fact
+  sign <file> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd> [--note "..."] [--unkeyed]   A person confirms a high-risk fact
                                (needs .stet/people.yml with the person's key; --unkeyed signs a typed name only, check warns UNKEYED_SIGN)
-  person keygen --out <dir>    A personal signing key, outside the fact folder
-  mandate sign <mandate.json> --by person:<email> --key <private.pem>|-   The responsible person signs the mandate (writes <mandate>.sig.json)
+  person keygen --out <dir> [--password | --no-password]   A personal signing key, outside the fact folder. On a terminal it asks for a password
+  person lock --key <private.pem>|- --out <dir>   (0.25) The same key again, with a password
+  mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>
+              [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
+              [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   (0.26) Write a mandate to read and sign
+  mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
+  person replace person:<email> --pub <new public.pem> [--confirm <code>]   (0.25) A new key for the same person. The facts that they signed stay valid
+  person leave person:<email> [--confirm <code>]   (0.25) The person signs nothing new. The facts that they signed stay valid until they expire
+                               Both show first what would happen, and the code that does it.
+  person revoke person:<email>   (0.25) The key was stolen: it stops at once, also for what it signed before
   person list                  Who may sign, with key fingerprints
   get <file> [--mode verified|annotate]            Read one fact through the certificate gate (writes a receipt)
   search <query> [--mode ..] [--limit N]           Search facts; verified mode serves only valid facts
@@ -153,10 +164,12 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
                                mandate's approvers (no mandate: .stet/people.yml). If not, the receipt is still written
                                without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- [--args-sha256 h] | --args-sha256 h]
-             --by person:<email> --key <person.pem>|- [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
+             --by person:<email> (--key <person.pem>|- | --sign-cmd <cmd> [--pub <public.pem>]) [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
              [--tool <name>] [--executor-key <public.pem|certificate.json|sha256>]   (0.24) only for this tool, only through this
                                gateway or agent folder; needed when the mandate has approval_binds
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
+                               --sign-cmd (0.25, also for sign and mandate sign): a program with an absolute path that signs with a
+                               YubiKey, an HSM or a cloud KMS. Bytes on stdin, base64 Ed25519 signature on stdout
   act request --requester agent:<id> --agent agent:<id> --action <name> (--args-file f|- [--canonical] | --args-sha256 h)
              --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
                                (0.15) The requester signs one call that another agent makes for it, with this folder's
@@ -193,6 +206,20 @@ Deals between agents (see DEALS.md):
                                valid, cancelled, disputed or invalid, with reasons and with the points that were not checked.
                                Exit 1 unless valid or cancelled; --strict (0.24): exit 1 also when a point is not checked
   deal bundle <deal.json> [records…] --certs a.json,b.json [--out f]   One file for an insurer or a payment provider
+
+Questions of buyers and auditors (see ANSWERS.md, since 0.26):
+  ready [--rule payments|accounting|customer-service|<file>] [--lang en|de] [--answers a.json,b.json] [--offline]
+                               The 16 questions answered from this folder, what closes each gap, and if you can order Verified.
+                               Exit 1 when a rule is given and not met
+  answers questions [--lang en|de]   The list
+  answers draft <document…> --model-cmd "<absolute path> [words]" [--out f]   Your own model proposes answers with a quote.
+                               Stet checks that the quote is in the document. A person reads and signs
+  answers sign <answers.json> --by person:<email>|stet|org:<domain> (--key <pem>|- | --sign-cmd <cmd> --pub <pem>) [--cert <cert.json>]
+             [--expires YYYY-MM-DD] [--key-id <id>] [--out f]   Sign what no record can show (at most 90 days)
+  agent verify <target> --require <rule|file> [--answers f] [--auditors <domain,…>] [--lang de]   A buyer's rule: exit 0 only when it is met
+  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
+             [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
+                               against receipts, and the answers from the log as a file for stet answers sign
 
 Certified agents (see AGENT-CERT.md):
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
@@ -461,6 +488,56 @@ function personOnly(cmd: string, flags: Flags, runs = str(flags, "agent")): void
   if (who) fail("PERSON_ONLY", `${cmd} is a decision of a person, and this runs as ${who}: ask the person to run it (in a shell without STET_AGENT)`, flags);
 }
 
+/**
+ * What a person signs, before the key asks for a password or a touch: the whole text, then each point that the signature
+ * covers. Nothing is cut: what the person did not see they did not sign.
+ */
+function willSign(what: Shown, text: string | undefined, points: Record<string, unknown>, warnings: string[] = []): void {
+  const lines = Object.entries(points).filter(([, v]) => v !== undefined);
+  tellPerson(joined([...(text === undefined ? [] : [block(text)]), say`You sign ${what}${text === undefined ? "" : say` (${text.trimEnd().split("\n").length} lines, above)`}:`, ...lines.map(([k, v]) => say`  ${ours(k)}: ${whole(v)}`), ...warnings.map((w) => say`  warning: ${w}`)], "\n"));
+}
+/** The points of a fact that a signature covers. `public` is not one of them: somebody can still set it later. */
+const factPoints = (file: string, fm: Record<string, unknown>, c: { risk?: string; source?: string; subject?: string; value?: string; public?: boolean }, days: number) => ({
+  file, "high risk": c.risk === "high" ? "yes" : "no", source: c.source ?? "none", subject: c.subject, value: c.value, title: factMeta(fm)?.title, jsonld: factMeta(fm)?.jsonld && JSON.stringify(factMeta(fm)!.jsonld), "on the web page": c.public === true ? "yes, stet publish shows it to everyone" : undefined, valid: `${days} days`,
+});
+
+/**
+ * The key of a person (since 0.25): --key <file> or -, or --sign-cmd <command> that signs with a key it does not give
+ * away. The command signs for a key that is listed for the person: `listed`, or --pub where no list is at hand.
+ */
+async function personSigner(flags: Flags, by: string, listed: string[] | undefined, required?: string): Promise<SigningKey | undefined> {
+  const cmd = str(flags, "sign-cmd");
+  if (cmd !== undefined && flags.key !== undefined) fail("BAD_ARGS", "use --key or --sign-cmd, not both", flags);
+  if (cmd === undefined) {
+    const k = str(flags, "key");
+    if (k === undefined) return required === undefined ? undefined : fail("BAD_ARGS", required, flags);
+    return loadPrivateKey(k === "-" ? "-" : resolve(k));
+  }
+  const pubFile = str(flags, "pub");
+  const own = pubFile === undefined ? undefined : publicPem(readFileSync(resolve(pubFile), "utf8"));
+  if (own !== undefined && listed && !listed.some((k) => samePublicKey(k, own))) fail("BAD_KEY", `--pub is not a key listed for ${by}`, flags);
+  const pub = own ?? (listed?.length === 1 ? listed[0] : undefined);
+  if (pub === undefined) fail("BAD_ARGS", listed === undefined ? "--sign-cmd needs --pub <the person's public.pem>: which key the command signs with" : listed.length ? `more than one key is listed for ${by}: say which one with --pub <public.pem>` : `no key is listed for ${by}`, flags);
+  const { commandSigner } = await import("./signcmd");
+  return commandSigner(cmd!, pub!, { person: true });
+}
+
+/** The mandates that Stet knows here and that name this person: they are files of their own, and a certificate has their hash. */
+function mandatesOf(root: string, flags: Flags, id: string): { file: string; signed_by: boolean; approver: boolean; only_approver: boolean }[] {
+  const files = [...new Set([str(flags, "mandate"), process.env.STET_MANDATE, join(root, ".stet", "agent", "mandate.json")].filter((x) => x !== undefined && x !== "").map((x) => resolve(x!)))];
+  return files.flatMap((file) => {
+    if (!existsSync(file)) return [];
+    try {
+      const m = JSON.parse(readFileSync(file, "utf8"));
+      const ids: string[] = (Array.isArray(m?.approvers) ? m.approvers : []).map((a: { id?: unknown }) => String(a?.id).toLowerCase());
+      const x = { file, signed_by: String(m?.signed_by).toLowerCase() === id, approver: ids.includes(id), only_approver: ids.includes(id) && ids.every((i) => i === id) };
+      return x.signed_by || x.approver ? [x] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
 function fileArg(root: string, pos: string[], flags: Flags): string {
   const rel = pos[0];
   if (!rel) fail("BAD_ARGS", "missing <file>", flags);
@@ -702,6 +779,7 @@ async function main() {
       case "report": {
         if (flags.audit === true) return auditReportCommand(root, flags);
         if (flags.framework !== undefined) fail("BAD_ARGS", "--framework works only with report --audit", flags);
+        for (const k of [...REPORT_ONLY, "questions", "rule", "require", "answers"]) if (flags[k] !== undefined) fail("BAD_ARGS", `--${k} works only with report --audit`, flags);
         const r = buildReport(root);
         const html = str(flags, "html");
         if (html) {
@@ -750,7 +828,17 @@ async function main() {
         const seen = factText(root, abs); // before the source is loaded
         const old = readFact(root, abs).cert;
         const { note, warning, ...fp } = result === "refuted" ? { note: undefined, warning: undefined } : await sourceFingerprint(root, str(flags, "source") ?? old?.source, str(flags, "quote"), old);
-        const key = str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined;
+        const keyed = flags.key !== undefined || flags["sign-cmd"] !== undefined;
+        if (keyed) {
+          personOnly("stet attest with the key of a person", flags, "");
+          const { fact, text } = readFactText(root, abs);
+          if (text !== seen) fail("CHANGED", "the file changed while it was checked: look at the new text, then try again", flags);
+          const c = { ...old, risk: attestRisk(root, fact.path, askedPath(root, pos[0]!), risk, wasHighRisk(fact.frontmatter.stet, fact.cert)), source: str(flags, "source") ?? old?.source, subject: str(flags, "subject") ?? old?.subject, value: str(flags, "value") ?? old?.value };
+          const ttl = loadConfig(root).ttl_days;
+          willSign(say`this fact as ${by}, ${result}`, seen, factPoints(fact.path, fact.frontmatter, c, c.risk === "high" ? ttl.high : ttl.low));
+        }
+        const own = loadPeople(root)?.get(by!.toLowerCase());
+        const key = keyed ? await personSigner(flags, by!, own === undefined ? [] : [own]) : undefined;
         const cert = attest(root, abs, { by: by!, result: result!, evidence: str(flags, "evidence") ?? "", source: str(flags, "source"), risk, owner: str(flags, "owner"), subject: str(flags, "subject"), value: str(flags, "value"), key, asked: askedPath(root, pos[0]!), seen, ...fp });
         const f = readFact(root, abs);
         if (warning) warn(say`stet: warning: ${warning}`);
@@ -766,12 +854,14 @@ async function main() {
         if (loadPeople(root) === null && flags.unkeyed !== true)
           fail("NEEDS_PEOPLE", say`this folder has no .stet/people.yml, so anyone could sign as ${by}. List who may sign first: ${command(`stet person add ${shellWord(by!, "person")} --pub <their public.pem>`)} (see README, Who may sign). To sign without a key anyway: ${command(`stet sign <file> --by ${shellWord(by!, "person")} --unkeyed`)} (put --unkeyed last); stet check then warns UNKEYED_SIGN.`, flags);
         // Before the signature: what the person signs besides the text, and whether it is still what the agent checked.
-        const now = readFact(root, abs);
+        const { fact: now, text: seen } = readFactText(root, abs);
         const text = factMeta(now.frontmatter);
         const was = now.cert?.meta_sha256;
         const warnings = now.cert && was !== metaHash(text) ? [was ? "title or jsonld was changed after the last check: compare them with the source" : "the last check does not cover title or jsonld (they are new, or it was made before 0.24): compare them with the source"] : [];
-        if (text || warnings.length) warn(joined([say`${now.path}: you sign this too: ${JSON.stringify(text ?? {})}`, ...warnings.map((w) => say`warning: ${w}`)], "\n"));
-        const cert = sign(root, abs, by!, str(flags, "note"), str(flags, "key") ? loadPrivateKey(str(flags, "key")!) : undefined);
+        const listed = loadPeople(root)?.get(by!.toLowerCase());
+        const ttl = loadConfig(root).ttl_days;
+        willSign(say`this fact as ${by}`, seen, factPoints(now.path, now.frontmatter, now.cert ?? {}, now.cert?.risk === "high" ? ttl.high : ttl.low), warnings);
+        const cert = sign(root, abs, by!, str(flags, "note"), await personSigner(flags, by!, listed === undefined ? [] : [listed]), seen);
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "sign", agent: by!, tool: "sign", facts: [factRef(f)] });
         const also = factMeta(f.frontmatter); // stands on the web page when the fact is public
@@ -1265,12 +1355,16 @@ async function main() {
       case "mandate": {
         const sub = pos[0];
         const file = pos[1];
-        if ((sub !== "sign" && sub !== "verify") || !file) fail("BAD_ARGS", "usage: stet mandate sign <mandate.json> --by person:<email> --key <private.pem>|-  ·  stet mandate verify <mandate.json> [--pub <person.pub.pem>]", flags);
+        if (sub === "new" && file) return await newMandate(file, flags);
+        if ((sub !== "sign" && sub !== "verify") || !file) fail("BAD_ARGS", "usage: stet mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>  ·  stet mandate sign <mandate.json> --by person:<email> --key <private.pem>|-  ·  stet mandate verify <mandate.json> [--pub <person.pub.pem>]", flags);
         if (sub === "sign") {
           personOnly("stet mandate sign", flags, "");
           const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
-          const keyArg = str(flags, "key") ?? fail("BAD_ARGS", "--key <private.pem> (or - for stdin) is required: a mandate signature is always keyed", flags);
-          const r = signMandate(root, file!, by!, loadPrivateKey(keyArg!));
+          const listed = loadPeople(root)?.get(by!.toLowerCase());
+          const seen = mandateToSign(file!);
+          // As Stet reads it: \\u0070 in the file is a p. The parser refused a key that stands there twice.
+          willSign(say`this mandate as ${by}`, JSON.stringify(JSON.parse(seen.toString("utf8")), null, 2), { file, sha256: sha(seen) });
+          const r = signMandate(root, file!, by!, (await personSigner(flags, by!, listed === undefined ? [] : [listed], "--key <private.pem> (or - for stdin), or --sign-cmd <command>, is required: a mandate signature is always keyed"))!, undefined, seen);
           return out({ ok: true, file: r.file, mandate_sha256: r.sig.mandate_sha256, signed_by: r.sig.signed_by }, () => say`Signed ${file} as ${r.sig.signed_by}: wrote ${r.file} (mandate sha256 ${r.sig.mandate_sha256.slice(0, 16)}…)`, flags);
         }
         const pubFile = str(flags, "pub");
@@ -1283,17 +1377,63 @@ async function main() {
       }
       case "person": {
         const sub = pos[0];
-        if (sub === "keygen") {
+        if (sub === "keygen" || sub === "lock") {
+          // lock (since 0.25): a password for a key that the person has already. Only a person knows a password to type.
+          if (sub === "lock") personOnly("stet person lock", flags);
           const dir = resolve(str(flags, "out") ?? fail("BAD_ARGS", "--out <dir> is required (keep the private key out of the fact folder)", flags));
           if (isInside(dir, root)) fail("BAD_ARGS", "--out must be outside the fact folder: the private key must never be committed", flags);
-          mkdirSync(dir, { recursive: true, mode: 0o700 });
-          const k = generateEd25519();
+          if ([flags.password, flags["no-password"]].some((x) => typeof x === "string")) fail("BAD_ARGS", "--password and --no-password take no value: Stet asks for the password on the terminal. When you typed a real one here, take another", flags);
+          if (flags.password === true && flags["no-password"] === true) fail("BAD_ARGS", "use --password or --no-password, not both", flags);
           const priv = join(dir, "person.pem");
           const pub = join(dir, "person.pub.pem");
-          if (existsSync(priv)) fail("BAD_ARGS", `${priv} exists: not overwriting a key`, flags);
-          writeFileSync(priv, k.privatePem, { mode: 0o600 });
-          writeFileSync(pub, k.publicPem);
-          return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem) }, () => say`Wrote ${priv} (keep it private) and ${pub}\n  Next: ${paste(`stet person add person:<email> --pub ${shellWord(pub, "file")}`)}`, flags);
+          for (const f of [priv, pub]) if (existsSync(f)) fail("BAD_ARGS", `${f} exists: not overwriting a key`, flags);
+          const S = await import("./secretkey");
+          let k: { privatePem: string; publicPem: string };
+          if (sub === "lock") {
+            const from = loadPrivateKey(str(flags, "key") ?? fail("BAD_ARGS", "--key <private.pem>|- is required: the key that gets a password", flags));
+            k = { privatePem: from.export({ type: "pkcs8", format: "pem" }).toString(), publicPem: publicPemOf(from) };
+          } else k = generateEd25519();
+          // A person at a terminal gets a password unless they say no. A script has nobody to ask: it gets an open key and a warning.
+          const locked = sub === "lock" || flags.password === true || (flags["no-password"] !== true && process.stdin.isTTY === true && !process.env.STET_AGENT?.trim() && S.canAsk());
+          const text = locked ? S.lockKey(k.privatePem, S.askNewPassword()) : k.privatePem;
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          writeFileSync(priv, text, { mode: 0o600, flag: "wx" });
+          writeFileSync(pub, k.publicPem, { flag: "wx" });
+          const warnings = locked ? [] : ["the key file has no password: an agent that runs as you can read it and sign for you. Give it one (stet person lock), or keep the key where no agent runs (llm/keys.md)"];
+          const next = sub === "lock" ? say`Try it once, then delete the file without a password yourself. Nobody can open the key without the password, also not Stet.` : say`Next: ${paste(`stet person add person:<email> --pub ${shellWord(pub, "file")}`)}`;
+          return out({ ok: true, private: priv, public: pub, fingerprint: keyFingerprint(k.publicPem), password: locked, ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${priv} (${locked ? "with a password" : "keep it private"}) and ${pub}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  ${next}`, flags);
+        }
+        if (sub === "leave" || sub === "replace") {
+          personOnly(sub === "leave" ? "stet person leave" : "stet person replace", flags);
+          const id = pos[1] ?? fail("BAD_ARGS", "missing person:<email>", flags);
+          const pubFile = str(flags, "pub");
+          if (sub === "replace" && !pubFile) fail("BAD_ARGS", "--pub <the new public.pem> is required", flags);
+          if (sub === "leave" && pubFile) fail("BAD_ARGS", "--pub goes with stet person replace: a person who leaves gets no new key", flags);
+          const pem = pubFile ? readFileSync(resolve(pubFile), "utf8") : undefined;
+          const { leavePerson, planLeave } = await import("./people");
+          const confirm = str(flags, "confirm");
+          const r = confirm === undefined ? planLeave(root, id, pem) : leavePerson(root, id, confirm, pem);
+          const mandates = mandatesOf(root, flags, id.toLowerCase());
+          const todo = [
+            ...(r.signers_left.length ? [] : ["nobody is left who can sign: add another person first"]),
+            ...mandates.flatMap((m) => [
+              ...(m.signed_by ? [sub === "leave" ? `${m.file} is signed by this person (signed_by): Stet denies each call under it until a new mandate names another person, who signs it` : `${m.file} is signed with the old key: Stet denies each call under it until this person signs it again (stet mandate sign)`] : []),
+              ...(m.approver ? [`${m.file} lists the old key under approvers: it can still approve calls until there is a new mandate, signed again.${m.only_approver ? " There is no other approver in it" : ""}`] : []),
+              "a new mandate or a new signature on it needs a new certificate too, when the agent has one",
+            ]),
+          ];
+          const again = pubFile ? command(`stet person replace ${shellWord(id, "person")} --pub ${shellWord(pubFile, "file")} --confirm ${r.confirm}`) : command(`stet person leave ${shellWord(id, "person")} --confirm ${r.confirm}`);
+          const list = joined(r.keeps.map((k) => say`\n  ${k.file}  signed ${k.signed}, valid until ${k.expires}`), "");
+          return out({ ok: true, written: confirm !== undefined, ...r, mandates, ...(todo.length ? { warnings: todo } : {}), ...(confirm === undefined ? { next: again.exact() } : {}) }, () => say`${confirm === undefined ? "Nothing is changed yet. This would happen:" : "Done:"} ${sub === "leave" ? say`${id} signs nothing new.` : say`${id} signs with the new key only.`} ${r.keeps.length ? say`These facts stay valid until they expire. Look for one that this person should not have signed:${list}` : "No valid fact has their signature."}${joined(todo.map((w) => say`\n  warning: ${w}`), "")}${confirm === undefined ? say`\n  To do it: ${again}` : ""}`, flags);
+        }
+        if (sub === "revoke") {
+          personOnly("stet person revoke", flags);
+          const id = pos[1] ?? fail("BAD_ARGS", "missing person:<email>", flags);
+          const { revokePerson } = await import("./people");
+          const r = revokePerson(root, id);
+          const mandates = mandatesOf(root, flags, r.id);
+          const todo = mandates.filter((m) => m.approver).map((m) => `${m.file} still lists this key as an approver. In this folder it approves nothing any more. Where this folder is not used (another gateway, a copy) it still does: stop the agent there (stet act stop) until it has a new mandate and a new certificate`);
+          return out({ ok: true, ...r, mandates, ...(todo.length ? { warnings: todo } : {}) }, () => say`Revoked ${r.keys.length} key(s) of ${id}. ${r.stops.length ? say`These facts are not served any more, another person signs them again:${joined(r.stops.map((k) => say`\n  ${k.file}`), "")}` : "No valid fact had their signature."}${joined(todo.map((w) => say`\n  warning: ${w}`), "")}`, flags);
         }
         if (sub === "add") {
           personOnly("stet person add", flags);
@@ -1303,12 +1443,20 @@ async function main() {
           return out({ ok: true, ...r }, () => say`Added ${id} (key ${r.fingerprint.slice(0, 16)}…) to ${r.path}. Commit it through a reviewed pull request.`, flags);
         }
         if (sub === "list" || !sub) {
-          const people = loadPeople(root);
+          const { loadPeopleFile } = await import("./people");
+          const f = loadPeopleFile(root);
+          const people = f?.people;
           const list = people ? [...people].map(([id, key]) => ({ id, fingerprint: keyFingerprint(key) })) : [];
-          return out({ file: people ? peoplePath(root) : null, people: list }, () => (people ? joined(list.map((p) => say`${p.id}  ${p.fingerprint.slice(0, 16)}…`), "\n", "people.yml has no entries") : say`No .stet/people.yml: person signatures are not bound to keys. Run stet person keygen, then stet person add.`), flags);
+          const former = (f?.former ?? []).map((x) => ({ id: x.id, fingerprint: keyFingerprint(x.key), since: x.since, why: x.why, signatures: x.signatures.length }));
+          const warnings = list.length === 1 ? [`only ${list[0]!.id} can sign: when this person is away or loses the key, nobody can. List a second person`] : [];
+          return out({ file: people ? peoplePath(root) : null, people: list, ...(former.length ? { former } : {}), ...(f?.revoked.length ? { revoked: f.revoked } : {}), ...(warnings.length ? { warnings } : {}) }, () => (people ? say`${joined(list.map((p) => say`${p.id}  ${p.fingerprint.slice(0, 16)}…`), "\n", "people.yml has no entries")}${joined(former.map((x) => say`\n${x.id}  ${x.fingerprint.slice(0, 16)}…  ${x.why === "left" ? "left" : "old key"} ${x.since}, ${x.signatures} signature(s) still count`), "")}${joined((f?.revoked ?? []).map((x) => say`\n${x.id}  ${x.key_sha256.slice(0, 16)}…  revoked ${x.since}`), "")}${joined(warnings.map((w) => say`\nwarning: ${w}`), "")}` : say`No .stet/people.yml: person signatures are not bound to keys. Run stet person keygen, then stet person add.`), flags);
         }
-        return fail("BAD_ARGS", "person commands: keygen, add, list", flags);
+        return fail("BAD_ARGS", "person commands: keygen, lock, add, replace, leave, revoke, list", flags);
       }
+      case "ready":
+        return await readyCommand(root, pos, flags);
+      case "answers":
+        return await answersCommand(root, pos, flags);
       case "agent":
         return await agentCommand(root, pos, flags);
       case "evidence":
@@ -1584,13 +1732,173 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
   process.exit(0); // the client went away: receipts are written synchronously, nothing is pending
 }
 
+// ---------- answers (ANSWERS.md, since 0.26) ----------
+
+const langOf = (flags: Flags): "en" | "de" => {
+  const l = str(flags, "lang") ?? "en";
+  return l === "en" || l === "de" ? l : fail("BAD_ARGS", "--lang must be en or de", flags);
+};
+/** --rule and --require are one flag with two names: a rule that Stet does not look at would read as a rule that is met. */
+function ruleOf(flags: Flags, S: typeof import("./sheet")): import("./buyrule").BuyerRule | undefined {
+  if (flags.rule !== undefined && flags.require !== undefined) return fail("BAD_ARGS", "--rule and --require are the same: give one of them", flags);
+  const name = flags.rule !== undefined ? "rule" : "require";
+  const v = flags[name];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string" || !v) return fail("BAD_ARGS", `--${name} needs the name of a rule or a file`, flags);
+  try {
+    return S.loadRule(v);
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+}
+const REPORT_ONLY = ["ledger", "map", "ledger-days", "ledger-args", "paper", "answers-draft"];
+const reportOnly = (flags: Flags) => {
+  for (const k of REPORT_ONLY) if (flags[k] !== undefined) fail("BAD_ARGS", `--${k} works only with stet report --audit`, flags);
+};
+const signedFlags = (flags: Flags) => ({ files: list(flags, "answers")?.map((f) => resolve(f)), keysFiles: list(flags, "evidence-keys"), auditors: str(flags, "auditors")?.split(",").map((d) => d.trim().toLowerCase()).filter(Boolean), offline: flags.offline === true });
+
+/** `stet ready`: the questions a buyer or an auditor will ask, answered from this folder. Writes nothing. */
+async function readyCommand(root: string, pos: string[], flags: Flags) {
+  for (const k of ["rule", "lang", "answers", "auditors", "registry", "evidence-keys"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  reportOnly(flags);
+  if (pos.length) fail("BAD_ARGS", "usage: stet ready [--rule payments|accounting|customer-service|<file>] [--lang en|de] [--answers <file>] [--offline]", flags);
+  const S = await import("./sheet");
+  const P = await import("./paper");
+  const lang = langOf(flags);
+  const rule = ruleOf(flags, S);
+  let r: import("./sheet").ReadyResult;
+  try {
+    r = await S.ready(root, { rule, offline: flags.offline === true, registry: str(flags, "registry"), signed: signedFlags(flags) });
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+  const de = lang === "de";
+  out({ ok: true, ...r }, () => [
+    P.sheetText(r.sheet, lang, r.rule),
+    r.certificate === "stet"
+      ? undefined
+      : r.order.ready
+        ? ours(de ? "✓ Die Anfrage für die Stufe Verified ist vollständig: die zwei Dateien in .stet/agent/ senden" : "✓ The request for the level Verified is complete: send the two files in .stet/agent/")
+        : joined([ours(de ? "✗ Für die Stufe Verified fehlt noch:" : "✗ For the level Verified you still need:"), ...r.order.missing.map((m) => say`  ${ours(m[lang])}`)], "\n"),
+    ours(de ? "Andere sehen das Protokoll nicht: was es zeigt, ist für sie Ihre Angabe, bis Stet oder ein Prüfer es nachrechnet." : "Others do not see your log: what it shows is your word for them, until Stet or an auditor calculates it again."),
+  ], flags);
+  process.exitCode = r.rule && !r.rule.fits ? 1 : 0;
+}
+
+/** `stet mandate new` (since 0.26): a mandate from flags, checked by the same parser that reads it later. */
+async function newMandate(file: string, flags: Flags) {
+  const need = (k: string, eg: string) => str(flags, k) ?? fail("BAD_ARGS", `--${k} is required: ${eg}`, flags);
+  const split = (k: string) => str(flags, k)?.split(",").map((x) => x.trim()).filter(Boolean) ?? [];
+  const agent = need("agent", "agent:example.com/payments");
+  const by = need("by", "person:<email>, the person who is responsible and will sign it");
+  need("action", "payment.send,invoice.read");
+  const actions = split("action");
+  const money = split("amount-actions");
+  const [each, daily, currency] = [str(flags, "max-per-action"), str(flags, "max-per-day"), str(flags, "currency")];
+  if ((each !== undefined || daily !== undefined) !== (money.length > 0)) fail("BAD_ARGS", "--amount-actions, --max-per-action and --max-per-day go together: which of the actions move money, and how much", flags);
+  if (money.length && (each === undefined || daily === undefined || currency === undefined)) fail("BAD_ARGS", "an action that moves money needs --max-per-action, --max-per-day and --currency", flags);
+  const approvers = split("approver").map((a) => {
+    const [, id, f] = /^(person:[^=]+)=(.+)$/.exec(a) ?? fail("BAD_ARGS", "--approver person:<email>=<their public.pem>", flags);
+    return { id: id!, key: publicPem(readFileSync(resolve(f!), "utf8")) };
+  });
+  const over = str(flags, "approval-over");
+  if ((over !== undefined) !== (approvers.length > 0)) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
+  const doc = {
+    v: 1, type: "stet-mandate", agent, actions,
+    ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily })), amount_actions: money } : {}),
+    ...(over !== undefined ? { human_approval_over: over, approvers } : {}),
+    ...(str(flags, "expires") ? { expires: str(flags, "expires") } : {}),
+    signed_by: by,
+  };
+  const text = `${JSON.stringify(doc, null, 2)}\n`;
+  try {
+    (await import("./mandate")).parseMandate(text, file);
+    writeFileSync(resolve(file), text, { flag: "wx" });
+  } catch (e) {
+    return fail("BAD_ARGS", (e as NodeJS.ErrnoException).code === "EEXIST" ? `${file} exists: not overwriting a mandate` : (e as Error), flags);
+  }
+  const warnings = [
+    ...(approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : []),
+    ...(over !== undefined && (await import("./answers")).waits(doc).never.length ? [`the limits allow no amount over ${over}: nobody is ever asked to approve. Take a smaller amount for --approval-over`] : []),
+  ];
+  return out({ ok: true, file: resolve(file), mandate_sha256: sha(Buffer.from(text)), ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${file}\n${block(text)}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  Next: ${by} reads it and runs:\n    ${command(`stet mandate sign ${shellWord(file, "mandate.json", [file])} --by ${shellWord(by!, "person:<email>", [file])} --key <private.pem>`)}`, flags);
+}
+
+/** `stet answers sign`: what no record can show, a person says and signs. */
+async function answersCommand(root: string, pos: string[], flags: Flags) {
+  if (!["sign", "questions", "draft"].includes(pos[0] ?? "")) fail("BAD_ARGS", "answers commands: questions, draft, sign. Run stet help.", flags);
+  const lang = langOf(flags);
+  const Q = await import("./questions");
+  if (pos[0] === "questions") return out({ ...Q.questionsRef(), questions: Q.QUESTIONS }, () => Q.QUESTIONS.map((q) => say`${q.no}. ${ours(q.id)}: ${ours(q.text[lang])}`), flags);
+  if (pos[0] === "draft") {
+    const W = await import("./answersdraft");
+    const files = pos.slice(1).map((f) => resolve(f));
+    if (!files.length) fail("BAD_ARGS", 'usage: stet answers draft <policy.md> [more files] --model-cmd "/path/to/your-model-command" [--out answers.json]', flags);
+    try {
+      const docs = W.readDocs(files);
+      const prompt = W.draftPrompt(docs);
+      const cmd = str(flags, "model-cmd") ?? fail("BAD_ARGS", '--model-cmd "<absolute path> [words]" is required: your own model. It gets the text on stdin and prints JSON', flags);
+      const r = W.checkDraft(W.askModel(cmd!, prompt), docs, today());
+      const target = resolve(str(flags, "out") ?? "answers.draft.json");
+      if (r.answers.length) writeFileSync(target, JSON.stringify(r.answers, null, 2) + "\n", { flag: "wx" });
+      return out({ ok: true, ...(r.answers.length ? { file: target } : {}), ...r, note: "a proposal of a model: a person compares each quote with the document, then signs" }, () => [
+        ...r.answers.map((a) => say`${Q.questionById(a.id)!.no}. ${ours(Q.questionById(a.id)!.text[lang])} ${a.answer.toUpperCase()}\n     ${a.note}`),
+        ...r.open.map((o) => say`${Q.questionById(o.id)!.no}. ${ours(Q.questionById(o.id)!.text[lang])} NOT CHECKED: ${o.why}`),
+        r.answers.length ? say`Wrote ${target}. A model proposed this. Compare each quote with its document, correct the file, then:\n  ${command(`stet answers sign ${shellWord(target, "answers.json")} --by person:<email> --key <private.pem>`)}` : say`No answer has a quote in the documents: nothing written.`,
+      ], flags);
+    } catch (e) {
+      return fail("BAD_ARGS", (e as NodeJS.ErrnoException).code === "EEXIST" ? "the output file exists: pick a new name with --out" : (e as Error), flags);
+    }
+  }
+  for (const k of ["cert", "by", "key", "key-id", "sign-cmd", "pub", "out", "expires", "registry", "issuer", "log", "revoked"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  personOnly("stet answers sign", flags, "");
+  const file = pos[1] ?? fail("BAD_ARGS", 'missing <answers.json>: [{ "id": "people_review", "answer": "yes", "on": "2026-12-24", "note": "…" }]', flags);
+  const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email>, stet or org:<domain> is required", flags);
+  const D = await import("./answersdoc");
+  const { parseStrictJson } = await import("./strict-json");
+  const ref = str(flags, "cert") ?? ["certificate.json", "self-declared.json"].map((f) => join(stetDir(root), "agent", f)).find((f) => existsSync(f)) ?? fail("BAD_ARGS", "--cert <certificate> is required: the answers name it by hash", flags);
+  try {
+    const cert = (await verifyTarget(ref!, { registry: str(flags, "registry"), offline: flags.offline === true, issuerFile: str(flags, "issuer"), logFile: str(flags, "log"), revokedFile: str(flags, "revoked") })).results[0]!;
+    if (!cert.valid && cert.status !== "self_declared") return fail("BAD_CERT", `the certificate does not count: ${cert.reasons.join(", ")}`, flags);
+    const facts = (await import("./agentcert")).certCheckFacts(cert)!;
+    const answers = (await import("./sheet")).answersToSign(parseStrictJson(readFileSync(resolve(file!), "utf8")), cert);
+    const mandateKey = facts.cert.mandate.signature?.key;
+    if (by!.startsWith("person:") && (facts.cert.mandate.signed_by !== by || !cert.mandate_signature)) throw new Error(`the answers of the company are signed by the person who signed the mandate in the certificate${facts.cert.mandate.signed_by ? ` (${facts.cert.mandate.signed_by}${cert.mandate_signature ? "" : ", not signed yet: stet mandate sign"})` : ""}`);
+    const listed = by!.startsWith("person:") && mandateKey ? [mandateKey] : undefined;
+    // A key with a password is asked for after the person has seen the text: the text needs only the public key.
+    const pub = str(flags, "pub") ? publicPem(readFileSync(resolve(str(flags, "pub")!), "utf8")) : listed?.[0];
+    const now = new Date();
+    const draft = (pem: string) => D.draftAnswers({ cert, signer: by!, keyId: str(flags, "key-id"), publicPem: pem, answers, expires: str(flags, "expires"), now });
+    const tell = (b: ReturnType<typeof draft>) =>
+      willSign(ours("answers about an agent"), undefined, {
+        agent: b.subject.agent, certificate: cert.serial, "you sign as": b.signer, "valid until": b.expires,
+        ...Object.fromEntries(b.answers.map((a) => [`${Q.questionById(a.id)!.no}. ${Q.questionById(a.id)!.text[lang]}`, `${a.answer.toUpperCase()}, ${a.on}${a.note ? `, ${a.note}` : ""}${a.proof ? `, proof ${a.proof.join(" ")}` : ""}`])),
+      });
+    let body = pub ? draft(pub) : undefined;
+    if (body) tell(body);
+    const key = (await personSigner(flags, by!, listed, "--key <private.pem>, or --sign-cmd <command> with --pub <public.pem>, is required"))!;
+    if (!body) tell((body = draft(publicPemOf(key))));
+    const doc = D.signAnswers(key, body!);
+    // The same check that a reader makes, as far as it needs no published keys.
+    if (!by!.startsWith("org:")) {
+      const c = D.checkAnswers(doc, { cert, on: today() });
+      if (c.problem) throw new Error(`a reader would refuse these answers: ${c.problem}`);
+    }
+    const target = resolve(str(flags, "out") ?? `stet-answers-${D.answersSha(doc).slice(0, 16)}.json`);
+    writeFileSync(target, JSON.stringify(doc, null, 2) + "\n", { flag: "wx" });
+    return out({ ok: true, file: target, sha256: D.answersSha(doc), signer: doc.signer, expires: doc.expires, answers: doc.answers.length }, () => [say`Wrote ${target}: ${doc.answers.length} answers by ${doc.signer}, valid until ${doc.expires}`, say`  Publish them as a list at ${ours("https://<your domain>/.well-known/stet-answers.json")}, or send the file to the reader`], flags);
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+}
+
 // Actions (RECEIPTS.md, "Actions"): a mandate check before a tool call and a signed receipt after it.
 // `stet report --audit` (AUDITORS.md): read-only. With --cert it runs stet agent verify on the whole log first.
 async function auditReportCommand(root: string, flags: Flags) {
   const A = await import("./audit");
   const { readReceiptLines } = await import("./receipts");
   // A flag given without a value would be silently ignored: refuse it.
-  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert", "drill-max-age", "framework"]) {
+  for (const k of ["from", "to", "cert", "receipts", "key", "gateway-key", "head", "sample", "seed", "csv", "format", "registry", "issuer", "revoked", "log", "for-cert", "drill-max-age", "framework", "ledger", "map", "ledger-days", "ledger-args", "answers", "rule", "auditors", "lang", "paper", "answers-draft", "evidence", "evidence-keys"]) {
     if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
   }
   // The framework map (frameworkmap.ts): an unknown name stops here, before any file is read.
@@ -1659,8 +1967,17 @@ async function auditReportCommand(root: string, flags: Flags) {
   const drillMaxAge = str(flags, "drill-max-age");
   if (drillMaxAge !== undefined && (!/^\d{1,5}$/.test(drillMaxAge) || Number(drillMaxAge) < 1)) fail("BAD_ARGS", "--drill-max-age must be a whole number of days, 1 or more", flags);
   let cert: CertCheck | undefined;
+  let certAlone: CertCheck | undefined; // since 0.26, for the questions: the certificate without the log
   let certError: string | undefined;
+  // Since 0.26: the questions of an auditor (ANSWERS.md), and payments against receipts (AUDITORS.md).
+  const paper = str(flags, "paper");
+  const draftFile = str(flags, "answers-draft");
+  const withSheet = flags.questions === true || paper !== undefined || draftFile !== undefined || flags.rule !== undefined || flags.require !== undefined || str(flags, "answers") !== undefined;
+  const lang = langOf(flags);
+  const rule = ruleOf(flags, await import("./sheet"));
+  for (const k of ["map", "ledger-days", "ledger-args"]) if (flags[k] !== undefined && flags.ledger === undefined) fail("BAD_ARGS", `--${k} goes with --ledger <payments.csv>`, flags);
   const certRef = str(flags, "cert");
+  if (draftFile !== undefined && !certRef) fail("BAD_ARGS", "--answers-draft needs --cert <certificate>: the answers are about one agent, and the log must be its log", flags);
   if (certRef) {
     // stet agent verify reads the receipts from a file: give it the exact lines this report reads.
     const { mkdtempSync, rmSync } = await import("node:fs");
@@ -1672,17 +1989,24 @@ async function auditReportCommand(root: string, flags: Flags) {
       // Never let the certificate file pick where to fetch from (status_uri) before it is verified: the auditor's
       // --registry, STET_REGISTRY, or the Stet registry.
       const { DEFAULT_REGISTRY } = await import("./trust");
-      const rep = await verifyTarget(certRef, {
+      const how = {
         registry: str(flags, "registry") ?? process.env.STET_REGISTRY ?? (flags.offline === true ? undefined : DEFAULT_REGISTRY),
         offline: flags.offline === true,
         issuerFile: str(flags, "issuer"),
         revokedFile: str(flags, "revoked"),
         logFile: str(flags, "log"),
-        receiptsFile: tmpFile,
         forCerts: list(flags, "for-cert"),
+        evidenceDir: str(flags, "evidence") ? resolve(str(flags, "evidence")!) : undefined,
+        evidenceKeysFiles: list(flags, "evidence-keys"),
         // Dates are judged on the last day of the period (or today, while the period runs).
         on: to! < today() ? to! : today(),
-      });
+      };
+      const rep = await verifyTarget(certRef, { ...how, receiptsFile: tmpFile });
+      if ((withSheet || flags.ledger !== undefined) && rep.results.length === 1) {
+        const alone = await verifyTarget(certRef, how);
+        if (rule) applyStrict(alone, (await import("./answers")).ruleNeeds);
+        if (alone.results.length === 1) certAlone = alone.results[0];
+      }
       if (rep.results.length !== 1) certError = `${certRef} gave ${rep.results.length} certificates: pass one certificate file or serial`;
       else cert = rep.results[0];
     } catch (e) {
@@ -1700,6 +2024,71 @@ async function auditReportCommand(root: string, flags: Flags) {
   } catch (e) {
     return fail("BAD_ARGS", e as Error, flags);
   }
+  // Payments against receipts, then the answers.
+  let ledger: import("./ledger").LedgerResult | undefined;
+  if (str(flags, "ledger") !== undefined) {
+    const L = await import("./ledger");
+    try {
+      const f = resolve(str(flags, "ledger")!);
+      if (statSync(f).size > L.MAX_LEDGER_BYTES) throw new Error("the file is larger than 50 MB: split it by period");
+      const bytes = readFileSync(f);
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        throw new Error("the file is not UTF-8. Save it as CSV UTF-8, because another encoding can change names and amounts");
+      }
+      const map = L.parseMap(str(flags, "map") ?? fail("BAD_ARGS", "--ledger needs --map date=<column>,amount=<column>,currency=<column or EUR>[,ref=<column>]", flags));
+      const d = str(flags, "ledger-days");
+      if (d !== undefined && !/^(?:[0-9]|[12][0-9]|30)$/.test(d)) throw new Error("--ledger-days must be 0 to 30");
+      const hashes = new Map(lines.flatMap((l) => {
+        try {
+          const x = JSON.parse(l) as { id?: unknown; args_sha256?: unknown };
+          return typeof x?.id === "string" && typeof x.args_sha256 === "string" ? [[x.id, x.args_sha256] as const] : [];
+        } catch {
+          return [];
+        }
+      }));
+      const argsFile = str(flags, "ledger-args");
+      const wide = A.buildAuditReport({ lines, publicPem, gatewayPem, from: addDays(from!, -L.LEDGER_EDGE), to: addDays(to!, L.LEDGER_EDGE), source, folderProblem }).acts;
+      const book = L.readLedger(text, map);
+      ledger = L.compareLedger(book.payments, wide, { leftOut: book.left_out, money: (await import("./answers")).moneyActions(certAlone), from: from!, to: to!, days: d === undefined ? undefined : Number(d), fileSha256: sha(bytes), args: argsFile ? L.readArgs(readFileSync(resolve(argsFile), "utf8"), (id) => hashes.get(id)) : undefined });
+    } catch (e) {
+      return fail("BAD_ARGS", `--ledger: ${(e as Error).message}`, flags);
+    }
+  }
+  let answers: import("./sheet").SheetResult | undefined;
+  if (withSheet) {
+    const S = await import("./sheet");
+    const on = to! < today() ? to! : today();
+    try {
+      answers = await S.makeSheet({ on, cert: certAlone, log: S.logInput(r, lines, cert), ledger, rule, notes: certError ? [{ en: certError, de: certError }] : [], signed: signedFlags(flags) });
+    } catch (e) {
+      return fail("BAD_ARGS", e as Error, flags);
+    }
+    if (draftFile) {
+      // What this person calculated from the log, ready for stet answers sign: a buyer never sees the log itself.
+      let draft: import("./sheet").RecordsDraft;
+      try {
+        draft = S.draftFromRecords(answers.sheet, r, certAlone, S.logInput(r, lines, cert));
+      } catch (e) {
+        return fail("BAD_ARGS", `--answers-draft: ${(e as Error).message}`, flags);
+      }
+      try {
+        writeFileSync(resolve(draftFile), JSON.stringify(draft, null, 2) + "\n", { flag: "wx" });
+      } catch (e) {
+        return fail("BAD_ARGS", `cannot write --answers-draft ${draftFile}: ${(e as NodeJS.ErrnoException).code === "EEXIST" ? "the file already exists (pick a new name)" : (e as Error).message}`, flags);
+      }
+    }
+    if (paper) {
+      const P = await import("./paper");
+      try {
+        writeFileSync(resolve(paper), P.workingPaper(answers.sheet, r, lang, { rule: answers.rule, ledger, map: str(flags, "map") }), { flag: "wx" });
+      } catch (e) {
+        return fail("BAD_ARGS", `cannot write --paper ${paper}: ${(e as NodeJS.ErrnoException).code === "EEXIST" ? "the file already exists (pick a new name)" : (e as Error).message}`, flags);
+      }
+    }
+  }
   const csv = str(flags, "csv");
   if (csv) {
     // Create a new file only: never follow a symlink or overwrite a file someone put in the folder (O_EXCL).
@@ -1710,8 +2099,23 @@ async function auditReportCommand(root: string, flags: Flags) {
     }
   }
   if (str(flags, "format") === "markdown") print(raw(A.renderAuditMarkdown(r).trimEnd()));
-  else out(r, () => [raw(A.renderAuditText(r)), csv ? say`\nWrote ${resolve(csv)}` : undefined], flags);
-  process.exitCode = r.ok ? 0 : 1;
+  else {
+    const P = answers || ledger ? await import("./paper") : undefined;
+    out({ ...r, ...(ledger ? { ledger } : {}), ...(answers ? { answers: answers.sheet, ...(answers.rule ? { rule: answers.rule } : {}) } : {}) }, () => [
+      raw(A.renderAuditText(r)),
+      ledger ? say`\nPayments: ${ledger.payments} in the period, ${ledger.matched.length} matched, ${ledger.no_receipt.length} without a receipt, ${ledger.no_payment.length} receipts without a payment, ${ledger.not_clear.length} not clear` : undefined,
+      ledger ? say`  Not compared: ${ledger.outside_period} outside the period, ${ledger.left_out.other_direction} in the other direction, ${ledger.left_out.zero} with the amount 0, ${ledger.other_actions.length} receipts of actions that move no money by the mandate, ${ledger.unreadable_receipts} receipts with an amount that cannot be read` : undefined,
+      ledger?.left_out.line_breaks.length ? say`  ! a line break inside a cell, a payment can hide there. Look at line ${ledger.left_out.line_breaks.slice(0, 20).join(", ")}${ledger.left_out.line_breaks.length > 20 ? ", …" : ""}` : undefined,
+      ...(ledger?.not_clear ?? []).slice(0, 20).map((n) => say`  ? ${n.payments.length ? `line ${n.payments.slice(0, 5).map((p) => p.row).join(", ")}` : "no payment"}, ${n.receipts.length ? `log line ${n.receipts.slice(0, 5).map((p) => p.line).join(", ")}` : "no receipt"}: ${n.why[lang]}`),
+      ...(ledger?.no_receipt ?? []).slice(0, 20).map((p) => say`  ✗ line ${p.row}: ${p.date} ${p.amount} ${p.currency}${p.ref ? say` ${show(p.ref, 100)}` : ""}: no receipt`),
+      answers ? say`\n${P!.sheetText(answers.sheet, lang, answers.rule)}` : undefined,
+      csv ? say`\nWrote ${resolve(csv)}` : undefined,
+      paper ? say`\nWrote ${resolve(paper)}` : undefined,
+      draftFile ? say`\nWrote ${resolve(draftFile)}: read it, then\n  ${command(`stet answers sign ${shellWord(resolve(draftFile), "answers.json")} --by org:<your domain> --cert <certificate> --key <private.pem>`)}` : undefined,
+    ], flags);
+  }
+  // A payment that went around the log, or a rule that is not met, is a problem of this report too.
+  process.exitCode = r.ok && !ledger?.no_receipt.length && answers?.rule?.fits !== false ? 0 : 1;
 }
 
 async function actCommand(root: string, pos: string[], flags: Flags) {
@@ -1914,24 +2318,23 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
     }
     if (pos[0] === "approve") {
       const { makeApproval } = await import("./approval");
-      const { loadPrivateKey, publicPemOf, sha, samePublicKey } = await import("./keys");
+      const { publicPemOf, sha, samePublicKey } = await import("./keys");
+      personOnly("stet act approve", flags, ""); // --agent names the agent of the call
       const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
-      const keyPath = str(flags, "key") ?? fail("BAD_ARGS", "--key <person.pem>|- is required (the approver's own key, from stet person keygen)", flags);
-      const priv = loadPrivateKey(keyPath === "-" ? "-" : resolve(keyPath));
       const args = readArg("args");
       // Both: the hash says which arguments the person was asked about, so a file that changed since then is refused.
       if (args !== undefined && str(flags, "args-sha256") !== undefined && str(flags, "args-sha256") !== sha(args)) fail("BAD_ARGS", "the arguments are not the ones of --args-sha256: the file was changed after the question. Nothing was approved", flags);
       // With a mandate that lists approvers, refuse a key that is not listed: the receipt would fail later.
       const mandateFile = str(flags, "mandate");
       let binds: import("./approval").ApprovalBind[] | undefined;
+      let listed: { id: string; key: string }[] | undefined;
       if (mandateFile) {
         const m = A.loadMandate(mandateFile).doc;
         binds = m.approval_binds;
-        const listed = m.approvers?.filter((x) => x.id.toLowerCase() === by!.toLowerCase());
+        listed = m.approvers?.filter((x) => x.id.toLowerCase() === by!.toLowerCase());
         if (m.approvers && !listed?.length) fail("BAD_ARGS", `${by} is not in the approvers of ${mandateFile}`, flags);
-        if (listed?.length && !listed.some((x) => samePublicKey(x.key, publicPemOf(priv)))) fail("BAD_ARGS", `--key is not a key listed for ${by} in ${mandateFile}`, flags);
       }
-      const a = makeApproval(priv, {
+      const what = {
         agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
         action: action!,
         amount: input.amount,
@@ -1943,7 +2346,29 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         binds,
         by: by!,
         ttl: str(flags, "ttl"),
+      };
+      const text = args?.toString("utf8");
+      const plainText = (() => {
+        try {
+          return text?.includes("\\u") ? JSON.stringify(JSON.parse(text), null, 2) : undefined; // letters written as \\uXXXX
+        } catch {
+          return undefined;
+        }
+      })();
+      willSign(say`one call as ${by}`, text === undefined ? undefined : plainText === undefined ? text : `${text}\n\nThe same, readable:\n${plainText}`, {
+        agent: what.agent,
+        action,
+        amount: input.amount === undefined ? "none in this approval" : `${input.amount} ${input.currency}`,
+        arguments: args !== undefined ? "the text above" : what.argsSha256 ? `NOT SHOWN: Stet has only their hash, ${what.argsSha256}` : "any: this approval does not name them",
+        tool: what.tool ?? "any",
+        "for another agent": what.onBehalfOf,
+        "only through the key": what.executorKeySha256,
+        valid: `${what.ttl ?? "15m"}, one call`,
+        mandate: mandateFile,
       });
+      const priv = (await personSigner(flags, by!, listed?.map((x) => x.key), "--key <person.pem>|- or --sign-cmd <command> is required (the approver's own key, from stet person keygen)"))!;
+      if (listed?.length && !listed.some((x) => samePublicKey(x.key, publicPemOf(priv)))) fail("BAD_ARGS", `--key is not a key listed for ${by} in ${mandateFile}`, flags);
+      const a = makeApproval(priv, what);
       const file = str(flags, "out");
       if (!file) return printJson(a);
       writeFileSync(resolve(file), JSON.stringify(a, null, 2) + "\n");
@@ -2371,9 +2796,15 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         keyStorage: str(flags, "key-storage"),
       });
       const path = writeRequest(root, req);
+      // Since 0.26: what Verified needs and this request does not have. Before, the output said "send these files".
+      const lacks = [
+        ...(req.mandate.signature ? [] : [`nobody signed the mandate, and Verified needs it: the responsible person runs stet mandate sign, then run stet agent init again`]),
+        ...(req.operator.responsible_person ? [] : ["no responsible person, and Verified needs one: --responsible person:<email>"]),
+      ];
+      warnings.push(...lacks);
       // The issuer needs it with the request, and self-declare compares it. A mandate says more than its summary.
       writeSecret(root, keptMandate(root), mandate!);
-      return out({ ok: true, request: path, mandate: keptMandate(root), send: `To get Verified, send these two files to Stet: ${path} and ${keptMandate(root)}`, note: SHOWN_IN_FULL, agent: req.agent.id, mandate_sha256: req.mandate.sha256, build_material_sha256: req.agent.build?.material_sha256, evidence: req.evidence ?? [], warnings }, () => say`Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…${req.agent.build ? say`, build ${req.agent.build.material_sha256.slice(0, 12)}…` : say`\n  no build fingerprint: run stet agent build, then agent init again, so the certificate notices when the agent changes`}${req.evidence ? say`\n  evidence: ${joined(req.evidence.map((e) => say`${e.kind} by ${e.issuer}`))} (send the files in .stet/agent/evidence/ with the request)` : ""}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  To get Verified, send these two files to Stet:\n    ${path}\n    ${keptMandate(root)}\n  or run: stet agent self-declare\n  ${SHOWN_IN_FULL}`, flags);
+      return out({ ok: true, request: path, mandate: keptMandate(root), ...(lacks.length ? { next: "stet ready" } : { send: `To get Verified, send these two files to Stet: ${path} and ${keptMandate(root)}` }), note: SHOWN_IN_FULL, agent: req.agent.id, mandate_sha256: req.mandate.sha256, build_material_sha256: req.agent.build?.material_sha256, evidence: req.evidence ?? [], warnings }, () => say`Wrote ${path}\n  agent ${req.agent.id}, mandate ${req.mandate.sha256.slice(0, 12)}…${req.agent.build ? say`, build ${req.agent.build.material_sha256.slice(0, 12)}…` : say`\n  no build fingerprint: run stet agent build, then agent init again, so the certificate notices when the agent changes`}${req.evidence ? say`\n  evidence: ${joined(req.evidence.map((e) => say`${e.kind} by ${e.issuer}`))} (send the files in .stet/agent/evidence/ with the request)` : ""}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}${lacks.length ? say`\n  Not ready for Verified yet. See what is missing: stet ready\n  You can already run: stet agent self-declare` : say`\n  To get Verified, send these two files to Stet:\n    ${path}\n    ${keptMandate(root)}\n  or run: stet agent self-declare`}\n  ${SHOWN_IN_FULL}`, flags);
     }
     case "build": {
       const input = loadBuildInput(root) ?? fail("NOT_FOUND", "no agent.build in .stet/config.yml (model, prompts, tools, mcp, code): see AGENT-CERT.md, Build fingerprint", flags);
@@ -2624,6 +3055,27 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         act: str(flags, "act"),
       });
       if (flags.strict === true) applyStrict(report);
+      // Since 0.26: the rule of a buyer. The answers come from the certificate and from signed answers, not from a log.
+      if (flags.require !== undefined || flags.rule !== undefined || flags.questions === true || flags.answers !== undefined) {
+        for (const k of ["answers", "auditors", "lang"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+        const S = await import("./sheet");
+        const P = await import("./paper");
+        const lang = langOf(flags);
+        reportOnly(flags);
+        const rule = ruleOf(flags, S);
+        if (rule) applyStrict(report, (await import("./answers")).ruleNeeds);
+        if (report.results.length !== 1) return fail("BAD_ARGS", `${target} gives ${report.results.length} certificates: name one of them for --require`, flags);
+        if (flags.receipts !== undefined) fail("BAD_ARGS", "--require and --questions look at the certificate. With the log, use: stet report --audit --questions --receipts <file> --key <public.pem>", flags);
+        let a: import("./sheet").SheetResult;
+        try {
+          a = await S.makeSheet({ on: today(), cert: report.results[0], rule, signed: signedFlags(flags) });
+        } catch (e) {
+          return fail("BAD_ARGS", e as Error, flags);
+        }
+        out({ ...report, answers: a.sheet, ...(a.rule ? { rule: a.rule } : {}), summary: P.summary(a.sheet, lang, a.rule) }, () => [verifyText(report.results[0]!, sub === "show"), say``, P.sheetText(a.sheet, lang, a.rule)], flags);
+        process.exitCode = report.valid && a.rule?.fits !== false ? 0 : 1;
+        return;
+      }
       out(report, () => joined(report.results.map((r) => verifyText(r, sub === "show")), "\n\n"), flags);
       process.exitCode = report.valid ? 0 : 1;
       return;
@@ -2987,15 +3439,6 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
 }
 
 main();
-
-function publicKeyPemOfFolder(root: string): string {
-  return readKey(join(stetDir(root), "keys", "public.pem"));
-}
-/** The gateway's public key in this folder, when stet gateway writes here. */
-function gatewayPemOfFolder(root: string): string | undefined {
-  const f = join(stetDir(root), "keys", "gateway.pub.pem");
-  return existsSync(f) ? readKey(f) : undefined;
-}
 
 /**
  * --attest-policy and --trust-extra-root for stet issuer issue|renew. The extra root (a PEM certificate or public key)

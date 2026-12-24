@@ -69,7 +69,7 @@ test("--help or --version between other arguments is exit 2 on every command, ne
 
 // Every other command of the help: its exit code only says whether it worked.
 const NO_DECISION = [
-  "init", "brief", "renew", "attest", "sign", "person keygen", "person add", "person list", "mandate sign", "pin", "get", "search", "receipts", "receipts query", "receipts checkpoint", "receipts prove", "receipts export", "receipts accept-head", "receipts anchor",
+  "init", "brief", "renew", "attest", "sign", "person keygen", "person add", "person lock", "person replace", "person leave", "person revoke", "person list", "mandate sign", "mandate new", "answers questions", "answers draft", "answers sign", "pin", "get", "search", "receipts", "receipts query", "receipts checkpoint", "receipts prove", "receipts export", "receipts accept-head", "receipts anchor",
   "witness keygen", "keys", "keys new", "keys hardware", "publish", "mcp", "behave cases", "behave map", "behave card", "behave evidence", "act approve", "act request", "act stop", "act resume", "gateway", "gateway keygen",
   "deal offer", "deal accept", "deal cancel", "deal accept-cancel", "deal bundle", "agent forget-registry", "agent init", "agent build", "agent attest", "agent attest-inference", "agent wba", "agent self-declare", "agent present", "evidence keygen", "evidence sign", "evidence add",
   "issuer keygen", "issuer delegate", "issuer issue", "issuer attest-nonce", "issuer renew", "issuer revoke", "issuer refresh-status", "issuer tester", "issuer revoke-key",
@@ -79,7 +79,7 @@ test("G4-002: every command of the help and every case of cli.ts is a decision c
   const src = readFileSync(CLI, "utf8");
   const help = src.slice(src.indexOf("const HELP = `"), src.indexOf("Exit codes: 0 ok"));
   const named = new Set<string>();
-  const groups = ["person", "mandate", "receipts", "witness", "keys", "behave", "act", "gateway", "deal", "agent", "evidence", "issuer"];
+  const groups = ["person", "mandate", "receipts", "witness", "keys", "behave", "act", "gateway", "deal", "agent", "evidence", "issuer", "answers"];
   for (const m of help.matchAll(/^  ([a-z]+)(?: ([a-z][a-z-]*))?/gm)) named.add(groups.includes(m[1]!) && m[2] ? `${m[1]} ${m[2]}` : m[1]!);
   for (const m of src.matchAll(/^      case "([a-z-]+)"/gm)) if (!groups.includes(m[1]!) && !["offer", "accept", "cancel", "accept-cancel", "bundle", "verify"].includes(m[1]!)) named.add(m[1]!);
   for (const m of src.matchAll(/^async function (behave|agent|issuer|evidence)Command[\s\S]*?^}/gm)) for (const c of m[0].matchAll(/^    case "([a-z-]+)"/gm)) named.add(`${m[1]} ${c[1]}`);

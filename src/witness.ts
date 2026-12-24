@@ -6,7 +6,7 @@
 // has seen must come with an RFC 9162 consistency proof from the last witnessed size, so the witness never
 // signs a fork. Later, `stet receipts verify --witness` checks that the operator's log still has, at each
 // witnessed size, the same last line and root: a rewrite gives witness_mismatch, a cut log gives truncated.
-import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { randomUUID, type KeyObject } from "node:crypto";
 import { canonical, keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
 import { readUrl } from "./net";
@@ -229,7 +229,16 @@ const LOCK_STALE_MS = 60_000;
 const BREAK_STALE_MS = 10_000;
 const LOCK_TRIES = 100;
 
+/** Only a normal file is a lock. A pipe with this name would stop Stet for ever, and a folder or a link is never one of ours. */
+const notALock = (lock: string): boolean => {
+  try {
+    return !lstatSync(lock).isFile();
+  } catch {
+    return false;
+  }
+};
 const readLock = (lock: string): string | null => {
+  if (notALock(lock)) return null;
   try {
     return readFileSync(lock, "utf8");
   } catch {
@@ -245,7 +254,8 @@ function lockStale(lock: string, text: string): boolean {
   } catch {
     return false;
   }
-  if (age > LOCK_STALE_MS) return true;
+  // More than a day in the future is no clock of a share that runs ahead: no running Stet made that lock.
+  if (age > LOCK_STALE_MS || age < -86_400_000) return true;
   const pid = Number(text.split(" ")[0]);
   if (!text || !Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -282,7 +292,8 @@ function tryLock(lock: string): string | null {
     bfd = openSync(brk, "wx");
   } catch {
     try {
-      if (Date.now() - statSync(brk).mtimeMs > BREAK_STALE_MS) rmSync(brk, { force: true });
+      const age = Date.now() - statSync(brk).mtimeMs;
+      if (age > BREAK_STALE_MS || age < -86_400_000) rmSync(brk, { force: true });
     } catch {
       // gone already
     }
@@ -300,17 +311,18 @@ function tryLock(lock: string): string | null {
   }
 }
 
-function takeLock(lock: string): string {
+export function takeLock(lock: string, busy?: string): string {
+  for (const p of [lock, `${lock}.break`]) if (notALock(p)) throw new Error(`${p} is not a normal file, so Stet did not make it: look who did, remove it, then try again. Nothing was written`);
   for (let i = 0; i < LOCK_TRIES; i++) {
     const mine = tryLock(lock);
     if (mine) return mine;
     sleepMs(10 + Math.floor(Math.random() * 20));
   }
-  throw new Error(`witness: ${lock} exists (another append is running)`);
+  throw new Error(busy ?? `witness: ${lock} exists (another append is running)`);
 }
 
 /** Remove the lock only when it is still ours. */
-function releaseLock(lock: string, mine: string) {
+export function releaseLock(lock: string, mine: string) {
   if (readLock(lock) === mine) rmSync(lock, { force: true });
 }
 

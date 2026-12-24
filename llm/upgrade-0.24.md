@@ -57,7 +57,7 @@ Run the last two in your own fact folder. Then make one call that must be allowe
 |---|---|---|
 | `UNPINNED` | Nobody confirmed the list of signers on this machine | A person looks at `.stet/people.yml` and runs `stet pin` |
 | `policy_changed`, and no fact is served | The list of signers or the risk rules changed after `stet pin` | A person looks at the change, then `stet pin` |
-| `PERSON_ONLY`, exit 2 | `STET_AGENT` names an agent, and the command is a decision of a person: `pin`, `person add`, `sign`, `mandate sign`, `act resume`, `evidence sign`, `receipts accept-head`, `agent forget-registry` | A person runs it in a shell without `STET_AGENT` |
+| `PERSON_ONLY`, exit 2 | `STET_AGENT` names an agent, and the command is a decision of a person: `pin`, `person add`, `sign`, `mandate sign`, `act approve`, `act resume`, `evidence sign`, `receipts accept-head`, `agent forget-registry` | A person runs it in a shell without `STET_AGENT` |
 | `NEEDS_PEOPLE` for `stet attest … --risk low` | Only a listed person with a key lowers a risk | A person: `stet person add`, then again with `--key` |
 | `stet fetch` with another address than `/.well-known/stet.json`: exit 2 | Only that path speaks for a domain | `stet fetch <domain>`, or `--key <public.pem>` with the key from the company |
 | `not_read` in `stet sources` | A source outside the folder or on an address inside your network is not read | `--local-sources`, when you trust all who write the facts |

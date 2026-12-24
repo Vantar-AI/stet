@@ -243,16 +243,33 @@ async def servers(kind):
 
     g = C.StetGuard(A, "m.json", stet=CLI, cwd=f.d, approve=answer, servers=["shop"])
     args = {"amount": "150.00", "currency": "USD"}
-    runs, why = await g.before("mcp__shop__issue_refund", args, "1")
-    await g.after("mcp__shop__issue_refund", args, "1", result="x")
+    os.environ["STET_AGENT"] = A  # as llm/index.md says: the person's yes still counts, given through the program
+    try:
+        runs, why = await g.before("mcp__shop__issue_refund", args, "1")
+        await g.after("mcp__shop__issue_refund", args, "1", result="x")
+    finally:
+        del os.environ["STET_AGENT"]
     last = f.receipts()[-1]
     out["bound"] = [runs, last["action"], last["tool"], last.get("approved_by"), last["approval"].get("tool")]
     return out
 
 
+async def signing_error(kind):
+    """The error of stet act approve, not the text for the person, which stands on stderr when there is no terminal."""
+    if kind == "praisonai":
+        return None
+    f = Folder()
+    cli = shlex.join([sys.executable, "-c", "import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])"]) + " " + CLI
+    g = (C if kind == "claude" else O).StetGuard(A, "m.json", stet=cli, cwd=f.d)
+    try:
+        await g.sign_approval("issue_refund", {"amount": "150.00", "currency": "USD"}, JANE, f.key + "/none.pem")
+    except RuntimeError as e:
+        return str(e)
+
+
 async def main():
     kinds = sys.argv[3].split(",")
-    print(json.dumps({k: {"common": await common(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k)} for k in kinds}))
+    print(json.dumps({k: {"common": await common(k), "signing_error": await signing_error(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k)} for k in kinds}))
 
 
 asyncio.run(main())

@@ -79,6 +79,11 @@ export function factBytes(fd: number): Buffer {
 export const readFactBytes = (root: string, abs: string): Buffer => withFactFile(root, abs, constants.O_RDONLY, factBytes);
 
 export function readFact(root: string, abs: string, asked?: string): FactFile {
+  return readFactText(root, abs, asked).fact;
+}
+
+/** The fact with the exact text it was read from (since 0.25): a person signs the text that was on the screen, not a later one. */
+export function readFactText(root: string, abs: string, asked?: string): { fact: FactFile; text: string } {
   const { text, mtime } = withFactFile(root, abs, constants.O_RDONLY, (fd) => ({ text: factBytes(fd).toString("utf8"), mtime: fstatSync(fd).mtime }));
   const { yaml, body } = splitFrontmatter(text);
   let frontmatter: Record<string, unknown> = {};
@@ -93,7 +98,7 @@ export function readFact(root: string, abs: string, asked?: string): FactFile {
   }
   const { cert, errors } = parseCertificate(frontmatter.stet);
   const path = relative(root, abs).split(sep).join("/");
-  return {
+  const fact = {
     path,
     ...(asked !== undefined && asked !== path ? { asked } : {}),
     abs,
@@ -104,6 +109,7 @@ export function readFact(root: string, abs: string, asked?: string): FactFile {
     frontmatterError,
     mtime: mtime.toISOString().slice(0, 10),
   };
+  return { fact, text };
 }
 
 /**

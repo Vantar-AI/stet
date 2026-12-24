@@ -84,12 +84,44 @@ people:
       …
 ```
 
-- `sign` then requires `--key` (or `--key -` for stdin), and the key must be the one listed for `--by`.
+- `sign` then requires `--key` (or `--key -` for stdin, or since 0.25 `--sign-cmd <cmd>`, a device: [AGENT-CERT.md](AGENT-CERT.md#where-the-root-key-lives-since-020) has the protocol), and the key must be the one listed for `--by`.
 - The signature covers `{ v: 1, type: "stet-sign", file, by, on, expires, risk, source, content_sha256, subject, value }` (canonical JSON, Ed25519, as in [RECEIPTS.md](RECEIPTS.md#signature)). Changing any of these by hand, or the text, breaks it.
 - A person who attests a high-risk fact without `--key` gets `pending_sign`, the same as an agent. An agent attest removes an old signature.
 - Low-risk facts and agent ids are not affected.
 - High-risk facts signed before the file existed become `bad_signer` until their person signs again with a key. `stet check` lists them with the command.
 - Who may add people: whoever may merge changes to `people.yml`. Protect it with code owners or branch rules. Stet does not decide who your signers are. It makes the signature checkable.
+
+### When people change (since 0.25)
+
+```yaml
+# .stet/people.yml, after stet person replace, leave and revoke
+people:                       # who may sign now
+  - id: person:anna@acme.com
+    key: …
+former:                       # keys that sign nothing new
+  - id: person:anna@acme.com
+    key: …
+    since: 2026-12-24
+    why: new_key              # or: left
+    signatures: [<sha256>]    # the signatures that still count
+revoked:                      # keys that never count, wherever they stand
+  - id: person:joe@acme.com
+    key_sha256: <sha256 of the public key, SPKI DER>
+    since: 2026-12-24
+```
+
+- A signature by a former key counts only when `sha256(signature + "\n" + meta_signature)` (base64 text, an empty string when there is none) is in `signatures`. The dates in a signature are written by its signer, so "signed before the person left" proves nothing.
+- `stet person replace` and `stet person leave` show the facts first, with a code. `--confirm <code>` does exactly that change: when a fact or the file changed since then, nothing is written.
+- `stet person revoke` works at once: every key of the person stops, also a former one, and what it signed is `bad_signer`. The key cannot be added again.
+- One key stands for one person. A private key is refused as `--pub`, and a people file with one in it serves nothing.
+- In this folder a revoked key approves no call, also when a mandate still lists it. Another gateway, or a copy without this people file, does not know that.
+- A former key signs no mandate, and approves no call by the people file. A mandate names people itself (`signed_by`, `approvers`), so it needs a new version when they change.
+- `stet person add` refuses another key for a person who is listed (up to 0.24 it took the place of the old one, and all that the person signed failed).
+- Stet before 0.25 reads only `people`: there, what a former key signed is `bad_signer`. When 0.24 changes the file it drops the other two lists.
+
+### A key with a password (since 0.25)
+
+`stet person keygen` on a terminal, and `stet person lock`, write `-----BEGIN STET ENCRYPTED PRIVATE KEY-----`: base64 of a JSON object with the public key, a salt, and the PKCS#8 PEM under AES-256-GCM. The key for it comes from the password (Unicode NFKC, 12 characters or more) with scrypt, N 131072, r 8, p 1. The open fields are authenticated. The password is read from the terminal only. Before the question Stet writes the whole text and each point that the signature covers to the same terminal, uncut. It signs the bytes that it showed: a fact or a mandate that changed in between is refused.
 
 ### Pinned policy
 
@@ -172,6 +204,8 @@ Title and `jsonld` (since 0.24): they stand in the frontmatter, outside `content
 | the same, low risk | with them, and a warning |
 
 `stet publish` names each such fact under `meta`, with the command that repairs it (`stet sign` or `stet attest`). `stet sign` shows the title and the `jsonld` before it signs them, with a warning when they are not what the last check covers.
+
+`public` is not part of any signature. `stet sign` says when it is set, but whoever can write in the folder can set it later, and then `stet publish` publishes the signed fact. Review a change of `public` like code, and look at the list that `stet publish` prints.
 
 ## Keeping certificates fresh
 

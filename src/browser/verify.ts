@@ -6,6 +6,12 @@ import "./prelude";
 import { verifyDocument, verifyTarget, type AgentVerifyReport } from "../agentverify";
 import { AGENT_ID_RE } from "../agentcert";
 import { SERIAL_RE } from "../issuer";
+import { answerSheet, ANSWER_LABEL, SOURCE_LABEL, type AnswerSheet, type Finding, type Text } from "../answers";
+import { checkAnswers, MAX_ANSWER_DOCS } from "../answersdoc";
+import { applyRule, RULES, type RuleResult } from "../buyrule";
+import { summary } from "../paper";
+import { today } from "../spec";
+import { parseStrictJson } from "../strict-json";
 import { DEFAULT_REGISTRY, PINNED_ROOTS } from "../trust";
 
 export const STET_VERSION = "__STET_VERSION__";
@@ -31,7 +37,44 @@ export async function verifyLookup(input: string): Promise<AgentVerifyReport> {
   return verifyTarget(t, opts());
 }
 
+export interface WebAnswers {
+  sheet: AnswerSheet;
+  rule?: RuleResult;
+  summary: { en: string[]; de: string[] };
+  labels: { answer: typeof ANSWER_LABEL; source: typeof SOURCE_LABEL };
+}
+
+/**
+ * The 16 questions for a report of verifyText or verifyLookup (since 0.26), with the example rule of that name.
+ * `signed`: signed answers that the reader pasted, one or a list. Nothing is fetched here, so the answers of another
+ * company (org:<domain>) do not count on the page: its keys were not read, and the note says so. The CLI reads them.
+ */
+export function answers(report: AgentVerifyReport, o: { rule?: string; signed?: string } = {}): WebAnswers {
+  const cert = report.results[0];
+  const notes: Text[] = [];
+  const signed: { id: string; finding: Finding }[] = [];
+  if (o.signed?.trim()) {
+    let doc: unknown;
+    try {
+      doc = parseStrictJson(o.signed);
+    } catch {
+      throw new Error("the signed answers are not JSON: paste the file as it is");
+    }
+    const docs = Array.isArray(doc) ? doc : [doc];
+    if (docs.length > MAX_ANSWER_DOCS) throw new Error(`at most ${MAX_ANSWER_DOCS} files with signed answers`);
+    for (const d of cert ? docs : []) {
+      const r = checkAnswers(d, { cert: cert!, on: today() });
+      if (r.problem) notes.push({ en: `signed answers do not count: ${r.problem}`, de: `unterschriebene Antworten zählen nicht: ${r.problem}` });
+      signed.push(...r.findings);
+    }
+  }
+  const sheet = answerSheet({ on: today(), cert, signed, notes });
+  if (o.rule !== undefined && !Object.hasOwn(RULES, o.rule)) throw new Error(`no rule "${o.rule}"`);
+  const rule = o.rule === undefined ? undefined : applyRule(sheet, RULES[o.rule]!);
+  return { sheet, ...(rule ? { rule } : {}), summary: { en: summary(sheet, "en", rule), de: summary(sheet, "de", rule) }, labels: { answer: ANSWER_LABEL, source: SOURCE_LABEL } };
+}
+
 // The page loads this file with <script type="module" integrity=...> and calls window.StetVerify.
 // Not writable, not configurable: if something on the page already took the name, this throws and the page
 // shows "the checker did not start" instead of calling a stand-in (review S-005).
-Object.defineProperty(globalThis, "StetVerify", { value: Object.freeze({ STET_VERSION, verifyText, verifyLookup }), writable: false, configurable: false, enumerable: false });
+Object.defineProperty(globalThis, "StetVerify", { value: Object.freeze({ STET_VERSION, verifyText, verifyLookup, answers, RULE_NAMES: Object.freeze(Object.keys(RULES)) }), writable: false, configurable: false, enumerable: false });

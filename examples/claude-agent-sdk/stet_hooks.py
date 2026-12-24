@@ -129,11 +129,12 @@ class StetGuard:
         self.held: Dict[str, List[str]] = {}  # started_at + args hash -> reservations of calls under a daily limit
         self.pending: Dict[str, Tuple[str, Optional[str], Optional[Dict[str, Any]], Optional[str]]] = {}  # tool_use_id -> (decision, approver, approval, started_at)
 
-    async def _run(self, args: List[str]) -> Tuple[int, str, str]:
+    async def _run(self, args: List[str], who: Optional[str] = None) -> Tuple[int, str, str]:
         # Every value goes as --flag=value: a value can never become a flag of its own.
         p = await asyncio.create_subprocess_exec(*self.base, *args, "--json", cwd=self.cwd,
+                                                 env={**os.environ, "STET_AGENT": who} if who else None,
                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(p.communicate(), timeout=30)
+        out, err = await asyncio.wait_for(p.communicate(), timeout=300 if who else 30)  # a person reads, then types a password
         return p.returncode if p.returncode is not None else -1, out.decode(errors="replace"), err.decode(errors="replace")
 
     def _flags(self, action: str, tool_input: Dict[str, Any]) -> List[str]:
@@ -167,9 +168,14 @@ class StetGuard:
         args = [*self.approval_flags(action, tool_input, tool), f"--by={by}", f"--key={key}", f"--ttl={ttl}"]
         if self.mandate:
             args.append(f"--mandate={self.mandate}")
-        code, out, err = await self._run(args)
+        # The person said yes, so the person runs this command, also when STET_AGENT names the agent of this program.
+        code, out, err = await self._run(args, by)
         if code != 0:
-            raise RuntimeError(f"stet act approve failed: {(err or out).strip()}")
+            try:
+                why = json.loads(out)["error"]["message"]  # stderr has the text that the person was shown
+            except (ValueError, KeyError, TypeError):
+                why = (err or out).strip()
+            raise RuntimeError(f"stet act approve failed: {why}")
         return json.loads(out)
 
     async def record(self, action: str, tool_input: Dict[str, Any], decision: str, outcome: str,

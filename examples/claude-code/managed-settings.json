@@ -1,0 +1,12 @@
+{
+  "allowManagedHooksOnly": true,
+  "env": { "NODE_OPTIONS": "", "BASH_ENV": "", "ENV": "", "LD_PRELOAD": "", "DYLD_INSERT_LIBRARIES": "" },
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "timeout": 60, "command": "/usr/local/bin/node /etc/stet/stet-claude-code-hook.mjs pre --stet /usr/local/lib/node_modules/@stetdev/stet/dist/cli.js --agent agent:example.com/dev --mandate /etc/stet/mandate.json --root \"$HOME/.stet-work\" || exit 2" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [{ "type": "command", "timeout": 60, "command": "/usr/local/bin/node /etc/stet/stet-claude-code-hook.mjs post --stet /usr/local/lib/node_modules/@stetdev/stet/dist/cli.js --agent agent:example.com/dev --mandate /etc/stet/mandate.json --root \"$HOME/.stet-work\"" }] }
+    ]
+  }
+}
