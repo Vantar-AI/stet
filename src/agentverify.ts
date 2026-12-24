@@ -10,7 +10,7 @@ import { said, say } from "./show";
 import { recall, recallAlone, remember, type Recall } from "./seen";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey, KEYID_RE } from "./wba";
-import { judgeEvidence, resolveEvidence } from "./evidence";
+import { addEvidence, resolveEvidence } from "./evidence";
 import { today } from "./spec";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
@@ -216,18 +216,7 @@ async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions
   const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline || selfDeclared, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl, deadlineMs: o.evidenceDeadlineMs, forAgent: o.forAgent });
   const on = o.on ?? today();
   const accredited = cert.level === "self_declared" ? undefined : (d: string, k: string) => testerAccredited(ctx.issuer, roots.roots, d, k, on, ctx.logEntries);
-  const v = judgeEvidence(cert, resolved, on, accredited);
-  if (cert.evidence) r.evidence = v.results;
-  r.warnings.push(...v.warnings);
-  for (const f of v.failures) {
-    if (!r.reasons.includes(f.reason)) r.reasons.push(f.reason);
-    r.details.push(`${f.reason}: ${f.detail}`);
-  }
-  if (v.failures.length) {
-    r.valid = false;
-    r.status = "invalid";
-    r.label = null;
-  }
+  addEvidence(r, cert, resolved, on, accredited);
   return r;
 }
 
