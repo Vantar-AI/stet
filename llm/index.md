@@ -2,7 +2,7 @@
 
 > Stet is a command-line tool for the facts and the actions of AI agents. It keeps Markdown facts checked and dated, it decides before each tool call if a mandate allows it, it writes signed receipts, and it checks the certificates of other agents. Open source (MIT), npm package `@stetdev/stet`. The checks never call an LLM.
 
-Version: 0.24.0
+Version: 0.25.0
 
 These pages describe the version in the line above. `stet --version` says which one is installed.
 
@@ -20,6 +20,7 @@ Read this page, then only the file for your task. The same files are in the npm 
 - [Verify](https://www.vantar.xyz/stet/llm/verify.md): check the certificate, the receipts or the deal of another agent before you rely on them.
 - [Errors](https://www.vantar.xyz/stet/llm/errors.md): each code and message, what it means, the next command, and who may run it. Read it after a denial.
 - [Commands](https://www.vantar.xyz/stet/llm/commands.md): all commands and flags.
+- [Upgrade to 0.25](https://www.vantar.xyz/stet/llm/upgrade-0.25.md): what changes for a user of 0.24, and what each person does once.
 - [Upgrade to 0.24](https://www.vantar.xyz/stet/llm/upgrade-0.24.md): what changes for a user of 0.23.
 
 ## What is the same for all commands

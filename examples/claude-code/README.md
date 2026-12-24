@@ -18,6 +18,7 @@ We tried to run a forbidden command in a container, with Claude Code 2.1.358 on 
 |---|---|
 | `\|\| exit 2` after the hook | The hook file is missing or broken: **the command runs**. Claude Code stops a tool only for exit code 2 |
 | `"NODE_OPTIONS": ""` in `"env"` | A user sets `NODE_OPTIONS` to a file that ends the hook early: **the command runs**. The other four variables there are a precaution: `BASH_ENV` had no effect in our test, and we did not try the two for libraries |
+| The clean environment that the hook gives to `stet` | A user sets a false date for Stet, and a mandate that has ended counts again: **the command runs** |
 | Full paths for `node` and `stet` | A user puts another program called `stet` first in the `PATH`: **the command runs** |
 | A `timeout` longer than the 20 seconds that the hook gives Stet | The hook is cut off: **the command runs** |
 

@@ -10,7 +10,7 @@ permissions:
   issues: write
 env:
   FACTS_ROOT: brain # your fact folder
-  STET_VERSION: 0.24.0
+  STET_VERSION: 0.25.0
 jobs:
   report:
     runs-on: ubuntu-latest

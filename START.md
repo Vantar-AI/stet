@@ -35,7 +35,8 @@ npx @stetdev/stet@latest check     # or run it without installing (@latest: npx 
 | Check another company's agent before you trust it | [4. Verify an agent](#4-verify-another-agent) |
 | Give your agent a certificate others can check | [5. Certificate](#5-a-certificate-for-your-agent) |
 | Understand a code or a denial, and repair it | [llm/errors.md](llm/errors.md) |
-| Update from 0.23 | [llm/upgrade-0.24.md](llm/upgrade-0.24.md) |
+| Update from 0.24 | [llm/upgrade-0.25.md](llm/upgrade-0.25.md) |
+| Update from 0.23 | [llm/upgrade-0.24.md](llm/upgrade-0.24.md), then the page above |
 
 **Only a person** runs these: `stet sign`, `stet person add`, `stet pin`, `stet mandate sign`, `stet act approve`, `stet act resume`, `stet receipts accept-head`, `stet agent forget-registry`, `stet evidence sign` and all `stet issuer` commands. An agent shows the command, says why, and waits.
 
