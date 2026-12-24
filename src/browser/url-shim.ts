@@ -1,6 +1,6 @@
-// Browser stand-in for `node:url` (web verifier). argrules.ts needs one function of it: domainToASCII, for the
-// url_host and email_domain rules of a mandate.
-// SECURITY CODE (rope 1): same rule as crypto-shim.ts. The result is the one of Node, or "" (refused), never a name
+// domainToASCII for the url_host and email_domain rules of a mandate (argrules.ts). The command line and the browser use
+// this one, so a certificate gets one answer: Node 24 takes broken names such as "xn--zz.example", and Node 20 does not.
+// SECURITY CODE (rope 1): same rule as crypto-shim.ts. The result is the one of Node 20, or "" (refused), never a name
 // that Node refuses. `new URL` uses the same IDNA rules (UTS 46) as Node. Node also cuts a name at / ? # \, drops tabs
 // and line ends and decodes %41: argrules.ts refuses these before it calls, and this function refuses them too.
 const PLAIN = /^[a-z0-9.\-\u0080-\u{10ffff}]+$/iu;

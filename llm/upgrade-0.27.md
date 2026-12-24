@@ -42,4 +42,5 @@ Stet now also warns about hidden fields that a hash without salt covers, for exa
 ## 4. What can look different
 
 - The check in the browser accepts certificates with a `url_host` or `email_domain` rule. The build of 0.26 called them not valid, and the command line was right.
+- A broken host name such as `xn--zz.example` in a `url_host` or `email_domain` rule is refused on each version of Node. Before, Node 24 took it.
 - `stet agent verify --questions` needs less time for a mandate with a very long list of limits.

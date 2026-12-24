@@ -102,6 +102,8 @@ test("a certificate with a host name in a rule: the same verdict and reasons as 
   // The list has good names and bad ones, for both rules.
   for (const rule of ["url_host", "email_domain"]) for (const valid of [true, false]) expect([rule, valid, rows.filter((r) => r.rule === rule && r.cli.valid === valid).length > 10]).toEqual([rule, valid, true]);
   expect(rows.find((r) => r.name === "acme.example" && r.rule === "url_host")!.web.valid).toBe(true);
+  // Node 24 takes this name, Node 20 does not. A certificate must not depend on that.
+  for (const r of rows.filter((x) => x.name === "xn--zz.example")) expect([r.cli.valid, r.web.valid]).toEqual([false, false]);
   expect(stubs).toEqual([]);
 });
 

@@ -2,7 +2,7 @@
 // but also the values of named arguments, for example who an email goes to. A small closed rule set; an unknown rule
 // makes the mandate invalid. Every check fails closed: a value the rule cannot read for sure does not pass.
 // SECURITY CODE: these checks decide whether a tool call may run.
-import { domainToASCII } from "node:url";
+import { domainToASCII } from "./browser/url-shim"; // not node:url: Node 24 takes names that Node 20 refuses
 import { canonical, sha } from "./keys";
 
 export type OnFail = "deny" | "ask";
