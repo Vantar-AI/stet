@@ -42,8 +42,10 @@ jobs:
           STATUS: ${{ steps.report.outputs.status }}
         run: |
           export TITLE="Stet: facts that need action"
-          # Only an issue that a workflow of this repository opened (the github-actions app), with exactly this title: anybody can open one with the same title.
-          num=$(gh issue list --app github-actions --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+          # Only an issue that a workflow of this repository opened (github-actions[bot]), with exactly this title: anybody can open one with the same title.
+          # From the issue list, not the search (gh issue list --app): the search can miss a new issue, and each run would open one more.
+          nums=$(gh api --paginate "repos/$GH_REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" --jq '.[] | select(.pull_request == null and .title == env.TITLE) | .number')
+          num="${nums##*$'\n'}" # the oldest one
           if [ "$STATUS" = "0" ]; then
             if [ -n "$num" ]; then gh issue close "$num" --comment "All facts are valid again."; fi
           elif [ -n "$num" ]; then
