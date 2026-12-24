@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, tellPerson, warn, type Shown } from "./show";
+import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, whole, type Shown } from "./show";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { attest, factText, sign, StetError, type AttestResult } from "./attest";
+import { attest, attestRisk, factText, sign, StetError, wasHighRisk, type AttestResult } from "./attest";
+import { tellPerson } from "./terminal";
 import { check, stats, type Finding } from "./check";
 import { ignoreKeys, ignoreLines, loadConfig, stetDir, writeDefaultConfig } from "./config";
 import { acceptLog, ensureKeys, readReceiptLines, readReceipts, receiptText, verifyLines, verifyReceipts, writeReceipt, factRef } from "./receipts";
@@ -473,13 +474,13 @@ function personOnly(cmd: string, flags: Flags, runs = str(flags, "agent")): void
  * What a person signs, before the key asks for a password or a touch: the whole text, then each point that the signature
  * covers. Nothing is cut: what the person did not see they did not sign.
  */
-function willSign(what: Shown, text: string | undefined, points: Record<string, unknown>): void {
+function willSign(what: Shown, text: string | undefined, points: Record<string, unknown>, warnings: string[] = []): void {
   const lines = Object.entries(points).filter(([, v]) => v !== undefined);
-  tellPerson(joined([...(text === undefined ? [] : [block(text)]), say`You sign ${what}${text === undefined ? "" : say` (${text.trimEnd().split("\n").length} lines, above)`}:`, ...lines.map(([k, v]) => say`  ${ours(k)}: ${v}`)], "\n"));
+  tellPerson(joined([...(text === undefined ? [] : [block(text)]), say`You sign ${what}${text === undefined ? "" : say` (${text.trimEnd().split("\n").length} lines, above)`}:`, ...lines.map(([k, v]) => say`  ${ours(k)}: ${whole(v)}`), ...warnings.map((w) => say`  warning: ${w}`)], "\n"));
 }
-/** The points of a fact that a signature covers, and what makes it public. */
-const factPoints = (file: string, fm: Record<string, unknown>, c: { risk?: string; source?: string; subject?: string; value?: string }, days: number) => ({
-  file, "high risk": c.risk === "high" ? "yes" : "no", source: c.source ?? "none", subject: c.subject, value: c.value, "on the web page": fm.public === true ? "yes, stet publish shows it to everyone" : undefined, valid: `${days} days`,
+/** The points of a fact that a signature covers. `public` is not one of them: somebody can still set it later. */
+const factPoints = (file: string, fm: Record<string, unknown>, c: { risk?: string; source?: string; subject?: string; value?: string; public?: boolean }, days: number) => ({
+  file, "high risk": c.risk === "high" ? "yes" : "no", source: c.source ?? "none", subject: c.subject, value: c.value, title: factMeta(fm)?.title, jsonld: factMeta(fm)?.jsonld && JSON.stringify(factMeta(fm)!.jsonld), "on the web page": c.public === true ? "yes, stet publish shows it to everyone" : undefined, valid: `${days} days`,
 });
 
 /**
@@ -813,7 +814,7 @@ async function main() {
           personOnly("stet attest with the key of a person", flags, "");
           const { fact, text } = readFactText(root, abs);
           if (text !== seen) fail("CHANGED", "the file changed while it was checked: look at the new text, then try again", flags);
-          const c = { risk: risk ?? old?.risk, source: str(flags, "source") ?? old?.source, subject: str(flags, "subject") ?? old?.subject, value: str(flags, "value") ?? old?.value };
+          const c = { ...old, risk: attestRisk(root, fact.path, askedPath(root, pos[0]!), risk, wasHighRisk(fact.frontmatter.stet, fact.cert)), source: str(flags, "source") ?? old?.source, subject: str(flags, "subject") ?? old?.subject, value: str(flags, "value") ?? old?.value };
           const ttl = loadConfig(root).ttl_days;
           willSign(say`this fact as ${by}, ${result}`, seen, factPoints(fact.path, fact.frontmatter, c, c.risk === "high" ? ttl.high : ttl.low));
         }
@@ -838,10 +839,9 @@ async function main() {
         const text = factMeta(now.frontmatter);
         const was = now.cert?.meta_sha256;
         const warnings = now.cert && was !== metaHash(text) ? [was ? "title or jsonld was changed after the last check: compare them with the source" : "the last check does not cover title or jsonld (they are new, or it was made before 0.24): compare them with the source"] : [];
-        if (text || warnings.length) warn(joined([say`${now.path}: you sign this too: ${JSON.stringify(text ?? {})}`, ...warnings.map((w) => say`warning: ${w}`)], "\n"));
         const listed = loadPeople(root)?.get(by!.toLowerCase());
         const ttl = loadConfig(root).ttl_days;
-        willSign(say`this fact as ${by}`, seen, factPoints(now.path, now.frontmatter, now.cert ?? {}, now.cert?.risk === "high" ? ttl.high : ttl.low));
+        willSign(say`this fact as ${by}`, seen, factPoints(now.path, now.frontmatter, now.cert ?? {}, now.cert?.risk === "high" ? ttl.high : ttl.low), warnings);
         const cert = sign(root, abs, by!, str(flags, "note"), await personSigner(flags, by!, listed === undefined ? [] : [listed]), seen);
         const f = readFact(root, abs);
         if (receipts) writeReceipt(root, { kind: "sign", agent: by!, tool: "sign", facts: [factRef(f)] });

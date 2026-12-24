@@ -3,13 +3,13 @@
 // valid only when its `signature` verifies with the key listed for `checked_by`.
 // Review changes to people.yml like code: adding a person there is what gives them the right to sign.
 import { command, failure, say, shellWord } from "./show";
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { policyHash, policyHashOf, policyProblem, stateDir, writePin } from "./anchor";
+import { policyHashOf, policyProblem, stateDir, writePin } from "./anchor";
 import { loadConfig, stetDir } from "./config";
 import { keyFingerprint, publicKeyAlg, publicPem, samePublicKey, sha, signWith, verifyWith, type SigningKey } from "./keys";
-import { refuseLinks, writeInside } from "./safefs";
+import { makeDir, refuseLinks, writeInside } from "./safefs";
 import { scan } from "./scan";
 import { today, type Certificate } from "./spec";
 import { releaseLock, takeLock } from "./witness";
@@ -114,21 +114,39 @@ interface Opened {
 function openPeople(root: string): Opened {
   const p = peoplePath(root);
   refuseLinks(root, p);
-  const policy = policyHash(root); // before the check: an edit after it is seen when the file is written
-  const changed = policyProblem(root);
-  if (changed) throw failure(changed);
+  // One reading: this text is checked against the pin, changed, and compared with the disk again before it is replaced.
   const text = existsSync(p) ? readFileSync(p, "utf8") : "";
+  const policy = policyHashOf(text, loadConfig(root));
+  const changed = policyProblem(root, policy);
+  if (changed) throw failure(changed);
   return { file: parsePeople(p, text), text, policy };
 }
 
-/** One change at a time, outside the folder: two at once would each write their own list, and a revoked key would come back. */
+/** One change at a time: two at once would each write their own list, and a revoked key would come back. */
 function changePeople<T>(root: string, change: (o: Opened) => T): T {
   const dir = join(stateDir(), "people-locks");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Both places before anything is written: else the file would change and its pin would not.
+  for (const d of [dir, join(stateDir(), "pins")])
+    try {
+      mkdirSync(d, { recursive: true, mode: d === dir ? 0o700 : undefined });
+      accessSync(d, constants.W_OK | constants.X_OK);
+    } catch (e) {
+      throw new Error(`Stet cannot write in the state folder ${stateDir()} (${(e as NodeJS.ErrnoException).code ?? "error"}), where it keeps the pin of this folder: nothing was changed. Run it as the user who owns that folder`);
+    }
   const lock = join(dir, `${sha(realpathSync.native(root)).slice(0, 32)}.lock`);
-  const mine = takeLock(lock, "another stet is changing the people of this folder now: nothing was written. Try again in a moment");
+  const busy = "another stet is changing the people of this folder now: nothing was written. Try again in a moment";
+  const mine = takeLock(lock, busy);
   try {
-    return change(openPeople(root));
+    // A second one in the folder, for a stet with another state folder. Whoever can write here can remove it, so it is not the only one.
+    const near = join(stetDir(root), "people.lock");
+    makeDir(root, stetDir(root));
+    refuseLinks(root, near);
+    const mineNear = takeLock(near, `${busy}. If that lasts, look who made ${near}`);
+    try {
+      return change(openPeople(root));
+    } finally {
+      releaseLock(near, mineNear);
+    }
   } finally {
     releaseLock(lock, mine);
   }
@@ -149,6 +167,8 @@ function savePeople(root: string, o: Opened): string {
   writeInside(root, p, text);
   cache.delete(p);
   writePin(root, policyHashOf(text, cfg));
+  // A program that is not Stet knows no lock.
+  if (!existsSync(p) || readFileSync(p, "utf8") !== text) throw new Error("another program wrote .stet/people.yml at the same moment, so this change is not in the file. Stet serves nothing until a person has looked at the file and run stet pin. Then run this command again");
   return p;
 }
 

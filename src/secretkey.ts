@@ -5,9 +5,10 @@
 // The password comes from the terminal only: never from an argument, the environment or stdin, where others can see it.
 import { createCipheriv, createDecipheriv, createPrivateKey, createPublicKey, randomBytes, scryptSync } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync, writeSync } from "node:fs";
+import { closeSync, openSync, readSync, writeSync } from "node:fs";
 import { LOCKED_BEGIN as BEGIN } from "./keys";
-import { say, tellPerson } from "./show";
+import { say } from "./show";
+import { stty as findStty, tellPerson, TTY } from "./terminal";
 
 const END = "-----END STET ENCRYPTED PRIVATE KEY-----";
 const KDF = { name: "scrypt", N: 131_072, r: 8, p: 1 } as const;
@@ -75,12 +76,9 @@ export function unlockKey(text: string, password: string): string {
   }
 }
 
-const TTY = "/dev/tty";
-const STTY = ["/bin/stty", "/usr/bin/stty"];
-
 /** True when a person can be asked: there is a terminal, and it can hide what is typed. */
 export function canAsk(): boolean {
-  if (process.platform === "win32" || !STTY.some((p) => existsSync(p))) return false;
+  if (!findStty()) return false;
   try {
     closeSync(openSync(TTY, "r+"));
     return true;
@@ -91,8 +89,8 @@ export function canAsk(): boolean {
 
 /** Ask on the terminal, without showing the answer. Stdin may be a pipe with something else in it. */
 export function askPassword(prompt: string): string {
-  const stty = STTY.find((p) => existsSync(p));
-  if (process.platform === "win32" || !stty) throw new Error("Stet cannot ask for a password on this system: give the open key on stdin (--key -), or sign with --sign-cmd");
+  const stty = findStty();
+  if (!stty) throw new Error("Stet cannot ask for a password on this system: give the open key on stdin (--key -), or sign with --sign-cmd");
   let tty: number;
   try {
     tty = openSync(TTY, "r+");

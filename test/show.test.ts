@@ -539,7 +539,7 @@ test("only show.ts and termstate.ts write to the terminal, and a value in a prin
   // Sentences about a command, or HTML: nobody pastes these.
   const NOT_COPIED = new Set(["ocsf.ts operation", "audit.ts gatewayCount(r.signed_by)", "gateway.ts stop", "act.ts REPAIR", "registry.ts esc(cert.serial)", 'registry.ts esc(shellFlag("registry", registryUrl) ?? "--registry <url>")']);
   // The question for a password goes to the terminal itself, past stdout and stderr. Its text is words of Stet and a fingerprint.
-  const ASKS = new Set(['secretkey.ts "/dev/tty"']);
+  const ASKS = new Set(['terminal.ts "/dev/tty"']);
   const writes: string[] = [];
   const commands: string[] = [];
   const cut: string[] = [];

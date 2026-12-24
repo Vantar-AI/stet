@@ -166,13 +166,13 @@ test("G5-004: stet sign shows title and jsonld before it signs, and warns when t
   check("p.md", "high");
   let r = cli();
   expect([r.out.ok, r.out.warnings]).toEqual([true, undefined]);
-  expect(r.err).toContain('p.md: you sign this too: {"title":"Pro plan"');
+  expect(r.err).toMatch(/title: Pro plan\n.*jsonld: \{"@type":"Offer","price":49/);
   expect(r.err).not.toContain("warning");
   check("p.md");
   edit("p.md", "price: 49.00", "price: 4.90");
   r = cli();
   expect(r.out.warnings).toEqual([expect.stringContaining("changed after the last check")]);
-  expect(r.err).toMatch(/you sign this too: .*4\.9.*\nwarning: title or jsonld was changed/);
+  expect(r.err).toMatch(/jsonld: .*4\.9[\s\S]*\n.*warning: title or jsonld was changed/);
   // An agent with an older Stet stored no hash.
   check("p.md");
   writeFileSync(at("p.md"), text("p.md").replace(/^  meta_\w+:.*\n/gm, ""));

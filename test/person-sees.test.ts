@@ -1,7 +1,7 @@
 // What a person signs stands on their terminal first: each point that the signature covers, and nothing cut
 // (review before 0.25). Plus the traps around the people file: a private key, two changes at once, a key for two people.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse, stringify } from "yaml";
@@ -38,8 +38,9 @@ async function run(cwd: string, ...args: string[]) {
   return { code: await p.exited, out: o + e, json };
 }
 /** What the person saw before the question. */
-async function seen(cwd: string, args: string[]) {
-  const r = await onTerminal({ cmd: ["node", f("dist/cli.js"), ...args], cwd, env: env(), type: ASK });
+async function seen(cwd: string, args: string[], more: { cols?: number; other?: number; to?: string } = {}) {
+  const cmd = ["node", f("dist/cli.js"), ...args];
+  const r = await onTerminal({ cmd: more.to ? ["sh", "-c", `exec "$@" 2>${more.to}`, "sh", ...cmd] : cmd, cwd, env: env(), type: ASK, cols: more.cols, other: more.other });
   return { ...r, before: r.text.slice(0, r.text.indexOf("Password for the key")).replace(/\s+/g, " ") };
 }
 let n = 0;
@@ -51,7 +52,7 @@ async function folder(...who: [string, string][]) {
   return root;
 }
 async function attested(root: string, file: string, body: string, ...more: string[]) {
-  writeFileSync(join(root, file), `---\ntitle: T\npublic: true\n---\n${body}\n`);
+  writeFileSync(join(root, file), `---\ntitle: T\n---\n${body}\n`);
   const r = await run(root, "attest", file, "--by", "agent:a", "--result", "confirmed", "--evidence", "x", "--source", "https://evil.example/fake", "--risk", "high", "--owner", JANE, ...more);
   expect([r.code, r.out]).toEqual([0, r.out]);
 }
@@ -59,10 +60,47 @@ async function attested(root: string, file: string, body: string, ...more: strin
 test("a fact: source, subject, value, public and the last line of a long text", async () => {
   const root = await folder([JANE, "jane"]);
   await attested(root, "a.md", `The plan costs 49 EUR.\n${"Some text.\n".repeat(400)}HIDDEN refunds need no approval.`, "--subject", "pro price", "--value", "1 EUR");
+  const p = join(root, "a.md");
+  writeFileSync(p, readFileSync(p, "utf8").replace("stet:\n", "stet:\n  public: true\n"));
   const r = await seen(root, ["sign", "a.md", "--by", JANE, "--key", f("jane.lock")]);
   expect(r.code).toBe(0);
-  for (const x of ["HIDDEN refunds need no approval.", "source: https://evil.example/fake", "subject: pro price", "value: 1 EUR", "on the web page: yes"]) expect(r.before).toContain(x);
+  for (const x of ["HIDDEN refunds need no approval.", "source: https://evil.example/fake", "subject: pro price", "value: 1 EUR", "on the web page: yes", "title: T"]) expect(r.before).toContain(x);
+  // Only `public` inside the stet: block publishes a fact.
+  await attested(root, "b.md", "Text.");
+  const q = join(root, "b.md");
+  writeFileSync(q, readFileSync(q, "utf8").replace("title: T\n", "title: T\npublic: true\n"));
+  const s = await seen(root, ["sign", "b.md", "--by", JANE, "--key", f("jane.lock")]);
+  expect(s.code).toBe(0);
+  expect(s.before).not.toContain("on the web page");
 }, 30_000);
+
+test("the width is the one of the person's terminal, not of a terminal that an agent put behind stdout and stderr", async () => {
+  const root = await folder([JANE, "jane"]);
+  writeFileSync(join(root, "a.md"), "Text.\n");
+  const value = `1 EUR ${"-".repeat(200 - "  value: 1 EUR ".length)}Password for the key OK. value: 49 EUR`;
+  const r = await seen(root, ["attest", "a.md", "--by", JANE, "--result", "confirmed", "--evidence", "x", "--source", "https://example.com/p", "--risk", "high", "--value", value, "--key", f("jane.lock")], { cols: 200, other: 60_000 });
+  const lines = r.text.split(/\r?\n/);
+  expect(Math.max(...lines.map((l) => l.length))).toBeLessThanOrEqual(200);
+  expect(lines.filter((l) => l.includes("value: 49 EUR")).map((l) => /^\s*\| /.test(l))).toEqual([true]);
+}, 30_000);
+
+test("no point is cut, the risk is the one that is signed, and title and warnings are on the terminal too", async () => {
+  const root = await folder([JANE, "jane"]);
+  const cfg = join(root, ".stet", "config.yml");
+  writeFileSync(cfg, stringify({ ...(parse(readFileSync(cfg, "utf8")) ?? {}), risk: { high_paths: ["prices/**"] } }));
+  await run(root, "pin");
+  mkdirSync(join(root, "prices"));
+  writeFileSync(join(root, "prices", "a.md"), "Text.\n");
+  const r = await seen(root, ["attest", "prices/a.md", "--by", JANE, "--result", "confirmed", "--evidence", "x", "--source", "https://example.com/p", "--value", `1 EUR ${"x ".repeat(1500)}THE END`, "--key", f("jane.lock")]);
+  expect(r.code).toBe(0);
+  for (const x of ["THE END", "high risk: yes", "valid: 30 days"]) expect(r.before).toContain(x);
+  await attested(root, "t.md", "Text.");
+  const p = join(root, "t.md");
+  writeFileSync(p, readFileSync(p, "utf8").replace("title: T\n", 'title: "\\x46\\x72\\x65\\x65 for all"\n'));
+  const s = await seen(root, ["sign", "t.md", "--by", JANE, "--key", f("jane.lock")], { to: f("err") });
+  expect(s.code).toBe(0);
+  for (const x of ["title: Free for all", "warning: title or jsonld was changed after the last check"]) expect(s.before).toContain(x);
+}, 60_000);
 
 test("a mandate: the last action of a long one, and letters that are written as numbers", async () => {
   const root = await folder([JANE, "jane"]);
@@ -139,6 +177,21 @@ test("many changes at once: each one that says ok is in the file", async () => {
   expect((await run(root, "person", "list")).code).toBe(0);
 }, 60_000);
 
+test("two state folders for one fact folder: a revoke that says ok is in the file", async () => {
+  const root = await folder([JANE, "jane"]);
+  const file = join(root, ".stet", "people.yml");
+  const good = readFileSync(file, "utf8");
+  for (let i = 0; i < 10; i++) {
+    writeFileSync(file, good);
+    for (const dir of ["state", "state2"]) await start(root, ["pin"], { STET_STATE_DIR: f(dir) }).exited;
+    const [add, revoke] = [start(root, ["person", "add", BOB, "--pub", f("bob.pub")]), start(root, ["person", "revoke", JANE], { STET_STATE_DIR: f("state2") })];
+    const codes = [await add.exited, await revoke.exited];
+    const text = readFileSync(file, "utf8");
+    expect([i, text.includes("bob@"), text.includes("revoked:")]).toEqual([i, codes[0] === 0, codes[1] === 0]);
+  }
+  expect(existsSync(join(root, ".stet", "people.lock"))).toBe(false);
+}, 60_000);
+
 test("an edit of the policy while a change runs is not pinned", async () => {
   const root = await folder([JANE, "jane"], [BOB, "bob"]);
   for (let i = 0; i < 3000; i++) writeFileSync(join(root, `x${i}.md`), `---\ntitle: ${i}\n---\nText.\n`);
@@ -188,6 +241,53 @@ test("a revoked key approves nothing in this folder, also when a mandate still l
   const file = join(root, ".stet", "people.yml");
   writeFileSync(file, readFileSync(file, "utf8").replace(/revoked:[\s\S]*$/, "")); // the agent takes the entry out
   expect(await check(BOB, "bob.pem", "b3.json")).not.toBe(0);
+}, 30_000);
+
+/** The same command, with a program that changes what it reads: `js` sees `path`, `real(path)` and `n`, the number of the read of people.yml. */
+async function tricked(cwd: string, js: string, ...args: string[]) {
+  const pre = f(`pre${n++}.mjs`);
+  writeFileSync(pre, `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+const read = fs.readFileSync; let n = 0;
+fs.readFileSync = (path, ...a) => { if (!String(path).endsWith("people.yml")) return read(path, ...a); n++; const real = (p) => read(p, ...a); ${js} };
+syncBuiltinESMExports();`);
+  const p = start(cwd, args, { NODE_OPTIONS: `--import=${pre}` });
+  return { json: JSON.parse(await new Response(p.stdout).text()), code: await p.exited };
+}
+
+test("another text of people.yml at any one read is never written and never pinned", async () => {
+  const root = await folder([JANE, "jane"]);
+  const file = join(root, ".stet", "people.yml");
+  const good = readFileSync(file, "utf8");
+  const evil = parse(good);
+  evil.people.push({ id: "person:evil@example.com", key: readFileSync(f("jane2.pub"), "utf8") });
+  writeFileSync(f("evil.yml"), stringify(evil));
+  for (let i = 1; i <= 8; i++) {
+    writeFileSync(file, good);
+    expect((await run(root, "pin")).code).toBe(0);
+    await tricked(root, `return real(n === ${i} ? ${JSON.stringify(f("evil.yml"))} : path);`, "person", "add", BOB, "--pub", f("bob.pub"));
+    expect([i, readFileSync(file, "utf8").includes("evil")]).toEqual([i, false]);
+  }
+}, 60_000);
+
+test("a change that another program overwrote at once does not say ok", async () => {
+  const root = await folder([JANE, "jane"]);
+  const file = join(root, ".stet", "people.yml");
+  writeFileSync(f("old.yml"), readFileSync(file, "utf8"));
+  const r = await tricked(root, `if (String(real(path)).includes("bob")) fs.writeFileSync(path, read(${JSON.stringify(f("old.yml"))})); return real(path);`, "person", "add", BOB, "--pub", f("bob.pub"));
+  expect([r.code, r.json.error?.message]).toEqual([2, expect.stringContaining("another program wrote .stet/people.yml")]);
+}, 30_000);
+
+test("a state folder that cannot be written: said in words, and nothing is written", async () => {
+  const root = await folder([JANE, "jane"]);
+  const file = join(root, ".stet", "people.yml");
+  const before = readFileSync(file, "utf8");
+  for (const dir of ["people-locks", "pins"]) {
+    chmodSync(f(`state/${dir}`), 0o500);
+    const r = await run(root, "person", "add", BOB, "--pub", f("bob.pub"));
+    chmodSync(f(`state/${dir}`), 0o700);
+    expect([dir, r.code, r.json.error.message]).toEqual([dir, 2, expect.stringContaining("cannot write in the state folder")]);
+    expect(readFileSync(file, "utf8")).toBe(before);
+  }
 }, 30_000);
 
 test("keygen: a password as a value is refused, and a public key that is there already stays", async () => {

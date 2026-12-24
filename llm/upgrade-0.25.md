@@ -49,8 +49,12 @@ Run the last one in your own fact folder.
 | `this is a private key` for `--pub` | 0.24 wrote it into `.stet/people.yml` | Give `person.pub.pem` |
 | `has the private key of … in it`, and nothing is served | Such an entry is in `.stet/people.yml`. Whoever read the file can sign as that person | A person takes the entry out, runs `stet pin`, and lists a new key |
 | `this is the key of person:…` | One key stands for one person | Each person makes a key of their own |
-| `stet act approve` is `PERSON_ONLY` | `STET_AGENT` is set in this shell, so an agent runs it | The person runs it in a shell without `STET_AGENT` |
+| `this is the key of person:…` for the same person with a new address | The key stays with the old name, also after `stet person leave` | The person makes a new key for the new address |
+| `stet act approve`, or `stet attest` with `--key`, is `PERSON_ONLY` | `STET_AGENT` is set in this shell, so an agent runs it | The person runs it in a shell without `STET_AGENT`. An agent attests without `--key` |
 | More text before a signature | Stet shows all that the signature covers, on the terminal | Read it. That is what the person signs |
+| The whole text, also the arguments of a call, in the log of a CI job | `stet sign`, `stet mandate sign` and `stet act approve` write it to stderr when there is no terminal | Keep these logs private, or send stderr to a file that you delete |
+| A running gateway refuses each approval with `policy_changed` | `.stet/people.yml` or `.stet/config.yml` changed since the last pin, or was deleted. 0.24 still accepted the approvals of a mandate | A person looks at the change and runs `stet pin` |
+| `Stet cannot write in the state folder` | The commands that change people keep their pin there | Run them as the user who owns that folder |
 | `there is no terminal to ask on` | The key has a password, and a script runs the command | A person runs it in a terminal, or the script uses `--sign-cmd` |
 | Another machine with 0.24 shows `bad_signer` for a fact of a person who left | 0.24 does not know the list of former keys. It refuses more, never less | Update that machine |
 

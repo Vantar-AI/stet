@@ -162,6 +162,19 @@ describe("a stolen key", () => {
 });
 
 describe("the file", () => {
+  test("a mandate that the caller holds (the gateway): no approval counts when people.yml with the revoked key is gone", () => {
+    const m = join(dir, "m.json");
+    writeFileSync(m, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:example.com/x", actions: ["pay"], approvers: [{ id: BOB, key: readFileSync(pub("bob"), "utf8") }] }));
+    const js = `const { approversFor, mandateFromBytes } = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "act.ts"))});
+      const doc = mandateFromBytes(require("node:fs").readFileSync(${JSON.stringify(m)}), "m");
+      try { console.log(approversFor(${JSON.stringify(root)}, { doc, path: "m" }).approvers.length) } catch (e) { console.log(e.message) }`;
+    const approvers = () => Bun.spawnSync([process.execPath, "-e", js], { cwd: dir, env: { ...process.env, HOME: join(dir, "home"), STET_STATE_DIR: join(dir, "state"), STET_TEST: "1" } }).stdout.toString();
+    expect(approvers()).toBe("1\n");
+    ok("person", "revoke", BOB);
+    expect(approvers()).toBe("0\n");
+    rmSync(people());
+    expect(approvers()).toContain("policy_changed");
+  });
   test("an entry in former by hand needs a new pin, and a broken one serves nothing", () => {
     change("person", "leave", JANE);
     const good = readFileSync(people(), "utf8");

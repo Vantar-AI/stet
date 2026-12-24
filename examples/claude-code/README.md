@@ -24,6 +24,16 @@ We tried to run a forbidden command in a container, with Claude Code 2.1.358 on 
 
 What did not help the user: `disableAllHooks` in the user settings or in `--settings`, `--dangerously-skip-permissions`, `--bare`, a hook of their own that answers "allow", their own `STET_MANDATE`, a changed date for Stet (`STET_TODAY`), another `HOME`, no `stet` on the computer, and a second call next to an allowed one.
 
+## Settings of Stet that do not reach it here
+
+The hook gives `stet` only `HOME`, `PATH` and `STET_STOP`. So these settings have **no effect** in this setup, also when they are in `"env"` of `managed-settings.json`:
+
+| Setting | What holds instead |
+|---|---|
+| `STET_REQUIRE_MANDATE_SIGNATURE` | The mandate is a file of root in the command, and users cannot change it. Its signature is not required. Sign it, and check it before you install it: `stet mandate verify` |
+| `STET_POLICY_SHA256`, `STET_REQUIRE_PIN` | They protect the list of people who sign, and here nobody signs: an `ask` is a click. For signed approvals use `stet gateway`, and set them there |
+| `STET_STATE_DIR` | Always the state folder in the home of the user |
+
 ## Limits
 
 - It holds the agent, not a person with full rights on the computer. Whoever may become root can remove it. Whoever starts another program than Claude Code is not checked.

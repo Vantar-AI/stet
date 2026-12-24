@@ -205,6 +205,8 @@ Title and `jsonld` (since 0.24): they stand in the frontmatter, outside `content
 
 `stet publish` names each such fact under `meta`, with the command that repairs it (`stet sign` or `stet attest`). `stet sign` shows the title and the `jsonld` before it signs them, with a warning when they are not what the last check covers.
 
+`public` is not part of any signature. `stet sign` says when it is set, but whoever can write in the folder can set it later, and then `stet publish` publishes the signed fact. Review a change of `public` like code, and look at the list that `stet publish` prints.
+
 ## Keeping certificates fresh
 
 A certificate needs a new check when one of these happens. Stet notices each one:

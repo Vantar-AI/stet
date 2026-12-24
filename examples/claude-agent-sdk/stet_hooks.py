@@ -171,7 +171,11 @@ class StetGuard:
         # The person said yes, so the person runs this command, also when STET_AGENT names the agent of this program.
         code, out, err = await self._run(args, by)
         if code != 0:
-            raise RuntimeError(f"stet act approve failed: {(err or out).strip()}")
+            try:
+                why = json.loads(out)["error"]["message"]  # stderr has the text that the person was shown
+            except (ValueError, KeyError, TypeError):
+                why = (err or out).strip()
+            raise RuntimeError(f"stet act approve failed: {why}")
         return json.loads(out)
 
     async def record(self, action: str, tool_input: Dict[str, Any], decision: str, outcome: str,

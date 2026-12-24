@@ -14,7 +14,7 @@ import { AMOUNT_RE, CURRENCY_RE, bounded, MAX_NAME } from "./bounds";
 import { command, failure, message, ours, said, say, shellFlag, warn, type Shown } from "./show";
 import { compareDecimal } from "./deal";
 import { keyFingerprint, publicPemOf, sha } from "./keys";
-import { loadPeople, loadPeopleFile, peoplePath } from "./people";
+import { loadPeople, loadPeopleFile } from "./people";
 import { mandateSigProblem } from "./mandatesig";
 import { giveBackNonce, nonceDirs, takeNonce } from "./nonces";
 import { checkedLog, lastLine, PLAIN_AMOUNT, publicKeyPem, readReceipts, withReceiptLock, writeReceipt, type DrillRecord, type Receipt, tsMs } from "./receipts";
@@ -544,10 +544,8 @@ export function approversFor(root: string, mandateFile?: MandateRef): { approver
     if (!doc.approvers) throw new Error(`cannot check the approval: ${path} lists no approvers`);
     // Since 0.25: a key that this folder revoked approves nothing here, also while an old mandate still lists it.
     const dead = new Set((loadPeopleFile(root)?.revoked ?? []).map((x) => x.key_sha256));
-    if (existsSync(peoplePath(root))) {
-      const changed = policyProblem(root); // else an edit takes the key out of the list again
-      if (changed) throw failure(say`cannot check the approval: ${changed}`);
-    }
+    const changed = policyProblem(root); // else an edit takes the key out of the list again, or the whole file is gone
+    if (changed) throw failure(say`cannot check the approval: ${changed}`);
     return { approvers: doc.approvers.filter((x) => !dead.has(keyFingerprint(x.key))), from: path, mandate: doc };
   }
   const changed = policyProblem(root);
