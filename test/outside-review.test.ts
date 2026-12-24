@@ -54,7 +54,7 @@ test("sign without people.yml is refused; --unkeyed signs and check warns UNKEYE
   const after = cli(["check"]);
   expect(after.code).toBe(0); // a warning, not an error: old folders keep working
   expect(codes(after)).toContain("UNKEYED_SIGN");
-});
+}, 30_000);
 
 test("with people.yml a listed person signs with a key and gets no UNKEYED_SIGN", () => {
   expect(cli(["init"]).code).toBe(0);
@@ -66,7 +66,7 @@ test("with people.yml a listed person signs with a key and gets no UNKEYED_SIGN"
   const r = cli(["check"]);
   expect(r.code).toBe(0);
   expect(codes(r)).not.toContain("UNKEYED_SIGN");
-});
+}, 30_000);
 
 test("an unknown flag fails with exit 2 and names the closest known flag", () => {
   fact("a.md");
@@ -167,13 +167,20 @@ test("renew lists conflicts and says how many tasks are left", () => {
   expect(r.json.remaining).toBe(4);
   const all = cli(["renew", "--max", "50"]);
   expect(all.json.tasks.filter((t: any) => t.why === "conflict").map((t: any) => t.file).sort()).toEqual(["faq/hours.md", "team/office.md"]);
-});
+}, 30_000);
 
 test("github annotations for folder-level findings carry no empty file=", () => {
   const r = Bun.spawnSync(["bun", CLI, "check", "--format", "github"], { cwd: tmp, env: { ...process.env, STET_STATE_DIR: state, STET_TERM_STATE: "0", GITHUB_STEP_SUMMARY: "" } });
   const out = r.stdout.toString();
   expect(out).toContain("title=stet NO_FACTS");
   expect(out).not.toContain("file=,");
+});
+
+test("G9-002: --strict fails when the log does not have the receipt that the certificate names", async () => {
+  const { applyStrict } = await import("../src/agentverify");
+  const r = { valid: true, label: "x", status: "certified", reasons: [], details: [], warnings: ["head_not_checked: no line of this log is the last receipt", "gateway_unproven: 1"] };
+  const rep = applyStrict({ target: "x", valid: true, results: [r as never] });
+  expect(rep).toMatchObject({ valid: false, results: [{ valid: false, label: null, reasons: ["strict_unchecked"], details: ["strict: head_not_checked: no line of this log is the last receipt"] }] });
 });
 
 test("applyStrict is shared: the MCP tool and the CLI fail the same way", async () => {

@@ -138,7 +138,7 @@
                       "ucode"
                     ],
                     "additionalProperties": false,
-                    "description": "Oldest accepted REPORTED_TCB, per component. Strongly recommended: without it, issue and renew print a warning and the log line records min_tcb: none.",
+                    "description": "Oldest accepted firmware, per component. Since 0.24 it holds for REPORTED_TCB, COMMITTED_TCB and LAUNCH_TCB. Strongly recommended: without it, issue and renew print a warning and the log line records min_tcb: none.",
                     "properties": {
                       "bl": {
                         "type": "integer",
@@ -161,6 +161,10 @@
                         "maximum": 255
                       }
                     }
+                  },
+                  "allow_live_update": {
+                    "type": "boolean",
+                    "description": "Since 0.24, with min_tcb: accept a guest that started on firmware below min_tcb and was moved to newer firmware while it ran. LAUNCH_TCB is then not compared, and the log line records launch_tcb: not_checked. Default false."
                   },
                   "allow_debug": {
                     "type": "boolean",

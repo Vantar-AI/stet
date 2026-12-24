@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "agent": "agent:seller.example/bot",
+  "type": "stet-deal-accept-cancel",
+  "deal_sha256": "ac4828efa1822fc104528b50042f3eac3917b691cf837ad508af78b836075cab",
+  "cancel_sha256": "c36527cc6c95de51f91f1afb1a6a1f5dd74050b2260958bb002392bbaa7e56e8",
+  "ts": "2026-12-06T10:00:00.000Z",
+  "sig": "oz6E0Tb0SW4XIYyQMn29aFLJukNpQ+rXbYTV+51SepARQVpC/zrziiws/848SmuGjI2GWLyH9ynNx4ECjNj9CA=="
+}

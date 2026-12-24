@@ -1,13 +1,12 @@
 // The on-behalf check (RECEIPTS.md, "On behalf of another agent", since 0.15), shared by stet act check and
 // stet gateway. Runs after the caller's own mandate decision and can only make it stricter.
 // SECURITY CODE: fail closed. Every unknown state (no policy, no certificate, bad signature, used nonce) denies.
-import { mkdirSync, writeFileSync, unlinkSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { decide, spentTodayFor, type Decision, type MandateDoc, summaryAsMandate } from "./act";
+import { decide, todaySpend, withNote, type DaySums, type Decision, type MandateDoc, summaryAsMandate } from "./act";
 import { AGENT_ID_RE, type AgentCert } from "./agentcert";
 import { stetDir } from "./config";
 import { certStatus, type CertStatusOptions } from "./killswitch";
 import { modeFor, requestProblems, type ActionMode, type OnBehalfPolicy, type OnBehalfRequest } from "./onbehalf";
+import { giveBackNonce, takeNonce } from "./nonces";
 import { readReceipts } from "./receipts";
 import { today } from "./spec";
 
@@ -22,8 +21,11 @@ export interface OnBehalfInput {
   args_sha256?: string;
   args?: Record<string, unknown>; // the call's arguments, for the requester's arg_rules in mode both (since 0.15)
   allowedArgs?: string[]; // stet gateway: tool_map allowed_args, allowed without a rule
+  unread?: string; // since 0.24, stet act check: why nobody could look for money names in the arguments
+  money?: string; // since 0.24, a call with no amount: the argument that looks like money (gateway.ts, moneyArg)
   executor_key_sha256?: string; // the key that signs this call's receipt (folder key, or the gateway key)
   at?: string; // ISO time of the check; default now
+  sums?: DaySums; // stet gateway: what it counted today itself
 }
 
 /** Why a call for another agent is denied (also the stet gateway reason). */
@@ -37,21 +39,16 @@ export interface OnBehalfResult {
   signed?: boolean; // a valid requester signature was checked
   nonce?: string; // the request's nonce, to reserve when the call runs (reserveRequest)
   requester_cert?: { serial?: string; level?: string; why: string };
+  /** Since 0.24, mode both: the requester's mandate, for reserveSpend. Not for output. */
+  requester_mandate?: MandateDoc;
+  /** Since 0.24: how to recover a status cache, for the person who runs the folder. For the log, never for the agent. */
+  operator_hint?: string;
 }
 
 /** The mandate's on_behalf policy, or undefined (no requester concept). */
 export function policyOf(m: MandateDoc): OnBehalfPolicy | undefined {
   return m.on_behalf === undefined ? undefined : { on_behalf: m.on_behalf, on_behalf_actions: m.on_behalf_actions, on_behalf_requires_signature: m.on_behalf_requires_signature };
 }
-
-/**
- * Where a request's nonce is reserved: .stet/on-behalf/ in the folder, or <STET_NONCE_DIR>/on-behalf/ (since 0.15,
- * --nonce-dir) when replicas or gateways of one agent share one store (O_EXCL files work on a shared filesystem).
- */
-export const onBehalfDir = (root: string) => {
-  const shared = process.env.STET_NONCE_DIR?.trim();
-  return shared ? join(resolve(shared), "on-behalf") : join(stetDir(root), "on-behalf");
-};
 
 /**
  * True when a receipt of a call that ran (not blocked) already carries a request with this nonce. A blocked call keeps
@@ -62,28 +59,13 @@ export function requestUsed(root: string, nonce: string): boolean {
 }
 
 /**
- * Reserve a request's nonce for one call (an O_EXCL file in .stet/on-behalf/). Call it only when the call will run,
+ * Reserve a request's nonce for one call (nonces.ts). Call it only when the call will run,
  * so a request whose call waits for an approval can be used once the approval is there. False: used before.
  */
-export function reserveRequest(root: string, nonce: string, info: object): boolean {
-  if (!/^[0-9a-f]{32}$/.test(nonce) || requestUsed(root, nonce)) return false;
-  mkdirSync(onBehalfDir(root), { recursive: true });
-  try {
-    writeFileSync(join(onBehalfDir(root), nonce), JSON.stringify({ nonce, reserved_at: new Date().toISOString(), ...info }) + "\n", { flag: "wx" });
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw e;
-  }
-}
+export const reserveRequest = (root: string, nonce: string, info: object): boolean => !requestUsed(root, nonce) && takeNonce(root, "on-behalf", nonce, info);
 
 /** Give a reserved request back, when the call will not run after all (no approval could be reserved). */
-export function releaseRequest(root: string, nonce: string): void {
-  if (!/^[0-9a-f]{32}$/.test(nonce)) return;
-  try {
-    unlinkSync(join(onBehalfDir(root), nonce));
-  } catch {}
-}
+export const releaseRequest = (root: string, nonce: string): void => giveBackNonce(root, "on-behalf", nonce);
 
 /**
  * Is this call allowed for `requester` under the caller's mandate `m`? Does not reserve the nonce.
@@ -111,7 +93,7 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     code = "requester_cert_invalid";
     const s = await certStatus(root, i.forCert ?? i.requester, { ...status, peer: i.requester });
     certInfo = { serial: s.serial, level: s.level, why: s.why };
-    if (!s.ok || !s.cert) return deny(`the requester's certificate is not good: ${s.why}`, { mode, requester_cert: certInfo });
+    if (!s.ok || !s.cert) return deny(`the requester's certificate is not good: ${s.why}`, { mode, requester_cert: certInfo, ...(s.operator_hint ? { operator_hint: s.operator_hint } : {}) });
     cert = s.cert;
   }
   code = "requester_unsigned";
@@ -125,24 +107,32 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     signed = true;
   }
   code = "requester_not_allowed";
+  let peer: MandateDoc | undefined;
   if (both) {
     const sum = cert!.mandate?.summary;
     if (!sum || !Array.isArray(sum.actions)) return deny("the requester's certificate has no stet-mandate summary: its mandate cannot be checked", { mode, requester_cert: certInfo });
     // The requester's daily sum: calls made for it in this folder. What it spent itself or through other helpers is in
     // other logs and is not seen here.
-    const spent = i.amount !== undefined ? spentTodayFor(root, i.requester, i.action, i.currency) : "0";
     let doc: ReturnType<typeof summaryAsMandate>;
     try {
       doc = summaryAsMandate(sum);
     } catch (e) {
       return deny(`the requester's mandate cannot be read: ${(e as Error).message}`, { mode, requester_cert: certInfo });
     }
+    const { spent, cut, note } = todaySpend(root, doc, i, i.requester, i.sums);
     // The requester's argument rules apply to the same arguments (no arguments: an action with rules denies).
-    const d: { decision: Decision; why: string } = decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs }, today(), spent, true);
+    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs }, today(), spent, true), note);
+    peer = doc;
+    // The requester's threshold and limits need an amount. This agent's tool_map says nothing to the requester, so a
+    // money-like argument that nobody read as the amount is a deny here, also for a mapped tool.
+    if (!doc.actions.includes(i.action)) return deny(`the requester's mandate does not allow it: ${d.why}`, { mode, requester_cert: certInfo }); // before a hint on arguments
+    if (i.amount === undefined && i.unread !== undefined && (doc.human_approval_over !== undefined || doc.limits?.length)) return deny(`${i.unread}, so nobody could look for an amount in them, and the mandate of ${i.requester} limits money: pass the arguments as a JSON object (--args-file, or --args '{}' when the call has none), or --amount and --currency`, { mode, requester_cert: certInfo });
+    if (i.amount === undefined && i.money !== undefined && (doc.human_approval_over !== undefined || doc.limits?.length)) return deny(`${i.money === "" ? "the arguments are too deep or too large to check for money names" : `argument ${JSON.stringify(i.money)} looks like money, but the call names no amount`}, and the mandate of ${i.requester} limits money: map the tool with amount_arg and currency_arg (stet act check: pass --amount and --currency)`, { mode, requester_cert: certInfo });
     if (d.decision === "deny") return deny(`the requester's mandate does not allow it: ${d.why}`, { mode, requester_cert: certInfo });
+    if (cut) return deny(cut, { mode, requester_cert: certInfo });
     // The requester's approvers cannot sign here: its own process must get the approval and make the call itself.
     if (d.decision === "ask") return deny(`the requester's mandate needs a person's approval (${d.why}): the requester must get it and make the call itself`, { mode, requester_cert: certInfo });
   }
   const why = both ? `allowed by this agent's mandate and by the mandate of ${i.requester}` : `on behalf of ${i.requester}, checked against this agent's own mandate`;
-  return { ok: true, why: `${why}${signed ? " (signed request)" : " (the requester is only claimed: no signed request)"}`, mode, signed, ...(nonce ? { nonce } : {}), ...(certInfo ? { requester_cert: certInfo } : {}) };
+  return { ok: true, why: `${why}${signed ? " (signed request)" : " (the requester is only claimed: no signed request)"}`, mode, signed, ...(nonce ? { nonce } : {}), ...(certInfo ? { requester_cert: certInfo } : {}), ...(peer ? { requester_mandate: peer } : {}) };
 }

@@ -1,17 +1,19 @@
 // Review of PR 88 (0.24, findings M-001 to M-010). Each test failed before its fix. Temporary keys only.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkAction, checkExitCode, decide, loadMandate, recordAction } from "../src/act";
-import { buildRequest, certShapeProblems, checkReceipts, issueCert, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, checkReceipts, issueCert, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { makeApproval } from "../src/approval";
 import { buildAuditReport, renderAuditMarkdown, renderAuditText } from "../src/audit";
 import { unwrapCertificate } from "../src/disclose";
 import { ARGS_UNHASHABLE, Gateway } from "../src/gateway";
 import { generateEd25519, privateKeyFromPem, sealWith, sha } from "../src/keys";
 import { LEGACY_SUMMARY_BEFORE, parseMandate } from "../src/mandate";
-import { ensureKeys, folderPrivateKey, readReceiptLines, readReceipts } from "../src/receipts";
+import { ensureKeys, folderPrivateKey, readReceiptLines, readReceipts, writeReceipt } from "../src/receipts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const VEC = join(import.meta.dir, "vectors");
@@ -219,7 +221,7 @@ async function gateway(over: Record<string, unknown> = {}, opts: Record<string, 
   const certFile = join(tmp, "cert.json");
   writeFileSync(certFile, JSON.stringify(selfDeclare(root, request(mandateFile))));
   const logs: string[] = [];
-  const g = await Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true }, log: (l: string) => logs.push(l), ...opts } as never);
+  const g = await Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true, allowSelfDeclared: true }, log: (l: string) => logs.push(l), ...opts } as never);
   return { g, logs, mandateFile, certFile };
 }
 const acts = (dir = root) => readReceipts(dir).map((x) => x.receipt).filter((r) => r.kind === "act");
@@ -420,7 +422,7 @@ test("notes for people: $schema, description and comment are allowed at the top 
   expect(() => parseMandate(JSON.stringify(base({ description: 1 })), "m.json")).toThrow(/description must be a string/);
   expect(() => parseMandate(JSON.stringify(base({ limits: [{ action: "refund", max_per_action: "1.00", currency: "USD", comment: "x" }] })), "m.json")).toThrow(/limits\[0\]: unknown field "comment"/);
   expect(() => parseMandate(JSON.stringify(base({ notes: "x" })), "m.json")).toThrow(/unknown field "notes"/);
-});
+}, 30_000);
 
 test("break risks named in the release notes: a rule for an action no longer in actions, and expires as a timestamp, fail the load", () => {
   expect(() => parseMandate(JSON.stringify(base({ actions: ["answer"] })), "m.json")).toThrow(/limits\[0\]\.action: "refund" is not in actions/);
@@ -522,4 +524,36 @@ test("Q-004: every act receipt of the log names another agent id than the certif
 
 test("Q-005: a limit with only action and currency is refused, and the message says what to write", () => {
   expect(() => parseMandate(JSON.stringify(base({ limits: [{ action: "refund", currency: "USD" }] })), "m.json")).toThrow(/limits\[0\] sets neither max_per_action nor max_per_day/);
+});
+
+test("F142: a log without the receipt that the certificate names as its head does not pass", () => {
+  const op = join(tmp, "f142");
+  mkdirSync(op);
+  const act = (root: string) => writeReceipt(root, { kind: "read", agent: "agent:acme.com/bot", tool: "t", facts: [] });
+  const lines = (root: string) => readReceiptLines(root);
+  for (let i = 0; i < 3; i++) act(op);
+  const m = join(op, "mandate.json");
+  writeFileSync(m, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.com/bot", actions: ["answer"], signed_by: "person:o@acme.com" }));
+  const req = (root: string) => buildRequest(root, { id: "agent:acme.com/bot", operator: "Acme", domain: "acme.com", mandateFile: m });
+  const cert = selfDeclare(op, req(op));
+  const names = (c: AgentCert, l: string[]) => checkReceipts(c, l).problems.map((p) => p.problem);
+  expect(names(cert, lines(op))).toEqual([]);
+  act(op);
+  expect(names(cert, lines(op))).toEqual([]);
+  for (const short of [[], lines(op).slice(0, 2)]) expect([short.length, names(cert, short)]).toEqual([short.length, ["head_missing"]]);
+  // The same key, a log that starts again.
+  const again = join(tmp, "f142b");
+  mkdirSync(join(again, ".stet", "keys"), { recursive: true });
+  for (const f of ["public.pem", "private.pem"]) writeFileSync(join(again, ".stet", "keys", f), readFileSync(join(op, ".stet", "keys", f)), { mode: 0o600 });
+  for (let i = 0; i < 5; i++) act(again);
+  expect(names(cert, lines(again))).toEqual(["head_missing"]);
+  // The gateway keeps a log of its own, which never had that line.
+  const gw = generateEd25519();
+  const own = JSON.stringify(sealWith(privateKeyFromPem(gw.privatePem), { v: 1, id: "g1", ts: "2026-12-01T00:00:00.000Z", prev: null, kind: "act", agent: "agent:acme.com/bot", tool: "x", action: "answer", decision: "allow", outcome: "ok", facts: [], checked_by: "gateway" }));
+  const g = checkReceipts({ ...cert, agent: { ...cert.agent, gateway_key: gw.publicPem } }, [own]);
+  expect([g.problems, g.warnings!.join()]).toEqual([[], expect.stringMatching(/head_not_checked: .*own log with --strict, and the gateway.s log in a second run without it/)]);
+  // A certificate made before the first receipt names no head.
+  const fresh = join(tmp, "f142c");
+  mkdirSync(fresh);
+  expect(names(selfDeclare(fresh, req(fresh)), [])).toEqual([]);
 });

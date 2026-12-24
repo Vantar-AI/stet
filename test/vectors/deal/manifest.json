@@ -1,0 +1,271 @@
+{
+  "note": "Test keys only: each key is sha256 of a public text (scripts/make-deal-vectors.ts). Certificates are self-declared, so no issuer is needed.",
+  "hashes": {
+    "draft_sha256": "496fb4acc98e9e079615eeb5440c9147b421cc43a5f1717244061eb4f03e8cd1",
+    "deal_sha256": "ac4828efa1822fc104528b50042f3eac3917b691cf837ad508af78b836075cab",
+    "deal_body_sha256": "e5577982d6a969bb31bc59cb4fe5313371f0acbe40bdfc14486a4092db412734",
+    "first_signed_sha256": "ac4828efa1822fc104528b50042f3eac3917b691cf837ad508af78b836075cab",
+    "second_signed_sha256": "217353fc4bbf497779e93b7ddde41966632bf7813d75414f7062de762812f817",
+    "cancel_sha256": "c36527cc6c95de51f91f1afb1a6a1f5dd74050b2260958bb002392bbaa7e56e8"
+  },
+  "cases": [
+    {
+      "file": "deal.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "valid",
+      "reasons": [],
+      "note": "both sides signed; the buyer's mandate asks a person above 250.00 USD, and the approval is in its party"
+    },
+    {
+      "file": "deal.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [
+        "cancel.json"
+      ],
+      "status": "disputed",
+      "reasons": [],
+      "note": "mutual cancel policy, and only one side asked"
+    },
+    {
+      "file": "deal.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [
+        "cancel.json",
+        "accept-cancel.json"
+      ],
+      "status": "cancelled",
+      "reasons": [],
+      "note": "both sides agreed to the cancel"
+    },
+    {
+      "file": "wrong-party.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json",
+        "other.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "wrong_party"
+      ],
+      "note": "another agent signed the offer that is for the seller"
+    },
+    {
+      "file": "to-changed.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json",
+        "other.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "wrong_party"
+      ],
+      "note": "a deal with another agent, and `to` edited to the seller after both signed"
+    },
+    {
+      "file": "signature-of-another-offer.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_sig"
+      ],
+      "note": "the seller signed the same terms in another offer of the same buyer: its signature covers the hash of that offer"
+    },
+    {
+      "file": "terms-changed.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_sig",
+        "approval_missing"
+      ],
+      "note": "the amount was edited after both signed"
+    },
+    {
+      "file": "v1-relabelled.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_format"
+      ],
+      "note": "a v2 deal shown as v1"
+    },
+    {
+      "file": "to-missing.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_format"
+      ],
+      "note": "a v2 deal without `to`"
+    },
+    {
+      "file": "unsigned-field.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_format"
+      ],
+      "note": "a field that no signature covers"
+    },
+    {
+      "file": "offer-alone.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "missing_party"
+      ],
+      "note": "only the offer"
+    },
+    {
+      "file": "approval-missing.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "approval_missing"
+      ],
+      "note": "over the buyer's threshold without an approval"
+    },
+    {
+      "file": "approval-for-another-role.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "approval_missing"
+      ],
+      "note": "the person approved that this agent sells, not that it buys"
+    },
+    {
+      "file": "approval-for-another-tool.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "approval_missing"
+      ],
+      "note": "the approval is for accepting an offer, not for making one"
+    },
+    {
+      "file": "approval-expired.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "approval_missing"
+      ],
+      "note": "signed after the approval ended"
+    },
+    {
+      "file": "accepted-before-offer.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "bad_time"
+      ],
+      "note": "the acceptance is dated an hour before the offer"
+    },
+    {
+      "file": "over-limit.json",
+      "certs": [
+        "seller.cert.json",
+        "other.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "over_mandate"
+      ],
+      "note": "over the limit per action of both sides"
+    },
+    {
+      "file": "v1-deal.json",
+      "certs": [
+        "buyer.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "valid",
+      "reasons": [],
+      "note": "the v1 format stays as it is; `counterparty` is in not_checked"
+    },
+    {
+      "file": "certificate-expired-before-acceptance.json",
+      "certs": [
+        "short.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "invalid",
+      "reasons": [
+        "cert_not_valid_at_deal"
+      ],
+      "note": "the buyer's certificate was good on the day of the offer and expired before the seller accepted"
+    },
+    {
+      "file": "v1-certificate-expired-before-acceptance.json",
+      "certs": [
+        "short.cert.json",
+        "seller.cert.json"
+      ],
+      "records": [],
+      "status": "valid",
+      "reasons": [],
+      "note": "the same in v1: `certificate_dates` is in not_checked"
+    }
+  ]
+}

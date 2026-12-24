@@ -2,14 +2,16 @@
 // this file makes that a signature. The signature sits next to the mandate in `<mandate>.sig.json`, so the mandate
 // bytes (and its sha256 in certificates, receipts and builds) do not change. The key must be the one listed for the
 // person in the folder's .stet/people.yml.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import type { KeyObject } from "node:crypto";
-import { pinStatus } from "./anchor";
+import { failure, message, said } from "./show";
+import { policyProblem } from "./anchor";
 import { loadConfig } from "./config";
 import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
 import { parseMandate } from "./mandate";
 import { loadPeople, requireOwnKey } from "./people";
+import { writeInside } from "./safefs";
 
 export interface MandateSig {
   v: 1;
@@ -56,7 +58,8 @@ export function signMandate(root: string, mandateFile: string, by: string, priv:
   const { bytes, signedBy } = readMandate(mandateFile);
   if (!signedBy) throw new Error(`${mandateFile} has no signed_by: add "signed_by": "${by}" to the mandate first`);
   if (signedBy.toLowerCase() !== by.toLowerCase()) throw new Error(`the mandate names ${signedBy} as signed_by, not ${by}`);
-  if (pinStatus(root).state === "changed") throw new Error("policy_changed: .stet/people.yml or the signing policy changed since it was pinned; a person reviews it and runs stet pin");
+  const changed = policyProblem(root);
+  if (changed) throw failure(changed);
   const people = loadPeople(root);
   if (!people) throw new Error("this folder has no .stet/people.yml: list who may sign first (stet person add <id> --pub <public.pem>)");
   const pub = publicPemOf(priv);
@@ -70,7 +73,15 @@ export function signMandate(root: string, mandateFile: string, by: string, priv:
     key_sha256: keyFingerprint(pub),
   });
   const file = mandateSigPath(mandateFile);
-  writeFileSync(file, JSON.stringify(sig, null, 2) + "\n");
+  // A mandate in the fact folder: no link below the folder. Elsewhere it is the person's own place.
+  const top = statSync(root);
+  let base = dirname(file);
+  for (let d = base; ; d = dirname(d)) {
+    const st = statSync(d, { throwIfNoEntry: false }); // by inode: the folder may be written in another way (a link, upper case)
+    if (st?.ino === top.ino && st.dev === top.dev) base = d;
+    if (d === dirname(d)) break;
+  }
+  writeInside(base, file, JSON.stringify(sig, null, 2) + "\n");
   return { file, sig };
 }
 
@@ -108,7 +119,8 @@ function sigStatus(root: string, mandateFile: string, pubPem: string | undefined
   if (s.mandate_sha256 !== sha(m.bytes)) return { status: "bad", why: "the mandate changed after it was signed" };
   if (!m.signedBy || m.signedBy.toLowerCase() !== s.signed_by.toLowerCase()) return { status: "bad", why: `signed by ${s.signed_by}, but the mandate names ${m.signedBy ?? "nobody"}` };
   // The people file counts only while it matches the pinned policy (as for fact signatures, review M-001).
-  if (!pubPem && pinStatus(root).state === "changed") return { status: "bad", why: "policy_changed: .stet/people.yml or the signing policy changed since it was pinned" };
+  const changed = pubPem ? undefined : policyProblem(root);
+  if (changed) return { status: "bad", ...said("why", changed) };
   const key = pubPem ?? loadPeople(root)?.get(s.signed_by.toLowerCase());
   if (!key) return { status: "bad", why: `${s.signed_by} is not in .stet/people.yml` };
   if (keyFingerprint(key) !== s.key_sha256) return { status: "bad", why: `signed with another key than the one listed for ${s.signed_by}` };
@@ -117,12 +129,12 @@ function sigStatus(root: string, mandateFile: string, pubPem: string | undefined
 }
 
 /**
- * The rule for stet act check and stet gateway: a broken signature always denies; a missing one denies only when
+ * The rule for stet act check and stet gateway: a changed policy and a broken signature always deny; a missing one denies only when
  * .stet/config.yml says mandate.require_signature: true. Returns the deny reason, or undefined when the mandate may be used.
  */
 export function mandateSigProblem(root: string, mandateFile: string, bytes?: Buffer): { why: "mandate_bad_signature" | "mandate_unsigned"; detail: string } | undefined {
   const st = mandateSigStatus(root, mandateFile, undefined, bytes);
-  if (st.status === "bad") return { why: "mandate_bad_signature", detail: st.why };
+  if (st.status === "bad") return { why: "mandate_bad_signature", ...said("detail", message(st.why, st)) };
   let required: boolean;
   try {
     // STET_REQUIRE_MANDATE_SIGNATURE=1 (set outside the folder, like STET_POLICY_SHA256) cannot be edited by an agent
@@ -132,7 +144,13 @@ export function mandateSigProblem(root: string, mandateFile: string, bytes?: Buf
     return { why: "mandate_bad_signature", detail: `cannot read .stet/config.yml: ${(e as Error).message}` };
   }
   if (st.status === "unsigned" && required) return { why: "mandate_unsigned", detail: "mandate.require_signature is on in .stet/config.yml, and the mandate has no signature: the responsible person runs stet mandate sign" };
-  return undefined;
+  // Unsigned and not required: only true while the config is the pinned one (the flag may have been switched off).
+  try {
+    const changed = policyProblem(root);
+    return changed ? { why: "mandate_bad_signature", ...said("detail", changed) } : undefined;
+  } catch (e) {
+    return { why: "mandate_bad_signature", detail: (e as Error).message };
+  }
 }
 
 /**

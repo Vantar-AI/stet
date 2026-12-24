@@ -1,10 +1,12 @@
 // Since 0.23: authorization and applicability per past action (AGENT-CERT.md, One action).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkAct, pickActs, type ActContext } from "../src/actcheck";
-import { buildRequest, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
+import { checkAct, pickActs, problemsById, type ActContext } from "../src/actcheck";
+import { buildRequest, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "./helpers/agentcert";
 import { delegate, revokeCert, type LogEntry, type RevocationList } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha } from "../src/keys";
 import { writeReceipt, type Receipt } from "../src/receipts";
@@ -30,15 +32,21 @@ const receipt = (over: Partial<Receipt> = {}) =>
 
 const issueLine = (ts = "2026-12-01T09:00:00.000Z") => ({ event: "issue", serial: "sac_2026_000001", cert_sha256: "c".repeat(64), ts }) as unknown as LogEntry;
 
-const ctx = (over: Partial<ActContext> = {}): ActContext => ({
+type Problems = Parameters<typeof problemsById>[0];
+const ctx = ({ problems = [], ...over }: Partial<Omit<ActContext, "problems">> & { problems?: Problems } = {}): ActContext => ({
   reasons: [],
   logEntries: [issueLine()],
   logGiven: true,
   revokedGiven: true,
   revoked: { entries: [] } as unknown as RevocationList,
-  problems: [],
+  problems: problemsById(problems),
+  refusedTimes: new Set(),
+  mandateChecked: true,
+  approversListed: true,
+  mandateKeyConfirmed: true,
   signerOf: () => "gateway",
   certSha256: "c".repeat(64),
+  trustedRevoke: (e) => e.event === "revoke" && e.serial === cert().serial,
   trustedRenew: () => true,
   nowMs: Date.parse("2026-12-14T10:00:00.000Z"),
   ...over,
@@ -170,7 +178,7 @@ test("A-002, A-003: hidden mandate fields and every other receipt problem fail a
 });
 
 test("A-005: no revocation hit is pass only with a list and log that verified, fit, and are fresh", () => {
-  const nr = (o: Partial<ActContext>) => item(checkAct(cert(), receipt(), ctx(o)).applicability, "not_revoked_at_act");
+  const nr = (o: Parameters<typeof ctx>[0]) => item(checkAct(cert(), receipt(), ctx(o)).applicability, "not_revoked_at_act");
   expect(nr({}).result).toBe("pass");
   expect(nr({ logEntries: undefined }).result).toBe("unknown"); // log given, did not verify
   expect(nr({ revoked: undefined }).result).toBe("unknown"); // list given, did not verify
@@ -228,7 +236,7 @@ test("A-010, A-012: the day is the UTC day; blocked or denied calls are marked r
 test("round 2: status without list hash, a refused started_at, a revocation time that is not valid; list-only and log-only runs", () => {
   const st = { source: "registry", fetched_at: "2026-12-14T09:12:00.000Z", list_key: "k", list_updated: "2026-12-13T00:00:00.000Z" };
   expect(item(checkAct(cert(), receipt({ status: st as never }), ctx()).applicability, "status_known_at_act").result).toBe("unknown");
-  const old = checkAct(cert(), receipt({ started_at: "2026-11-14T09:12:03.000Z" }), ctx({ problems: [{ id: "r1", problem: "bad_act", detail: "started_at is more than 24 h before ts" }] }));
+  const old = checkAct(cert(), receipt({ started_at: "2026-11-14T09:12:03.000Z" }), ctx({ refusedTimes: new Set(["r1"]), problems: [{ id: "r1", problem: "bad_act", detail: "started_at is more than 24 h before ts" }] }));
   expect(old.applicability.checks.every((c) => c.result === "unknown")).toBe(true);
   expect(item(old.authorization, "action_in_scope").result).toBe("fail");
   const nan = ctx({ revoked: { entries: [{ serial: "sac_2026_000001", reason: "operator_request", revoked_at: "soon" }] } as unknown as RevocationList, logEntries: [issueLine(), { event: "revoke", serial: "sac_2026_000001", reason: "operator_request", ts: "2026-12-20T00:00:00.000Z" } as unknown as LogEntry] });

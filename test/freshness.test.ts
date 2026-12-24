@@ -1,3 +1,5 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,7 +62,7 @@ test("2. agent rules: written once, replaced in place, never duplicated; brief s
   attest(root, p, { by: "agent:t", result: "confirmed", evidence: "contact page", source: "https://x.test/c" });
   writeFileSync(p, readFileSync(p, "utf8").replace(/expires: \S+/, "expires: 2026-11-01"));
   expect(brief(root)).toContain("1 expired");
-  expect(brief(root)).toContain("First: old.md");
+  expect(brief(root)).toContain('First: "old.md"');
 });
 
 test("4. sources: quote and hash detect a changed source; a missing quote fails the attest", async () => {

@@ -5,7 +5,6 @@ import type { FactFile } from "./scan";
 export interface Hit {
   file: string; // path relative to root
   score: number;
-  snippet: string;
 }
 
 function qmdAvailable(): boolean {
@@ -13,26 +12,39 @@ function qmdAvailable(): boolean {
   return r.status === 0;
 }
 
-/** BM25 search through the qmd CLI. Returns null when qmd cannot serve this query. */
+/**
+ * BM25 search through the qmd CLI. Returns null when qmd cannot serve this query. It only names and ranks files: its
+ * own text comes from its index, which can be old or of another file, and would be served next to `valid: true`.
+ */
 export function qmdSearch(query: string, cfg: Config, limit: number): Hit[] | null {
   if (cfg.search === "builtin" || !cfg.qmd_collection) return null;
   if (!qmdAvailable()) return null;
   const r = spawnSync("qmd", ["search", query, "-c", cfg.qmd_collection, "-n", String(limit), "--json"], { encoding: "utf8", timeout: 30000 });
   if (r.status !== 0) return null;
   try {
-    const rows = JSON.parse(r.stdout) as { file: string; score: number; snippet?: string }[];
+    const rows = JSON.parse(r.stdout) as { file: string; score: number }[];
     const prefix = `qmd://${cfg.qmd_collection}/`;
     return rows
       .filter((x) => x.file.startsWith(prefix))
-      .map((x) => ({ file: x.file.slice(prefix.length), score: x.score, snippet: (x.snippet ?? "").slice(0, 400) }));
+      .map((x) => ({ file: x.file.slice(prefix.length), score: x.score }))
+      .slice(0, limit);
   } catch {
     return null;
   }
 }
 
+const termsOf = (query: string) => query.toLowerCase().split(/\W+/).filter((t) => t.length > 1);
+
+/** The text around the first word of the query that the checked body has, else its start. */
+export function snippetOf(query: string, body: string): string {
+  const text = body.toLowerCase();
+  const i = termsOf(query).map((t) => text.indexOf(t)).find((n) => n >= 0) ?? 0;
+  return body.slice(Math.max(0, i - 80), i + 240).trim();
+}
+
 /** Simple term-frequency search, no dependencies. */
 export function builtinSearch(query: string, files: FactFile[], limit: number): Hit[] {
-  const terms = query.toLowerCase().split(/\W+/).filter((t) => t.length > 1);
+  const terms = termsOf(query);
   if (!terms.length) return [];
   const hits: Hit[] = [];
   for (const f of files) {
@@ -46,9 +58,7 @@ export function builtinSearch(query: string, files: FactFile[], limit: number): 
     }
     if (!matched) continue;
     score *= matched / terms.length;
-    const i = text.indexOf(terms[0]!);
-    const snippet = f.body.slice(Math.max(0, i - 80), i + 240).trim();
-    hits.push({ file: f.path, score: Number(score.toFixed(3)), snippet });
+    hits.push({ file: f.path, score: Number(score.toFixed(3)) });
   }
   return hits.sort((a, b) => b.score - a.score).slice(0, limit);
 }

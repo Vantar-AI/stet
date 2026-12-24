@@ -2,12 +2,12 @@
 // service signs a short statement about one agent build with its own key. The certificate lists the statements
 // by hash; the issuer and `stet agent verify` check each one against the partner's published key.
 // SECURITY CODE: these checks decide whether a certificate may be issued at the audited level.
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createPublicKey, type KeyObject } from "node:crypto";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sha, signWith, verifyWith, type SigningKey } from "./keys";
+import { detailOf, internalName, readText } from "./net";
+import { writeInside } from "./safefs";
 import { addDays, today } from "./spec";
 import { EXTERNAL_FRAMEWORKS } from "./frameworks";
 import type { BehaviorReport } from "./behave";
@@ -82,10 +82,6 @@ export const issuerDomain = (issuer: string) => ISSUER_RE.exec(issuer)?.[1];
 export const keysUrl = (domain: string) => `https://${domain}/.well-known/stet-evidence-keys.json`;
 export const statementUrl = (operatorDomain: string, sha256: string) => `https://${operatorDomain}/.well-known/stet-evidence/${sha256}.json`;
 export const evidenceDir = (stetDirPath: string) => join(stetDirPath, "agent", "evidence");
-
-// Names that only resolve inside a network: never a tester's public domain.
-const INTERNAL_SUFFIX = /(?:^|\.)(?:local|localhost|localdomain|internal|intranet|lan|corp|home|private|arpa|test|invalid|example\.internal)$/;
-export const internalName = (d: string) => INTERNAL_SUFFIX.test(d);
 
 function validIssuer(v: unknown): v is string {
   if (typeof v !== "string") return false;
@@ -364,111 +360,16 @@ export function checkStatement(stmt: unknown, c: CheckContext): StatementCheck {
 const OVERALL_DEADLINE_MS = 20_000;
 const PER_REQUEST_MS = 10_000;
 
-/** IPv4 bytes that are not public: this network, private, loopback, link-local, CGNAT, documentation, benchmark, multicast, reserved. */
-function private4(a: number, b: number, c: number): boolean {
-  return (
-    a === 0 || a === 10 || a === 127 || a >= 224 ||
-    (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) ||
-    (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && (b === 18 || b === 19)) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)
-  );
-}
-
-/** Parse an IPv6 address (with "::" and a trailing dotted IPv4) into 16 bytes; undefined when it is not one. */
-export function ipv6Bytes(addr: string): number[] | undefined {
-  let x = addr.toLowerCase().split("%")[0]!;
-  let tail: number[] = [];
-  const v4 = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(x);
-  if (v4) {
-    if (isIP(v4[2]!) !== 4) return undefined;
-    const q = v4[2]!.split(".").map(Number);
-    tail = [(q[0]! << 8) | q[1]!, (q[2]! << 8) | q[3]!];
-    x = v4[1]!.endsWith("::") ? v4[1]! : v4[1]!.slice(0, -1);
-  }
-  const halves = x.split("::");
-  if (halves.length > 2) return undefined;
-  const part = (h: string) => (h === "" ? [] : h.split(":"));
-  const head = part(halves[0]!);
-  const rest = halves.length === 2 ? part(halves[1]!) : [];
-  const groups = [...head, ...rest].map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN));
-  if (groups.some(Number.isNaN)) return undefined;
-  const total = groups.length + tail.length;
-  if (halves.length === 1 ? total !== 8 : total > 7) return undefined;
-  const words = [...groups.slice(0, head.length), ...Array(8 - total).fill(0), ...groups.slice(head.length), ...tail];
-  return words.flatMap((w) => [w >> 8, w & 255]);
-}
-
-/**
- * Loopback, private, link-local, CGNAT, documentation, multicast and reserved addresses, for IPv4 and IPv6,
- * including IPv4 inside IPv6 (mapped, compatible, NAT64, 6to4) and Teredo. Anything that does not parse is private.
- */
-export function privateAddress(addr: string): boolean {
-  const v = isIP(addr.split("%")[0]!);
-  if (v === 4) {
-    const [a, b, c] = addr.split(".").map(Number) as [number, number, number];
-    return private4(a, b, c);
-  }
-  if (v !== 6) return true;
-  const b = ipv6Bytes(addr);
-  if (!b) return true;
-  const zero = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
-  const emb = (i: number) => private4(b[i]!, b[i + 1]!, b[i + 2]!);
-  if (zero(0, 10) && b[10] === 0xff && b[11] === 0xff) return emb(12); // ::ffff:a.b.c.d (mapped)
-  if (zero(0, 12)) return true; // ::, ::1, ::a.b.c.d (compatible, deprecated)
-  if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b) return true; // 64:ff9b::/96 NAT64 and 64:ff9b:1::/48 local
-  if (b[0] === 0x01 && b[1] === 0x00 && zero(2, 8)) return true; // 100::/64 discard
-  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) return true; // 2001::/32 Teredo
-  if (b[0] === 0x20 && b[1] === 0x01 && b[2] === 0x0d && b[3] === 0xb8) return true; // 2001:db8::/32 documentation
-  if (b[0] === 0x20 && b[1] === 0x02) return emb(2); // 2002::/16 6to4: the IPv4 address in bytes 2-5
-  if ((b[0]! & 0xfe) === 0xfc) return true; // fc00::/7 unique local
-  if (b[0] === 0xfe && (b[1]! & 0xc0) >= 0x80) return true; // fe80::/10 link-local, fec0::/10 site-local
-  if (b[0] === 0xff) return true; // multicast
-  return false;
-}
-
-/** Refuse a host that is an internal name or resolves to a non-public address (review F-6). */
-export async function assertPublicHost(host: string, signal?: AbortSignal): Promise<void> {
-  if (!EVIDENCE_DOMAIN_RE.test(host) || internalName(host)) throw new Error(`${host} is not a public domain name`);
-  const addrs = await Promise.race([
-    lookup(host, { all: true, verbatim: true }),
-    new Promise<never>((_, rej) => signal?.addEventListener("abort", () => rej(new Error(`cannot resolve ${host} (timeout)`)), { once: true })),
-  ]).catch((e) => {
-    throw new Error(`cannot resolve ${host} (${(e as Error).message})`);
-  });
-  const bad = addrs.find((a) => privateAddress(a.address));
-  if (bad) throw new Error(`${host} resolves to ${bad.address}, a private or local address: not fetched`);
-}
-
-async function fetchJson(url: string, overall: AbortSignal, perRequestMs = PER_REQUEST_MS): Promise<unknown> {
-  let res: Response;
+/** Only from a public host, unless a test gives the address (`chosen`). At most MAX_FETCH_BYTES. */
+async function fetchJson(url: string, overall: AbortSignal, chosen: boolean, forAgent?: boolean): Promise<unknown> {
+  let text: string;
   try {
-    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.any([AbortSignal.timeout(perRequestMs), overall]) });
+    text = await readText(url, { publicOnly: !chosen, max: MAX_FETCH_BYTES, timeoutMs: PER_REQUEST_MS, signal: overall, headers: { accept: "application/json" } });
   } catch (e) {
-    throw new Error(`cannot reach ${url} (${["TimeoutError", "AbortError"].includes((e as Error).name) ? "timeout" : (e as Error).message})`);
-  }
-  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
-  // Read at most MAX_FETCH_BYTES: a hostile server must not fill the verifier's memory.
-  const reader = res.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  if (reader) {
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MAX_FETCH_BYTES) {
-          await reader.cancel().catch(() => {});
-          throw new Error(`${url} is larger than ${MAX_FETCH_BYTES} bytes`);
-        }
-        chunks.push(value);
-      }
-    } catch (e) {
-      if ((e as Error).message.includes("larger than")) throw e;
-      throw new Error(`cannot read ${url} (timeout or connection error)`);
-    }
+    throw forAgent ? e : new Error(detailOf(e));
   }
   try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return JSON.parse(text);
   } catch {
     throw new Error(`${url} is not JSON`);
   }
@@ -499,6 +400,7 @@ export interface ResolveOptions {
   statementUrl?: (operatorDomain: string, sha256: string) => string; // tests (no public-host check)
   keysUrl?: (domain: string) => string; // tests (no public-host check)
   deadlineMs?: number; // all fetches together; default 20 s
+  forAgent?: boolean; // the reasons go to an agent (MCP): one text for every address that was not read (net.ts)
 }
 
 export interface Resolved {
@@ -568,8 +470,7 @@ export async function resolveEvidence(entries: CertEvidence[], operatorDomain: s
       jobs.push(
         (async () => {
           try {
-            if (!o.statementUrl) await assertPublicHost(operatorDomain, overall);
-            const doc = await fetchJson((o.statementUrl ?? statementUrl)(operatorDomain, e.sha256), overall);
+            const doc = await fetchJson((o.statementUrl ?? statementUrl)(operatorDomain, e.sha256), overall, !!o.statementUrl, o.forAgent);
             // Only the exact statement the certificate names counts.
             if (statementSha(doc) !== e.sha256) r.missing.set(e.sha256, "the published file is not the statement the certificate lists");
             else r.statements.set(e.sha256, doc);
@@ -590,8 +491,7 @@ export async function resolveEvidence(entries: CertEvidence[], operatorDomain: s
       (async () => {
         let doc: unknown;
         try {
-          if (!o.keysUrl) await assertPublicHost(d, overall);
-          doc = await fetchJson((o.keysUrl ?? keysUrl)(d), overall);
+          doc = await fetchJson((o.keysUrl ?? keysUrl)(d), overall, !!o.keysUrl, o.forAgent);
         } catch (err) {
           r.keysErrors.set(d, (err as Error).message);
           return;
@@ -674,7 +574,7 @@ export function judgeEvidence(cert: CertLike, r: Resolved, on: string, accredite
   if (audited && !list.some((e) => e.kind === "redteam" && accredited?.(issuerDomain(e.issuer) ?? "", "redteam").ok && !operatorControlled(issuerDomain(e.issuer) ?? "", cert.operator.domain))) {
     out.failures.push({ reason: "evidence_bad", detail: "an audited certificate must list red-team evidence from an accredited tester" });
   } else if (audited && !out.results.some((x) => x.kind === "redteam" && x.counts_for_audited && x.status === "pass")) {
-    if (!out.failures.length) out.warnings.push("no accredited red-team statement could be checked (offline): the audited level rests on the issuer's check only");
+    if (!out.failures.length) out.warnings.push(`evidence not checked: no accredited red-team statement could be checked (${r.online ? "a statement or a tester's keys could not be read" : "offline"}): the audited level rests on the issuer's check only`);
   }
   return out;
 }
@@ -761,9 +661,8 @@ export function requestEvidence(dir: string, agent: string, build: CertBuild | u
 
 /** Copy a statement into .stet/agent/evidence/<sha256>.json. */
 export function storeStatement(dir: string, s: EvidenceStatement): string {
-  mkdirSync(dir, { recursive: true });
   const p = join(dir, `${statementSha(s)}.json`);
-  writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+  writeInside(resolve(dir, "..", "..", ".."), p, JSON.stringify(s, null, 2) + "\n");
   return p;
 }
 

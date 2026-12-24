@@ -1,3 +1,5 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -180,5 +182,5 @@ test("report: groups what needs action, escapes HTML, counts receipts", () => {
   const html = renderHtml(r);
   expect(html).not.toContain("<script>alert(1)</script>");
   expect(html).toContain("&lt;script&gt;");
-  expect(renderText(r)).toContain("Waiting for a person to sign (1)");
+  expect(String(renderText(r))).toContain("Waiting for a person to sign (1)");
 });

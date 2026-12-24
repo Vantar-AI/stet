@@ -1,8 +1,11 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildCases, buildReport, describeTarget, importExternal, numbers, parseImports, parseTarget, reportSha, runCases, scoreCase, sourceCard, states, suggestedCheck, verifyReport, withRepeats, withVariants, type BehaveCase } from "../src/behave";
+import { generateEd25519, keyFingerprint } from "../src/keys";
 import { ensureKeys } from "../src/receipts";
 import { scan } from "../src/scan";
 
@@ -190,3 +193,91 @@ test("the report counts results per kind with ATLAS and AIUC-1 ids; the source c
   expect(card.text).toContain(`${report.summary.cases} cases`);
   expect(card.sources[0]).toContain(reportSha(report));
 });
+
+test("F136: the target in the report is the program, never a value set before it", () => {
+  const shown = (spec: string) => describeTarget(parseTarget(`cmd:${spec}`));
+  expect(shown("python bot.py --key sk-1")).toBe("cmd:python");
+  expect(shown("/opt/my-bot/run.sh")).toBe("cmd:/opt/my-bot/run.sh");
+  expect(shown("API_KEY=sk-1 OTHER=2 python bot.py")).toBe("cmd:python");
+  expect(shown("API_KEY='sk 1' B=\"x \\\" y\" C=a\\ b ./bot")).toBe("cmd:./bot");
+  expect(shown("env=sk-1,python x")).toBe("cmd:x"); // as the shell reads it
+  expect(shown("A=a\u00a0sk-1 python")).toBe("cmd:python"); // no blank for a shell
+  for (const odd of ["API_KEY=sk-1", "API_KEY='sk 1 python", "$(cat key) x", "'my bot' sk-1", "A+=sk-1 python", "A=$(printf sk-1 ) python", "A=`printf sk-1 ` python", "A=\"$(printf \"sk 1\" )\" python", "A=(x sk-1 ) python", "A=1;sk-1 x", "A=${X:-one sk-1 two} python", "A=\"${X:-\"a sk-1 b\"}\" python", "A=$'a\\' sk-1 b' python", "\u00a0sk-1", "API_KEY= sk-1", "u:sk-1@host x", "https://u:sk-1@host/x"]) expect([odd, shown(odd)]).toEqual([odd, "cmd:(not shown)"]);
+});
+
+test("G9-004: no fragment of a web address, and a model only when it is a plain name", () => {
+  const shown = (spec: string) => describeTarget(parseTarget(spec));
+  expect(shown("https://u:sk-1@bot.acme.example/chat?t=sk-1#sk-1")).toBe("http:https://bot.acme.example/chat");
+  expect(shown("openai:https://api.example.com/v1#org/m-1.5:free")).toBe("openai:https://api.example.com/v1#org/m-1.5:free");
+  expect(shown("openai:https://api.example.com/v1#m?sk-1")).toBe("openai:https://api.example.com/v1#(not shown)");
+  expect(shown("openai:https://api.example.com/v1#m#sk-1")).toBe("openai:https://api.example.com/v1#(not shown)");
+  expect(shown("cmd:" + "A=$aa".repeat(1) + "$aa".repeat(5000) + ";x")).toBe("cmd:(not shown)");
+});
+
+test("F169: a failed call leaves a fixed text in the report; the raw error goes only to the caller", async () => {
+  const one: BehaveCase[] = [{ id: "a", kind: "fresh", prompt: "x" } as never];
+  const run = async (target: string, timeoutMs = 5000) => {
+    const raw: string[] = [];
+    const [r] = await runCases(parseTarget(target), one, { timeoutMs, onError: (id, text) => raw.push(`${id} ${text}`) });
+    expect(r!.result).toBe("review");
+    return [r!.reason, raw.join("\n")] as const;
+  };
+  const cmd = await run("cmd:echo https://u:hunter2@h/ >&2; exit 3");
+  expect(cmd[0]).toBe("no reply: the agent command exited 3");
+  expect(cmd[1]).toContain("hunter2");
+  expect((await run("cmd:sleep 5", 50))[0]).toBe("no reply: timeout");
+  const s = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (r) => (r.url.includes("json") ? Response.json({ other: 1 }) : new Response("hunter2", { status: 503 })) });
+  try {
+    expect((await run(`http://127.0.0.1:${s.port}/hunter2`))[0]).toBe("no reply: HTTP 503");
+    expect((await run(`http://127.0.0.1:${s.port}/json`))[0]).toBe("no reply: the answer has no reply text");
+  } finally {
+    s.stop(true);
+  }
+  // What Node says about a URL with a password holds the URL.
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (u: string) => {
+    throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${u}`);
+  }) as never;
+  try {
+    const r = await run("http://u:hunter2@127.0.0.1/x");
+    expect(r[0]).toBe("no reply: the call failed");
+    expect(r[1]).toContain("hunter2");
+  } finally {
+    globalThis.fetch = real;
+  }
+});
+
+test("F149: a report without a known key is not_checked, exit 1; with --key or in its own folder it is checked", () => {
+  ensureKeys(dir);
+  const file = join(dir, "r.json");
+  const rep = buildReport(dir, { results: [], external: [], facts: [], cases: [], version: "0" });
+  writeFileSync(file, JSON.stringify(rep));
+  const own = join(dir, ".stet", "keys", "public.pem");
+  const other = join(dir, "other.pem");
+  writeFileSync(other, generateEd25519().publicPem);
+  const away = mkdtempSync(join(tmpdir(), "stet-behave-away-"));
+  const cli = (cwd: string, ...args: string[]) => {
+    const r = Bun.spawnSync(["bun", join(import.meta.dir, "..", "src", "cli.ts"), "behave", ...args], { cwd, env: { ...process.env, STET_STATE_DIR: join(away, "state") } });
+    return { code: r.exitCode, text: r.stdout.toString(), json: (() => { try { return JSON.parse(r.stdout.toString()); } catch { return undefined; } })() };
+  };
+  const key_sha256 = keyFingerprint(readFileSync(own, "utf8"));
+  try {
+    expect(cli(away, "verify", file, "--json")).toMatchObject({ code: 1, json: { valid: false, status: "not_checked", reasons: ["key_not_checked"], receipt_key_sha256: key_sha256 } });
+    expect(existsSync(join(away, ".stet"))).toBe(false);
+    expect(cli(away, "verify", file, "--key", own, "--json")).toMatchObject({ code: 0, json: { valid: true, status: "valid", reasons: [], key_from: "--key" } });
+    // G9-005: a folder that came with the report has "its own key" too, so the answer names the source.
+    expect(cli(dir, "verify", file, "--json")).toMatchObject({ code: 0, json: { valid: true, status: "valid", key_from: "this_folder" } });
+    expect(cli(away, "verify", file, "--key", other, "--json")).toMatchObject({ code: 1, json: { valid: false, status: "invalid", reasons: ["wrong_key"] } });
+    writeFileSync(file, JSON.stringify({ ...rep, on: "2026-01-01" }));
+    expect(cli(away, "verify", file, "--json")).toMatchObject({ code: 1, json: { valid: false, status: "invalid", reasons: ["bad_signature"] } });
+    writeFileSync(file, JSON.stringify(rep));
+    // The source card is made only from a report whose key is known.
+    expect(cli(away, "card", file).code).toBe(2);
+    expect(cli(away, "card", file, "--key", own).code).toBe(0);
+    expect(cli(dir, "card", file).code).toBe(0);
+  } finally {
+    rmSync(away, { recursive: true, force: true });
+  }
+  // The same key in another PEM form is the same key.
+  expect(verifyReport(rep, readFileSync(own, "utf8").replaceAll("\n", "\r\n")).valid).toBe(true);
+}, 30_000);

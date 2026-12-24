@@ -6,8 +6,8 @@ import { nextStep } from "./renew";
 import { loadConfig } from "./config";
 import { factRef, writeReceipt, type FactRef } from "./receipts";
 import { queryHmac } from "./privacy";
-import { factPath, readFact, scan, type FactFile } from "./scan";
-import { search } from "./search";
+import { askedPath, factPath, readFact, scan, scanFact, type FactFile } from "./scan";
+import { search, snippetOf } from "./search";
 import { today, type Certificate } from "./spec";
 import { factValidity } from "./validity";
 
@@ -34,7 +34,7 @@ function gate(f: FactFile, mode: Mode, on: string, withContent: boolean, conflic
   const base = factValidity(f, on);
   // A fact that contradicts another valid fact is not served as true: the agent cannot know which one is right.
   const v = base.valid && conflicted.has(f.path) ? ({ valid: false, reason: "conflict" } as const) : base;
-  if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason, next: nextStep(f, v.reason) } };
+  if (!v.valid && mode === "verified") return { withheld: { file: f.path, reason: v.reason, next: nextStep(f, v.reason).exact() } };
   return {
     served: {
       file: f.path,
@@ -64,7 +64,7 @@ export function getFact(rootIn: string, rel: string, opts: ServeOptions = {}): S
   if (!abs) throw new Error(`no such fact file: ${rel} (only .md files inside the folder, not in .stet or other dot-folders)`);
   const mode = opts.mode ?? "verified";
   const on = today();
-  const f = readFact(root, abs);
+  const f = readFact(root, abs, askedPath(root, rel));
   const conflicted = f.cert?.subject ? conflictedPaths(scan(root), on) : new Set<string>();
   const g = gate(f, mode, on, true, conflicted);
   const receipt = record(root, opts.agent ?? "unknown", "get", rel, [factRef(f, on, conflicted.has(f.path))], opts.receipts ?? true);
@@ -85,9 +85,13 @@ export function searchFacts(rootIn: string, query: string, opts: ServeOptions & 
   const refs: FactRef[] = [];
   for (const h of hits) {
     const safe = byPath.has(h.file) ? undefined : factPath(root, h.file);
-    const f = byPath.get(h.file) ?? (safe ? readFact(root, safe) : undefined);
+    const f = byPath.get(h.file) ?? (safe ? scanFact(root, safe, (r, a) => readFact(r, a, askedPath(root, h.file))) : undefined);
     if (!f) continue;
-    const g = gate(f, mode, on, false, conflicted, h.snippet);
+    if (f.unreadable) {
+      withheld.push({ file: f.path, reason: "unreadable", next: `The file could not be read: ${f.unreadable}` });
+      continue;
+    }
+    const g = gate(f, mode, on, false, conflicted, snippetOf(query, f.body));
     if (g.served) facts.push(g.served);
     if (g.withheld) withheld.push(g.withheld);
     if (g.served) refs.push(factRef(f, on, conflicted.has(f.path)));

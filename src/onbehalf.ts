@@ -3,6 +3,7 @@
 // agent (on_behalf), the receipt names the requester, and a requester may sign its request with its receipt key.
 // SECURITY CODE: the checks here decide whether a call made for another agent may run. Fail closed.
 import { randomBytes } from "node:crypto";
+import { AMOUNT_RE } from "./bounds";
 import { keyFingerprint, publicPemOf, signWith, verifyWith, type SigningKey } from "./keys";
 
 export type OnBehalfMode = "deny" | "own_mandate" | "both";
@@ -86,13 +87,13 @@ export interface OnBehalfRequest {
 
 export const REQUEST_MAX_AGE_MS = 5 * 60 * 1000; // a request is good for 5 minutes after issued_at
 export const REQUEST_SKEW_MS = 60 * 1000; // issued_at may be this much after the call (clocks differ)
-export const AGENT_RE = /^agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+export const AGENT_RE = /^(?=.{1,324}$)agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+const MAX_SIG = 512; // base64 of an Ed25519 or P-256 signature: at most 96 characters
 const HEX64 = /^[0-9a-f]{64}$/;
 const NONCE_RE = /^[0-9a-f]{32}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const KEYS = ["type", "v", "requester", "agent", "action", "args_sha256", "amount", "currency", "executor_key_sha256", "issued_at", "nonce", "key_sha256", "sig"];
 const REQUIRED = ["requester", "agent", "action", "args_sha256", "executor_key_sha256", "issued_at", "nonce", "key_sha256", "sig"];
-const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
 const CURRENCY_RE = /^[A-Z]{3}$/;
 
 /** The requester signs one call with its receipt key (the folder key of the requester's folder). */
@@ -127,7 +128,10 @@ export function requestShapeProblems(a: unknown): string[] {
   if (!a || typeof a !== "object" || Array.isArray(a)) return ["not a JSON object"];
   const x = a as Record<string, unknown>;
   const p: string[] = [];
-  for (const k of Object.keys(x)) if (!KEYS.includes(k)) p.push(`unknown field ${k}`);
+  // Named in the log and in the answer: the first five, cut (since 0.24).
+  const extra = Object.keys(x).filter((k) => !KEYS.includes(k));
+  for (const k of extra.slice(0, 5)) p.push(`unknown field ${k.slice(0, 60)}`);
+  if (extra.length > 5) p.push(`${extra.length - 5} more unknown fields`);
   if (x.type !== "stet-on-behalf-request" || x.v !== 1) p.push("not a stet-on-behalf-request v1");
   for (const k of REQUIRED) if (typeof x[k] !== "string") p.push(`missing ${k}`);
   if (x.amount !== undefined && (typeof x.amount !== "string" || !AMOUNT_RE.test(x.amount))) p.push("amount must be a decimal string");
@@ -136,6 +140,9 @@ export function requestShapeProblems(a: unknown): string[] {
   if (typeof x.executor_key_sha256 === "string" && !HEX64.test(x.executor_key_sha256)) p.push("executor_key_sha256 must be a sha256 hex digest");
   if (typeof x.requester === "string" && !AGENT_RE.test(x.requester)) p.push("requester must be agent:<domain>/<name>");
   if (typeof x.agent === "string" && !AGENT_RE.test(x.agent)) p.push("agent must be agent:<domain>/<name>");
+  // Since 0.24 the two fields without a fixed form have the length that makeOnBehalfRequest can give them.
+  if (typeof x.action === "string" && !ACTION_RE.test(x.action)) p.push("action must be 1 to 128 characters without spaces");
+  if (typeof x.sig === "string" && x.sig.length > MAX_SIG) p.push("sig is too long");
   if (typeof x.args_sha256 === "string" && !HEX64.test(x.args_sha256)) p.push("args_sha256 must be a sha256 hex digest");
   if (typeof x.key_sha256 === "string" && !HEX64.test(x.key_sha256)) p.push("key_sha256 must be a sha256 hex digest");
   if (typeof x.nonce === "string" && !NONCE_RE.test(x.nonce)) p.push("nonce must be 32 hex characters");

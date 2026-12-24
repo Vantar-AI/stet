@@ -1,14 +1,17 @@
 // Status key (since 0.20, plan-status-key.md): it may re-sign the revocation list, nothing else. The list carries the
 // log head, so a fresh list cannot be served with an older log.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { issueIntoState, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { issueIntoState, rememberMandate, verifyCert, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { appendLog, delegate, logHeadOf, logHeadProblem, readLogLines, refreshRevocations, revokeCert, revokeKey, signRevocations, statePaths, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem, sealWith } from "../src/keys";
 
 const VEC = join(import.meta.dir, "vectors", "agent-cert");
+rememberMandate(join(VEC, "mandate.json"));
 const req = () => JSON.parse(readFileSync(join(VEC, "request.json"), "utf8")) as AgentRequest;
 const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
 

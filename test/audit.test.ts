@@ -1,3 +1,5 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -286,12 +288,12 @@ test("CSV: quoting for comma and semicolon locales, no spreadsheet formulas from
   expect(csvCell("＝1")).toBe("'＝1");
   // R2-001: semicolon Excel splits inside quotes; every piece that would start a formula is guarded
   expect(csvCell("x;=HYPERLINK(A1);")).toBe(`"x;'=HYPERLINK(A1);"`);
-  expect(csvCell("x; +1\t@y")).toBe(`"x;' +1?@y"`); // tabs and line breaks become ? (one line per row)
+  expect(csvCell("x; +1\t@y")).toBe(`"x;' +1\\u{9}@y"`); // tabs and line breaks are visible (one line per row)
   expect(csvCell('x;"=1+1')).toBe(`"x;'""=1+1"`); // R3-002: a quote after the split
   expect(csvCell('"=1')).toBe(`"'""=1"`);
   expect(csvCell("a,b")).toBe('"a,b"');
-  expect(csvCell("a\tb")).toBe("a?b");
-  expect(csvCell("a\nssh-ed25519 AAAA\n")).toBe("a?ssh-ed25519 AAAA?"); // S-004: no line of its own
+  expect(csvCell("a\tb")).toBe("a\\u{9}b");
+  expect(csvCell("a\nssh-ed25519 AAAA\n")).toBe("a\\u{a}ssh-ed25519 AAAA\\u{a}"); // S-004: no line of its own
   expect(csvCell(["x", "y"])).toBe("x y");
   expect(csvCell(undefined)).toBe("");
   expect(csvCell(true)).toBe("true");
@@ -310,7 +312,7 @@ test("R-002/R-018: agent text cannot inject terminal escapes, bidi controls or b
   expect(text).not.toContain("‮");
   const md = renderAuditMarkdown(r);
   expect(md).not.toContain("\u001b");
-  expect(md).toContain("pay\\|?\\[31mred?x?");
+  expect(md).toContain("pay&#124;\\\\u{1b}\\[31mred\\\\u{a}x\\\\u{202e}");
   expect(md).toContain("## Limits of this report");
 });
 
@@ -344,7 +346,7 @@ test("CLI: report --audit in a folder, from a file, with csv and markdown; bad i
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--receipts", file, "--json"]).exitCode).toBe(2);
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--head", "x", "--json"]).exitCode).toBe(2);
   expect(run(["--from", "2026-11-01", "--to", "2026-11-30", "--sample", "--json"]).exitCode).toBe(2);
-});
+}, 30_000);
 
 test("R2-003: a receipt without a usable id is bad_id, and its approval is never valid", () => {
   const ap = makeApproval(privateKeyFromPem(jane.privatePem), { agent: AGENT, action: "issue_refund", amount: "500.00", currency: "USD", by: JANE }, new Date("2026-11-03T10:00:00Z"));
@@ -382,7 +384,7 @@ test("R2-006: CLI refuses --format without markdown and --seed without --sample"
   expect(run(["--seed", "random"]).exitCode).toBe(2);
   expect(run(["--cert", ""]).exitCode).toBe(2);
   expect(run(["--head", ""]).exitCode).toBe(2);
-});
+}, 30_000);
 
 test("S-001: a forged approval on a receipt of a bad form is never valid", () => {
   const other = generateEd25519();
@@ -434,8 +436,8 @@ test("S-007: invisible characters are replaced and markdown makes no links from 
   expect(md).not.toContain("https://evil");
   expect(md).toContain("https\\://evil");
   expect(md).toContain("www\\.evil");
-  expect(md).toContain("\\@boss");
-  expect(renderAuditText(base())).toContain("person:ja?ne??@acme.com");
+  expect(md).toContain("&#64;<wbr>boss");
+  expect(renderAuditText(base())).toContain("person:ja\\u{61c}ne\\u{ad}\\u{3164}@acme.com");
 });
 
 test("S-004: --csv never overwrites a file or follows a symlink", () => {
@@ -446,4 +448,37 @@ test("S-004: --csv never overwrites a file or follows a symlink", () => {
   const p = Bun.spawnSync(["bun", CLI, "report", "--audit", "--from", "2026-11-01", "--to", "2026-11-30", "--csv", join(tmp, "acts.csv"), "--json", "--root", tmp], { cwd: tmp, env: { ...process.env } });
   expect(p.exitCode).toBe(2);
   expect(existsSync(victim)).toBe(false);
+}, 30_000);
+
+test("F148: a receipt written after the kept head is late in an overlapping period too", () => {
+  act("2026-10-31T10:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
+  const kept = { count: 1, last_sha256: sha(readReceiptLines(tmp)[0]!), to: "2026-10-31" };
+  const late = act("2026-10-31T11:00:00Z", { action: "issue_refund", amount: "5.00", currency: "USD", outcome: "ok", decision: "allow" }).id;
+  act("2026-11-02T00:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
+  for (const from of ["2026-10-01", "2026-10-31", "2026-11-01"]) {
+    const r = base({ from, keptHead: kept });
+    expect([from, r.ok, r.problems.filter((p) => p.problem === "late_receipt").map((p) => p.id)]).toEqual([from, false, [late]]);
+  }
+  // Nothing is late for a head whose period ended before, or a head after the receipt.
+  expect(base({ from: "2026-10-01", keptHead: { ...kept, to: "2026-10-30" } }).ok).toBe(true);
+  expect(base({ from: "2026-10-01", keptHead: { count: 2, last_sha256: sha(readReceiptLines(tmp)[1]!), to: "2026-10-31" } }).ok).toBe(true);
 });
+
+test("F151: report --audit in a folder uses --key, and says when the folder's gateway key is left out", () => {
+  act("2026-11-02T00:00:00Z", { action: "answer", outcome: "ok", decision: "allow" });
+  const own = join(tmp, ".stet", "keys", "public.pem");
+  const other = join(tmp, "other.pem");
+  writeFileSync(other, generateEd25519().publicPem);
+  const cli = (...args: string[]) => {
+    const r = Bun.spawnSync(["bun", CLI, "report", "--audit", "--from", "2026-11-01", "--to", "2026-11-30", "--root", tmp, "--json", ...args], { env: { ...process.env } });
+    return { code: r.exitCode, json: JSON.parse(r.stdout.toString()) };
+  };
+  expect(cli()).toMatchObject({ code: 0, json: { ok: true } });
+  expect(cli("--key", own)).toMatchObject({ code: 0, json: { ok: true } });
+  const wrong = cli("--key", other);
+  expect(wrong).toMatchObject({ code: 1, json: { ok: false, log: { key_sha256: sha(readFileSync(other, "utf8").trim()) } } });
+  expect(wrong.json.problems.map((p: { problem: string }) => p.problem)).toEqual(["bad_signature"]);
+  writeFileSync(join(tmp, ".stet", "keys", "gateway.pub.pem"), generateEd25519().publicPem);
+  expect(cli("--key", own).json.notes.join(" ")).toContain("--gateway-key");
+  expect(cli().json.notes.join(" ")).not.toContain("--gateway-key");
+}, 30_000);

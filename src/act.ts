@@ -1,29 +1,33 @@
 // Actions (RECEIPTS.md, "Actions"): check a tool call against the mandate before it runs, and write a
 // signed `act` receipt after it ran. Made for framework hooks (before_tool / after_tool). Stores hashes only.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { policyProblem } from "./anchor";
 import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
 import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, requestProblems, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
 import { approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type Approver } from "./approval";
-import { parseApproval, parseMandate as parseMandateStrict, type ToolMapEntry } from "./mandate";
+import { parseApproval, parseMandate as parseMandateStrict, thresholdWarning, UNKNOWN_ACTION, type ToolMapEntry } from "./mandate";
+import { AMOUNT_RE, CURRENCY_RE, bounded, MAX_NAME } from "./bounds";
+import { command, failure, message, ours, said, say, shellFlag, warn, type Shown } from "./show";
 import { compareDecimal } from "./deal";
-import { keyFingerprint, sha } from "./keys";
+import { keyFingerprint, publicPemOf, sha } from "./keys";
 import { loadPeople } from "./people";
 import { mandateSigProblem } from "./mandatesig";
-import { lastLine, readReceipts, writeReceipt, type Receipt } from "./receipts";
+import { giveBackNonce, nonceDirs, takeNonce } from "./nonces";
+import { checkedLog, lastLine, PLAIN_AMOUNT, publicKeyPem, readReceipts, withReceiptLock, writeReceipt, type DrillRecord, type Receipt, tsMs } from "./receipts";
 import { today } from "./spec";
+import { computerId, openNote, openReservations, releaseReservation, reservationOf, writeReservation, type Reservation } from "./spend";
 
 export type Decision = "allow" | "ask" | "deny";
 // unknown (since 0.13): the call may have run, its result is not known (stet gateway: cancel, timeout, upstream gone).
 export type Outcome = "ok" | "error" | "blocked" | "unknown";
 export const OUTCOMES: Outcome[] = ["ok", "error", "blocked", "unknown"];
 export const DECISIONS: Decision[] = ["allow", "ask", "deny"];
+export { UNKNOWN_ACTION };
 
-const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
-const CURRENCY_RE = /^[A-Z]{3}$/;
 
 export interface ActInput {
   action: string;
@@ -36,7 +40,7 @@ export interface ActInput {
 
 export interface MandateDoc extends Omit<MandateSummary, "arg_rules"> {
   expires?: string;
-  amount_actions?: string[]; // actions that tool_map maps with amount_arg (GATEWAY.md): they need an amount
+  amount_actions?: string[]; // the mandate's amount_actions, and actions that tool_map maps with amount_arg: they need an amount
   arg_rules?: ArgRules; // since 0.15: parsed argument rules per action (RECEIPTS.md, Argument rules)
   arg_rules_raw?: Record<string, unknown>; // the same, as written in the mandate (hashed into receipts)
 }
@@ -88,14 +92,19 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
   }
 }
 
+function overDaily(lim: MandateLimit, amount: string, spent: string): string | undefined {
+  const total = addDecimal(spent, amount);
+  return lim.max_per_day && compareDecimal(total, lim.max_per_day) > 0 ? `${total} ${lim.currency} today would be over the daily limit of ${lim.max_per_day}` : undefined;
+}
+
 function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string): Decided {
   if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
   if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
   if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
   if (a.currency !== undefined && !CURRENCY_RE.test(a.currency)) return { decision: "deny", why: `currency "${a.currency}" is not an ISO 4217 code` };
   // A money action (tool_map gives it amount_arg) without an amount would skip human_approval_over (review F-4).
-  if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount): pass --amount and --currency` };
-  // One limit per action (since 0.24): with two, the first one won silently. The strict parser refuses such a mandate.
+  if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount, or amount_actions lists it): pass --amount and --currency` };
+  // One limit per action (since 0.24): the strict parser refuses a mandate with two.
   const lims: MandateLimit[] = m.limits?.filter((l) => l.action === a.action) ?? [];
   if (lims.length > 1) return { decision: "deny", why: `the mandate has ${lims.length} limits for ${a.action}: one limit per action` };
   const lim = lims[0];
@@ -104,8 +113,8 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
     if (a.currency !== lim.currency) return { decision: "deny", why: `the limit for ${a.action} is in ${lim.currency}, not ${a.currency}` };
     if (lim.max_per_action && compareDecimal(a.amount, lim.max_per_action) > 0) return { decision: "deny", why: `${a.amount} ${a.currency} is over the limit of ${lim.max_per_action} per ${a.action}` };
     if (lim.max_per_day) {
-      const total = addDecimal(spentToday, a.amount);
-      if (compareDecimal(total, lim.max_per_day) > 0) return { decision: "deny", why: `${total} ${a.currency} today would be over the daily limit of ${lim.max_per_day}` };
+      const over = overDaily(lim, a.amount, spentToday);
+      if (over) return { decision: "deny", why: over };
     }
   }
   // Argument rules (since 0.15): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
@@ -131,7 +140,7 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
     }
   }
   if (argAsk) return { decision: "ask", why: argAsk, ...res };
-  return { decision: "allow", why: "inside the mandate", ...res };
+  return { decision: "allow", why: m.human_approval_over !== undefined && a.amount === undefined ? `inside the mandate; no amount was given, so human_approval_over (${m.human_approval_over}) was not compared` : "inside the mandate", ...res };
 }
 
 /** The local mandate: --mandate <file>, else STET_MANDATE when it is a local stet-mandate v1 file. */
@@ -141,7 +150,7 @@ export function loadMandate(file?: string): { doc: MandateDoc; path: string } {
 }
 
 /** The mandate parsed from one read of the file, with those bytes: check a signature against the same bytes you use. */
-export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string; bytes: Buffer; toolMap?: Map<string, ToolMapEntry> } {
+export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string; agent?: string; warning?: string; bytes: Buffer; toolMap?: Map<string, ToolMapEntry> } {
   const path = file ?? process.env.STET_MANDATE?.trim();
   if (!path) throw new Error("no mandate: pass --mandate <file> or set STET_MANDATE");
   const abs = resolve(path);
@@ -150,16 +159,27 @@ export function loadMandateBytes(file?: string): { doc: MandateDoc; path: string
   return { ...parseMandate(bytes, path), bytes };
 }
 
+/** A mandate file, or one that was loaded already and whose signature was checked: it is then not read again. */
+export type MandateRef = string | { doc: MandateDoc; path: string };
+
+/** The mandate from bytes the caller already holds (no file read): the same parser as loadMandateBytes (delegation.ts). */
+export function mandateFromBytes(bytes: Buffer, where: string): MandateDoc {
+  return parseMandate(bytes, where).doc;
+}
+
 /**
  * Since 0.24 the strict parser (mandate.ts) reads every mandate: a key twice, an unknown field at any level or a value
- * of the wrong type throws with the file, the path and the field. Before, such a typo silently removed a limit.
+ * of the wrong type throws with the file, the path and the field.
  */
-function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: string; toolMap?: Map<string, ToolMapEntry> } {
+function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: string; agent?: string; warning?: string; toolMap?: Map<string, ToolMapEntry> } {
   const m = parseMandateStrict(bytes.toString("utf8"), path);
   // Actions that tool_map maps with amount_arg: they need an amount (GATEWAY.md).
-  const amount = [...new Set([...(m.tool_map?.values() ?? [])].filter((e) => e.amount_arg !== undefined).map((e) => e.action))];
+  // Since 0.24 also the ones that amount_actions lists.
+  const amount = [...new Set([...(m.amount_actions ?? []), ...[...(m.tool_map?.values() ?? [])].filter((e) => e.amount_arg !== undefined).map((e) => e.action)])];
   return {
     path,
+    agent: m.agent,
+    warning: thresholdWarning(m),
     toolMap: m.tool_map,
     doc: {
       actions: m.actions,
@@ -173,6 +193,7 @@ function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: str
       ...(m.on_behalf !== undefined ? { on_behalf: m.on_behalf } : {}),
       ...(m.on_behalf_actions !== undefined ? { on_behalf_actions: m.on_behalf_actions } : {}),
       ...(m.on_behalf_requires_signature !== undefined ? { on_behalf_requires_signature: m.on_behalf_requires_signature } : {}),
+      ...(m.approval_binds !== undefined ? { approval_binds: m.approval_binds } : {}),
     },
   };
 }
@@ -182,8 +203,6 @@ function parseMandate(bytes: Buffer, path: string): { doc: MandateDoc; path: str
  * (error) does not count, as before 0.13; blocked never ran.
  */
 export const countsToday = (outcome: unknown) => outcome === "ok" || outcome === "unknown";
-
-const PLAIN_AMOUNT = /^\d+(?:\.\d+)?$/;
 
 /**
  * The same sum as adding with addDecimal one by one (since 0.18, faster on long logs): plain amounts are added as
@@ -217,36 +236,178 @@ export function checkExitCode(r: Pick<Decided, "decision" | "code">, approved: b
   return r.decision === "allow" || (r.decision === "ask" && approved) ? 0 : r.decision === "ask" ? 4 : 3;
 }
 
-/** Sum of today's `act` receipts with outcome ok or unknown for this action and currency. */
-export function spentToday(root: string, action: string, currency: string | undefined, on = today()): string {
+function daySum(log: ReturnType<typeof readReceipts>, a: Pick<ActInput, "action" | "currency">, on: string, requester?: string): string {
   const amounts: string[] = [];
-  for (const { receipt: r } of readReceipts(root)) {
-    if (r.kind !== "act" || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
+  for (const { receipt: r } of log) {
+    if (r?.kind !== "act" || r.action !== a.action || !countsToday(r.outcome) || !r.amount || r.currency !== a.currency) continue;
+    if (requester !== undefined && r.on_behalf_of !== requester) continue;
     if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
+    // Not an amount of Stet (checkedLog): the action has no daily limit, or a person accepted the line.
+    if (typeof r.amount !== "string" || !PLAIN_AMOUNT.test(r.amount)) continue;
     amounts.push(r.amount);
   }
   return sumDecimals(amounts);
 }
 
-export function checkAction(root: string, a: ActInput, mandateFile?: string, withRequester = false): Decided & { mandate: string; spent_today?: string } {
-  const { doc, path, bytes } = loadMandateBytes(mandateFile);
+/** The calls of today's sum that nobody knows the result of: a denial must name them, or it reads like a wrong sum. */
+function unknownNote(log: ReturnType<typeof readReceipts>, a: Pick<ActInput, "action" | "currency">, requester?: string): string | undefined {
+  const odd = log.filter(({ receipt: r }) => r?.outcome === "unknown" && compareDecimal(daySum([{ receipt: r } as (typeof log)[number]], a, today(), requester), "0") > 0);
+  if (!odd.length) return undefined;
+  const ids = odd.slice(0, 3).map(({ receipt: r }) => (/^[\w-]{1,64}$/.test(String(r.id)) ? r.id : "(odd id)")).join(", ") + (odd.length > 3 ? ` and ${odd.length - 3} more` : "");
+  // A gateway call has no such setting: the hint is only for receipts that a program or a hook wrote.
+  const hook = odd.some(({ receipt: r }) => r.checked_by !== "gateway") ? `. When Stet's Python hooks wrote the receipt: failed_outcome="error" does not count a tool that failed; use it only for tools that never do half of a job` : "";
+  return `The sum has ${daySum(odd, a, today(), requester)} ${a.currency} of ${odd.length} call${odd.length === 1 ? "" : "s"} with outcome unknown (failed or timed out, and may have worked), receipt${odd.length === 1 ? "" : "s"} ${ids}: they count until midnight UTC. For a person: look what ${odd.length === 1 ? "it" : "they"} did before the call is made again${hook}`;
+}
+
+/** Sum of today's `act` receipts with outcome ok or unknown for this action and currency. */
+export const spentToday = (root: string, action: string, currency: string | undefined, on = today()): string => daySum(readReceipts(root), { action, currency }, on);
+
+type SumKey = Pick<ActInput, "action" | "currency">;
+/**
+ * The sums of a running gateway in memory, per UTC day, action, currency and requester: receipts that are lost, or
+ * lines that are cut from the log, do not lower them. They also keep the highest sum the log had. A restart begins
+ * again with the log.
+ */
+export class DaySums {
+  private days = new Map<string, Map<string, string>>();
+  private of(on: string): Map<string, string> {
+    let m = this.days.get(on);
+    if (!m) {
+      this.days.set(on, (m = new Map()));
+      if (this.days.size > 3) this.days.delete([...this.days.keys()].sort()[0]!); // a call can run past midnight
+    }
+    return m;
+  }
+  private key = (a: SumKey, requester: string | undefined) => JSON.stringify([a.action, a.currency, requester]);
+  atLeast(on: string, a: SumKey, requester: string | undefined, logged: string): string {
+    const sums = this.of(on);
+    const k = this.key(a, requester);
+    const had = sums.get(k) ?? "0";
+    if (compareDecimal(logged, had) < 0) return had;
+    sums.set(k, logged);
+    return logged;
+  }
+  /** Count a call, for the action and for its requester. A negative amount takes it off again. */
+  add(on: string, a: SumKey, requester: string | undefined, amount: string): void {
+    const sums = this.of(on);
+    for (const k of new Set([this.key(a, undefined), this.key(a, requester)])) sums.set(k, addDecimal(sums.get(k) ?? "0", amount));
+  }
+}
+
+/**
+ * The first call of `day` that ran and whose money nobody can add up: a limited action without an amount, or an action
+ * that is not known (outcome ok or unknown). Not a call that the check denied: that ran in observe mode, and an operator
+ * who starts to enforce must not wait until midnight. A later receipt whose tool is `repair:<id>` with the id of this one,
+ * for the same requester, repairs it, and each repairs one call only.
+ */
+function uncounted(receipts: Receipt[], action: string, day: string, requester?: string): { r: Receipt; line: number } | undefined {
+  const ran = receipts.map((r, i) => ({ r, line: i + 1 })).filter(({ r }) => r?.kind === "act" && typeof r.ts === "string" && r.ts.startsWith(day) && (r.outcome === "ok" || r.outcome === "unknown") && (requester === undefined || r.on_behalf_of === requester));
+  const used = new Set<number>();
+  return ran.find(({ r, line }) => {
+    if (r.decision === "deny" || !(r.action === UNKNOWN_ACTION || (r.action === action && r.amount === undefined))) return false;
+    const fix = ran.find((x) => x.line > line && !used.has(x.line) && x.r.decision !== "deny" && x.r.tool === `${REPAIR}${r.id}` && x.r.on_behalf_of === r.on_behalf_of && (r.action === UNKNOWN_ACTION ? x.r.action !== UNKNOWN_ACTION : x.r.action === r.action) && (x.r.action !== action || x.r.amount !== undefined));
+    if (fix) used.add(fix.line);
+    return !fix;
+  });
+}
+/** The tool name in a receipt that repairs an odd one, before the id of the odd one. */
+const REPAIR = "repair:";
+
+/** What a person does about such a receipt. Its text comes from the agent, so each value is quoted for the shell. */
+function repairAdvice(root: string, { r, line }: { r: Receipt; line: number }): Shown {
+  const known = r.action !== UNKNOWN_ACTION;
+  const flags = Object.entries({
+    ...(known ? { action: r.action } : {}),
+    agent: r.agent,
+    decision: r.decision,
+    ...(r.on_behalf_of === undefined ? {} : { for: r.on_behalf_of }),
+    tool: `${REPAIR}${r.id}`,
+    "started-at": r.started_at ?? r.ts,
+    root: resolve(root),
+  }).map(([k, v]) => [k, String(v)] as const);
+  const words = [...(known ? [] : ["--action <action>"]), ...flags.map(([k, v]) => shellFlag(k, v, flags.map((x) => x[1]))), "--outcome ok --amount <amount> --currency <currency>"];
+  const how = words.includes(undefined)
+    ? say`run stet act record with the values of that line and --tool ${REPAIR}<its id>. There is no command here, because one of its values has quotes, a backslash, control or invisible characters, or is too long: look who wrote it`
+    : say`run this with the ${known ? "" : say`action, `}amount and currency filled in (amount 0 when no money moved): ${command(`stet act record ${words.join(" ")}`)}`;
+  const id = /^[\w-]{1,64}$/.test(String(r.id)) ? say` (${r.id})` : "";
+  return say`the receipt in line ${line} of the log${id} is of a call that ran, and it has no ${known ? say`amount` : say`readable action`}. It blocks until midnight UTC, or until its amount is known. This is for a person, not for an agent: look what the call did, then ${how}`;
+}
+
+/**
+ * What decide() needs about today: the sum, and with a daily limit for the action also why that sum cannot be trusted
+ * (`cut`: deny a call that is allowed otherwise). Check and sum use the same read of the log. `requester`: only the
+ * calls made for this agent (on_behalf mode both). `own`: what a running gateway counted itself; the larger sum is used.
+ * With a daily limit, calls that went out and have no receipt yet count too (since 0.24, spend.ts): `note` says which.
+ * This is the one place that adds up: the log, the gateway's memory and the reservations.
+ */
+export function todaySpend(root: string, m: MandateDoc, a: Pick<ActInput, "action" | "amount" | "currency">, requester?: string, own?: DaySums): { spent: string; cut?: string; note?: string } {
+  if (a.amount === undefined) return { spent: "0" };
+  const daily = m.limits?.some((l) => l.action === a.action && l.max_per_day);
+  const log = daily ? checkedLog(root) : { receipts: readReceipts(root) };
+  const logged = daySum(log.receipts, a, today(), requester);
+  const problem = "problem" in log ? log.problem : undefined;
+  const spent = own && !problem ? own.atLeast(today(), a, requester, logged) : logged;
+  const untrusted = (why: unknown) => ({ spent, ...said("cut", say`today's sum for the daily limit of ${a.action} cannot be trusted: ${why}`) });
+  if (problem) return untrusted(message(problem.detail, problem));
+  if (!daily) return { spent };
+  const odd = uncounted(log.receipts.map((x) => x.receipt), a.action, today(), requester);
+  if (odd) return untrusted(repairAdvice(root, odd));
+  const note = unknownNote(log.receipts, a, requester);
+  const held = openReservations(root);
+  if (held.problem) return untrusted(held.problem);
+  const open = held.open.filter(({ r }) => r.action === a.action && r.currency === a.currency && (requester === undefined || r.on_behalf_of === requester));
+  if (!open.length) return { spent, note };
+  const more = sumDecimals(open.map((x) => x.r.amount));
+  // The gateway's own sum has its own open calls already: the larger one, never both.
+  const withOpen = addDecimal(logged, more);
+  return { spent: compareDecimal(withOpen, spent) > 0 ? withOpen : spent, note: [note, openNote(open, more, a.currency)].filter(Boolean).join(". ") };
+}
+
+/** Can a call of this action become an ask without an amount (signed_only for a plain call, a rule with on_fail ask)? */
+export function mayAsk(m: MandateDoc, action: string, withRequester: boolean): boolean {
+  return (!withRequester && isSignedOnly(m, action)) || [...(m.arg_rules?.get(action)?.values() ?? [])].some((r) => r.on_fail === "ask");
+}
+
+/** The decision with the note about open calls, when the daily limit is the reason. */
+export const withNote = <T extends { decision: Decision; why: string }>(d: T, note?: string): T => (note && d.decision === "deny" && d.why.includes("over the daily limit of") ? { ...d, why: `${d.why}. ${note}` } : d);
+
+/**
+ * Reserve a call's amount before it goes out (since 0.24): under the lock of the receipt log the sums are read once
+ * more, compared, and the reservation is written, so two processes cannot both take the last amount. `checks`: the
+ * mandates whose daily limit must hold (the caller's own, and the requester's in mode both). `why`: do not run the call.
+ * {}: no daily limit applies. An exception (the folder cannot be written, the lock is held) also means: do not run it.
+ */
+export function reserveSpend(root: string, checks: { m: MandateDoc; requester?: string }[], a: Omit<Reservation, "v" | "type" | "amount" | "currency"> & { amount?: string; currency?: string }, own?: DaySums): { id?: string; why?: string } {
+  const { amount, currency } = a;
+  if (amount === undefined || currency === undefined || /^[0.]+$/.test(amount)) return {};
+  const limited = checks.flatMap((c) => (c.m.limits ?? []).filter((l) => l.action === a.action && l.max_per_day).map((lim) => ({ ...c, lim })));
+  if (!limited.length) return {};
+  return withReceiptLock(root, () => {
+    for (const { m, requester, lim } of limited) {
+      const { spent, cut, note } = todaySpend(root, m, a, requester, own);
+      const over = cut ?? overDaily(lim, amount, spent);
+      if (over) return { why: withNote({ decision: "deny", why: over }, note).why };
+    }
+    return { id: writeReservation(root, { v: 1, type: "stet-reservation", agent: a.agent, action: a.action, amount, currency, ...(a.on_behalf_of !== undefined ? { on_behalf_of: a.on_behalf_of } : {}), started_at: a.started_at, by: a.by, ...(a.by === "gateway" ? { pid: process.pid, host: computerId() } : {}) }) };
+  });
+}
+
+export function checkAction(root: string, a: ActInput, mandateFile?: string | ReturnType<typeof loadMandateBytes>, withRequester = false): Decided & { mandate: string; spent_today?: string } {
+  const { doc, path, bytes } = typeof mandateFile === "object" ? mandateFile : loadMandateBytes(mandateFile);
   // Since 0.20: a mandate with a broken signature, or an unsigned one when the folder requires signatures, allows nothing.
   // The signature is checked against the same bytes the decision uses (review M-003).
   const sigProblem = mandateSigProblem(root, path, bytes);
-  if (sigProblem) return { decision: "deny", why: `${sigProblem.why}: ${sigProblem.detail}`, mandate: path };
-  const spent = a.amount !== undefined ? spentToday(root, a.action, a.currency) : "0";
-  return { ...decide(doc, a, today(), spent, withRequester), mandate: path, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
+  if (sigProblem) return { decision: "deny", ...said("why", say`${ours(sigProblem.why)}: ${message(sigProblem.detail, sigProblem)}`), mandate: path };
+  return { ...decideToday(root, doc, a, withRequester), mandate: path };
 }
 
-/** Since 0.15: today's ok and unknown amounts in this folder for calls made on behalf of `requester` (mode both). */
-export function spentTodayFor(root: string, requester: string, action: string, currency: string | undefined, on = today()): string {
-  const amounts: string[] = [];
-  for (const { receipt: r } of readReceipts(root)) {
-    if (r.kind !== "act" || r.on_behalf_of !== requester || r.action !== action || !countsToday(r.outcome) || !r.amount || r.currency !== currency) continue;
-    if (typeof r.ts !== "string" || r.ts.slice(0, 10) !== on) continue;
-    amounts.push(r.amount);
-  }
-  return sumDecimals(amounts);
+/** decide with today's sum: the log, and the calls that have no receipt yet. */
+export function decideToday(root: string, doc: MandateDoc, a: ActInput, withRequester = false): Decided & { spent_today?: string } {
+  const sum = todaySpend(root, doc, a);
+  const { spent, cut, note } = sum;
+  let d = withNote(decide(doc, a, today(), spent, withRequester), note);
+  if (cut && d.decision !== "deny") d = { decision: "deny", ...said("why", message(cut, sum)) };
+  return { ...d, ...(a.amount !== undefined ? { spent_today: spent } : {}) };
 }
 
 export interface RecordInput extends Omit<ActInput, "args"> {
@@ -260,7 +421,7 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   decision: Decision;
   approvedBy?: string;
   approval?: unknown; // a stet-approval (parsed JSON), checked before the receipt is written
-  mandateFile?: string; // where the approvers list comes from; default STET_MANDATE
+  mandateFile?: MandateRef; // where the approvers list comes from; default STET_MANDATE
   startedAt?: string; // ISO time the call started (the check time); approvals are checked at this time
   // stet gateway (GATEWAY.md): sign with the gateway key, mark the receipt, name the mandate the gateway loaded.
   signer?: import("node:crypto").KeyObject;
@@ -275,6 +436,10 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   onBehalfRequest?: unknown;
   // since 0.21 (RECEIPTS.md, Status at decision time): the revocation list the decision used (from certStatus)
   statusAsOf?: Receipt["status"];
+  // since 0.24 (GATEWAY.md, Kill-switch drill): the record of a drill. Only with outcome blocked.
+  drill?: DrillRecord;
+  // since 0.24: the reservation of this call (reserveSpend). Removed when the receipt is in the log.
+  reservation?: string;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -293,6 +458,45 @@ export function statusShapeProblem(s: unknown): string | undefined {
   return undefined;
 }
 
+const DRILL_KEYS = ["mode", "started_at", "ended_at", "result", "reasons", "probes", "time_to_deny_ms", "restored", "by", "revocation"];
+const DRILL_REVOCATION_KEYS = ["expect", "max_age_s", "list_updated", "next_update", "list_age_s", "fetch_age_s", "serial", "revoked_at", "revocation_age_s"];
+const DRILL_CODE = /^[a-z0-9_]{1,64}$/;
+
+/** Since 0.24: the shape of an act receipt's `drill` (GATEWAY.md, Kill-switch drill). A string says what is wrong. */
+/** The tool name of a drill receipt, and the reason codes that say what happened without making a drill fail. */
+export const DRILL_TOOL = "stet agent drill";
+export const DRILL_NOTES: ReadonlySet<string> = new Set(["stop_already_active", "stop_left_by_drill", "revoked"]);
+
+export function drillShapeProblem(d: unknown): string | undefined {
+  const x = d as Record<string, unknown> | null;
+  const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const iso = (v: unknown) => typeof v === "string" && ISO_UTC.test(v) && !Number.isNaN(Date.parse(v));
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!obj(x)) return "drill must be an object";
+  const extra = Object.keys(x).filter((k) => !DRILL_KEYS.includes(k));
+  if (extra.length) return `drill has unknown members: ${extra.join(", ")}`;
+  if (x.mode !== "local_stop" && x.mode !== "revocation") return "drill.mode must be local_stop or revocation";
+  if (!iso(x.started_at) || !iso(x.ended_at) || Date.parse(x.started_at as string) > Date.parse(x.ended_at as string)) return "drill.started_at and drill.ended_at must be ISO times in UTC, in order";
+  if (x.result !== "pass" && x.result !== "fail") return "drill.result must be pass or fail";
+  if (!Array.isArray(x.reasons) || x.reasons.length > 32 || !x.reasons.every((r) => typeof r === "string" && DRILL_CODE.test(r))) return "drill.reasons must be a list of reason codes";
+  if (!obj(x.probes) || !Object.entries(x.probes).every(([k, v]) => ["before", "stopped", "after", "status"].includes(k) && typeof v === "string" && DRILL_CODE.test(v))) return "drill.probes must name a reason code for before, stopped, after or status";
+  if (x.time_to_deny_ms !== undefined && !count(x.time_to_deny_ms)) return "drill.time_to_deny_ms must be a whole number of milliseconds";
+  if (x.restored !== undefined && typeof x.restored !== "boolean") return "drill.restored must be true or false";
+  if (x.by !== undefined && (typeof x.by !== "string" || !/^person:.{1,200}$/.test(x.by))) return "drill.by must be person:<email>";
+  if ((x.mode === "revocation") !== (x.revocation !== undefined)) return "drill.revocation goes with mode revocation";
+  if (x.revocation !== undefined) {
+    const v = x.revocation;
+    if (!obj(v)) return "drill.revocation must be an object";
+    const more = Object.keys(v).filter((k) => !DRILL_REVOCATION_KEYS.includes(k));
+    if (more.length) return `drill.revocation has unknown members: ${more.join(", ")}`;
+    if (v.expect !== "good" && v.expect !== "revoked") return "drill.revocation.expect must be good or revoked";
+    for (const k of ["max_age_s", "list_age_s", "fetch_age_s", "revocation_age_s"]) if ((k === "max_age_s" || v[k] !== undefined) && !count(v[k])) return `drill.revocation.${k} must be a whole number of seconds`;
+    for (const k of ["list_updated", "next_update", "revoked_at"]) if (v[k] !== undefined && !iso(v[k])) return `drill.revocation.${k} must be an ISO time in UTC`;
+    if (v.serial !== undefined && (typeof v.serial !== "string" || v.serial.length > 64)) return "drill.revocation.serial must be a serial";
+  }
+  return undefined;
+}
+
 /** The argument rules result for a recorded call: from the caller, else from the mandate's rules on the raw args. */
 function recordArgsResult(i: RecordInput): ArgsResult {
   if (i.argsChecked !== undefined || i.argsRulesSha256 !== undefined) {
@@ -302,7 +506,7 @@ function recordArgsResult(i: RecordInput): ArgsResult {
   if (i.args === undefined) return {};
   let doc: MandateDoc;
   try {
-    doc = loadMandate(i.mandateFile).doc;
+    doc = typeof i.mandateFile === "object" ? i.mandateFile.doc : loadMandate(i.mandateFile).doc;
   } catch {
     return {}; // no usable mandate: nothing checked, verify reports args_unchecked when the certificate has rules
   }
@@ -325,65 +529,57 @@ const SKEW_MS = 60_000;
  * Who may approve: with a mandate (--mandate or STET_MANDATE), only its `approvers`; the mandate must load and
  * list them. Without a mandate: the folder's .stet/people.yml. Anything else throws (never a silent fallback).
  */
-export function approversFor(root: string, mandateFile?: string): { approvers: Approver[]; from: string } {
-  const path = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
-  if (path) {
-    const doc = loadMandate(path).doc; // throws when it is not a local stet-mandate v1
+export function approversFor(root: string, mandateFile?: MandateRef): { approvers: Approver[]; from: string; mandate?: MandateDoc } {
+  const ref = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
+  if (ref) {
+    let doc: MandateDoc;
+    const path = typeof ref === "object" ? ref.path : ref;
+    if (typeof ref === "object") doc = ref.doc;
+    else {
+      const m = loadMandateBytes(ref); // throws when it is not a local stet-mandate v1
+      const bad = mandateSigProblem(root, ref, m.bytes);
+      if (bad) throw failure(say`cannot check the approval: ${ours(bad.why)}: ${message(bad.detail, bad)}`);
+      doc = m.doc;
+    }
     if (!doc.approvers) throw new Error(`cannot check the approval: ${path} lists no approvers`);
-    return { approvers: doc.approvers, from: path };
+    return { approvers: doc.approvers, from: path, mandate: doc };
   }
+  const changed = policyProblem(root);
+  if (changed) throw failure(say`cannot check the approval: ${changed}`);
   const people = loadPeople(root);
   if (people) return { approvers: [...people].map(([id, key]) => ({ id, key })), from: ".stet/people.yml" };
   throw new Error("cannot check the approval: no mandate with approvers and no .stet/people.yml");
 }
 
-export const approvalsDir = (root: string) => join(stetDir(root), "approvals");
+/** Make the places where an approval's nonce is reserved (nonces.ts). Throws when one cannot be used. */
+export const approvalNonces = (root: string) => nonceDirs(root, "approvals");
 
-/**
- * Reserve an approval's nonce for one call (an O_EXCL file in .stet/approvals/). A second reservation of the
- * same nonce fails, so one approval cannot let two parallel calls run. Returns false when it was reserved before.
- */
-export function reserveNonce(root: string, nonce: string, info: object): boolean {
-  if (!/^[0-9a-f]{32}$/.test(nonce)) return false;
-  mkdirSync(approvalsDir(root), { recursive: true });
-  try {
-    writeFileSync(join(approvalsDir(root), nonce), JSON.stringify({ nonce, reserved_at: new Date().toISOString(), ...info }) + "\n", { flag: "wx" });
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw e;
-  }
-}
+/** Reserve an approval's nonce for one call, so that one approval cannot let two calls run (nonces.ts). False: reserved before. */
+export const reserveNonce = (root: string, nonce: string, info: object): boolean => takeNonce(root, "approvals", nonce, info);
+/** Give back a nonce that this call reserved with reserveNonce: a stop came before the call could run. */
+export const releaseNonce = (root: string, nonce: string): void => giveBackNonce(root, "approvals", nonce);
 
 /**
  * Why `approval` does not approve this call here: fields, times, the signer (mandate approvers or people.yml),
  * and a nonce already used in this folder's receipts. Empty means approved. Never throws.
  */
-export function checkApproval(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: string): string[] {
-  let list: { approvers: Approver[]; from: string };
+export function checkApproval(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: MandateRef): string[] {
+  let list: ReturnType<typeof approversFor>;
   try {
     list = approversFor(root, mandateFile);
   } catch (e) {
     return [(e as Error).message];
   }
   // Since 0.15: with argument rules for the action, an approval must bind the arguments (review F-1).
-  let require_args = exp.require_args;
-  if (require_args === undefined) {
-    const path = mandateFile ?? (process.env.STET_MANDATE?.trim() || undefined);
-    try {
-      require_args = path ? !!loadMandate(path).doc.arg_rules?.has(exp.action) : false;
-    } catch (e) {
-      return [(e as Error).message];
-    }
-  }
-  const p = approvalProblems(approval, { ...exp, require_args }, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
+  const require_args = exp.require_args ?? !!list.mandate?.arg_rules?.has(exp.action);
+  const p = approvalProblems(approval, { ...exp, require_args, binds: exp.binds ?? list.mandate?.approval_binds }, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
   const nonce = (approval as { nonce?: unknown } | null)?.nonce;
   if (typeof nonce === "string" && readReceipts(root).some(({ receipt: r }) => r.approval?.nonce === nonce)) p.push("this approval was used already (same nonce): ask the person again");
   return p;
 }
 
 /** `act check --approval`: check the approval and reserve its nonce for this call. Empty means approved. */
-export function checkAndReserve(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: string): string[] {
+export function checkAndReserve(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: MandateRef): string[] {
   const p = checkApproval(root, approval, exp, mandateFile);
   if (p.length) return p;
   const nonce = (approval as Approval).nonce;
@@ -405,10 +601,40 @@ export class ApprovalNotCounted extends Error {
   }
 }
 
+/** Thrown after the receipt was written when --reservation names a call other than the recorded one: its file stays. */
+export class ReservationKept extends Error {
+  constructor(public receipt: Receipt, public problem: string) {
+    super(`receipt ${receipt.id} written, but ${problem}`);
+  }
+}
+
+/**
+ * The receipt is in the log: its reservation goes. One that cannot be removed counts twice, never less. Returns why a
+ * reservation stays because it is for another call: else a receipt of a small call could free the amount of a large one.
+ */
+function settle(root: string, i: RecordInput): string | undefined {
+  const id = i.reservation!;
+  const shown = (v: string) => JSON.stringify(bounded(v));
+  try {
+    const r = reservationOf(root, id);
+    if (!r) return void warn(say`stet: warning: there is no reserved amount ${id}: its call was recorded already, or the id is wrong. The receipt is written`);
+    const same = r.agent === i.agent && r.action === i.action && r.on_behalf_of === i.onBehalfOf && r.currency === i.currency && i.amount !== undefined && compareDecimal(r.amount, i.amount) === 0;
+    if (!same) return `the reserved amount ${id} is for another call (${shown(r.action)} ${r.amount} ${r.currency} by ${shown(r.agent)}${r.on_behalf_of ? ` for ${shown(r.on_behalf_of)}` : ""}): it stays and counts until that call is recorded`;
+    releaseReservation(root, id);
+  } catch (e) {
+    warn(say`stet: warning: the receipt is written, but its reserved amount stays and counts: ${(e as Error).message}`);
+  }
+}
+
 export function recordAction(root: string, i: RecordInput): Receipt {
   if (i.statusAsOf !== undefined) {
     const bad = statusShapeProblem(i.statusAsOf);
     if (bad) throw new Error(bad);
+  }
+  if (i.drill !== undefined) {
+    const bad = drillShapeProblem(i.drill);
+    if (bad) throw new Error(bad);
+    if (i.outcome !== "blocked") throw new Error("a drill receipt has outcome blocked: the probe never runs a tool");
   }
   if (!i.action) throw new Error("--action is required");
   if (!OUTCOMES.includes(i.outcome)) throw new Error(`--outcome must be one of ${OUTCOMES.join(", ")}`);
@@ -422,12 +648,17 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   if (i.onBehalfOf !== undefined && i.onBehalfOf === i.agent) throw new Error("--for is the agent itself: leave it out");
   if (i.onBehalfRequest !== undefined && i.onBehalfOf === undefined) throw new Error("--for-request needs --for agent:<domain>/<name>");
   const now = Date.now();
-  if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)) || Date.parse(i.startedAt) > now + SKEW_MS)) throw new Error("--started-at must be an ISO time in UTC, not in the future");
-  // A call may run at most 24 h: an older started_at would move an approval check far back in time.
-  if (i.startedAt !== undefined && now - Date.parse(i.startedAt) > MAX_CALL_MS) throw new Error("--started-at is more than 24 h ago: a call may run at most 24 h");
+  if (i.startedAt !== undefined && (!ISO_UTC.test(i.startedAt) || Number.isNaN(Date.parse(i.startedAt)))) throw new Error("--started-at must be an ISO time in UTC");
+  // A call may run at most 24 h: an older started_at would move an approval check far back in time. Such a time, or one
+  // after the clock now, means that the clock was changed during the call: the receipt is written without it, not lost.
+  const age = i.startedAt === undefined ? 0 : now - Date.parse(i.startedAt);
+  if (age < -SKEW_MS || age > MAX_CALL_MS) {
+    warn(say`stet: warning: the start time ${i.startedAt} is ${age < 0 ? "after the clock now" : "more than 24 h ago"} (was the clock changed during the call?): the receipt has no started_at`);
+    i = { ...i, startedAt: undefined };
+  } else if (age < 0) i = { ...i, startedAt: new Date(now).toISOString() };
   // An approved call must start after the previous receipt in the chain, else started_at could reach back
   // before the approval's expiry. The receipt is still written (never drop a receipt for a call that ran).
-  let prevTs: string | undefined;
+  let prevTs: unknown;
   if (i.startedAt !== undefined && i.approval !== undefined) {
     const prev = lastLine(root);
     try {
@@ -441,14 +672,20 @@ export function recordAction(root: string, i: RecordInput): Receipt {
   let approval: Approval | undefined;
   let problems: string[] = [];
   if (i.approval !== undefined) {
-    problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, amount: i.amount, currency: i.currency, args_sha256, on_behalf_of: i.onBehalfOf, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
+    problems = checkApproval(root, i.approval, { agent: i.agent, action: i.action, tool: i.tool ?? i.action, executor_key_sha256: keyFingerprint(i.signer ? publicPemOf(i.signer) : publicKeyPem(root)), amount: i.amount, currency: i.currency, args_sha256, on_behalf_of: i.onBehalfOf, at: i.startedAt ?? new Date(now).toISOString() }, i.mandateFile);
     if (i.decision !== "ask") problems.push("--approval goes with --decision ask");
-    if (prevTs && Date.parse(i.startedAt!) < Date.parse(prevTs)) problems.push(`approved call started before the previous receipt (${prevTs}): record approved calls in start order, or run them one at a time`);
+    if (prevTs !== undefined && Number.isNaN(tsMs(prevTs))) problems.push("the previous receipt in the log has no readable time (ts), so the order of this approved call cannot be checked. Stet never writes such a receipt: a person must look at the last line of the log");
+    else if (prevTs !== undefined && Date.parse(i.startedAt!) < tsMs(prevTs)) problems.push(`approved call started before the previous receipt (${prevTs}): record approved calls in start order, or run them one at a time`);
     const shapeOk = !approvalShapeProblems(i.approval).length;
     if (shapeOk && i.approvedBy !== undefined && i.approvedBy.toLowerCase() !== (i.approval as Approval).approver.toLowerCase()) problems.push(`--approved-by ${i.approvedBy} is not the approver ${(i.approval as Approval).approver}`);
     if (shapeOk) {
       approval = i.approval as Approval;
-      if (!problems.length) reserveNonce(root, approval.nonce, { agent: i.agent, action: i.action, args_sha256 }); // may exist from act check
+      try {
+        if (!problems.length) reserveNonce(root, approval.nonce, { agent: i.agent, action: i.action, args_sha256 }); // may exist from act check
+      } catch (e) {
+        // The call ran: its receipt is written, and it is what marks the approval as used in this folder.
+        warn(say`stet: the approval's nonce could not be reserved in every place: ${(e as Error).message}`);
+      }
     }
   }
   const counted = approval !== undefined && !problems.length;
@@ -461,13 +698,24 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     if (!requestIssues.length && (i.onBehalfRequest as OnBehalfRequest).requester !== i.onBehalfOf) requestIssues.push(`the request is from ${(i.onBehalfRequest as OnBehalfRequest).requester}, not ${i.onBehalfOf}`);
     if (!requestIssues.length) request = i.onBehalfRequest as OnBehalfRequest;
   }
+  // A name longer than MAX_NAME is written short (bounds.ts). An action that the mandate names stays whole: verify
+  // compares it with the certificate. The caller decided with the full name before this.
+  let action = i.action;
+  if (action.length > MAX_NAME) {
+    let doc: MandateDoc | undefined;
+    try {
+      doc = typeof i.mandateFile === "object" ? i.mandateFile.doc : loadMandate(i.mandateFile).doc;
+    } catch {}
+    if (!doc?.actions.includes(action)) action = bounded(action);
+  }
   // ask + ok without an approver is written as it happened (observe mode); verify reports it as unapproved.
+  let kept: string | undefined;
   const receipt = writeReceipt(root, {
     kind: "act",
     agent: i.agent,
     tool: i.tool ?? i.action,
     facts: [],
-    action: i.action,
+    action,
     amount: i.amount,
     currency: i.currency,
     args_sha256,
@@ -483,9 +731,12 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     ...(request ? { on_behalf_request: request } : {}),
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
     ...(i.statusAsOf !== undefined ? { status: i.statusAsOf } : {}),
-  }, i.signer);
+    ...(i.drill !== undefined ? { drill: i.drill } : {}),
+  }, i.signer, i.reservation === undefined ? undefined : () => void (kept = settle(root, i)));
+  if (kept && ((i.approval !== undefined && !counted) || requestIssues.length)) warn(say`stet: warning: ${kept}`); // the other problem is thrown
   if (i.approval !== undefined && !counted) throw new ApprovalNotCounted(receipt, problems.length ? problems : ["not a valid stet-approval"]);
   if (requestIssues.length) throw new RequestNotKept(receipt, requestIssues);
+  if (kept) throw new ReservationKept(receipt, kept);
   return receipt;
 }
 
@@ -493,11 +744,18 @@ export function recordAction(root: string, i: RecordInput): Receipt {
  * The on-behalf rules for one receipt that ran (RECEIPTS.md, On behalf of another agent). Returns 1 when the requester
  * is only claimed (no signed request), for the warning.
  */
+/** The certificate that was current at `at`: the newest one issued before it, else the oldest. */
+function viewAt(v: RequesterView | undefined, at: string): RequesterView | undefined {
+  if (!v?.earlier?.length) return v;
+  const all = [v, ...v.earlier].sort((a, b) => Date.parse(b.from ?? "") - Date.parse(a.from ?? ""));
+  return all.find((x) => Date.parse(x.from ?? "") <= Date.parse(at)) ?? all.at(-1);
+}
+
 interface OnBehalfCtx {
   requesters?: Map<string, RequesterView>;
   nonces: Set<string>;
   day: Map<string, string>; // requester|action|currency|YYYY-MM-DD -> sum of ok and unknown amounts so far
-  executorKey?: (r: Receipt) => string | undefined; // the public key that signed this receipt
+  signedBy: (r: Receipt) => string | undefined; // the fingerprint of the key that signed this receipt
   warn?: (w: string) => void;
 }
 
@@ -510,19 +768,14 @@ function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: 
   const mode = modeFor({ on_behalf: m.on_behalf, on_behalf_actions: m.on_behalf_actions }, action);
   if (mode === "deny") add("on_behalf_denied", `ran ${action} for ${requester}; the mandate says on_behalf deny`);
   const both = mode === "both" || mode === "signed_only";
-  const view = ctx.requesters?.get(requester);
   const req = r.on_behalf_request;
   const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) ? r.started_at : r.ts;
+  const view = viewAt(ctx.requesters?.get(requester), at);
   if (req === undefined) {
     if (m.on_behalf_requires_signature || mode === "signed_only") add("requester_unsigned", `the mandate needs a signed request (${mode === "signed_only" ? "signed_only" : "on_behalf_requires_signature"}); the receipt has none`);
   } else {
-    let execFp: string | undefined;
-    try {
-      const k = ctx.executorKey?.(r);
-      execFp = k ? keyFingerprint(k) : undefined;
-    } catch {}
     // Without the requester's certificate the signature cannot be checked: fail closed.
-    const p = view ? requestProblems(req, { requester, agent: r.agent, action, args_sha256: r.args_sha256, amount: r.amount, currency: r.currency, executor_key_sha256: execFp, at }, view.receipt_key) : [...requestShapeProblems(req), `the requester's certificate was not given (stet agent verify --for-cert): the signature of ${requester} cannot be checked`];
+    const p = view ? requestProblems(req, { requester, agent: r.agent, action, args_sha256: r.args_sha256, amount: r.amount, currency: r.currency, executor_key_sha256: ctx.signedBy(r), at }, view.receipt_key) : [...requestShapeProblems(req), `the requester's certificate was not given (stet agent verify --for-cert): the signature of ${requester} cannot be checked`];
     // A request signed after the requester's key was reported compromised, or after its certificate expired, proves nothing.
     if (view?.revoked && (view.revoked.at === undefined || Date.parse(at) >= Date.parse(view.revoked.at))) p.push(`the certificate of ${requester} was revoked (key_compromise${view.revoked.at ? ` at ${view.revoked.at}` : ""}): its signature does not count`);
     if (view?.expires && at.slice(0, 10) > view.expires) p.push(`the certificate of ${requester} expired on ${view.expires}, before this call`);
@@ -533,9 +786,15 @@ function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: 
     if (nonce !== undefined) ctx.nonces.add(nonce);
   }
   if (both) {
+    // Since 0.24 also without a signed request: the requester's mandate counts here, so its status must be known.
+    if (req === undefined && view?.status_unknown) add("requester_status_unknown", `${requester}: ${view.status_unknown}`);
     const sum = view?.summary;
     if (!sum || !Array.isArray(sum.actions)) add("requester_not_allowed", view ? `the certificate of ${requester} has no stet-mandate summary` : `the certificate of ${requester} was not given (stet agent verify --for-cert): its mandate cannot be checked`);
-    else {
+    else if (view?.ended && (view.ended.at === undefined || !(Date.parse(at) < Date.parse(view.ended.at)))) {
+      // As the kill switch, which denies such a requester at call time (since 0.24).
+      add("requester_not_allowed", `the certificate of ${requester} was ${view.ended.why}${view.ended.at ? ` at ${view.ended.at}, before this call` : ""}: its mandate does not count`);
+    } else {
+      if (view?.from && Date.parse(at) < Date.parse(view.from)) ctx.warn?.(`requester_cert_later: receipt ${r.id}: the certificate of ${requester} was issued at ${view.from}, after this call; give the one from before too, if there was one`);
       // The requester's daily sum over the calls made for it in this log (other logs are not seen).
       const on = typeof r.ts === "string" ? r.ts.slice(0, 10) : today();
       const k = `${requester}|${action}|${r.currency}|${on}`;
@@ -570,6 +829,9 @@ function onBehalfProblems(m: MandateSummary | undefined, r: Receipt, requester: 
  * Problems of `act` receipts against a certificate's mandate summary (used by stet agent verify, review G-006).
  * Checks each receipt that ran (outcome ok or error), and the daily sum per action and UTC day.
  */
+/** The key for a receipt's problems. An id that is not text has no name of its own: such receipts share one key. */
+export const idKey = (id: unknown): string => (typeof id === "string" ? id : "\0");
+
 /** A call (started_at to ts) may run at most 24 h (since 0.13). */
 export const MAX_CALL_MS = 24 * 3600 * 1000;
 
@@ -579,37 +841,61 @@ export interface RequesterView {
   receipt_key: string;
   revoked?: { at?: string }; // revoked for key_compromise (at unknown: every request is suspect)
   expires?: string; // YYYY-MM-DD
-  status_unknown?: string; // no valid revocation list: why (a signed request then gets requester_status_unknown)
+  from?: string; // when it was issued (ISO time): of two certificates of one agent, the newest issued before the call counts
+  ended?: { at?: string; why: string }; // renewed or revoked: its mandate allows no call from then on (at unknown: none)
+  earlier?: RequesterView[]; // other certificates of the same agent (since 0.24)
+  status_unknown?: string; // no valid revocation list: why (a signed request, or a call under both mandates, then gets requester_status_unknown)
 }
 
-export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = [], requesters?: Map<string, RequesterView>, executorKey?: (r: Receipt) => string | undefined): { id: string; problem: string; detail?: string }[] {
+export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[], warnings: string[] = [], requesters?: Map<string, RequesterView>, executorKey?: (r: Receipt) => string | undefined, refusedTimes?: Set<string>): { id: string; problem: string; detail?: string }[] {
   const out: { id: string; problem: string; detail?: string }[] = [];
-  const obCtx: OnBehalfCtx = { requesters, nonces: new Set<string>(), day: new Map(), executorKey, warn: (w) => warnings.push(w) };
+  const seen = new Map<unknown, Set<string>>(); // id -> its problems: one problem is listed once per id
   let claimedOnly = 0;
   const day = new Map<string, string>(); // action|currency|YYYY-MM-DD -> sum of ok amounts
-  const hao = m?.human_approval_over !== undefined ? parseApproval(m.human_approval_over) : undefined;
+  const hao = typeof m?.human_approval_over === "string" ? parseApproval(m.human_approval_over) : undefined;
+  const badHao = m?.human_approval_over !== undefined && !hao;
   // Since 0.13: with approvers in the mandate, only a signed approval counts; a typed name does not.
   const approvers = Array.isArray(m?.approvers) ? m!.approvers : undefined;
   const nonces = new Set<string>();
   let nameOnly = 0;
   let unchecked = 0;
   let latest = -Infinity; // the latest ts so far in log order
-  let prevTs: string | undefined; // ts of the previous receipt in the chain
+  const signedBy = (r: Receipt): string | undefined => {
+    try {
+      const k = executorKey?.(r);
+      return k ? keyFingerprint(k) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const obCtx: OnBehalfCtx = { requesters, nonces: new Set<string>(), day: new Map(), signedBy, warn: (w) => warnings.push(w) };
+  let prevMs: number | undefined; // time of the previous receipt in the chain; NaN when it has no readable ts
   for (const r of receipts) {
-    const t = typeof r?.ts === "string" ? Date.parse(r.ts) : NaN;
-    const before = prevTs;
-    prevTs = typeof r?.ts === "string" ? r.ts : prevTs;
+    const t = tsMs(r.ts);
+    const before = prevMs;
+    prevMs = t;
     const backwards = !Number.isNaN(t) && t < latest;
     if (!Number.isNaN(t)) latest = Math.max(latest, t);
-    if (r.kind !== "act") continue;
     const add = (problem: string, detail?: string) => {
-      if (!out.some((x) => x.id === r.id && x.problem === problem)) out.push({ id: r.id, problem, ...(detail ? { detail } : {}) });
+      const of = seen.get(r.id) ?? new Set<string>();
+      if (of.has(problem)) return;
+      seen.set(r.id, of.add(problem));
+      out.push({ id: r.id, problem, ...(detail ? { detail } : {}) });
     };
+    const badStart = (detail: string) => {
+      refusedTimes?.add(idKey(r.id));
+      add("bad_act", detail);
+    };
+    // Since 0.24, for every kind. Stet writes both. Without them a problem has no name, and no order or day can be
+    // checked. Not in verifyLines: stet audit export goes on past a signed receipt it cannot map (F-010).
+    if (typeof r.id !== "string" || !r.id) add("bad_act", "id must be text");
+    if (Number.isNaN(t)) add("bad_ts", "ts must be an ISO time in UTC");
+    if (r.kind !== "act") continue;
     // A receipt that is earlier than one before it in the chain: its time cannot be trusted (expiry, daily sums).
     if (backwards) add("ts_backwards", `${r.ts} is before an earlier receipt in the chain`);
-    if (r.started_at !== undefined && (typeof r.started_at !== "string" || !ISO_UTC.test(r.started_at) || Number.isNaN(Date.parse(r.started_at)) || Number.isNaN(t) || Date.parse(r.started_at) > t)) add("bad_act", "started_at must be an ISO time in UTC, not after ts");
-    else if (typeof r.started_at === "string" && t - Date.parse(r.started_at) > MAX_CALL_MS) add("bad_act", "started_at is more than 24 h before ts");
-    else if (r.approval !== undefined && typeof r.started_at === "string" && before && Date.parse(r.started_at) < Date.parse(before)) add("bad_act", "approved call started before the previous receipt");
+    if (r.started_at !== undefined && (typeof r.started_at !== "string" || !ISO_UTC.test(r.started_at) || Number.isNaN(Date.parse(r.started_at)) || Number.isNaN(t) || Date.parse(r.started_at) > t)) badStart( "started_at must be an ISO time in UTC, not after ts");
+    else if (typeof r.started_at === "string" && t - Date.parse(r.started_at) > MAX_CALL_MS) badStart("started_at is more than 24 h before ts");
+    else if (r.approval !== undefined && typeof r.started_at === "string" && before !== undefined && !(Date.parse(r.started_at) >= before)) badStart(Number.isNaN(before) ? "approved call after a receipt with no readable time: its start cannot be compared" : "approved call started before the previous receipt");
     if (!r.action || !OUTCOMES.includes(r.outcome as Outcome) || !DECISIONS.includes(r.decision as Decision)) {
       add("bad_act");
       continue;
@@ -626,12 +912,18 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       if (bad) add("bad_act", bad);
       else if (Date.parse(r.status.fetched_at) > t) add("bad_act", "status.fetched_at is after ts");
     }
+    // Since 0.24: the record of a kill-switch drill. The probe never runs, so the receipt must say blocked.
+    if (r.drill !== undefined) {
+      const bad = drillShapeProblem(r.drill);
+      if (bad) add("bad_act", bad);
+      else if (r.outcome !== "blocked") add("bad_act", "a receipt with drill must have outcome blocked");
+    }
     // A signed approval: it must match this receipt, be signed by a listed approver, and be used once.
     let approved = false;
     if (r.approval !== undefined) {
       const at = typeof r.started_at === "string" && ISO_UTC.test(r.started_at) && Date.parse(r.started_at) <= t ? r.started_at : r.ts;
       const require_args = !!m?.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action);
-      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, on_behalf_of: typeof r.on_behalf_of === "string" ? r.on_behalf_of : undefined, at, require_args }, approvers);
+      const p = approvalProblems(r.approval, { agent: r.agent, action: r.action, tool: typeof r.tool === "string" ? r.tool : undefined, executor_key_sha256: signedBy(r), binds: m?.approval_binds, amount: r.amount, currency: r.currency, args_sha256: r.args_sha256, on_behalf_of: typeof r.on_behalf_of === "string" ? r.on_behalf_of : undefined, at, require_args }, approvers);
       const a = r.approval as Partial<Approval>;
       if (r.decision !== "ask") p.push(`an approval on a receipt with decision ${r.decision}`);
       if (!approvalShapeProblems(a).length && (typeof r.approved_by !== "string" || r.approved_by.toLowerCase() !== a.approver!.toLowerCase())) p.push(`approved_by (${r.approved_by ?? "none"}) is not the approver ${a.approver}`);
@@ -674,6 +966,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       else if (r.approval === undefined) nameOnly++;
     }
     const okAmount = r.amount !== undefined && AMOUNT_RE.test(r.amount);
+    if (!okAmount && Array.isArray(m?.amount_actions) && m.amount_actions.includes(r.action)) add("over_limit", `${r.action} is in the mandate's amount_actions, the receipt has no amount`);
+    if (badHao && r.decision === "allow") add("unapproved", "human_approval_over in the mandate cannot be read, so no amount was compared with it");
     if (hao && okAmount && r.decision === "allow" && (r.currency !== hao.currency || compareDecimal(r.amount!, hao.amount) > 0)) add("unapproved");
     // signed_only (0.15): a plain call (no requester) needs a person's approval, so its decision must be ask.
     if (typeof obo !== "string" && isSignedOnly(m, r.action) && r.decision !== "ask") add("unapproved", `${r.action} is signed_only: a call with no signed request needs a person's approval`);
@@ -688,7 +982,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       continue;
     }
     if (lims.some((lim) => lim.max_per_action && compareDecimal(r.amount!, lim.max_per_action) > 0)) add("over_limit");
-    if (lims.some((lim) => lim.max_per_day) && countsToday(r.outcome) && typeof r.ts === "string") {
+    if (lims.some((lim) => lim.max_per_day) && countsToday(r.outcome) && !Number.isNaN(t)) {
       const k = `${r.action}|${r.currency}|${r.ts.slice(0, 10)}`;
       const sum = addDecimal(day.get(k) ?? "0", r.amount!);
       day.set(k, sum);

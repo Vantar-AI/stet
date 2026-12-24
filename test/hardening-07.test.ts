@@ -1,3 +1,5 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +9,8 @@ import { attest, sign } from "../src/attest";
 import { writeDefaultConfig } from "../src/config";
 import { generateEd25519, privateKeyFromPem, signWith, verifyWith } from "../src/keys";
 import { addPerson } from "../src/people";
-import { buildFactsDoc, factsUrl, fetchFactsDoc, fetchVerified, privateAddress } from "../src/publish";
+import { buildFactsDoc, factsUrl, fetchFactsDoc, fetchVerified } from "../src/publish";
+import { privateAddress } from "../src/net";
 import { ensureKeys, verifyReceipts, writeReceipt } from "../src/receipts";
 import { readFact } from "../src/scan";
 import { today } from "../src/spec";
@@ -110,7 +113,7 @@ test("F7: https only, no private addresses for the MCP, size cap, a changed key 
   expect(() => factsUrl("http://127.0.0.1:9/x", { allowPrivate: false })).toThrow(/only https/);
   for (const ip of ["10.0.0.1", "127.0.0.1", "169.254.169.254", "172.20.1.1", "192.168.1.1", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"]) expect(privateAddress(ip)).toBe(true);
   for (const ip of ["8.8.8.8", "1.1.1.1", "2606:4700::1111"]) expect(privateAddress(ip)).toBe(false);
-  await expect(fetchFactsDoc("https://127.0.0.1:9/x", 0, { allowPrivate: false })).rejects.toThrow(/private address/);
+  await expect(fetchFactsDoc("https://127.0.0.1:9/x", 0, { allowPrivate: false })).rejects.toThrow(/cannot be read from here/);
 
   const big = Bun.serve({ port: 0, fetch: () => new Response("x".repeat(2_100_000), { headers: { "content-type": "application/json" } }) });
   try {

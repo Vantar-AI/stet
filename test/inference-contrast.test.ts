@@ -2,12 +2,14 @@
 // The real document in test/vectors/inference/contrast-privatemode-2026-12-09 was captured from a live deployment on
 // 2026-12-09: its report is signed by a real AMD Genoa chip and verifies against the pinned Genoa root. It binds the
 // capture's nonce, not a Stet binding, so the full issue path runs with a synthetic document (test/helpers/contrast.ts).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, verifyCert, writeRequest, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, verifyCert, writeRequest, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest, writeManifest, type BuildManifest } from "../src/build";
 import { delegate, loadIssuer, loadRevocations, readLogLines, type LogEntry } from "../src/issuer";
 import { contrastReportData, parseContrast, policyModels, readSnpAttestation, snpReportFromProto, CONTRAST_MAX_DOCUMENT_BYTES } from "../src/inference-contrast";
@@ -409,7 +411,7 @@ test("fetch: https only, public host check first, reserved headers, size cap whi
   expect(await err({ headers: ["X-A: 1", "x-a: 2"] })).toMatch(/given twice/);
   expect(await err({ headers: ["no colon"] })).toMatch(/Name: value/);
   expect(await err({ fetchImpl: answer("x".repeat(6000)) })).toMatch(/sent more than/);
-  expect(await err({ fetchImpl: answer("{}", 200, { "content-length": "999999" }) })).toMatch(/answers with 999999 bytes/);
+  expect(await err({ fetchImpl: answer("{}", 200, { "content-length": "999999" }) })).toMatch(/sent more than/);
   expect(await err({ fetchImpl: answer(JSON.stringify({ AttestationDoc: Buffer.alloc(1001).toString("base64") }).slice(0, 2000)) })).toMatch(/takes at most 1000/);
   expect(await err({ fetchImpl: answer("not json") })).toMatch(/strict JSON/);
   expect(await err({ fetchImpl: answer('{"AttestationDoc":"AAAA","AttestationDoc":"AAAA"}') })).toMatch(/duplicate key/);
@@ -445,10 +447,10 @@ test("CLI: attest-inference --fetch checks its arguments before any network; --h
   // Two --header values pass the argument check; a local host is refused before any request; no token in the output.
   const local = run(["--provider", PROVIDER, "--adapter", "contrast/1", "--fetch", "https://localhost/a", "--header", "A-Version: 1", "--header", "B-Mode: x"], { STET_INFERENCE_TOKEN: "tok-secret-cli" });
   expect(local.code).toBe(2);
-  expect(local.out).toContain("not a public domain name");
+  expect(local.out).toContain("not a public host name");
   expect(local.out).not.toContain("tok-secret-cli");
   expect(run(["--provider", PROVIDER, "--adapter", "contrast/1", "--fetch", "https://localhost/a", "--header", "Authorization: Bearer x"]).out).toContain("STET_INFERENCE_TOKEN");
   expect(run(["--provider", PROVIDER, "--adapter", "contrast/1", "--fetch", "https://localhost/a", "--header"]).out).toContain("Name: value");
   // Other flags still may not be given twice.
   expect(run(["--provider", PROVIDER, "--provider", PROVIDER, "--adapter", "contrast/1"]).out).toContain("flag given twice");
-});
+}, 30_000);

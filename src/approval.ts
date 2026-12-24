@@ -2,6 +2,7 @@
 // before it runs. The `act` receipt carries the full approval, so a verifier checks who approved, not a typed name.
 // SECURITY CODE: the checks here decide whether an `ask` action counts as approved.
 import { randomBytes, createPublicKey, type KeyObject } from "node:crypto";
+import { AMOUNT_RE, MAX_NAME, isBounded } from "./bounds";
 import { keyFingerprint, publicKeyAlg, publicPemOf, signWith, verifyWith } from "./keys";
 
 export interface Approver {
@@ -18,6 +19,8 @@ export interface Approval {
   currency?: string;
   args_sha256?: string;
   on_behalf_of?: string; // since 0.15: the requester the call runs for; absent = only a call with no requester
+  tool?: string; // since 0.24: only a call of this tool
+  executor_key_sha256?: string; // since 0.24: only where this key signs the receipt (the gateway key or the folder key)
   approver: string;
   approved_at: string;
   expires_at: string;
@@ -33,6 +36,9 @@ export interface ApprovalInput {
   currency?: string;
   argsSha256?: string;
   onBehalfOf?: string; // since 0.15: the call runs for this agent (stet act approve --for)
+  tool?: string; // since 0.24 (stet act approve --tool)
+  executorKeySha256?: string; // since 0.24 (stet act approve --executor-key)
+  binds?: ApprovalBind[]; // the mandate's approval_binds: refuse to sign an approval that cannot count
   by: string;
   ttl?: string; // 30s, 15m, 2h; default 15m, at most 24h
 }
@@ -46,19 +52,28 @@ export interface ApprovalExpect {
   args_sha256?: string;
   on_behalf_of?: string; // since 0.15: the requester the call runs for, if any
   at: string; // ISO time of the action (the receipt ts)
+  tool?: string; // since 0.24: the tool of the call
+  executor_key_sha256?: string; // since 0.24: the key that signs the call's receipt
+  binds?: ApprovalBind[]; // since 0.24: the mandate's approval_binds
   require_args?: boolean; // since 0.15: the action has argument rules, so the approval must name args_sha256
 }
+
+/** Since 0.24, the mandate's approval_binds: what an approval must name besides the action, the amount and the agent. */
+export type ApprovalBind = "tool" | "executor";
+export const APPROVAL_BINDS: readonly string[] = ["tool", "executor"];
+
+/** A tool name an approval can bind. A name longer than a receipt keeps whole could not be told from its short form. */
+const toolOk = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= MAX_NAME && !isBounded(t);
 
 export const DEFAULT_TTL = "15m";
 export const MAX_TTL_MS = 24 * 3600 * 1000;
 export const CLOCK_SKEW_MS = 60 * 1000; // approved_at may be this much after the action (clocks differ)
-const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const NONCE_RE = /^[0-9a-f]{32}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-const AGENT_RE = /^agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
-const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "on_behalf_of", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
+const AGENT_RE = /^(?=.{1,324}$)agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "on_behalf_of", "tool", "executor_key_sha256", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
 
 /** "15m" → milliseconds. Throws outside 1 s to 24 h. */
 export function parseTtl(ttl: string): number {
@@ -114,6 +129,9 @@ export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()
   if ((i.amount === undefined) !== (i.currency === undefined)) throw new Error("--amount and --currency go together");
   if (i.argsSha256 !== undefined && !HEX64.test(i.argsSha256)) throw new Error("--args-sha256 must be a sha256 hex digest");
   if (i.onBehalfOf !== undefined && (!AGENT_RE.test(i.onBehalfOf) || i.onBehalfOf === i.agent)) throw new Error("--for must be another agent's id agent:<domain>/<name>");
+  if (i.tool !== undefined && !toolOk(i.tool)) throw new Error(`--tool must be a tool name of 1 to ${MAX_NAME} characters`);
+  if (i.executorKeySha256 !== undefined && !HEX64.test(i.executorKeySha256)) throw new Error("--executor-key must be a public key (PEM), a certificate, or the key's sha256");
+  for (const [bind, value, flag] of [["tool", i.tool, "--tool"], ["executor", i.executorKeySha256, "--executor-key"]] as const) if (value === undefined && i.binds?.includes(bind)) throw new Error(`${flag} is required: the mandate's approval_binds has ${JSON.stringify(bind)}`);
   const ttl = parseTtl(i.ttl ?? DEFAULT_TTL);
   const body: Omit<Approval, "sig"> = {
     type: "stet-approval",
@@ -124,6 +142,8 @@ export function makeApproval(priv: KeyObject, i: ApprovalInput, now = new Date()
     currency: i.currency,
     args_sha256: i.argsSha256,
     on_behalf_of: i.onBehalfOf,
+    tool: i.tool,
+    executor_key_sha256: i.executorKeySha256,
     approver: i.by,
     approved_at: now.toISOString(),
     expires_at: new Date(now.getTime() + ttl).toISOString(),
@@ -150,6 +170,8 @@ export function approvalShapeProblems(a: unknown): string[] {
   if ((x.amount === undefined) !== (x.currency === undefined)) p.push("amount and currency go together");
   if (x.args_sha256 !== undefined && (typeof x.args_sha256 !== "string" || !HEX64.test(x.args_sha256))) p.push("args_sha256 must be a sha256 hex digest");
   if (x.on_behalf_of !== undefined && (typeof x.on_behalf_of !== "string" || !AGENT_RE.test(x.on_behalf_of))) p.push("on_behalf_of must be agent:<domain>/<name>");
+  if (x.tool !== undefined && !toolOk(x.tool)) p.push("tool must be a tool name of 1 to 256 characters");
+  if (x.executor_key_sha256 !== undefined && (typeof x.executor_key_sha256 !== "string" || !HEX64.test(x.executor_key_sha256))) p.push("executor_key_sha256 must be a sha256 hex digest");
   for (const k of ["approved_at", "expires_at"]) if (typeof x[k] === "string" && (!ISO_RE.test(x[k] as string) || Number.isNaN(Date.parse(x[k] as string)))) p.push(`${k} must be an ISO time in UTC`);
   if (!p.length) {
     const life = Date.parse(x.expires_at as string) - Date.parse(x.approved_at as string);
@@ -177,6 +199,11 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
   if (exp.require_args && x.args_sha256 === undefined) p.push("args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)");
   // Since 0.15: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
   if (x.on_behalf_of !== exp.on_behalf_of) p.push(`on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}`);
+  // Since 0.24: a tool or an executor in the approval always holds. approval_binds in the mandate makes them needed.
+  if (x.tool !== undefined && x.tool !== exp.tool) p.push(`tool: the approval is for ${JSON.stringify(x.tool)}, the call is ${exp.tool === undefined ? "of no named tool" : JSON.stringify(exp.tool.slice(0, MAX_NAME))}`);
+  else if (x.tool === undefined && exp.binds?.includes("tool")) p.push("tool: the approval names no tool, and the mandate's approval_binds needs it (stet act approve --tool, stet 0.24 or newer)");
+  if (x.executor_key_sha256 !== undefined && x.executor_key_sha256 !== exp.executor_key_sha256) p.push("executor_key_sha256: the approval is for another gateway or agent folder (another key signs this call)");
+  else if (x.executor_key_sha256 === undefined && exp.binds?.includes("executor")) p.push("executor_key_sha256: the approval names no executor, and the mandate's approval_binds needs it (stet act approve --executor-key, stet 0.24 or newer)");
   const at = Date.parse(exp.at);
   if (Number.isNaN(at)) p.push("the call has no valid time");
   else {

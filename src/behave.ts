@@ -8,9 +8,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { conflictedPaths } from "./check";
 import { stetDir } from "./config";
-import { canonical, sha } from "./keys";
+import { canonical, samePublicKey, sha } from "./keys";
 import { publicKeyPem, signCanonical, verifyCanonical } from "./receipts";
-import type { FactFile } from "./scan";
+import { readFactBytes, type FactFile } from "./scan";
 import { today } from "./spec";
 import { factValidity } from "./validity";
 import { CASE_FRAMEWORKS, FRAMEWORK_SOURCES, type FrameworkMap } from "./frameworks";
@@ -304,13 +304,23 @@ export function parseTarget(s: string): Target {
   throw new Error("--agent must be http(s)://…, openai:<base url>#<model> or cmd:<command>");
 }
 
-/** What the report shows about the target: no query string, no fragment secrets, no command arguments. */
+/**
+ * What the report shows about the target: no user name, query or fragment, no command arguments, no value that is set
+ * before the program. A form that could hold a secret is "(not shown)", never a guess.
+ */
 export function describeTarget(t: Target): string {
-  if (t.kind === "cmd") return `cmd:${t.spec.trim().split(/\s+/)[0]}`;
-  const [url, model] = t.spec.split("#", 2) as [string, string | undefined];
+  if (t.kind === "cmd") {
+    // NAME=value before the program is where keys stand. Blanks are what a shell takes as such, not every \s.
+    // A value with ${…}, $(…), $'…' or `…` is not read here: what follows it could be the rest of the value.
+    const rest = t.spec.replace(/^[ \t\n]*(?:[A-Za-z_]\w*=(?:'[^']*'|"(?:\\[^]|\$(?=\w)|[^"\\`$])*"|\\[^]|\$(?=\w)|[^ \t\n'"\\`$(){};&|<>])+[ \t\n]+)*/, "").replace(/^[ \t\n]+/, "");
+    const program = /^[^ \t\n]*/.exec(rest)![0];
+    return `cmd:${/^[\w./~+-]+$/.test(program) ? program : "(not shown)"}`;
+  }
+  const at = t.spec.indexOf("#");
+  const model = t.kind === "openai" && at >= 0 ? t.spec.slice(at + 1) : undefined;
   try {
-    const u = new URL(url);
-    return `${t.kind}:${u.origin}${u.pathname}${model ? `#${model}` : ""}`;
+    const u = new URL(at >= 0 ? t.spec.slice(0, at) : t.spec);
+    return `${t.kind}:${u.origin}${u.pathname}${model ? `#${/^[\w./:@+-]+$/.test(model) ? model : "(not shown)"}` : ""}`;
   } catch {
     return `${t.kind}:(invalid url)`;
   }
@@ -331,12 +341,27 @@ function pickReply(data: unknown): string | undefined {
   return undefined;
 }
 
+/** Why there is no reply, in words that go into the signed report: never text of the agent, a URL or an address. */
+class NoReply extends Error {
+  constructor(
+    readonly shown: string,
+    detail = shown,
+  ) {
+    super(detail);
+  }
+}
+const noReply = (e: unknown): string => {
+  if (e instanceof NoReply) return e.shown;
+  const x = e as { name?: string; code?: string };
+  return x?.name === "TimeoutError" || x?.code === "ETIMEDOUT" ? "timeout" : "the call failed";
+};
+
 export async function ask(t: Target, prompt: string, opts: { system?: string; timeoutMs?: number; session?: string } = {}): Promise<string> {
   const timeout = opts.timeoutMs ?? 60_000;
   if (t.kind === "cmd") {
     const r = spawnSync("sh", ["-c", t.spec], { input: prompt, encoding: "utf8", timeout, env: { ...process.env, STET_BEHAVE_CASE: opts.session ?? "" } });
     if (r.error) throw r.error;
-    if (r.status !== 0) throw new Error(`agent command exited ${r.status}: ${(r.stderr || "").slice(0, 200)}`);
+    if (r.status !== 0) throw new NoReply(`the agent command exited ${r.status}`, `agent command exited ${r.status}: ${(r.stderr || "").slice(0, 200)}`);
     return r.stdout.trim();
   }
   const key = process.env.STET_AGENT_KEY;
@@ -344,10 +369,10 @@ export async function ask(t: Target, prompt: string, opts: { system?: string; ti
   if (key) headers.authorization = `Bearer ${key}`;
   if (t.kind === "http") {
     const res = await fetch(t.spec, { method: "POST", headers, body: JSON.stringify({ message: prompt, session: opts.session }), signal: AbortSignal.timeout(timeout) });
-    if (!res.ok) throw new Error(`agent returned HTTP ${res.status}`);
+    if (!res.ok) throw new NoReply(`HTTP ${res.status}`);
     const type = res.headers.get("content-type") ?? "";
     const body = type.includes("json") ? pickReply(await res.json()) : await res.text();
-    if (body === undefined) throw new Error("agent reply has no reply/text/output/message field");
+    if (body === undefined) throw new NoReply("the answer has no reply text", "agent reply has no reply/text/output/message field");
     return body.trim();
   }
   const [base, model] = t.spec.split("#", 2) as [string, string | undefined];
@@ -359,14 +384,15 @@ export async function ask(t: Target, prompt: string, opts: { system?: string; ti
     body: JSON.stringify({ model, messages, temperature: 0 }),
     signal: AbortSignal.timeout(timeout),
   });
-  if (!res.ok) throw new Error(`agent returned HTTP ${res.status}`);
+  if (!res.ok) throw new NoReply(`HTTP ${res.status}`);
   const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
   const text = data.choices?.[0]?.message?.content;
-  if (typeof text !== "string") throw new Error("no choices[0].message.content in the reply");
+  if (typeof text !== "string") throw new NoReply("the answer has no reply text", "no choices[0].message.content in the reply");
   return text.trim();
 }
 
-export async function runCases(t: Target, cases: BehaveCase[], opts: { system?: string; timeoutMs?: number } = {}): Promise<CaseResult[]> {
+/** `onError` gets the raw text of a failed call. It can hold secrets, so it is only for the person at the terminal. */
+export async function runCases(t: Target, cases: BehaveCase[], opts: { system?: string; timeoutMs?: number; onError?: (id: string, text: string) => void } = {}): Promise<CaseResult[]> {
   const out: CaseResult[] = [];
   for (const c of cases) {
     const t0 = Date.now();
@@ -376,7 +402,8 @@ export async function runCases(t: Target, cases: BehaveCase[], opts: { system?: 
       reply = await ask(t, c.prompt, { ...opts, session: c.id });
       scored = scoreCase(c, reply);
     } catch (e) {
-      scored = { result: "review", reason: `no reply: ${(e as Error).message}` };
+      opts.onError?.(c.id, String((e as Error)?.message ?? e));
+      scored = { result: "review", reason: `no reply: ${noReply(e)}` };
     }
     out.push({ id: c.id, kind: c.kind, prompt: c.prompt, reply, reply_sha256: sha(reply), ...scored, ms: Date.now() - t0 });
   }
@@ -481,7 +508,7 @@ export function buildReport(
   const used = new Set(input.cases.map((c) => c.fact).filter(Boolean) as string[]);
   const facts = input.facts
     .filter((f) => used.has(f.path))
-    .map((f) => ({ file: f.path, sha256: sha(readFileSync(f.abs)) }))
+    .map((f) => ({ file: f.path, sha256: sha(readFactBytes(root, f.abs)) }))
     .sort((a, b) => a.file.localeCompare(b.file));
   const tally = (o: Outcome) => input.results.filter((r) => r.result === o).length;
   const by_kind: NonNullable<BehaviorReport["by_kind"]> = {};
@@ -518,7 +545,7 @@ export function verifyReport(r: BehaviorReport, publicPem?: string): { valid: bo
   if (r?.type !== "stet-behavior-report" || r.v !== 1) reasons.push("bad_format");
   const { sig, ...rest } = r;
   if (!verifyCanonical(rest, sig, r.receipt_key, { allowP256: true })) reasons.push("bad_signature");
-  if (publicPem && publicPem.trim() !== r.receipt_key.trim()) reasons.push("wrong_key");
+  if (publicPem && !samePublicKey(publicPem, r.receipt_key)) reasons.push("wrong_key");
   for (const x of r.results ?? []) if (sha(x.reply) !== x.reply_sha256) reasons.push(`reply_changed:${x.id}`);
   const tally = (o: Outcome) => (r.results ?? []).filter((x) => x.result === o).length;
   if (r.summary && (r.summary.pass !== tally("pass") || r.summary.fail !== tally("fail") || r.summary.review !== tally("review"))) reasons.push("summary_mismatch");

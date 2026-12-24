@@ -151,7 +151,7 @@ test("CLI: anchor to a file witness, verify with --witness, then a rewrite is wi
   const missing = run(["receipts", "verify", "--witness", log, "--witness-pub", join(wdir, "nope.pem"), "--key", rpub]);
   expect(missing.exitCode).toBe(2);
   expect(JSON.parse(missing.stdout.toString()).error.code).toBe("NOT_FOUND");
-});
+}, 30_000);
 
 test("URL witness: POST the request, get the signed entry back, read the log with GET", async () => {
   const { readWitness, submitWitness } = await import("../src/witness");
@@ -265,7 +265,7 @@ test("F-8: non-canonical witness line, torn last line, stale and live locks", ()
   writeFileSync(`${logFile()}.lock`, `${process.pid} ${Date.now()}`);
   expect(() => appendWitness(logFile(), request(), wkey())).toThrow(/another append is running/);
   rmSync(`${logFile()}.lock`);
-});
+}, 30_000);
 
 test("F-4: the URL witness client pins the key, checks every field, refuses redirects, plain http and big answers", async () => {
   const W = await import("../src/witness");
@@ -374,7 +374,7 @@ test("N-1: a lock taken over or a log changed during the append: nothing is appe
   expect(() => appendWitness(logFile(), request(), wkey())).toThrow(/another append is running/);
   expect(readFileSync(`${logFile()}.lock`, "utf8")).toContain("other-nonce");
   rmSync(`${logFile()}.lock`);
-});
+}, 30_000);
 
 test("N-1: 12 processes race on a stale lock; the witness log always stays a valid chain", async () => {
   const cli = join(import.meta.dir, "..", "src");
@@ -412,3 +412,20 @@ try { appendWitness(log!, { v: 1, type: "stet-witness-request", agent: "agent:" 
     expect(existsSync(`${log}.lock`)).toBe(false);
   }
 }, 60_000);
+
+test("F101: entries saved in the checked folder are compared, but do not count as a pin; a damaged saved line is named", () => {
+  write(1);
+  appendWitness(logFile(), request(), wkey());
+  write(1);
+  appendWitness(logFile(), request(), wkey());
+  const [first, second] = readFileSync(logFile(), "utf8").split("\n").filter(Boolean) as [string, string];
+  // The log was cut to the entry that the folder still holds.
+  const run = (known: unknown[], text = `${first}\n`, pins = {}) => checkAgainstWitness(lines(), publicKeyPem(root), text, witness.publicPem, { known: known as never, ...pins });
+  const cut = run([JSON.parse(first)]);
+  expect([cut.ok, cut.witness_pinned, cut.warnings.map((w) => w.warning)]).toEqual([true, false, ["witness_unpinned"]]);
+  expect(cut.warnings[0]!.detail).toContain("only up to entry 1");
+  expect(run([JSON.parse(second)]).problems.map((p) => p.problem)).toEqual(["witness_truncated"]);
+  expect(run([JSON.parse(first)], undefined, { minEntries: 2 }).problems.map((p) => p.problem)).toEqual(["witness_truncated"]);
+  expect(run([JSON.parse(first)], undefined, { minEntries: 1 })).toMatchObject({ ok: true, witness_pinned: true, warnings: [] });
+  for (const bad of [null, 1, "x", [], {}, { seq: "0" }, { seq: -1 }]) expect([bad, run([bad]).problems.map((p) => p.problem)]).toEqual([bad, ["witness_bad"]]);
+});

@@ -2,7 +2,7 @@
 Claude Code CLI, which talks to a small local stand-in for the Anthropic Messages API. The stand-in
 always asks for one tool call, so no model and no API key is used.
 Run from the repo: python examples/claude-agent-sdk/test_sdk_run.py (needs claude-agent-sdk and bun)."""
-import asyncio, json, os, subprocess, sys, tempfile, threading
+import asyncio, json, os, subprocess, sys, tempfile, threading, warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -72,7 +72,7 @@ async def main():
     run = lambda *a: subprocess.run(CLI + list(a), cwd=d, capture_output=True, text=True)
     run("init")
     json.dump({"v": 1, "type": "stet-mandate", "agent": AGENT, "actions": ["issue_refund"],
-               "limits": [{"action": "issue_refund", "max_per_action": "250.00", "currency": "USD"}],
+               "limits": [{"action": "issue_refund", "max_per_action": "250.00", "max_per_day": "900.00", "currency": "USD"}],
                "human_approval_over": "100.00 USD", "signed_by": "person:jane@acme.com"}, open(os.path.join(d, "mandate.json"), "w"))
     run("agent", "init", "--id", AGENT, "--operator", "Acme", "--domain", "acme.com", "--mandate", "mandate.json")
     run("agent", "self-declare")
@@ -92,6 +92,11 @@ async def main():
     await run_one(options, 1, {"order": "A-1", "amount": "50.00", "currency": "USD"})    # allow
     await run_one(options, 2, {"order": "A-2", "amount": "150.00", "currency": "USD"})   # ask, approved
     await run_one(options, 3, {"order": "A-3", "amount": "900.00", "currency": "USD"})   # over limit: deny
+    options.allowed_tools = []   # Stet has no objection, the SDK's own permission check refuses the call
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        await run_one(options, 4, {"order": "A-4", "amount": "20.00", "currency": "USD"})
+    seen = [str(w.message) for w in seen if "allowed_tools" in str(w.message)]
     server.shutdown()
 
     folder = os.path.join(d, ".stet", "receipts")
@@ -103,7 +108,9 @@ async def main():
     r = json.loads(run("agent", "verify", ".stet/agent/self-declared.json", "--receipts", "r.jsonl", "--offline", "--json").stdout)
     r = (r.get("results") or [r])[0]
     print("verify:", r["status"], r["reasons"], r.get("receipts", {}).get("problems"))
-    ok = RAN == ["A-1", "A-2"] and got == [("50.00", "allow", "ok"), ("150.00", "ask", "ok"), ("900.00", "deny", "blocked")] \
+    ok = RAN == ["A-1", "A-2"] and got == [("50.00", "allow", "ok"), ("150.00", "ask", "ok"), ("900.00", "deny", "blocked"),
+                                           ("20.00", "allow", "blocked")] \
+        and len(seen) == 1 and not [f for f in os.listdir(os.path.join(d, ".stet", "spend")) if f.endswith(".json")] \
         and not r.get("receipts", {}).get("problems")
     print("OK" if ok else "FAILED")
     sys.exit(0 if ok else 1)

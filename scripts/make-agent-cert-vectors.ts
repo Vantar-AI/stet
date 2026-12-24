@@ -71,14 +71,14 @@ const rootKey = privateKeyFromPem(root.privatePem);
 const issuingKey = privateKeyFromPem(issuing.privatePem);
 delegate(state, rootKey, { publicPem: issuing.publicPem, role: "issuing", keyId: "test-issuing-1", validFrom: "2026-01-01", validUntil: "2027-12-31", name: "TEST issuer, not Stet", ts: "2026-11-01T00:00:00.000Z" });
 const checks = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, on: "2026-11-30", by: "auditor:stet" }));
-const valid = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z", registry: "https://registry.test" });
-const expired = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-08-01T12:00:00.000Z" });
-const revoked = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T13:00:00.000Z" });
+const valid = issueIntoState(state, req, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z", registry: "https://registry.test" });
+const expired = issueIntoState(state, req, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: issuingKey, issued: "2026-08-01T12:00:00.000Z" });
+const revoked = issueIntoState(state, req, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: issuingKey, issued: "2026-12-01T13:00:00.000Z" });
 revokeCert(state, issuingKey, revoked.serial, "mandate_breach", "2026-12-02T08:00:00.000Z");
 
 // A certificate from a key that chains to another root: copy its key document into the issuer file.
 delegate(rogueState, privateKeyFromPem(wrongRoot.privatePem), { publicPem: rogue.publicPem, role: "issuing", keyId: "rogue-issuing-1", validFrom: "2026-01-01", validUntil: "2027-12-31", ts: "2026-11-01T00:00:00.000Z" });
-const wrong = issueIntoState(rogueState, req, { level: "verified", checks, priv: privateKeyFromPem(rogue.privatePem), issued: "2026-12-01T12:00:00.000Z", serial: "sac_2026_000099" });
+const wrong = issueIntoState(rogueState, req, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: privateKeyFromPem(rogue.privatePem), issued: "2026-12-01T12:00:00.000Z", serial: "sac_2026_000099" });
 const issuer = JSON.parse(readFileSync(statePaths(state).issuer, "utf8")) as IssuerDoc;
 const rogueIssuer = JSON.parse(readFileSync(statePaths(rogueState).issuer, "utf8")) as IssuerDoc;
 issuer.keys.push(rogueIssuer.keys[0]!);
@@ -95,7 +95,7 @@ const certified = bFile("certified", bInput());
 const otherModel = bFile("other-model", bInput({ model: { provider: "anthropic", id: "claude-opus-5-5-20261001" } }));
 const otherCode = bFile("other-code", bInput({ code: { commit: "6".repeat(40) } }));
 const bReq = buildRequest(buildRoot, { ...bReqInput, buildFile: certified }, "2026-11-30T09:00:00.000Z");
-const withBuild = issueIntoState(state, bReq, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T14:00:00.000Z" });
+const withBuild = issueIntoState(state, bReq, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: issuingKey, issued: "2026-12-01T14:00:00.000Z" });
 const bReceipts = (name: string, builds: (string | null)[]) => {
   const r = join(tmp, `rc-${name}`);
   mkdirSync(r);

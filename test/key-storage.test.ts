@@ -1,10 +1,12 @@
 // 0.14 F2: agent.key_storage, a declared claim about where the receipt key is kept (AGENT-CERT.md, Key storage claim).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createPrivateKey, sign as nodeSign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, folderKeyKind, folderKeyStorage, issueIntoState, keyStorageProblems, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, folderKeyKind, folderKeyStorage, issueIntoState, keyStorageProblems, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { createHardwareKey, HARDWARE_BACKENDS } from "../src/hwkeys";
 import { delegate, loadIssuer, loadRevocations, readLogLines } from "../src/issuer";
 import { generateEd25519, generateP256, privateKeyFromPem, sealWith } from "../src/keys";

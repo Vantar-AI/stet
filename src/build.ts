@@ -1,12 +1,13 @@
 // Build manifest (stet-build v1): one hash over what decides how an agent behaves.
 // See plan-build-fingerprint.md and AGENT-CERT.md "Build fingerprint".
-// No network: the only outside call is `git rev-parse` for `code: { commit: auto }`.
-import { execFileSync } from "node:child_process";
+// No network: the only outside call is git (git.ts) for `code: { commit: auto }`.
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { stetDir } from "./config";
+import { gitHead, gitState, GitTimeout } from "./git";
 import { canonical, sha } from "./keys";
+import { writeInside } from "./safefs";
 
 export interface BuildModel { provider: string; id: string; revision?: string }
 export interface BuildItem { name: string; version: string }
@@ -94,23 +95,21 @@ function items(kind: "tools" | "mcp", list: BuildInput["tools"]): BuildItem[] {
 }
 
 // Stet's own files (.stet: receipts, build.json) never make the tree dirty (F-006). A short cache keeps
-// receipts fast on the MCP path: two git calls at most every 2 seconds per folder.
-const gitCache = new Map<string, { at: number; v: BuildCode }>();
+// receipts fast on the MCP path: the files are compared at most every 2 seconds per folder.
+const gitCache = new Map<string, { at: number; v: BuildCode; why?: string }>();
 export const clearGitCache = () => gitCache.clear();
-function gitState(root: string, commit: string): BuildCode {
-  const key = `${resolve(root)}\0${commit}`;
+function gitCode(root: string): BuildCode {
+  const key = `${resolve(root)}\0${gitHead(root)}`;
   const hit = gitCache.get(key);
   if (hit && Date.now() - hit.at < 2000) return hit.v;
   // The whole repository counts, also when the Stet folder is a subfolder of it (review G-004).
-  const git = (args: string[], cwd: string) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-  const top = realpathSync(git(["rev-parse", "--show-toplevel"], root));
-  const rel = relative(top, realpathSync(resolve(root))).split(sep).join("/");
-  const own = rel ? `${rel}/.stet` : ".stet";
-  const dirty = git(["status", "--porcelain", "--untracked-files=no", "--", ".", `:(exclude)${own}`], top) !== "";
+  const { commit, dirty, why } = gitState(root, ".stet");
   const v: BuildCode = dirty ? { commit, dirty: true } : { commit };
-  gitCache.set(key, { at: Date.now(), v });
+  gitCache.set(key, { at: Date.now(), v, why });
   return v;
 }
+/** Which files made the last answer for this folder dirty, for a person. Not a part of the manifest. */
+export const dirtyWhy = (root: string): string | undefined => [...gitCache].findLast(([k]) => k.startsWith(`${resolve(root)}\0`))?.[1].why;
 
 function code(root: string, c: BuildInput["code"]): BuildCode {
   if (!c) return {};
@@ -120,9 +119,9 @@ function code(root: string, c: BuildInput["code"]): BuildCode {
   }
   if (c.commit === "auto") {
     try {
-      const commit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-      return gitState(root, commit);
-    } catch {
+      return gitCode(root);
+    } catch (e) {
+      if (e instanceof GitTimeout) throw new BuildError("BAD_BUILD", `code.commit: ${e.message}`);
       throw new BuildError("BAD_BUILD", "code.commit: auto needs a git repository with at least one commit");
     }
   }
@@ -204,11 +203,17 @@ export function manifestProblems(m: BuildManifest): string[] {
   return p;
 }
 
-export function writeManifest(root: string, m: BuildManifest, out = buildPath(root)): string {
-  mkdirSync(dirname(out), { recursive: true });
-  writeFileSync(out, JSON.stringify(m, null, 2) + "\n");
+export function writeManifest(root: string, m: BuildManifest, out?: string): string {
+  const text = JSON.stringify(m, null, 2) + "\n";
+  const file = out ?? buildPath(root);
+  if (out === undefined) writeInside(root, file, text);
+  else {
+    // --out: the person's own choice of path.
+    mkdirSync(dirname(out), { recursive: true });
+    writeFileSync(out, text);
+  }
   archiveManifest(root, m);
-  return out;
+  return file;
 }
 
 // ---------- diff (stet agent diff) ----------
@@ -252,9 +257,6 @@ export const archivePath = (root: string, sha256: string) => join(stetDir(root),
 /** Keep every manifest by its hash, so `stet agent diff` can find the one a certificate was issued for. */
 export function archiveManifest(root: string, m: BuildManifest): string {
   const p = archivePath(root, m.sha256);
-  if (!existsSync(p)) {
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(m, null, 2) + "\n");
-  }
+  if (!existsSync(p)) writeInside(root, p, JSON.stringify(m, null, 2) + "\n");
   return p;
 }

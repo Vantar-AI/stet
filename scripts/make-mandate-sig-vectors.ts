@@ -48,7 +48,7 @@ delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicP
 const checks = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const, on: "2026-11-30", by: "auditor:stet" }) as Check);
 // The issuer confirmed Jane's key out of band (responsible_person) and names it in mandate_signed.
 checks.find((c) => c.id === "mandate_signed")!.key_sha256 = keyFingerprint(jane.publicPem);
-const signed = issueIntoState(state, req, { level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z" });
+const signed = issueIntoState(state, req, { mandate: readFileSync(mandateFile), level: "verified", checks, priv: issuingKey, issued: "2026-12-01T12:00:00.000Z" });
 
 // The issuer would refuse this request; the vector is sealed by hand so a verifier sees a correctly issued
 // certificate whose mandate signature does not hold (signed_at changed after Jane signed).

@@ -4,6 +4,7 @@
 // (serial, level, operator name and domain, keys, mandate hash, dates, issuer) can never be hidden.
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentCert, MandateLimit } from "./agentcert";
+import { canonical } from "./keys";
 
 /** Paths that may be hidden. `mandate.summary.limits.<action>` hides one limit. */
 export const HIDEABLE = [
@@ -33,6 +34,43 @@ export interface Presentation {
 }
 
 type Obj = Record<string, unknown>;
+
+/** The fields of a certificate or request that could be hidden and are not. */
+export function shownFields(body: object): string[] {
+  const limits = get(body as Obj, ["mandate", "summary", "limits"]);
+  return [
+    ...HIDEABLE.filter((p) => get(body as Obj, p.split(".")) !== undefined),
+    ...(Array.isArray(limits) ? limits.map((l: MandateLimit | null) => `mandate.summary.limits.${l?.action}`).filter(hideable) : []),
+  ].sort();
+}
+
+/**
+ * The fields that `next` shows and that nobody could read before, when a certificate that it replaces hides something.
+ * `chain`: all certificates before it, the newest first, because one in the middle may not have the field at all. The
+ * names of hidden fields are not in a certificate, only their number: a field that is new since then is in the list too.
+ * `changed`: a limit that was shown, now with another value: that may be the value of a second, hidden limit for the
+ * action (a certificate from before 0.24 can have two).
+ */
+export function newlyShown(chain: object[], next: object): { fields: string[]; changed: string[] } {
+  const hides = (c: object) => !!(c as { _sd?: unknown[] })._sd?.length;
+  const out = { fields: [] as string[], changed: [] as string[] };
+  if (!chain.some(hides)) return out;
+  for (const p of new Set(shownFields(next))) {
+    for (const c of chain) {
+      if (shownFields(c).includes(p)) {
+        if (LIMIT_PATH.test(p) && limitsOf(next, p).some((l) => !limitsOf(c, p).includes(l))) out.changed.push(p);
+        break;
+      }
+      if (hides(c)) {
+        out.fields.push(p);
+        break;
+      }
+    }
+  }
+  return out;
+}
+/** The limits for the action in `path`, each as text. */
+const limitsOf = (body: object, path: string): string[] => (get(body as Obj, ["mandate", "summary", "limits"]) as MandateLimit[]).filter((l) => l?.action === LIMIT_PATH.exec(path)![1]).map((l) => canonical(l));
 const get = (o: Obj, path: string[]): unknown => path.reduce<unknown>((x, k) => (x && typeof x === "object" ? (x as Obj)[k] : undefined), o);
 
 /**
@@ -86,8 +124,7 @@ export const isPresentation = (v: unknown): v is Presentation => !!v && typeof v
  * The certificate inside a known wrapper, else the document itself (since 0.24, one rule for stet agent verify and
  * the kill switch). Known wrappers: a presentation, and a registry agent entry (`/v1/agents/<serial>.json`: no
  * `type`, and it names the `serial` and `agent` of the certificate it holds). Any other document with a `certificate`
- * member is returned as it is, so the format check refuses it (bad_format). Before, any object with a `certificate`
- * member was unwrapped whatever its type and whatever its own fields said.
+ * member is returned as it is, so the format check refuses it (bad_format).
  */
 export function unwrapCertificate(v: unknown, o: { entryFields?: boolean } = {}): AgentCert {
   if (isPresentation(v)) return v.certificate;

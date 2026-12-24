@@ -1,11 +1,12 @@
 // Signed checkpoints over the receipt log and inclusion proofs for single receipts (RECEIPTS.md,
 // "Proof for one receipt"). An auditor or insurer gets one receipt, its path and the checkpoint,
 // and checks all three with the folder's public key, without the other receipts.
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { stetDir } from "./config";
 import { inclusionPath, merkleRoot, rootFromPath } from "./merkle";
-import { publicKeyPem, readReceipts, sha, signCanonical, verifyCanonical, type Receipt } from "./receipts";
+import { publicKeyPem, readReceipts, sha, signCanonical, verifyCanonical, verifyReceipts, type Receipt } from "./receipts";
+import { writeInside } from "./safefs";
 
 export interface Checkpoint {
   v: 1;
@@ -28,14 +29,20 @@ export interface ReceiptProof {
 
 const dir = (root: string) => join(stetDir(root), "checkpoints");
 
-/** Sign a checkpoint over every receipt written so far. */
-export function writeCheckpoint(root: string): Checkpoint {
-  const lines = readReceipts(root).map((r) => r.line);
+/** The lines of a log that verifies. Throws with the first problems for any other: the folder key signs no such log. */
+export function verifiedLines(root: string): string[] {
+  let lines: string[] = [];
+  const v = verifyReceipts(root, (checked) => (lines = checked));
+  if (!v.ok) throw new Error(`the receipt log does not verify (${v.problems.slice(0, 5).map((p) => `${p.id} ${p.problem}`).join(", ")}${v.problems.length > 5 ? `, and ${v.problems.length - 5} more` : ""}): no checkpoint is signed over it. See stet receipts verify`);
+  return lines;
+}
+
+/** Sign a checkpoint over every receipt written so far. `lines`: from verifiedLines, by a caller that has them. */
+export function writeCheckpoint(root: string, lines = verifiedLines(root)): Checkpoint {
   if (!lines.length) throw new Error("no receipts yet");
   const body: Checkpoint = { v: 1, type: "stet-receipt-checkpoint", size: lines.length, root: merkleRoot(lines), last: sha(lines.at(-1)!), ts: new Date().toISOString() };
   body.sig = signCanonical(root, body);
-  mkdirSync(dir(root), { recursive: true });
-  writeFileSync(join(dir(root), `${String(body.size).padStart(9, "0")}.json`), JSON.stringify(body, null, 2) + "\n");
+  writeInside(root, join(dir(root), `${String(body.size).padStart(9, "0")}.json`), JSON.stringify(body, null, 2) + "\n");
   return body;
 }
 

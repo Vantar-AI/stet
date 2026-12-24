@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "type": "stet-agent-cert",
+  "serial": "self_7a43ce7408e51c2f",
+  "level": "self_declared",
+  "agent": {
+    "id": "agent:seller.example/bot",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAn3VefnkxjNevnKe77S6abAXNjQ+2hAzZ0X9Y2/rFILA=\n-----END PUBLIC KEY-----\n",
+    "autonomy": "human_approves_over_limit"
+  },
+  "operator": {
+    "legal_name": "seller (test)",
+    "domain": "seller.example"
+  },
+  "mandate": {
+    "summary": {
+      "actions": [
+        "place_order"
+      ],
+      "limits": [
+        {
+          "action": "place_order",
+          "max_per_action": "1000.00",
+          "max_per_day": "2000.00",
+          "currency": "USD"
+        }
+      ]
+    },
+    "sha256": "8444d9c9320402587fed85ed21f18e93154aa4c50ee113619ca81210a0aa8471",
+    "format": "stet-mandate-v1",
+    "signed_by": "person:jane@seller.example"
+  },
+  "facts": {
+    "origin": "seller.example",
+    "key_sha256": "b6abca1480a2d50c8c1f1a8d093b0ce97cfed90fbc44092a84bccdf94f45ff46"
+  },
+  "checks": [],
+  "auditor": {
+    "id": "self",
+    "license": null
+  },
+  "issued": "2026-12-01T08:00:00.000Z",
+  "not_before": "2026-12-01",
+  "expires": "2027-03-01",
+  "issuer": {
+    "name": "seller (test) (self-declared)",
+    "key_id": "self"
+  },
+  "sig": "xdUI1o+D1xYnwq7iKRRd7OFSwkQl+vS75RqUZ0V0u//2dLFaaseTrxnpgIQivyFtC8AzJ/IbQBJfNhLBR/IYBA=="
+}

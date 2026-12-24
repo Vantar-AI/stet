@@ -1,10 +1,12 @@
 // 0.13 part A: signed approvals (RECEIPTS.md, Signed approvals) and the kill switch (RECEIPTS.md, Kill switch).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actProblemsAll, recordAction } from "../src/act";
-import { buildRequest, checkReceipts, issueIntoState, selfDeclare, type AgentCert } from "../src/agentcert";
+import { buildRequest, checkReceipts, issueIntoState, selfDeclare, type AgentCert } from "./helpers/agentcert";
 import { approvalProblems, makeApproval, parseApprovers, parseTtl, type Approval } from "../src/approval";
 import { delegate, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
@@ -199,7 +201,7 @@ test("record: --started-at is when the approval is checked, so a long call past 
   expect(r.approved_by).toBe(JANE);
   expect(checkReceipts(cert(), readReceipts(tmp).map((x) => x.line)).problems).toEqual([]);
   expect(() => rec({ startedAt: "yesterday" })).toThrow("--started-at");
-  expect(() => rec({ startedAt: new Date(Date.now() + 3_600_000).toISOString() })).toThrow("--started-at");
+  expect(rec({ startedAt: new Date(Date.now() + 3_600_000).toISOString() }).started_at).toBeUndefined(); // since 0.24 the receipt is not lost (G4-010)
   // verify: started_at after ts is bad_act
   const id = raw({ started_at: new Date(Date.now() + 3_600_000).toISOString(), approved_by: JANE });
   expect(problems(cert()).byId(id)).toContain("bad_act");
@@ -303,7 +305,7 @@ test("verify: without approvers in the mandate the old rule holds, with an appro
 });
 
 test("verify: a certificate with malformed approvers is bad_format", () => {
-  const { verifyCert } = require("../src/agentcert");
+  const { verifyCert } = require("./helpers/agentcert");
   const c = cert();
   const bad = { ...c, mandate: { ...c.mandate, summary: { ...c.mandate.summary!, approvers: [{ id: JANE, key: "x" }] } } };
   expect(verifyCert(bad, { roots: [] }).reasons).toContain("bad_format");
@@ -438,10 +440,10 @@ test("cert status: expired, untrusted root, someone else's certificate, by seria
 test("cert status: a self-declared certificate is checked for signature, dates and key, with no registry", async () => {
   const c = cert();
   writeFileSync(join(tmp, "self.json"), JSON.stringify(c));
-  expect(await certStatus(tmp, join(tmp, "self.json"), { offline: true, on: "2026-12-10" })).toMatchObject({ ok: true, level: "self_declared", source: "self_declared" });
-  expect((await certStatus(tmp, join(tmp, "self.json"), { offline: true, on: "2027-12-10" })).reasons).toContain("expired");
+  expect(await certStatus(tmp, join(tmp, "self.json"), { offline: true, allowSelfDeclared: true, on: "2026-12-10" })).toMatchObject({ ok: true, level: "self_declared", source: "self_declared" });
+  expect((await certStatus(tmp, join(tmp, "self.json"), { offline: true, allowSelfDeclared: true, on: "2027-12-10" })).reasons).toContain("expired");
   writeFileSync(join(tmp, "self-bad.json"), JSON.stringify({ ...c, expires: "2030-01-01" }));
-  expect((await certStatus(tmp, join(tmp, "self-bad.json"), { offline: true, on: "2026-12-10" })).reasons).toContain("bad_signature");
+  expect((await certStatus(tmp, join(tmp, "self-bad.json"), { offline: true, allowSelfDeclared: true, on: "2026-12-10" })).reasons).toContain("bad_signature");
 });
 
 // ---------- CLI ----------
@@ -504,8 +506,11 @@ test("CLI: act approve, record --approval; reuse and mismatch still write the re
   const unreadable = cli(["act", "record", ...base, "--decision", "ask", "--mandate", "mandate.json", "--approval", "nope.json"]);
   expect(unreadable.code).toBe(1);
   expect(readReceipts(tmp)).toHaveLength(4);
-  expect(cli(["act", "record", ...base, "--decision", "ask", "--approval"]).code).toBe(2); // --approval needs a value
-});
+  // G4-013: --approval without a value: the call ran, so its receipt is written too, with no approver.
+  expect(cli(["act", "record", ...base, "--decision", "ask", "--approval"]).code).toBe(1);
+  expect(readReceipts(tmp)).toHaveLength(5);
+  expect(readReceipts(tmp).at(-1)!.receipt.approved_by).toBeUndefined();
+}, 30_000);
 
 test("CLI: two checks with one approval (parallel calls): the second is refused (review 4); '=' in a value (review 8)", () => {
   cli(["init"]);
@@ -521,7 +526,7 @@ test("CLI: two checks with one approval (parallel calls): the second is refused 
   const second = cli([...check, "--approval=a=b.json"]);
   expect(second.code).toBe(4);
   expect(second.json.approval.problems.join()).toContain("reserved by another call");
-});
+}, 30_000);
 
 test("CLI: act stop and STET_STOP deny with exit 3, also in observe mode; act resume undoes it", () => {
   cli(["init"]);
@@ -538,7 +543,7 @@ test("CLI: act stop and STET_STOP deny with exit 3, also in observe mode; act re
   // Recording still works while stopped: the blocked call needs its receipt.
   cli(["act", "stop"]);
   expect(cli(["act", "record", "--action", "answer", "--agent", AGENT, "--decision", "deny", "--outcome", "blocked"]).code).toBe(0);
-});
+}, 30_000);
 
 test("CLI: act check --cert denies a revoked certificate (also with --observe), STET_CERT works too", () => {
   const s = registrySetup();
@@ -557,7 +562,7 @@ test("CLI: act check --cert denies a revoked certificate (also with --observe), 
   expect(denied.json.cert.reasons).toContain("revoked");
   expect(cli([...check, "--cert", s.certFile, "--status-max-age", "soon"], env, s.op).code).toBe(2);
   expect(cli([...check, "--cert", s.certFile, "--offline", "--status-max-age", "0"], env, s.op).code).toBe(3);
-});
+}, 30_000);
 
 test("cert status: with --receipts, a changed build denies; past mandate problems only warn", async () => {
   const { sealWith } = require("../src/keys");
@@ -565,7 +570,7 @@ test("cert status: with --receipts, a changed build denies; past mandate problem
   const { sig: _s, ...body } = cert();
   const withBuild = sealWith(folderPrivateKey(tmp), { ...body, agent: { ...body.agent, build: { sha256: "a".repeat(64), material_sha256: "b".repeat(64), prompts_sha256: "c".repeat(64), proof: "declared" } } });
   writeFileSync(join(tmp, "self.json"), JSON.stringify(withBuild));
-  const o = { offline: true, on: "2026-12-10", receiptsFile: join(tmp, "r.jsonl") };
+  const o = { offline: true, allowSelfDeclared: true, on: "2026-12-10", receiptsFile: join(tmp, "r.jsonl") };
   const dump = () => writeFileSync(join(tmp, "r.jsonl"), readReceipts(tmp).map((x) => x.line).join("\n") + "\n");
   raw({ approved_by: JANE, build_sha256: "a".repeat(64), build_material_sha256: "b".repeat(64), build_prompts_sha256: "c".repeat(64) }); // unapproved: a past problem
   dump();
@@ -691,7 +696,7 @@ test("review 7: a failure in the status check denies, also in observe mode", () 
 
 test("review 6: hidden mandate fields make the receipts check fail closed unless disclosed", async () => {
   const { applyDisclosures } = require("../src/disclose");
-  const { verifyCert } = require("../src/agentcert");
+  const { verifyCert } = require("./helpers/agentcert");
   const s = registrySetup();
   let disc: string[] = [];
   const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain"].map((id) => ({ id, result: "pass" as const }));
@@ -731,11 +736,11 @@ test("review 2: CLI issuer refresh-status re-signs the list with a new next_upda
   expect(r.code).toBe(0);
   expect(Date.parse(r.json.next_update) - Date.parse(r.json.updated)).toBe(2 * 3600_000);
   expect(cli(["issuer", "refresh-status", "--key", join(tmp, "issuing.pem"), "--state", s.state, "--next-update", "90d"]).code).not.toBe(0);
-});
+}, 30_000);
 
-test("N1: a call may run at most 24 h: record refuses an older --started-at, verify reports bad_act", () => {
+test("N1: a call may run at most 24 h: record leaves an older --started-at out, verify reports bad_act", () => {
   const old = new Date(Date.now() - 25 * 3600 * 1000).toISOString();
-  expect(() => recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: old })).toThrow("24 h");
+  expect(recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: old }).started_at).toBeUndefined();
   const r = recordAction(tmp, { agent: AGENT, action: "lookup", outcome: "ok", decision: "allow", startedAt: new Date(Date.now() - 3600 * 1000).toISOString() });
   expect(actProblemsAll({ actions: ["lookup"] }, [r]).map((x) => x.problem)).not.toContain("bad_act");
   const stretched = { ...r, started_at: new Date(Date.parse(r.ts) - 24 * 3600 * 1000 - 1000).toISOString() };

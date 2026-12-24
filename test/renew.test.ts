@@ -1,8 +1,10 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, issueIntoState, renewIntoState, verifyCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, issueIntoState, renewIntoState, verifyCert, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest, writeManifest, type BuildInput } from "../src/build";
 import { addTester, delegate, loadIssuer, readLogLines, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";

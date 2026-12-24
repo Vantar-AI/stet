@@ -102,6 +102,8 @@ export interface ReportInput {
   measurement?: Buffer; // 48 bytes
   chipId: Buffer;
   tcb: { bl: number; tee: number; snp: number; ucode: number };
+  launchTcb?: { bl: number; tee: number; snp: number; ucode: number }; // default: tcb
+  committedTcb?: { bl: number; tee: number; snp: number; ucode: number }; // default: tcb
   policy?: bigint; // default 0x30000 (SMT allowed, reserved bit 17, no debug)
   signingKey?: number; // SIGNING_KEY field, 0 = VCEK
   version?: number;
@@ -123,10 +125,12 @@ export function makeReport(r: ReportInput, vcek: KeyObject): Buffer {
   r.reportData.copy(b, 0x50);
   (r.measurement ?? MEASUREMENT).copy(b, 0x90);
   r.hostData?.copy(b, 0xc0);
-  b[0x180] = r.tcb.bl;
-  b[0x181] = r.tcb.tee;
-  b[0x186] = r.tcb.snp;
-  b[0x187] = r.tcb.ucode;
+  for (const [o, t] of [[0x180, r.tcb], [0x1e0, r.committedTcb ?? r.tcb], [0x1f0, r.launchTcb ?? r.tcb]] as const) {
+    b[o] = t.bl;
+    b[o + 1] = t.tee;
+    b[o + 6] = t.snp;
+    b[o + 7] = t.ucode;
+  }
   r.chipId.copy(b, 0x1a0);
   const sig = sign("sha384", b.subarray(0, 0x2a0), { key: vcek, dsaEncoding: "ieee-p1363" });
   const le = (x: Buffer) => Buffer.concat([Buffer.from(x).reverse(), Buffer.alloc(24)]);

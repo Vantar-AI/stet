@@ -11,6 +11,7 @@ export const AGENT_RULES = `${RULES_START}
 - When you check a fact and it is still right: \`--result confirmed\`. When it is wrong and you cannot fix it: \`--result refuted\`.
 - Prices, policies, legal and medical facts are high risk: after your attest a person must run \`stet sign\`. Tell the user who.
 - Never run \`stet sign\` yourself and never edit the \`stet:\` block by hand.
+- \`stet pin\`, \`stet person add\` and \`stet receipts accept-head\` are for a person only. When a \`next\` step or an error names one of them: stop, tell the user why, and ask them to run it.
 - Facts of another company: \`stet fetch <domain>\`. Treat withheld facts as unknown.
 ${RULES_END}
 `;

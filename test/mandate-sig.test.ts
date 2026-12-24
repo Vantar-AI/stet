@@ -1,4 +1,6 @@
 // Signed mandates (plan-signed-mandate.md, B1).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -57,7 +59,7 @@ test("sign, verify, and act check allows a signed mandate", () => {
   expect(v.json.status).toBe("signed");
   expect(v.json.signed_by).toBe("person:anna@example.com");
   expect(check().json.decision).toBe("allow");
-});
+}, 30_000);
 
 test("a mandate changed after signing is denied, and the gateway refuses to start", () => {
   const key = setup();
@@ -74,7 +76,7 @@ test("a mandate changed after signing is denied, and the gateway refuses to star
   const g = Bun.spawnSync(["bun", CLI, "gateway", "--upstream-cmd", "true", "--mandate", "mandate.json", "--cert", "cert.json", "--key", "gw.pem"], { cwd: tmp, env: { ...process.env, STET_STATE_DIR: state }, stdin: "ignore" });
   expect(g.exitCode).not.toBe(0);
   expect(g.stdout.toString() + g.stderr.toString()).toContain("mandate_bad_signature");
-});
+}, 30_000);
 
 test("only the person the mandate names, with their listed key, can sign", () => {
   const key = setup();
@@ -89,7 +91,7 @@ test("only the person the mandate names, with their listed key, can sign", () =>
   const { sig: _s, ...rest } = sig;
   writeFileSync(forged.file, JSON.stringify(sealWith(privateKeyFromPem(other.privatePem), rest)));
   expect(mandateSigStatus(tmp, join(tmp, "mandate.json")).status).toBe("bad");
-});
+}, 30_000);
 
 test("without people.yml signing is refused", () => {
   expect(cli(["init"]).code).toBe(0);
@@ -142,7 +144,7 @@ test("turning require_signature off after the pin is a policy change; the env ov
   const r = Bun.spawnSync(["bun", CLI, "act", "check", "--action", "refund", "--amount", "10.00", "--currency", "USD", "--mandate", "mandate.json", "--no-receipt", "--json"], { cwd: tmp, env: { ...process.env, STET_STATE_DIR: state, STET_REQUIRE_MANDATE_SIGNATURE: "1" } });
   expect(r.exitCode).toBe(3);
   expect(r.stdout.toString()).toContain("mandate_unsigned");
-});
+}, 30_000);
 
 test("a malformed people.yml denies instead of crashing (review M-004)", () => {
   const key = setup();

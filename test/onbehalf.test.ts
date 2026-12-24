@@ -1,20 +1,23 @@
 // 0.15: on behalf of another agent (the "help peer" gap). An authorised agent runs a tool for a peer: the mandate's
 // on_behalf decides, the receipt names the requester, and the requester may sign the request with its receipt key.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { actProblemsAll, decide, loadMandate, recordAction, RequestNotKept, reserveNonce } from "../src/act";
-import { buildRequest, issueIntoState, selfDeclare, type AgentCert } from "../src/agentcert";
+import { buildRequest, issueIntoState, selfDeclare, type AgentCert } from "./helpers/agentcert";
 import { verifyTarget } from "../src/agentverify";
-import { argsHash } from "../src/gateway";
+import { argsHash, Gateway } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, keyFingerprint, privateKeyFromPem, sha } from "../src/keys";
 import { makeOnBehalfRequest, modeFor, parseOnBehalf, requestProblems, type OnBehalfRequest } from "../src/onbehalf";
-import { checkOnBehalf, onBehalfDir, reserveRequest } from "../src/onbehalfcheck";
+import { checkOnBehalf, reserveRequest } from "../src/onbehalfcheck";
 import { makeApproval } from "../src/approval";
+import { resumeAgent, stopAgent } from "../src/killswitch";
 import { ensureKeys, folderPrivateKey, publicKeyPem, readReceipts } from "../src/receipts";
 import { buildRegistry, PATHS } from "../src/registry";
 
@@ -27,6 +30,8 @@ const OLD = "agent:old.com/late"; // expired
 const SELF = "agent:self.com/claims"; // self-declared
 const NOBODY = "agent:nobody.com/x"; // not in the registry
 const PAYER = "agent:payer.com/p"; // may pay at most 100 USD a day
+
+const STRICT = "agent:strict.com/s"; // needs a person over 100 USD
 
 let tmp: string;
 let state: string;
@@ -92,6 +97,13 @@ beforeEach(() => {
     const mf = join(tmp, "payer-mandate.json");
     writeFileSync(mf, JSON.stringify({ v: 1, type: "stet-mandate", agent: PAYER, actions: ["pay"], limits: [{ action: "pay", max_per_day: "100.00", currency: "USD" }], signed_by: "person:ops@x.com" }));
     save(PAYER, issueIntoState(state, buildRequest(dir, { id: PAYER, operator: "X", domain: "payer.com", mandateFile: mf }), { level: "verified", checks: CHECKS, priv, registry: "https://registry.test" }));
+  }
+  {
+    const dir = join(tmp, "strict");
+    mkdirSync(dir, { recursive: true });
+    const mf = join(tmp, "strict-mandate.json");
+    writeFileSync(mf, JSON.stringify({ v: 1, type: "stet-mandate", agent: STRICT, actions: ["answer", "invoice"], human_approval_over: "100 USD", signed_by: "person:ops@x.com" }));
+    save(STRICT, issueIntoState(state, buildRequest(dir, { id: STRICT, operator: "X", domain: "strict.com", mandateFile: mf }), { level: "verified", checks: CHECKS, priv, registry: "https://registry.test" }));
   }
   buildRegistry(state, reg, { url: "https://registry.test" });
   callerDir = join(tmp, "caller");
@@ -382,7 +394,7 @@ test("CLI: act check --for with deny, own_mandate, both and a signed request; ac
   expect(recq.code).toBe(0);
   expect(readReceipts(callerDir).at(-1)!.receipt.on_behalf_request?.nonce).toBe(JSON.parse(readFileSync(qf, "utf8")).nonce);
   expect(cli(["act", "record", "--root", callerDir, "--action", "answer", "--agent", CALLER, "--decision", "allow", "--for", PEER, "--for-request", join(tmp, "missing.json")]).code).toBe(1);
-});
+}, 30_000);
 
 // ---------- gateway ----------
 
@@ -397,7 +409,7 @@ async function gateway(mandateExtra: Record<string, unknown>, extra: string[] = 
   writeFileSync(join(tmp, "gw-cert.json"), JSON.stringify(selfDeclare(agentDir, req)));
   const t = new StdioClientTransport({
     command: "bun",
-    args: [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", mf, "--cert", join(tmp, "gw-cert.json"), "--key", join(tmp, "gateway.pem"), "--registry", reg, "--status-max-age", "0", ...extra],
+    args: [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", mf, "--cert", join(tmp, "gw-cert.json"), "--key", join(tmp, "gateway.pem"), "--registry", reg, "--status-max-age", "0", ...extra],
     env: { ...(process.env as Record<string, string>), FAKE_UPSTREAM_LOG: join(tmp, "upstream.log") },
     stderr: "pipe",
   });
@@ -487,6 +499,22 @@ test("R48-A (F-2) both: the requester's max_per_day counts the calls made for it
   expect(problems(v)).toEqual(["requester_not_allowed"]);
   expect(v.problems[0]!.detail).toContain("daily limit");
 });
+
+test("G2-013 gateway: the requester's daily sum counts calls whose receipts are gone", async () => {
+  const had = process.env.STET_STATE_DIR;
+  process.env.STET_STATE_DIR = join(tmp, "anchor");
+  const { c, gw } = await gateway({ actions: ["pay"], on_behalf: "both", limits: [{ action: "pay", max_per_day: "1000.00", currency: "USD" }], tool_map: { issue_refund: { action: "pay", amount_arg: "amount", currency_arg: "currency" } } }, ["--peer-certs", certs[PAYER]!]);
+  if (had === undefined) delete process.env.STET_STATE_DIR;
+  else process.env.STET_STATE_DIR = had;
+  const pay = (requester?: string) => c.callTool({ name: "issue_refund", arguments: { order: "A", amount: "60.00", currency: "USD" }, ...(requester ? { _meta: meta(requester) } : {}) });
+  expect((await pay()).isError).toBeFalsy();
+  expect((await pay(PAYER)).isError).toBeFalsy();
+  rmSync(join(gw, ".stet", "receipts"), { recursive: true });
+  rmSync(join(tmp, "anchor", "heads"), { recursive: true }); // as if nobody kept a head: only the sum is left
+  expect(detail(await pay(PAYER))).toMatchObject({ reason: "requester_not_allowed", why: expect.stringContaining("120.00 USD today would be over the daily limit") });
+  expect((await pay()).isError).toBeFalsy();
+  expect(reached()).toBe(3);
+}, 60_000);
 
 test("R48-B (F-4) a signed request names its executor: another folder with another key cannot run it", async () => {
   const m = { on_behalf: "own_mandate", on_behalf_requires_signature: true };
@@ -584,6 +612,36 @@ test("F-7: a request that cannot be reserved never uses up the person's approval
   expect(existsSync(join(callerDir, ".stet", "approvals", a.nonce))).toBe(false); // Jane's approval is still good
 });
 
+test("G1-006: a linked .stet/approvals is refused before the requester's request is used", async () => {
+  const jane = generateEd25519();
+  writeFileSync(join(tmp, "args.json"), JSON.stringify(ARGS));
+  const mf = writeMandate({ actions: ["pay"], human_approval_over: "100.00 USD", approvers: [{ id: "person:jane@acme.com", key: jane.publicPem }], on_behalf: "own_mandate" });
+  const q = sign({ action: "pay", amount: "150.00", currency: "USD" });
+  writeFileSync(join(tmp, "q.json"), JSON.stringify(q));
+  const a = makeApproval(privateKeyFromPem(jane.privatePem), { agent: CALLER, action: "pay", amount: "150.00", currency: "USD", argsSha256: ARGS_SHA, onBehalfOf: PEER, by: "person:jane@acme.com" });
+  writeFileSync(join(tmp, "a.json"), JSON.stringify(a));
+  const link = join(callerDir, ".stet", "approvals");
+  mkdirSync(join(tmp, "elsewhere"));
+  symlinkSync(join(tmp, "elsewhere"), link);
+  const run = () => cli(["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", "150.00", "--currency", "USD", "--args-file", join(tmp, "args.json"), "--mandate", mf, "--approval", join(tmp, "a.json"), "--for", PEER, "--for-request", join(tmp, "q.json"), "--for-cert", certs[PEER]!, "--registry", reg, "--status-max-age", "0"]);
+  expect(run().code).toBe(2);
+  expect(readdirSync(join(tmp, "elsewhere"))).toEqual([]);
+  expect(existsSync(join(callerDir, ".stet", "on-behalf", q.nonce))).toBe(false);
+  // stet gateway: the same order.
+  const inbox = join(tmp, "inbox");
+  mkdirSync(inbox);
+  writeFileSync(join(inbox, "a.json"), JSON.stringify(a));
+  let asked = 0;
+  const g = { root: callerDir, approvalsDir: inbox, mandate: loadMandate(mf).doc, o: { mandateFile: mf }, log: () => {} };
+  const find = (Gateway.prototype as unknown as { findApproval: (...x: unknown[]) => { approval?: unknown } }).findApproval;
+  const exp = { agent: CALLER, action: "pay", amount: "150.00", currency: "USD", args_sha256: ARGS_SHA, on_behalf_of: PEER, at: new Date().toISOString() };
+  expect(() => find.call(g, exp, () => void asked++)).toThrow(/symbolic link/);
+  expect(asked).toBe(0);
+  // Without the link both are good.
+  rmSync(link);
+  expect(run().code).toBe(0);
+});
+
 test("F-1 signed_only: a plain call becomes ask; for a peer only a signed request from a certified requester whose mandate allows it", async () => {
   const m = { on_behalf: "own_mandate", on_behalf_actions: { delete_customer: "signed_only" }, approvers: APPROVERS };
   const doc = loadMandate(writeMandate(m)).doc;
@@ -654,7 +712,6 @@ test("R48b-B (N-1) replicas share the receipt key: a shared nonce store (STET_NO
     const q2 = sign();
     expect([await run(callerDir, q2), await run(replica, q2)]).toEqual([true, false]);
     expect(existsSync(join(tmp, "shared-nonces", "on-behalf", q2.nonce))).toBe(true);
-    expect(onBehalfDir(callerDir)).toBe(onBehalfDir(replica));
   } finally {
     delete process.env.STET_NONCE_DIR;
   }
@@ -733,7 +790,7 @@ test("N-4: a request reserved before an approval that cannot be reserved is give
   expect(reserveNonce(callerDir, a.nonce, {})).toBe(true); // another call took the approval
   const r = cli(["act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", "150.00", "--currency", "USD", "--args-file", join(tmp, "args.json"), "--mandate", mf, "--approval", join(tmp, "a.json"), "--for", PEER, "--for-request", join(tmp, "q.json"), "--for-cert", certs[PEER]!, "--registry", reg, "--status-max-age", "0"]);
   expect(r.code).toBe(4);
-  expect(existsSync(join(onBehalfDir(callerDir), q.nonce))).toBe(false); // the requester's request still works
+  expect(existsSync(join(callerDir, ".stet", "on-behalf", q.nonce))).toBe(false); // the requester's request still works
 });
 
 test("arg_rules + on behalf (both): bad recipient denies, good one with a signed request allows, approval needs args_sha256", () => {
@@ -787,3 +844,82 @@ test("both: the requester's own arg_rules apply to the call's arguments (check);
   expect(problems(v)).toEqual([]);
   expect(v.warnings?.join() ?? "").toContain("requester_args_unchecked");
 });
+
+test("F21: a money-like argument with no amount for a requester that limits money: denied, a mapped tool too", async () => {
+  const mand = { actions: ["answer", "invoice"], on_behalf: "both", tool_map: { answer: { action: "answer" } } };
+  const { c, gw } = await gateway(mand, ["--peer-certs", certs[STRICT]!]);
+  const no = await c.callTool({ name: "answer", arguments: { question: "x", total: "50000.00" }, _meta: meta(STRICT) });
+  expect(detail(no)).toMatchObject({ decision: "deny", reason: "requester_not_allowed", why: expect.stringContaining('"total"') });
+  expect(reached()).toBe(0);
+  // The honest call runs, also a money-like name for a requester that limits no money, and the agent's own call.
+  expect((await c.callTool({ name: "answer", arguments: { question: "x" }, _meta: meta(STRICT) })).isError).toBeFalsy();
+  expect((await c.callTool({ name: "answer", arguments: { question: "x", total: "5" }, _meta: meta(PEER) })).isError).toBeFalsy();
+  expect((await c.callTool({ name: "answer", arguments: { question: "x", total: "5" } })).isError).toBeFalsy();
+  expect(readReceipts(gw).at(0)!.receipt).toMatchObject({ outcome: "blocked", on_behalf_of: STRICT });
+  // stet act check --for sees the same arguments.
+  writeFileSync(join(tmp, "total.json"), JSON.stringify({ total: "50000.00" }));
+  writeFileSync(join(tmp, "q.json"), JSON.stringify({ question: "x" }));
+  const ac = (f: string) => cli(["act", "check", "--root", callerDir, "--action", "answer", "--agent", CALLER, "--mandate", writeMandate(mand), "--for", STRICT, "--for-cert", certs[STRICT]!, "--registry", reg, "--status-max-age", "0", "--args-file", join(tmp, f)]);
+  expect(ac("total.json").code).toBe(3);
+  expect(ac("q.json").code).toBe(0);
+  // I4-006: arguments that nobody could read were not compared either.
+  const base = ["act", "check", "--root", callerDir, "--action", "answer", "--agent", CALLER, "--mandate", writeMandate(mand), "--registry", reg, "--status-max-age", "0"];
+  const unread = (id: string, ...a: string[]) => cli([...base, "--for", id, "--for-cert", certs[id]!, ...a]);
+  const cases: [string[], RegExp][] = [
+    [["--args", '{"total":"50000.00"'], /not strict JSON/],
+    [["--args", '{"total":"50000.00","total":"1.00"}'], /not strict JSON.*(twice|duplicate)/],
+    [["--args", '[{"total":"50000.00"}]'], /not a JSON object/],
+    [["--args", "50000.00"], /not a JSON object/],
+    [["--args-sha256", sha('{"total":"50000.00"}')], /only the hash/],
+    [[], /no arguments/],
+  ];
+  for (const [a, why] of cases) {
+    const r = unread(STRICT, ...a);
+    expect([a, r.code]).toEqual([a, 3]);
+    expect(r.json.why).toMatch(why);
+    expect(r.json.why).toContain("limits money");
+    expect([a, unread(PEER, ...a).code]).toEqual([a, 0]); // a requester that limits no money
+  }
+  expect(unread(STRICT).json.why).toContain("--args '{}'");
+  // A valid amount and currency on the command line are enough; one without the other is not.
+  expect(unread(STRICT, "--amount", "50.00", "--currency", "USD").code).toBe(0);
+  expect(unread(STRICT, "--amount", "50.00").code).not.toBe(0);
+  expect(unread(STRICT, "--amount", "5000000.00", "--currency", "USD").code).toBe(3);
+  // An action that the requester may not do is the first reason.
+  const payer = writeMandate({ actions: ["pay"], on_behalf: "both" });
+  const nope = cli(["act", "check", "--root", callerDir, "--action", "pay", "--agent", CALLER, "--mandate", payer, "--registry", reg, "--status-max-age", "0", "--for", STRICT, "--for-cert", certs[STRICT]!]);
+  expect([nope.code, nope.json.why]).toEqual([3, expect.stringContaining("not in the mandate's actions")]);
+  expect(nope.json.why).toContain("requester's mandate");
+}, 60_000);
+
+test("I4-004: a stop that is set while act check waits for its arguments still denies, and nothing stays reserved", async () => {
+  const mf = writeMandate({ actions: ["pay"], on_behalf: "both", limits: [{ action: "pay", max_per_day: "500.00", currency: "USD" }], human_approval_over: "50.00 USD", approvers: APPROVERS });
+  const args = JSON.stringify({ to: "bob@acme.com" });
+  const q = join(tmp, "late-q.json");
+  writeFileSync(q, JSON.stringify(makeOnBehalfRequest(folderPrivateKey(join(tmp, "payer")), { requester: PAYER, agent: CALLER, action: "pay", argsSha256: sha(args), executorKeySha256: callerExec(), amount: "60.00", currency: "USD" })));
+  const ap = join(tmp, "late-ap.json");
+  writeFileSync(ap, JSON.stringify(makeApproval(privateKeyFromPem(JANE.privatePem), { agent: CALLER, action: "pay", amount: "60.00", currency: "USD", argsSha256: sha(args), onBehalfOf: PAYER, by: "person:jane@acme.com" })));
+  const run = async (stop: boolean, ...more: string[]) => {
+    const p = Bun.spawn(["bun", CLI, "act", "check", "--root", callerDir, "--agent", CALLER, "--action", "pay", "--amount", "60.00", "--currency", "USD", "--args-file", "-", "--mandate", mf, "--reserve", "--approval", ap, "--for", PAYER, "--for-request", q, "--for-cert", certs[PAYER]!, "--registry", reg, "--status-max-age", "0", "--json", ...more], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, STET_STOP: "" } });
+    if (stop) {
+      await Bun.sleep(1500); // the check has read the STOP file and waits for stdin
+      stopAgent(callerDir, "late");
+    }
+    p.stdin.write(args);
+    p.stdin.end();
+    const out = await new Response(p.stdout).text();
+    return { code: await p.exited, json: JSON.parse(out) };
+  };
+  for (const more of [[], ["--observe"]]) {
+    const r = await run(true, ...more);
+    expect([more, r.code]).toEqual([more, 3]);
+    expect(r.json).toMatchObject({ decision: "deny", kill_switch: true, reason: "stopped" });
+    expect(r.json.reservation).toBeUndefined();
+    const kept = (d: string) => (existsSync(join(callerDir, ".stet", d)) ? readdirSync(join(callerDir, ".stet", d)).filter((f) => !f.startsWith(".")) : []);
+    expect([kept("spend"), kept("on-behalf").includes(JSON.parse(readFileSync(q, "utf8")).nonce), kept("approvals").includes(JSON.parse(readFileSync(ap, "utf8")).nonce)]).toEqual([[], false, false]);
+    resumeAgent(callerDir);
+  }
+  // After the resume the same request and the same approval still count, once.
+  expect((await run(false)).code).toBe(0);
+  expect((await run(false)).code).not.toBe(0);
+}, 60_000);

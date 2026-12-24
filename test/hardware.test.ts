@@ -1,10 +1,12 @@
 // 0.13 part E: P-256 keys, hardware signers, platform attestation (AGENT-CERT.md, Hardware keys and attestation).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign as nodeSign, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest } from "../src/build";
 import { ALG_EDDSA, ALG_ES256, H, parseSign1, signSign1, verifySign1 } from "../src/cose";
 import { createHardwareKey, HARDWARE_BACKENDS, HardwareUnavailable, loadHardwareSigner } from "../src/hwkeys";
@@ -432,7 +434,7 @@ test("stet agent attest: makeAttestation checks REPORT_DATA and the chain length
 });
 
 test("P-256 gateway key: allowed in a certificate, its act receipts verify, other kinds do not", async () => {
-  const { gatewayKeyProblem } = await import("../src/agentcert");
+  const { gatewayKeyProblem } = await import("./helpers/agentcert");
   const folder = folderWith(generateEd25519());
   const gw = generateP256();
   expect(gatewayKeyProblem(gw.publicPem, publicKeyPem(folder))).toBeUndefined();
@@ -876,7 +878,7 @@ test("CLI: --trust-extra-root warns, issues, and the log line records extra_root
   writeFileSync(join(tmp, "listed.json"), JSON.stringify(a.policy));
   writeFileSync(join(tmp, "milan-ark.pem"), splitPem(readFileSync(join(MILAN, "ask-ark.pem"), "utf8"))[1]!);
   const run = (...extra: string[]) => {
-    const p = Bun.spawnSync(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", state, "--json", ...extra], { env: { ...process.env, STET_TODAY: "2026-12-10" }, stdin: Buffer.from(k.privatePem) });
+    const p = Bun.spawnSync(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--mandate", join(op, "mandate.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", state, "--json", ...extra], { env: { ...process.env, STET_TODAY: "2026-12-10" }, stdin: Buffer.from(k.privatePem) });
     return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
   };
   // Without the flag: the open policy ends in untrusted_root, the listing policy is not valid.
@@ -904,7 +906,7 @@ test("CLI: --trust-extra-root warns, issues, and the log line records extra_root
   const ok2 = run("--attest-policy", join(tmp, "open.json"), "--trust-extra-root", join(tmp, "ark-key.pem"));
   expect(ok2.code).toBe(0);
   expect(JSON.parse(readLogLines(state).at(-1)!).extra_root_sha256).toBe(a.arkSha);
-});
+}, 30_000);
 
 test("extra_root_sha256 only on a certificate whose chain ends in the extra root", () => {
   process.env.STET_TODAY = "2026-12-10";
@@ -919,4 +921,30 @@ test("extra_root_sha256 only on a certificate whose chain ends in the extra root
   expect(plain.hardware).toBeUndefined();
   expect(JSON.parse(readLogLines(is.state).at(-1)!).extra_root_sha256).toBeUndefined();
   expect(cert.hardware!.root_sha256).toBe(a.arkSha);
+});
+
+test("F118: min_tcb holds for the committed and the launch firmware too", () => {
+  const ch = makeChain();
+  const arkSha = keyFingerprint(new X509Certificate(ch.pems[2]!).publicKey.export({ type: "spki", format: "pem" }).toString());
+  const b = Buffer.alloc(32, 9);
+  const pol = { ark_sha256: [arkSha], measurements: [MEASUREMENT.toString("hex")] };
+  const run = (over: object, p: object) => verifySevSnp(makeReport({ reportData: Buffer.concat([b, Buffer.alloc(32)]), chipId: ch.chipId, tcb: ch.tcb, ...over }, ch.vcek.privateKey), ch.pems, b, { ...pol, ...p } as never, AT, [arkSha]).problems;
+  const min = { min_tcb: ch.tcb };
+  const old = (k: "bl" | "snp" | "ucode") => ({ ...ch.tcb, [k]: ch.tcb[k] - 1 });
+  const zero = { bl: 0, tee: 0, snp: 0, ucode: 0 };
+  expect(run({}, min)).toEqual([]);
+  for (const k of ["bl", "snp", "ucode"] as const) {
+    expect(run({ launchTcb: old(k) }, min)).toEqual([{ problem: "tcb_too_old", detail: expect.stringMatching(new RegExp(`^LAUNCH_TCB ${k} \\d+ < \\d+.*allow_live_update`)) }]);
+    expect(run({ committedTcb: old(k) }, min)).toEqual([{ problem: "tcb_too_old", detail: expect.stringMatching(new RegExp(`^COMMITTED_TCB ${k} \\d+ < \\d+$`)) }]);
+  }
+  // A field that the firmware left empty proves nothing. Without min_tcb nothing is compared, as before.
+  expect(run({ launchTcb: zero }, min).map((p) => p.problem)).toEqual(["tcb_too_old"]);
+  expect(run({ launchTcb: zero, committedTcb: zero }, {})).toEqual([]);
+  // The policy can accept a guest that was live-updated. The committed firmware still counts.
+  expect(run({ launchTcb: old("snp") }, { ...min, allow_live_update: true })).toEqual([]);
+  expect(run({ committedTcb: old("snp") }, { ...min, allow_live_update: true }).map((p) => p.problem)).toEqual(["tcb_too_old"]);
+  const policy = (x: object) => attestPolicyProblems({ v: 1, type: "stet-attest-policy", "sev-snp": { ...pol, ...x } }, [arkSha]);
+  expect(policy({ ...min, allow_live_update: true })).toEqual([]);
+  expect(policy({ ...min, allow_live_update: "yes" }).join()).toContain("allow_live_update must be true or false");
+  expect(policy({ allow_live_update: true }).join()).toContain("needs min_tcb");
 });

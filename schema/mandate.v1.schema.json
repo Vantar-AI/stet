@@ -5,7 +5,7 @@
   "description": "A minimal written permission for one agent: what it may do, up to which amount, for whom. The certificate stores its sha256 and a summary. See AGENT-CERT.md. Since 0.24 the code enforces this schema at load (no unknown field, no key twice), and also: one limit per action, and every action in limits, arg_rules and on_behalf_actions is listed in actions. Stet Standard, (c) Vantar Group LLC.",
   "type": "object",
   "required": ["v", "type", "agent", "actions", "signed_by"],
-  "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"] },
+  "dependentRequired": { "on_behalf_actions": ["on_behalf"], "on_behalf_requires_signature": ["on_behalf"], "approval_binds": ["approvers"] },
   "additionalProperties": false,
   "properties": {
     "$schema": { "type": "string", "description": "A note for editors. Not enforced, not in the certificate." },
@@ -44,6 +44,14 @@
           "key": { "type": "string", "description": "Ed25519 public key, SPKI PEM" }
         }
       }
+    },
+    "amount_actions": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 },
+      "description": "Since 0.24: the actions (each listed in actions) that move money. A call of one without an amount is denied, also for a requester's mandate. Copied into the certificate's summary. Stet before 0.24 does not enforce it."
+    },
+    "approval_binds": {
+      "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tool", "executor"] },
+      "description": "Since 0.24: what a signed approval must name besides agent, action, amount and arguments: the tool, and the executor (the key of the gateway or agent folder that runs the call). Needs approvers. Copied into the certificate's summary. Stet before 0.24 does not enforce it."
     },
     "tool_map": {
       "type": "object",

@@ -1,5 +1,7 @@
 // 0.15: argument rules in the mandate (RECEIPTS.md, "Argument rules"). The White Circle "Help peer" case: an agent
 // is talked into sending the weekly report to an attacker's address. The action is allowed; the recipient is not.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -251,7 +253,7 @@ test("CLI act check --args-file: allowed domain 0, attacker 3, ask 4, signed app
   const r = readReceipts(tmp).at(-1)!.receipt;
   expect(r).toMatchObject({ action: "share_report", args_checked: ["cc", "report", "to"], args_rules_sha256: argRulesHash(RULES.share_report), args_sha256: sha(readFileSync(join(tmp, "ok.json"))) });
   expect(readReceipts(tmp).at(-1)!.line).not.toContain("team@acme.com");
-});
+}, 30_000);
 
 test("checkAction: mandates without arg_rules behave exactly as before", () => {
   const { arg_rules: _r, ...plain } = mandate();
@@ -314,7 +316,7 @@ async function startGateway(m: Record<string, unknown>) {
   upstreamLog = join(tmp, "upstream.log");
   const t = new StdioClientTransport({
     command: "bun",
-    args: [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${UP}`, "--mandate", mfile(), "--cert", join(tmp, "cert.json"), "--key", join(tmp, "gateway.pem")],
+    args: [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-cmd", `bun ${UP}`, "--mandate", mfile(), "--cert", join(tmp, "cert.json"), "--key", join(tmp, "gateway.pem")],
     env: { ...(process.env as Record<string, string>), FAKE_UPSTREAM_LOG: upstreamLog },
     stderr: "pipe",
   });

@@ -1,11 +1,13 @@
 // Regression (review of PR #42, finding 4): a minor build_change renewal must not carry the old certificate's
 // `attestation` check forward. That check was true for the old build only.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, issueIntoState, renewIntoState, type AgentRequest } from "../src/agentcert";
+import { buildRequest, issueIntoState, renewIntoState, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest } from "../src/build";
 import { delegate } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../src/keys";

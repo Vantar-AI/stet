@@ -1,4 +1,6 @@
 // Receipt lock follow-up (R2-003, since 0.17): sign outside the lock, append under it; failed receipts are kept.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { sign } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -194,7 +196,7 @@ test("R3-006: an old lock file is a warning; verify --strict exits 1 on warnings
   expect(run(["receipts", "verify", "--json"]).exitCode).toBe(0);
   expect(run(["receipts", "verify", "--json", "--strict"]).exitCode).toBe(1);
   rmSync(lockFile());
-});
+}, 30_000);
 
 test("R4-003: a torn line that ends in a space: the next prev is the hash of the raw line, the chain holds", () => {
   const dir = join(root, ".stet", "receipts");

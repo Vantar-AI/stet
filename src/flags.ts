@@ -4,10 +4,12 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "accept-new-key",
   "action",
   "adapter",
+  "after", // receipts export --format ocsf
   "agent",
   "agents-file",
   "alg",
   "all",
+  "allow-self-declared", // act check, gateway (since 0.24)
   "amount",
   "approval",
   "approvals-dir",
@@ -27,6 +29,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "by",
   "cancel-grace",
   "canonical",
+  "cancel-received", // deal verify (since 0.24)
   "cert",
   "certs",
   "checks",
@@ -38,11 +41,14 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "disclosures",
   "disclosures-out",
   "domain",
+  "draft", // deal offer (since 0.24)
+  "drill-max-age", // report --audit (since 0.24)
   "enforce",
   "evidence",
   "evidence-keys",
   "executor-key",
   "expires",
+  "expect-revoked", // agent drill --revocation (since 0.24)
   "fetch",
   "file",
   "for",
@@ -50,6 +56,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "act",
   "for-request",
   "format",
+  "framework",
   "from",
   "gateway-key",
   "head",
@@ -73,14 +80,20 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "key-storage",
   "kind",
   "kinds",
+  "left-out", // issuer registry verify (since 0.24)
+  "future-lines", // issuer registry verify (since 0.24)
+  "vouch-lines", // issuer refresh-status (since 0.24)
+  "head-file", // issuer refresh-status (since 0.24)
   "level",
   "license",
   "limit",
   "listen",
+  "listen-token",
   "log",
   "mandate",
   "mandate-file",
   "mandate-format",
+  "mandate-not-checked",
   "mandate-uri",
   "manifest",
   "max",
@@ -122,12 +135,15 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "replace",
   "report-uri",
   "requester",
+  "reservation", // act record (since 0.24)
+  "reserve", // act check (since 0.24)
   "require-presence",
   "responsible",
   "result",
   "result-file",
   "result-sha256",
   "reveal",
+  "revocation", // agent drill (since 0.24)
   "revoked",
   "risk",
   "role",
@@ -138,7 +154,9 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "sample",
   "seed",
   "session-idle",
+  "since", // receipts export --format ocsf
   "skip-uncertified",
+  "local-sources", // sources, renew --sources (since 0.24)
   "source",
   "sources",
   "started-at",
@@ -178,6 +196,58 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "witness-min-entries",
   "witness-pub",
 ]);
+
+/**
+ * Commands whose exit code is a decision that a script acts on (exit 0 = good). For them --help and --version are never
+ * exit 0 (`stet agent verify "$CERT"` with CERT=--help), and an empty operand or flag value is refused, not left out
+ * (since 0.24). test/cli-help-stop.test.ts fails when a command of the help is neither here nor in its list of others.
+ */
+export const DECISION_COMMANDS = [
+  "check",
+  "report",
+  "sources",
+  "value",
+  "fetch",
+  "receipts verify",
+  "receipts compare",
+  "receipts verify-proof",
+  "mandate verify",
+  "behave run",
+  "behave import",
+  "behave verify",
+  "deal verify",
+  "act check",
+  "act record",
+  "agent verify",
+  "agent show",
+  "agent diff",
+  "agent drill",
+  "evidence verify",
+  "issuer registry",
+] as const;
+
+/** Flags that are a switch: they take no value. The others need one. test/flag-values.test.ts compares this with cli.ts. */
+export const NO_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "expect-revoked", "headers", "help", "hide-unmapped",
+  "issuing", "json", "local-sources", "mandate-not-checked", "no-receipt", "observe", "offline", "online", "rebuild-from-log", "record-nonce", "replace",
+  "require-presence", "reserve", "revocation", "skip-uncertified", "sources", "stats", "status", "strict", "term-state",
+  "trust-local-keys", "unkeyed", "version", "watch",
+]);
+/** A value, or none: `agent diff --enforce` is `--enforce material`. */
+export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(["enforce"]);
+
+/** What is wrong with the value of a known flag, as parsed (true: no value). `--key $K` without quotes loses it in silence. */
+export function flagValueProblem(k: string, v: string | boolean): string | undefined {
+  if (NO_VALUE_FLAGS.has(k)) return v === true ? undefined : "takes no value";
+  if (v === "") return "is empty";
+  return v === true && !OPTIONAL_VALUE_FLAGS.has(k) ? "needs a value" : undefined;
+}
+export function flagValueProblems(flags: Record<string, string | boolean>): string[] {
+  return Object.keys(flags).flatMap((k) => {
+    const p = KNOWN_FLAGS.has(k) ? flagValueProblem(k, flags[k]!) : undefined;
+    return p ? [`--${k} ${p}`] : [];
+  });
+}
 
 /** The known flag closest to `k` (edit distance 2 or less), for the error message. */
 export function suggestFlag(k: string): string | undefined {

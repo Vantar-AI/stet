@@ -1,6 +1,8 @@
 // T-543 (web verifier review S-006 and S-004): small-order Ed25519 keys are refused everywhere, and the CLI
 // does not read a registry that only the (unchecked) certificate names.
-import { afterEach, expect, test } from "bun:test";
+import { keepEnv } from "./helpers/env";
+keepEnv();
+import { afterEach, beforeAll, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gatewayKeyProblem, verifyCert, type AgentCert } from "../src/agentcert";
@@ -33,6 +35,7 @@ const pemOf = (raw: Uint8Array) => `-----BEGIN PUBLIC KEY-----\n${Buffer.concat(
 const FORGED = Buffer.concat([Buffer.from(SMALL[1]!, "hex"), Buffer.alloc(32)]).toString("base64");
 
 const realFetch = globalThis.fetch;
+beforeAll(() => void delete process.env.STET_REGISTRY); // what happens without one; fetch is a stub here
 afterEach(() => {
   globalThis.fetch = realFetch;
 });

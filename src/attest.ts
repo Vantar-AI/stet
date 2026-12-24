@@ -1,12 +1,15 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { command, said, say, shellWord, type Shown } from "./show";
+import { constants } from "node:fs";
 import { relative, sep } from "node:path";
 import type { KeyObject } from "node:crypto";
 import { publicPemOf } from "./keys";
 import { loadPeople, personSignature, requireOwnKey } from "./people";
 import { parseDocument } from "yaml";
+import { factMeta, metaHash, metaSignature } from "./meta";
 import { highRiskPath } from "./anchor";
 import { loadConfig } from "./config";
-import { splitFrontmatter } from "./scan";
+import { again, fileStamp, replaceFile } from "./safefs";
+import { factBytes, FactTooLarge, MAX_FACT, splitFrontmatter, withFactFile } from "./scan";
 import { addDays, contentHash, parseCertificate, today, type Certificate, type Risk } from "./spec";
 
 export type AttestResult = "confirmed" | "changed" | "refuted";
@@ -23,31 +26,57 @@ export interface AttestInput {
   source_sha256?: string; // from sourceFingerprint(); replaces any old fingerprint
   source_quote?: string;
   key?: KeyObject; // the person's own private key, when .stet/people.yml exists
+  seen?: string; // factText() from before the source was loaded: a later change is CHANGED
+  asked?: string; // askedPath(): the name the caller used, which can be high risk too
 }
 
 export class StetError extends Error {
-  constructor(message: string, public code: string) {
-    super(message);
+  constructor(message: string | Shown, public code: string) {
+    super(typeof message === "string" ? message : message.exact());
+    if (typeof message !== "string") Object.assign(this, said("message", message));
   }
 }
 
-/** Rewrite only the `stet:` block of a file's frontmatter. Other keys and the body stay as they are. */
-export function writeCertificate(abs: string, update: (old: Certificate | undefined) => Record<string, unknown>): Certificate {
-  const text = readFileSync(abs, "utf8");
+/** The whole text of a fact file, to notice a change before its certificate is written. */
+export const factText = (root: string, abs: string): string => withFactFile(root, abs, constants.O_RDONLY, (fd) => factBytes(fd).toString("utf8"));
+
+/**
+ * Rewrite only the `stet:` block of a file's frontmatter. Other keys and the body stay as they are.
+ * `first`: the file as the caller read it. Any change since then is CHANGED, also in the frontmatter: nobody certifies
+ * a value or a source that came in after they looked. Only a file that was saved again as it was is tried once more.
+ */
+export function writeCertificate(root: string, abs: string, update: (old: Certificate | undefined, wasHigh: boolean, meta: string | undefined) => Record<string, unknown>, first?: string): Certificate {
+  return again(() =>
+    withFactFile(root, abs, constants.O_RDWR, (fd, base, path) => {
+      const seen = fileStamp(fd);
+      const text = factBytes(fd).toString("utf8");
+      if (text !== (first ??= text)) throw new StetError("the file changed while it was checked: look at the new text and its stet: block, then try again", "CHANGED");
+      const { cert, next } = certifiedText(text, update);
+      if (Buffer.byteLength(next) > MAX_FACT) throw new FactTooLarge(); // nobody could read it any more
+      replaceFile(base, path, fd, next, seen);
+      return cert;
+    }),
+  );
+}
+
+function certifiedText(text: string, update: (old: Certificate | undefined, wasHigh: boolean, meta: string | undefined) => Record<string, unknown>): { cert: Certificate; next: string } {
   const { yaml, body } = splitFrontmatter(text);
   const doc = parseDocument(yaml ?? "");
   if (doc.errors.length) throw new StetError(`frontmatter is not valid YAML: ${doc.errors[0]!.message}`, "BAD_FRONTMATTER");
-  const oldRaw = doc.get("stet");
-  const old = oldRaw ? parseCertificate((doc.toJS() as Record<string, unknown>).stet).cert : undefined;
-  const next = update(old);
+  const fm0 = (doc.toJS() ?? {}) as Record<string, unknown>;
+  const raw = fm0.stet;
+  const old = raw ? parseCertificate(raw).cert : undefined;
+  // A block with a mistake in it is not "no certificate": what may have been a high risk stays one.
+  const broken: [string, unknown][] = raw && !old ? (typeof raw === "object" && !Array.isArray(raw) ? Object.entries(raw) : [["risk", raw]]) : [];
+  const wasHigh = old?.risk === "high" || broken.some(([k, v]) => k.trim().toLowerCase() === "risk" && v !== "low");
+  const next = update(old, wasHigh, metaHash(factMeta(fm0)));
   next.content_sha256 = contentHash(body); // the certificate covers exactly this text
   for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k];
   const { cert, errors } = parseCertificate(next);
   if (!cert) throw new StetError(`invalid certificate: ${errors.join("; ")}`, "BAD_CERT");
   doc.set("stet", next);
   const fm = doc.toString({ lineWidth: 0 }).replace(/\n+$/, ""); // lineWidth 0: never re-wrap other keys
-  writeFileSync(abs, `---\n${fm}\n---\n${body}`); // body exactly as it was, blank lines included
-  return cert;
+  return { cert, next: `---\n${fm}\n---\n${body}` }; // body exactly as it was, blank lines included
 }
 
 export function attest(root: string, abs: string, input: AttestInput): Certificate {
@@ -57,15 +86,17 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
   const on = today();
   const people = loadPeople(root);
   const file = relPath(root, abs);
-  const hash = bodyHash(abs);
-  return writeCertificate(abs, (old) => {
-    if (old?.risk === "high" && input.risk === "low") {
+  const text = input.seen ?? factText(root, abs);
+  const hash = contentHash(splitFrontmatter(text).body);
+  return writeCertificate(root, abs, (old, wasHigh, meta_sha256) => {
+    if (wasHigh && input.risk === "low") {
       // Lowering risk removes the need for a person. An agent (or a prompt injection) must never do that.
       if (!input.by.startsWith("person:")) throw new StetError("only a person can lower a fact from high to low risk", "RISK_DOWNGRADE");
-      if (people && !input.key) throw new StetError("this folder has .stet/people.yml: lowering risk needs your own key (--key)", "NEEDS_KEY");
-      if (people && input.key) requireOwnKey(people, input.by, publicPemOf(input.key));
+      if (!people) throw new StetError(say`this folder has no .stet/people.yml, so anyone could type ${input.by}. List who may lower a risk first: ${command(`stet person add ${shellWord(input.by, "person")} --pub <their public.pem>`)}`, "NEEDS_PEOPLE");
+      if (!input.key) throw new StetError("this folder has .stet/people.yml: lowering risk needs your own key (--key)", "NEEDS_KEY");
+      requireOwnKey(people, input.by, publicPemOf(input.key));
     }
-    const risk: Risk = highRiskPath(root, file) ? "high" : (input.risk ?? old?.risk ?? "low"); // risk.high_paths always wins
+    const risk: Risk = highRiskPath(root, file, input.asked) ? "high" : (input.risk ?? (wasHigh ? "high" : "low")); // risk.high_paths always wins
     const source = input.source ?? old?.source;
     if (input.result !== "refuted" && !source) throw new StetError("no source on file: pass --source <url-or-path>", "NO_SOURCE");
     const base = {
@@ -77,6 +108,8 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       value: input.value ?? old?.value,
       source_sha256: input.source_sha256,
       source_quote: input.source_quote,
+      meta_sha256,
+      meta_signature: undefined as string | undefined,
     };
     if (input.result === "refuted") {
       return { ...base, signature: undefined, status: "unconfirmed", checked_by: input.by, checked_on: on, note: `refuted: ${input.evidence}` };
@@ -95,13 +128,15 @@ export function attest(root: string, abs: string, input: AttestInput): Certifica
       expires: addDays(on, risk === "high" ? cfg.ttl_days.high : cfg.ttl_days.low),
       note: `${input.result}: ${input.evidence}`,
     };
-    if (needsKey && input.key) next.signature = personSignature(input.key, file, { ...next, content_sha256: hash });
+    if (needsKey && input.key) {
+      next.signature = personSignature(input.key, file, { ...next, content_sha256: hash });
+      next.meta_signature = metaSignature(input.key, file, next);
+    }
     return next;
-  });
+  }, text);
 }
 
 const relPath = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
-const bodyHash = (abs: string) => contentHash(splitFrontmatter(readFileSync(abs, "utf8")).body);
 
 export function sign(root: string, abs: string, by: string, note?: string, key?: KeyObject): Certificate {
   if (!by.startsWith("person:")) throw new StetError("sign needs --by person:<email>. Agents use `stet attest`.", "BAD_ARGS");
@@ -117,14 +152,18 @@ export function sign(root: string, abs: string, by: string, note?: string, key?:
     }
   }
   const file = relPath(root, abs);
-  const hash = bodyHash(abs);
-  return writeCertificate(abs, (old) => {
+  const text = factText(root, abs);
+  const hash = contentHash(splitFrontmatter(text).body);
+  return writeCertificate(root, abs, (old, _high, meta_sha256) => {
     if (!old) throw new StetError("no certificate yet: an agent must attest it first", "NO_CERT");
     if (old.status === "unconfirmed") throw new StetError("this fact is marked unconfirmed (refuted or not confirmed): correct it and attest it as confirmed or changed before a person signs", "UNCONFIRMED");
     if (!old.source) throw new StetError("no source on file: attest with --source first", "NO_SOURCE");
     const ttl = old.risk === "high" ? cfg.ttl_days.high : cfg.ttl_days.low;
-    const next: Record<string, unknown> & Certificate = { ...old, signature: undefined, status: "checked", checked_by: by, checked_on: on, expires: addDays(on, ttl), note: note ? `signed: ${note}` : old.note };
-    if (key) next.signature = personSignature(key, file, { ...next, content_sha256: hash });
+    const next: Record<string, unknown> & Certificate = { ...old, signature: undefined, meta_sha256, meta_signature: undefined, status: "checked", checked_by: by, checked_on: on, expires: addDays(on, ttl), note: note ? `signed: ${note}` : old.note };
+    if (key) {
+      next.signature = personSignature(key, file, { ...next, content_sha256: hash });
+      next.meta_signature = metaSignature(key, file, next);
+    }
     return next;
-  });
+  }, text);
 }

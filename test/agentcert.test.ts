@@ -1,8 +1,10 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueCert, issueIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueCert, issueIntoState, selfDeclare, verifyCert, verifyRequest, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { delegate, loadIssuer, readLogLines, revokeKey, statePaths, verifyLog, type IssuerDoc, type RevocationList } from "../src/issuer";
 import { generateEd25519, keyFingerprint, loadPrivateKey, privateKeyFromPem, samePublicKey, signWith, verifyWith } from "../src/keys";
 import { trustRoots, PINNED_ROOTS } from "../src/trust";
@@ -74,7 +76,7 @@ test("trust: the real Stet root is pinned, a test-root certificate fails against
 
 test("valid certificate verifies against the test root", () => {
   const r = full(vec("valid.json"));
-  expect(r).toMatchObject({ valid: true, status: "certified", label: "Stet Certified Agent: Verified", level: "verified", agent: "agent:acme.example/support-bot", reasons: [], warnings: ["mandate not signed: signed_by person:jane@acme.example is a name only (stet mandate sign, since 0.20)"] }); // the vectors predate signed mandates
+  expect(r).toMatchObject({ valid: true, status: "certified", label: "Stet Certified Agent: Verified", level: "verified", agent: "agent:acme.example/support-bot", reasons: [], warnings: ["mandate not signed: signed_by person:jane@acme.example is a name only (stet mandate sign, since 0.20)", "status_stale: the revocation list names no next_update: its age is not known, a newer revocation may be missing"] }); // the vectors predate signed mandates
   expect(r.mandate?.limits?.[0]?.max_per_action).toBe("250.00");
   expect(verifyRequest(vec<AgentRequest>("request.json"))).toBe(true);
   expect(certShapeProblems(vec("valid.json"))).toEqual([]);

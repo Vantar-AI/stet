@@ -299,6 +299,14 @@
               "const": true,
               "description": "Since 0.15: copied from the mandate. A call for another agent needs the requester's signed request."
             },
+            "amount_actions": {
+              "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 },
+              "description": "Since 0.24: copied from the mandate. Actions that need an amount. Verifiers before 0.24 ignore it."
+            },
+            "approval_binds": {
+              "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["tool", "executor"] },
+              "description": "Since 0.24: copied from the mandate. What a signed approval must name (RECEIPTS.md, Signed approvals). Verifiers before 0.24 ignore it."
+            },
             "arg_rules": {
               "type": "object",
               "description": "Since 0.15: copied from the mandate as written (RECEIPTS.md, Argument rules). Receipts carry its per-action sha256. Verifiers before 0.15 ignore it.",

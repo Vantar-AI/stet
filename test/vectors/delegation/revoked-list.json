@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "type": "stet-revocations",
+  "updated": "2026-12-23T09:00:00.000Z",
+  "next_update": "2026-12-24T09:00:00.000Z",
+  "key_id": "test-issuing-1",
+  "entries": [],
+  "log_head": {
+    "count": 2,
+    "sha256": "7e7d34fabe22ede835f1a23e0e08d864b35a540644547005884616a117026fa7"
+  },
+  "sig": "jGsiwvbJNtvaM1AkBCchqu1lOmj5uOtcI/d6m9HrXzDlh1OD14h+R2qu9U4tbxzZ6UMZmwfD10YTs8I1b1PDAw=="
+}

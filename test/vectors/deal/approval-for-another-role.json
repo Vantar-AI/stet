@@ -1,0 +1,65 @@
+{
+  "v": 2,
+  "type": "stet-deal",
+  "id": "deal_20261205_a1b2c3d4e5f6",
+  "terms": {
+    "action": "place_order",
+    "amount": "480.00",
+    "currency": "USD",
+    "items": [
+      {
+        "ref": "sku-118",
+        "qty": 40,
+        "unit": "12.00"
+      }
+    ],
+    "payment": {
+      "provider": "invoice",
+      "ref": "INV-118"
+    },
+    "cancel": {
+      "mode": "mutual"
+    }
+  },
+  "to": {
+    "agent": "agent:seller.example/bot",
+    "cert_sha256": "0dfcf6652040d7d4111dc12899b855f56849ebdd909df1ab0ab9ea32540c4702"
+  },
+  "parties": [
+    {
+      "role": "buyer",
+      "agent": "agent:buyer.example/bot",
+      "cert": "self_bda9a97eb76862aa",
+      "cert_sha256": "8c24f2c25b3f5a6f33796d4a5319f27f25b0992e675921ac9a67293ac2495eb1",
+      "mandate_sha256": "1160df5516cd59b3b9e071d4197d22a74b0287d018dcc43be27c91eb63543186",
+      "ts": "2026-12-05T10:05:00.000Z",
+      "approval": {
+        "type": "stet-approval",
+        "v": 1,
+        "agent": "agent:buyer.example/bot",
+        "action": "place_order",
+        "amount": "480.00",
+        "currency": "USD",
+        "args_sha256": "dcbc7e13aca5c95d825327bf74ae8df0234ec08a5e69cba88223533caddd02e4",
+        "tool": "stet_deal_offer",
+        "executor_key_sha256": "9daf5a9711db0780477e1eee0aedaae25fb05541624e9b3f149f2f30610998cf",
+        "approver": "person:jane@buyer.example",
+        "approved_at": "2026-12-05T10:00:00.000Z",
+        "expires_at": "2026-12-05T10:15:00.000Z",
+        "nonce": "02020202020202020202020202020202",
+        "key_sha256": "1c2189dab58edf06e26428505793bda32eb9fac8f62726e04f65389019f5621d",
+        "sig": "A+AvsNEt1pnyHMyv33u/ov/t1XhgZB3cd5Iu47UYM22CuALg2QNdAWBoAH57khRQm4SaLhbj9aqEto1wx3QPBg=="
+      },
+      "sig": "qJCff7yT2not/PunMqpQPXRT5r9v7SqlEmwNVKNVnDznRwatfNSmm+HyoU/rO6ynXzyOKT1Q9Tfjkb6faBs9BQ=="
+    },
+    {
+      "role": "seller",
+      "agent": "agent:seller.example/bot",
+      "cert": "self_7a43ce7408e51c2f",
+      "cert_sha256": "0dfcf6652040d7d4111dc12899b855f56849ebdd909df1ab0ab9ea32540c4702",
+      "mandate_sha256": "8444d9c9320402587fed85ed21f18e93154aa4c50ee113619ca81210a0aa8471",
+      "ts": "2026-12-05T11:00:00.000Z",
+      "sig": "08QD6wtfOWdMQv14Hd7CQxEKtmEGP6S0zM+nmEoAoAfK+mUVkZnzQeLPkfDSdqxfcpgdmp3bs6MfhDp87klbAg=="
+    }
+  ]
+}

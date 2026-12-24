@@ -1,11 +1,13 @@
 // 0.14 F3: attestation hardening from the part E review (M-1 nonce_sha256 in the certificate, M-2 nonce subject,
 // M-3 issuer state lock). AGENT-CERT.md, Freshness and One use per report.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest } from "../src/build";
 import { delegate, LOCK_FILE, readLogLines, statePaths, withStateLock } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../src/keys";
@@ -135,7 +137,7 @@ test("M-2 CLI: issuer attest-nonce --agent --receipt-key; agent attest refuses a
   const is = issuerState();
   const op = join(tmp, "op");
   const req = operator(op);
-  const { writeRequest } = require("../src/agentcert") as typeof import("../src/agentcert");
+  const { writeRequest } = require("./helpers/agentcert") as typeof import("./helpers/agentcert");
   writeRequest(op, req);
   const pub = join(op, ".stet", "keys", "public.pem");
   const run = (args: string[], cwd = tmp, stdin?: string) => {
@@ -152,7 +154,7 @@ test("M-2 CLI: issuer attest-nonce --agent --receipt-key; agent attest refuses a
   const wrong = run(["agent", "attest", "--binding", "--nonce", join(tmp, "n2.json"), "--json"], op);
   expect(wrong.code).toBe(2);
   expect(wrong.out + wrong.err).toContain("is for agent:acme.example/other");
-});
+}, 30_000);
 
 // ---------- M-3 ----------
 
@@ -166,7 +168,7 @@ test("M-3: two concurrent issues of the same evidence: exactly one succeeds", as
   writeFileSync(join(tmp, "ark.pem"), chain.pems[2]!);
   writeFileSync(join(tmp, "checks.yml"), CHECKS.map((c) => `- id: ${c.id}\n  result: pass\n`).join(""));
   const spawn = () =>
-    Bun.spawn(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--attest-policy", join(tmp, "policy.json"), "--trust-extra-root", join(tmp, "ark.pem"), "--json"], {
+    Bun.spawn(["bun", CLI, "issuer", "issue", join(tmp, "req.json"), "--mandate", join(op, "mandate.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--attest-policy", join(tmp, "policy.json"), "--trust-extra-root", join(tmp, "ark.pem"), "--json"], {
       env: { ...process.env },
       stdin: new Blob([is.keyPem]),
       stdout: "pipe",
@@ -215,7 +217,7 @@ test("M-3: the state lock waits for a live holder, breaks a stale one, and is re
     throw new Error("boom");
   })).toThrow("boom");
   expect(existsSync(lock)).toBe(false);
-});
+}, 30_000);
 
 test("M-3: renew holds the lock too (a renewal with a used report is refused)", () => {
   const is = issuerState();

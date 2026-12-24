@@ -5,23 +5,29 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
-import { randomUUID, type KeyObject } from "node:crypto";
+import { randomUUID, timingSafeEqual, type KeyObject } from "node:crypto";
+import type { Readable } from "node:stream";
+import type { ChildProcess } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
 import { parseToolMap, type ToolMapEntry } from "./mandate";
-import { ApprovalNotCounted, RequestNotKept, checkApproval, decide, loadMandateBytes, recordAction, reserveNonce, spentToday, type Decision, type MandateDoc, type Outcome } from "./act";
+import { ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApproval, countsToday, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
+import { clean, failure, message, ours, relay, say, shellArg, warn } from "./show";
+import { pinWarning, policyProblem } from "./anchor";
 import { stetDir } from "./config";
 import { unwrapCertificate } from "./disclose";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, stopped, type CertStatusOptions, type StatusAsOf } from "./killswitch";
-import { ensureKeys } from "./receipts";
+import { certStatus, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
+import { ensureKeys, logProblem } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
+import { makeDir, readKey, writeInside } from "./safefs";
 import { today } from "./spec";
+import { AMOUNT_RE, CURRENCY_RE } from "./bounds";
+import { releaseReservation } from "./spend";
 
-const AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
-const CURRENCY_RE = /^[A-Z]{3}$/;
 const MAX_APPROVAL_FILES = 10_000;
 const MAX_APPROVAL_BYTES = 64 * 1024;
 const PREVIEW_CHARS = 4000;
@@ -47,7 +53,7 @@ export function nameParts(name: string): string[] {
   const folded = [...name.normalize("NFKD").replace(/[\p{M}\p{Cf}]/gu, "").normalize("NFKC")].map((c) => CONFUSABLE[c] ?? c).join("");
   return folded
     .replace(/([a-z])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/([A-Z])(?=[A-Z][a-z])/g, "$1 ") // linear: a name of megabytes must not stop the gateway
     .split(/[^A-Za-z]+/)
     .filter(Boolean)
     .map((p) => p.toLowerCase());
@@ -110,7 +116,7 @@ export function ruleArgs(e: ToolMapEntry | undefined, args: Record<string, unkno
   const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
   const targets = new Set(Object.values(names));
   for (const k of Object.keys(args)) if (own(names, k) && names[k] !== k) return { why: `argument ${JSON.stringify(k)} is a rule name that tool_map maps to ${JSON.stringify(names[k])}: pass only ${JSON.stringify(names[k])}` };
-  const out: Record<string, unknown> = {};
+  const out: Record<string, unknown> = Object.create(null); // no prototype: an argument named __proto__ stays an argument
   for (const [k, v] of Object.entries(args)) if (!targets.has(k) || own(names, k)) out[k] = v;
   for (const [rule, toolArg] of Object.entries(names)) if (own(args, toolArg)) out[rule] = args[toolArg];
   return { args: out, allowed: new Set(e?.amount_arg ? [e.amount_arg, e.currency_arg!] : []) };
@@ -214,6 +220,13 @@ function unknownAnswer(id: string | number, code: number, message: string): Resp
   return r;
 }
 
+/** No answer comes any more: the upstream ended, or the client closed its side. `ran`: a checked call that was sent. */
+function lostAnswer(id: string | number, why: string, ran: boolean): Response {
+  const r = unknownAnswer(id, -32603, `stet gateway: ${why}${ran ? ": the call may have run (outcome unknown)" : ""}`);
+  r.error!.data = { stet_gateway: { reason: "upstream_closed", why, ...(ran ? { outcome: "unknown" } : {}) } };
+  return r;
+}
+
 /** A tool result or a JSON-RPC error from upstream, as one response message. */
 type Response = { jsonrpc: "2.0"; id: string | number; result?: Record<string, unknown>; error?: { code: number; message: string; data?: unknown } };
 
@@ -223,21 +236,25 @@ export class Gateway {
   readonly mandateSha: string;
   readonly toolMap?: Map<string, ToolMapEntry>;
   readonly approvalsDir: string;
+  private readonly mandateWarning?: string;
   agent = "";
   private gatewayPub?: string;
   private peerCerts = new Map<string, string>(); // requester agent id -> certificate file
   private lock = new RwLock();
-  private log: (line: string) => void;
+  private sums = new DaySums(); // what ran today, also when a receipt is lost
+  private unwritten = false; // the last receipt could not be written
+  log: (line: string) => void; // also used by ProxySession
 
   private constructor(readonly o: GatewayOptions) {
     this.root = resolve(o.root);
     // One read: the doc, the tool map, the hash and the signature check all use the same bytes (review M-003).
     // Since 0.24: the strict parser (mandate.ts) read it: no key twice, no unknown field, every field type-checked.
-    const { doc, bytes, toolMap } = loadMandateBytes(o.mandateFile);
+    const { doc, bytes, toolMap, warning } = loadMandateBytes(o.mandateFile);
+    this.mandateWarning = warning;
     this.mandate = doc;
     // Since 0.20: refuse to start on a mandate with a broken signature, or an unsigned one when signatures are required.
     const sigProblem = mandateSigProblem(this.root, o.mandateFile, bytes);
-    if (sigProblem) throw new Error(`${sigProblem.why}: ${sigProblem.detail}`);
+    if (sigProblem) throw failure(say`${ours(sigProblem.why)}: ${message(sigProblem.detail, sigProblem)}`);
     this.mandateSha = sha(bytes);
     this.toolMap = toolMap;
     // An allowed_args entry without a rule, for an action with arg_rules, would be denied on every call: say so at
@@ -252,7 +269,8 @@ export class Gateway {
       }
     }
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
-    this.log = o.log ?? ((l) => process.stderr.write(`stet gateway: ${l}\n`));
+    const write = o.log ?? ((l: string) => warn(say`stet gateway: ${l}`));
+    this.log = (l) => void write(clean(l)); // one event is one line, whatever text a client or a file puts in it
     if (o.key) this.gatewayPub = publicPemOf(o.key);
     for (const f of o.peerCerts ?? []) {
       let id: unknown;
@@ -272,18 +290,80 @@ export class Gateway {
   static async open(o: GatewayOptions): Promise<Gateway> {
     const g = new Gateway(o);
     ensureKeys(g.root);
-    mkdirSync(g.approvalsDir, { recursive: true });
+    if (o.approvalsDir) mkdirSync(g.approvalsDir, { recursive: true });
+    else makeDir(g.root, g.approvalsDir);
     // `stet receipts verify` in this folder then accepts the gateway's lines too.
-    if (g.gatewayPub) writeFileSync(join(stetDir(g.root), "keys", "gateway.pub.pem"), g.gatewayPub);
+    if (g.gatewayPub) writeInside(g.root, join(stetDir(g.root), "keys", "gateway.pub.pem"), g.gatewayPub);
     const s = await g.status();
     const agent = o.agent ?? s.agent ?? (AGENT_ID_RE.test(o.cert) ? o.cert : undefined);
     if (!agent || !AGENT_ID_RE.test(agent)) throw new Error("cannot tell the agent id from the certificate: pass --agent agent:<domain>/<name>");
     g.agent = agent;
+    g.settle(s, false);
+    const wrong = policyProblem(g.root) ?? pinWarning(g.root);
+    if (wrong) g.log(`warning: ${wrong}`);
     if (!s.ok) g.log(`warning: every call will be denied until this is fixed: ${s.why}`);
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
+    const noLog = logProblem(g.root);
+    if (noLog) g.log(`warning: ${o.observe ? "calls will run without receipts" : "every call will be denied"} until a receipt can be written: ${noLog}`);
     if (g.mandate.human_approval_over !== undefined && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
+    if (g.mandateWarning) g.log(`warning: ${g.mandateWarning}`);
+    const shared = g.sharedActions();
+    if (shared.length) g.log(`warning: an approval names the action, not the tool: ${shared.join("; ")}. One approval lets any of these tools run once with the same arguments. To bind it, add "approval_binds": ["tool"] to the mandate (RECEIPTS.md, Signed approvals)`);
     if (o.observe) g.log("observe mode: calls run whatever the mandate says (the kill switch still stops them); receipts keep the real decision");
     return g;
+  }
+
+  /** Actions that can need an approval and that more than one tool runs, when approvals are not bound to a tool. */
+  private sharedActions(): string[] {
+    if (this.mandate.approval_binds?.includes("tool")) return [];
+    const tools = new Map<string, string[]>();
+    for (const [tool, e] of this.toolMap ?? []) tools.set(e.action, [...(tools.get(e.action) ?? []), tool]);
+    return [...tools].filter(([action, t]) => t.length > 1 && (this.mandate.human_approval_over !== undefined || mayAsk(this.mandate, action, false))).map(([action, t]) => `${shownName(action)} (${t.slice(0, 5).map(shownName).join(", ")}${t.length > 5 ? ", …" : ""})`);
+  }
+
+  /**
+   * Why the last certificate check was not good, as "(reason): why", or undefined. Set by every tools/call, at
+   * start and by recheck(); while it is set, a session forwards only what a stopped gateway forwards (ProxySession).
+   */
+  certBlock?: string;
+  private rechecking = false;
+  private lastRecheck = 0;
+
+  /** What blocks, in the order of call(): the status, a certificate for another agent, another or a changed mandate. */
+  private blockOf(s: CertStatus): string | undefined {
+    if (!s.ok) return `(cert_invalid): ${s.why}`;
+    if (s.agent !== undefined && this.agent && s.agent !== this.agent) return `(cert_invalid): the certificate is for ${s.agent}, this gateway acts for ${this.agent}`;
+    if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return "(mandate_changed): --mandate is not the certificate's mandate (sha256 differs)";
+    let now = "";
+    try {
+      now = sha(readFileSync(resolve(this.o.mandateFile)));
+    } catch {}
+    return now !== this.mandateSha ? "(mandate_changed): the mandate file changed since the gateway started: restart the gateway" : undefined;
+  }
+
+  /**
+   * Take a status as the gateway's state. One read that only failed (status_unchecked: the registry did not answer)
+   * after a good one does not block the other methods at once: it is read once more, and that answer decides.
+   * The tools/call that saw the failed read is denied either way.
+   */
+  private settle(s: CertStatus, retry = true): void {
+    if (s.operator_hint) this.log(`for the operator: ${s.operator_hint}`);
+    const transient = !s.ok && s.reasons.length === 1 && s.reasons[0] === "status_unchecked";
+    if (retry && transient && this.certBlock === undefined) {
+      void this.status().then((again) => this.settle(again, false));
+      return;
+    }
+    this.certBlock = this.blockOf(s);
+  }
+
+  /** Read the certificate status again, in the background and at most every 5 s (the status cache makes it cheap). */
+  recheck(): void {
+    if (this.rechecking || Date.now() - this.lastRecheck < 5000) return;
+    this.rechecking = true;
+    this.lastRecheck = Date.now();
+    void this.status()
+      .then((s) => this.settle(s))
+      .finally(() => void (this.rechecking = false));
   }
 
   private status() {
@@ -292,7 +372,7 @@ export class Gateway {
 
   /** The key that signs this gateway's receipts: a signed request must name it (review F-4). */
   executorKey(): string {
-    return keyFingerprint(this.gatewayPub ?? readFileSync(join(stetDir(this.root), "keys", "public.pem"), "utf8"));
+    return keyFingerprint(this.gatewayPub ?? readKey(join(stetDir(this.root), "keys", "public.pem")));
   }
 
   /** Does tools/list show this tool (--hide-unmapped)? Only tools whose action is in the mandate. */
@@ -331,8 +411,9 @@ export class Gateway {
     const forReq = Object.prototype.hasOwnProperty.call(meta, META_ON_BEHALF_REQUEST) ? meta[META_ON_BEHALF_REQUEST] : undefined;
     const forAgent = typeof forRaw === "string" && AGENT_ID_RE.test(forRaw) && forRaw !== this.agent ? forRaw : undefined;
     const metaBad = (forRaw !== undefined && forAgent === undefined) || (forReq !== undefined && forRaw === undefined) ? `params._meta["${META_ON_BEHALF_OF}"] must be another agent's id agent:<domain>/<name>${forReq !== undefined && forRaw === undefined ? `, and is needed with "${META_ON_BEHALF_REQUEST}"` : ""}` : undefined;
-    // Calls with an amount run one at a time: the daily sum and the approval order need it (GATEWAY.md, Limits).
-    const alone = mapped.ok && mapped.amount !== undefined;
+    // Calls with an amount, or that may need an approval, run one at a time: the daily sum and the approval order need
+    // it (GATEWAY.md, Limits). An approved call must have no receipt of another call between its start and its own.
+    const alone = mapped.ok && (mapped.amount !== undefined || mayAsk(this.mandate, mapped.action, forAgent !== undefined));
     // Since 0.24: an exception before the call was sent upstream is a deny with its receipt (internal_error), never a
     // bare JSON-RPC error without a receipt. Once the call was sent, run() writes its receipt whatever happens.
     let sent = false;
@@ -341,37 +422,40 @@ export class Gateway {
       return forward();
     };
     // What the receipt of a failed check keeps: the requester, and the revocation list once the status was read.
-    const known: { status?: StatusAsOf } = {};
+    const known: { status?: StatusAsOf; reserved?: ReceiptBase } = {};
     return this.lock.run(alone, async () => {
       try {
         if (early !== undefined) throw early;
         return await this.checked(id, tool, rawArgs, args, args_sha256, mapped, { forAgent, forReq, metaBad }, forwardOnce, known);
       } catch (e) {
         if (sent) throw e;
-        const why = `the gateway's check failed (${(e as Error)?.message ?? String(e)}): denied`;
+        if (known.reserved?.reservation !== undefined) this.release(known.reserved);
+        const why = clip(`the gateway's check failed (${(e as Error)?.message ?? String(e)}): denied`);
         this.receipt({ tool, action: mapped.action, args_sha256, started_at: new Date().toISOString(), ...(mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {}), ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}), ...(known.status ? { status: known.status } : {}), outcome: "blocked", decision: "deny" });
-        this.log(`DENY ${tool} (${mapped.action}): internal_error: ${why}`);
+        this.log(`DENY ${shownName(tool)} (${shownName(mapped.action)}): internal_error: ${why}`);
         return toolError(id, "internal_error", "deny", why, {});
       }
     });
   }
 
   /** The checks of one tools/call, in order (GATEWAY.md). Runs under the lock. */
-  private async checked(id: string | number, tool: string, rawArgs: unknown, args: Record<string, unknown>, args_sha256: string, mapped: Mapped, ob: { forAgent?: string; forReq?: unknown; metaBad?: string }, forward: () => Promise<Response>, known: { status?: StatusAsOf } = {}): Promise<Response> {
+  private async checked(id: string | number, tool: string, rawArgs: unknown, args: Record<string, unknown>, args_sha256: string, mapped: Mapped, ob: { forAgent?: string; forReq?: unknown; metaBad?: string }, forward: () => Promise<Response>, known: { status?: StatusAsOf; reserved?: ReceiptBase } = {}): Promise<Response> {
     const { forAgent, forReq, metaBad } = ob;
     {
       const started_at = new Date().toISOString();
       const base: Omit<ReceiptBase, "amount" | "currency"> = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
-      const block = (decision: Decision, reason: GatewayReason, why: string, extra: Record<string, unknown> = {}) => {
+      const block = (decision: Decision, reason: GatewayReason, text: string, extra: Record<string, unknown> = {}) => {
+        const why = decision === "deny" ? clip(text) : text; // an ask has a whole command, and only names of the mandate
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
         this.receipt({ ...base, ...money, outcome: "blocked", decision });
-        this.log(`${decision.toUpperCase()} ${tool} (${mapped.action}): ${reason}: ${why}`);
+        this.log(`${decision.toUpperCase()} ${shownName(tool)} (${shownName(mapped.action)}): ${reason}: ${why}`);
         return toolError(id, reason, decision, why, extra);
       };
       // 1. Kill switch: also in observe mode.
-      const stop = stopped(this.root);
-      if (stop) return block("deny", "stopped", stop);
+      const stop = stopState(this.root);
+      if (stop) return block("deny", "stopped", stop.why, { code: stop.code });
       const s = await this.status();
+      this.settle(s);
       if (s.status_as_of) base.status = known.status = s.status_as_of; // since 0.21: every receipt after this point names the list
       if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
@@ -383,6 +467,9 @@ export class Gateway {
         now = "";
       }
       if (now !== this.mandateSha) return block("deny", "mandate_changed", "the mandate file changed since the gateway started: restart the gateway");
+      // No call without a receipt (since 0.24 every call, not only one with a limit). Observe mode never blocks: the log says it.
+      const noLog = this.unwritten ? "the last receipt could not be written" : this.logBlocked();
+      if (noLog && !this.o.observe) return block("deny", "mandate_deny", `${noLog}, so no call runs until one can be written again. This denial tries it: repair the folder (the gateway's log names the error), then call again`);
       // 2. Mapping and arguments. In observe mode a deny is recorded, not enforced.
       if (metaBad) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "on_behalf_denied", metaBad);
       if (!mapped.ok) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", mapped.reason, mapped.why);
@@ -398,7 +485,7 @@ export class Gateway {
       }
       // 3. Decide, with the same code as stet act check.
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
-      const spent = input.amount !== undefined ? spentToday(this.root, input.action, input.currency) : "0";
+      const { spent, cut, note } = todaySpend(this.root, this.mandate, input, undefined, this.sums);
       let callArgs: Record<string, unknown> | undefined;
       let allowedArgs: string[] | undefined;
       if (this.mandate.arg_rules?.has(input.action)) {
@@ -407,14 +494,15 @@ export class Gateway {
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
-      const d = decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent, forAgent !== undefined);
-      const full = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
+      const d = withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent, forAgent !== undefined), note);
+      const full: ReceiptBase = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
       if (d.decision === "deny") {
-        const why = /has a limit: pass --amount/.test(d.why) ? `${input.action} has a limit: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
+        const why = /(?:has a limit|moves money[^:]*): pass --amount/.test(d.why) ? `${input.action} ${/has a limit/.test(d.why) ? "has a limit" : "moves money"}: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
         return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", why);
       }
+      if (cut) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", cut);
       // 3b. On behalf of another agent: only stricter than the own decision (RECEIPTS.md, On behalf of another agent).
       let obo: OnBehalfResult | undefined;
       if (forAgent) {
@@ -423,38 +511,62 @@ export class Gateway {
           const ra = ruleArgs(this.toolMap?.get(tool), args);
           return "why" in ra ? {} : { args: ra.args, allowed: [...ra.allowed] };
         })();
-        obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, at: started_at }, this.o.status ?? {});
+        obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, money: input.amount === undefined ? moneyArg(args) : undefined, at: started_at, sums: this.sums }, this.o.status ?? {});
+        if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
         if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
       // A signed request is good for one call: reserve its nonce only when the call runs.
-      const reserve = (): string | undefined => (obo?.nonce && !reserveRequest(this.root, obo.nonce, { agent: this.agent, requester: forAgent, action: input.action, by: "gateway" }) ? "the requester's signed request is reserved by another call already (same nonce): ask the requester again" : undefined);
+      const reserveNonceOf = (): string | undefined => (obo?.nonce && !reserveRequest(this.root, obo.nonce, { agent: this.agent, requester: forAgent, action: input.action, by: "gateway" }) ? "the requester's signed request is reserved by another call already (same nonce): ask the requester again" : undefined);
+      // A call under a daily limit is written down before it goes out (since 0.24, spend.ts), else a crash or a second
+      // gateway on this folder would lower the sum. Observe mode blocks nothing, so it reserves nothing.
+      let over: string | undefined;
+      const release = () => {
+        if (full.reservation !== undefined) this.release(full);
+        if (obo?.nonce) releaseRequest(this.root, obo.nonce);
+      };
+      const reserve = (): string | undefined => {
+        if (!this.o.observe) {
+          const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway" }, this.sums);
+          if (s.why !== undefined) return (over = s.why);
+          full.reservation = s.id;
+          known.reserved = full;
+        }
+        const used = reserveNonceOf();
+        if (used && full.reservation !== undefined) this.release(full);
+        return used;
+      };
       if (d.decision === "allow") {
         const used = reserve();
-        if (used && !this.o.observe) return block("deny", "requester_unsigned", used);
+        if (used && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", used);
         return this.run(id, full, "allow", forward);
       }
       // 4. ask: a signed approval in the approvals folder, reserved for this call.
       // The request's nonce is reserved just before the approval's (review F-7): a request that cannot run never uses
       // up a person's approval.
       let requestUsedWhy: string | undefined;
-      const found = this.findApproval({ agent: this.agent, ...input, args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()), () => obo?.nonce && releaseRequest(this.root, obo.nonce));
-      if (requestUsedWhy && !this.o.observe) return block("deny", "requester_unsigned", requestUsedWhy);
+      const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()), release);
+      if (requestUsedWhy && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", requestUsedWhy);
       if (found.approval) return this.run(id, full, "ask", forward, found.approval);
       if (this.o.observe) {
         reserve();
         return this.run(id, full, "ask", forward);
       }
       const request = { agent: this.agent, action: input.action, amount: input.amount, currency: input.currency, args_sha256, tool, args_preview: preview(rawArgs), approvals_dir: this.approvalsDir, ...(forAgent ? { on_behalf_of: forAgent } : {}) };
+      const mandatePath = resolve(this.o.mandateFile);
+      const outFile = join(this.approvalsDir, `${args_sha256.slice(0, 16)}.json`);
+      const shellQuote = (s: string) => shellArg(s, [this.agent, input.action, tool, mandatePath, outFile]) ?? "<a value that is not safe to paste, see approval_request>";
       const cmd = [
         "stet act approve",
-        `--agent ${this.agent}`,
+        `--agent ${shellQuote(this.agent)}`,
         `--action ${shellQuote(input.action)}`,
         ...(input.amount !== undefined ? [`--amount ${input.amount} --currency ${input.currency}`] : []),
         `--args-sha256 ${args_sha256}`,
         ...(forAgent ? [`--for ${forAgent}`] : []),
+        ...(this.mandate.approval_binds?.includes("tool") ? [`--tool ${shellQuote(tool)}`] : []),
+        ...(this.mandate.approval_binds?.includes("executor") ? [`--executor-key ${this.executorKey()}`] : []),
         "--by person:<you> --key <your person.pem>",
-        `--mandate ${shellQuote(resolve(this.o.mandateFile))}`,
-        `--out ${shellQuote(join(this.approvalsDir, `${args_sha256.slice(0, 16)}.json`))}`,
+        `--mandate ${shellQuote(mandatePath)}`,
+        `--out ${shellQuote(outFile)}`,
       ].join(" ");
       const none = this.mandate.approvers ? "" : " The mandate lists no approvers, so no approval can count: add approvers to the mandate first.";
       return block("ask", "approval_required", `${d.why}. Nothing ran.${none} An approver runs: ${cmd} Then call the tool again with the same arguments.`, { approval_request: request, command: cmd, ...(found.problems.length ? { approvals_rejected: found.problems } : {}) });
@@ -495,12 +607,15 @@ export class Gateway {
       }
       const d = doc as { agent?: unknown; action?: unknown };
       if (!doc || typeof doc !== "object" || d.agent !== exp.agent || d.action !== exp.action) continue;
-      const p = checkApproval(this.root, doc, exp, this.o.mandateFile);
+      const p = checkApproval(this.root, doc, exp, { doc: this.mandate, path: this.o.mandateFile });
       if (p.length) {
         problems.push(`${f}: ${p.join("; ")}`);
         continue;
       }
-      if (gate === null) gate = beforeReserve();
+      if (gate === null) {
+        approvalNonces(this.root); // before the request is reserved: it throws when the folder cannot be used
+        gate = beforeReserve();
+      }
       if (gate) return { problems };
       if (!reserveNonce(this.root, (doc as { nonce: string }).nonce, { agent: exp.agent, action: exp.action, args_sha256: exp.args_sha256, by: "gateway" })) {
         problems.push(`${f}: this approval was reserved by another call already (same nonce)`);
@@ -512,8 +627,27 @@ export class Gateway {
     return { problems };
   }
 
+  /** Why the receipt of a call could not be written, checked before the call goes out. The error is for the log only. */
+  private logBlocked(): string | undefined {
+    const p = this.o.observe ? undefined : logProblem(this.root);
+    if (p !== undefined) this.log(`ERROR: a receipt cannot be written: ${p}`);
+    return p === undefined ? undefined : "a receipt cannot be written now";
+  }
+
   /** Forward the call, then write its receipt. */
   private async run(id: string | number, r: ReceiptBase, decision: Decision, forward: () => Promise<Response>, approval?: unknown): Promise<Response> {
+    // The stop is read again just before the call goes out: the status fetch above may have taken seconds.
+    const stop = stopState(this.root);
+    if (stop) {
+      if (r.reservation !== undefined) this.release(r);
+      this.receipt({ ...r, outcome: "blocked", decision: "deny" });
+      this.log(`DENY ${shownName(r.tool)} (${shownName(r.action)}): stopped: ${stop.why}`);
+      return toolError(id, "stopped", "deny", stop.why, { code: stop.code });
+    }
+    // Counted before it runs. Taken off again only for an outcome that spentToday() does not count either.
+    const day = today();
+    const count = (on: string, amount: string) => this.sums.add(on, r, r.on_behalf_of, amount);
+    if (r.amount !== undefined) count(day, r.amount);
     let res: Response;
     try {
       res = await forward();
@@ -530,9 +664,24 @@ export class Gateway {
       // An answer the gateway cannot read (since 0.24): the call was sent, so its receipt is written with outcome unknown.
       outcome = "unknown";
     }
+    if (r.amount !== undefined) {
+      if (!countsToday(outcome)) count(day, `-${r.amount}`);
+      else if (today() !== day) count(today(), r.amount); // the receipt has the time of the end of the call
+    }
     this.receipt({ ...r, outcome, decision, result_sha256, approval });
-    this.log(`${decision.toUpperCase()} ${r.tool} (${r.action}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${(approval as { approver: string }).approver}` : ""}`);
+    if (this.unwritten && r.reservation !== undefined && !countsToday(outcome)) this.release(r); // no receipt will do it
+    this.log(`${decision.toUpperCase()} ${shownName(r.tool)} (${shownName(r.action)}${r.amount !== undefined ? ` ${r.amount} ${r.currency}` : ""}): ${outcome}${approval ? `, approved by ${shownName((approval as { approver: string }).approver)}` : ""}`);
     return res;
+  }
+
+  /** The call did not run, or it ended with nothing to count: its amount is free again. */
+  private release(r: ReceiptBase): void {
+    try {
+      releaseReservation(this.root, r.reservation!);
+    } catch (e) {
+      this.log(`ERROR: the reserved amount of ${r.tool} stays and counts: ${(e as Error).message}`);
+    }
+    r.reservation = undefined;
   }
 
   private receipt(r: ReceiptBase & { outcome: Outcome; decision: Decision; result_sha256?: string; approval?: unknown }) {
@@ -550,7 +699,7 @@ export class Gateway {
         approval: r.approval,
         argsChecked: r.args_checked,
         argsRulesSha256: r.args_rules_sha256,
-        mandateFile: this.o.mandateFile,
+        mandateFile: { doc: this.mandate, path: this.o.mandateFile },
         startedAt: r.started_at,
         signer: this.o.key,
         checkedBy: "gateway",
@@ -558,10 +707,13 @@ export class Gateway {
         onBehalfOf: r.on_behalf_of,
         onBehalfRequest: r.on_behalf_request,
         statusAsOf: r.status,
+        reservation: r.reservation,
       });
+      this.unwritten = false;
     } catch (e) {
+      this.unwritten = !(e instanceof ApprovalNotCounted || e instanceof RequestNotKept || e instanceof ReservationKept);
       // The call happened (or was blocked): never hide a receipt problem.
-      this.log(e instanceof ApprovalNotCounted ? `receipt ${e.receipt.id} written, the approval does not count: ${e.problems.join("; ")}` : e instanceof RequestNotKept ? `receipt ${e.receipt.id} written without the requester's signed request: ${e.problems.join("; ")}` : `ERROR: could not write the receipt for ${r.tool}: ${(e as Error).message}`);
+      this.log(e instanceof ApprovalNotCounted ? `receipt ${e.receipt.id} written, the approval does not count: ${e.problems.join("; ")}` : e instanceof RequestNotKept ? `receipt ${e.receipt.id} written without the requester's signed request: ${e.problems.join("; ")}` : e instanceof ReservationKept ? `ERROR: ${e.message}` : `ERROR: could not write the receipt for ${r.tool}: ${(e as Error).message}`);
     }
   }
 }
@@ -578,6 +730,7 @@ interface ReceiptBase {
   args_checked?: string[]; // since 0.15: from decide
   args_rules_sha256?: string;
   status?: StatusAsOf; // since 0.21: the revocation list the decision used
+  reservation?: string; // since 0.24: the file of this call in .stet/spend (never in the receipt)
 }
 
 function toolError(id: string | number, reason: GatewayReason, decision: Decision, why: string, extra: Record<string, unknown>): Response {
@@ -590,7 +743,13 @@ function preview(v: unknown): string {
   return t.length > PREVIEW_CHARS ? `${t.slice(0, PREVIEW_CHARS)}… (${t.length} characters; the sha256 covers all of it)` : t;
 }
 
-const shellQuote = (s: string) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+/** A reason in a log line and an answer: a client's own text in it (a tool or argument name of 1 MB) is not sent back in full. */
+const MAX_WHY = 4000;
+const clip = (s: string) => (s.length > MAX_WHY ? `${s.slice(0, MAX_WHY).replace(/[\ud800-\udbff]$/, "")}… (cut, ${s.length} characters)` : s);
+
+/** A name in a log line: plain names as they are, any other text cleaned, cut and in quotes. */
+const shownName = (s: string) => (/^[\w@+:./-]{1,200}$/.test(s) ? s : shownText(s));
+
 
 // ---------- the proxy ----------
 
@@ -608,8 +767,20 @@ export function looseMethod(m: string): string {
     .toLowerCase();
 }
 
+/**
+ * What a stopped gateway still sends upstream: what MCP needs to connect and stay connected, the tool list (no
+ * effect), and the cancel of a running call. tools/call has its own check with a receipt. Answers to the server's
+ * own requests (no method) always pass.
+ */
+const MAX_SERVER_OPEN = 1000;
+const PASS_WHEN_STOPPED = new Set(["initialize", "notifications/initialized", "ping", "tools/list", "notifications/cancelled"]);
+
 /** How long a cancelled call waits for the upstream's answer before it ends as an error (the lock is held meanwhile). */
 export const CANCEL_GRACE_MS = 30_000;
+/** How long a session that ends waits for calls that are still being checked. */
+const CLOSE_WAIT_MS = 5000;
+/** How long the last bytes of an upstream process that ended may take to come out of its pipe. */
+const LAST_BYTES_MS = 200;
 
 /**
  * One client session: messages from the client go upstream unchanged, except tools/call (checked by the gateway)
@@ -619,9 +790,17 @@ export const CANCEL_GRACE_MS = 30_000;
 export class ProxySession {
   private byUp = new Map<string, { client: Id; done: (m: Response) => void; cancelled?: ReturnType<typeof setTimeout> }>();
   private calls = new Map<Id, string | undefined>(); // client id of a running tools/call -> its upstream id once sent
+  private unwanted = new Set<Id>(); // client ids of calls that were cancelled, or whose client is gone, before they went upstream
   private lists = new Set<Id>();
+  private serverOpen = new Set<Id>(); // ids of requests the server sent and the client has not answered yet
   private forwarded = new Set<string>(); // client request ids in the gateway's id form (a chained gateway), answered raw
+  private asked = new Set<Id>(); // client ids of other requests that wait for the upstream's answer
   private closed = false;
+  private downGone = false;
+  private ended?: () => void; // after close(): called when the last open call has its receipt
+  private gone!: () => void;
+  /** The upstream has ended: for --upstream-cmd its process, which may take some seconds after the session closed. */
+  readonly upstreamGone = new Promise<void>((ok) => (this.gone = ok));
   lastSeen = Date.now();
 
   constructor(private g: Gateway, private down: Transport, private up: Transport, private onClosed?: () => void, private cancelGraceMs = g.o.cancelGraceMs ?? CANCEL_GRACE_MS) {}
@@ -633,20 +812,42 @@ export class ProxySession {
       this.fromDown(m as unknown as Record<string, unknown>);
     };
     this.up.onclose = () => this.close("upstream closed");
-    this.down.onclose = () => this.close();
-    this.up.onerror = (e) => process.stderr.write(`stet gateway: upstream: ${e.message}\n`);
+    this.down.onclose = () => {
+      this.downGone = true;
+      this.close();
+    };
+    this.up.onerror = (e) => warn(say`stet gateway: upstream: ${e.message}`);
     await this.up.start();
     await this.down.start();
   }
 
-  private close(why?: string) {
+  /** Every open request gets its answer, and every open call its receipt, before the client's side is closed. */
+  private close(why = "closed") {
     if (this.closed) return;
     this.closed = true;
-    for (const [, p] of this.byUp) p.done(unknownAnswer(p.client, -32603, `stet gateway: ${why ?? "closed"}`));
+    if (this.byUp.size) this.g.log(`${why}: ${this.byUp.size} open call${this.byUp.size === 1 ? "" : "s"} may have run (outcome unknown)`);
+    for (const [, p] of this.byUp) p.done(lostAnswer(p.client, why, true));
     this.byUp.clear();
-    void this.up.close().catch(() => {});
-    void this.down.close().catch(() => {});
-    this.onClosed?.();
+    for (const id of this.asked) void this.answer(lostAnswer(id, why, false));
+    this.asked.clear();
+    void this.up.close().catch(() => {}).finally(() => this.gone());
+    const late = setTimeout(() => this.ended?.(), CLOSE_WAIT_MS); // a call that is still being checked was not sent
+    this.ended = () => {
+      clearTimeout(late);
+      this.ended = undefined;
+      for (const id of this.calls.keys()) void this.answer({ jsonrpc: "2.0", id, error: { code: -32603, message: "stet gateway: the session ended before the call was sent" } });
+      this.calls.clear();
+      void Promise.race([this.answers, sleep(1000)]).then(() => {
+        void this.down.close().catch(() => {});
+        this.onClosed?.();
+      });
+    };
+    if (!this.calls.size) this.ended();
+  }
+
+  private answers: Promise<unknown> = Promise.resolve();
+  private answer(m: Response) {
+    if (!this.downGone) this.answers = Promise.all([this.answers, this.send(this.down, m)]);
   }
 
   /** End the session (the client went away, or it was idle too long). */
@@ -658,21 +859,60 @@ export class ProxySession {
     return this.calls.size > 0;
   }
 
-  private send(to: Transport, m: unknown) {
-    to.send(m as JSONRPCMessage).catch((e) => process.stderr.write(`stet gateway: send failed: ${(e as Error).message}\n`));
+  private send(to: Transport, m: unknown): Promise<void> {
+    return to.send(m as JSONRPCMessage).catch((e) => warn(say`stet gateway: send failed: ${(e as Error).message}`));
   }
 
   private refuse(id: unknown, code: number, message: string) {
-    if (validId(id)) this.send(this.down, { jsonrpc: "2.0", id, error: { code, message } });
+    if (validId(id)) void this.send(this.down, { jsonrpc: "2.0", id, error: { code, message } });
+  }
+
+  /**
+   * The local stop (STOP file, STET_STOP) also holds for what is not a tools/call: while stopped, only the methods in
+   * PASS_WHEN_STOPPED reach the upstream. Returns why this message is stopped, or undefined.
+   */
+  private stoppedFor(method: string | undefined): string | undefined {
+    if (method !== undefined && PASS_WHEN_STOPPED.has(method)) return undefined;
+    const stop = stopped(this.g.root);
+    // Not stopped: the last certificate status decides (it is read again in the background, so a revocation is
+    // seen without a tools/call, and a registry that is back lifts the block).
+    if (!stop) this.g.recheck?.();
+    const why = stop ? `(stopped): ${stop}` : this.g.certBlock;
+    if (why) this.g.log(`DENY ${method === undefined ? "a response nobody asked for" : JSON.stringify(method.slice(0, 80))} ${why}`);
+    return why;
+  }
+
+  /** The upstream has the grace time to answer; then the call ends as unknown, and the next one of the queue can run. */
+  private grace(upId: string, why: string) {
+    const p = this.byUp.get(upId);
+    if (!p || p.cancelled) return;
+    p.cancelled = setTimeout(() => {
+      if (this.byUp.get(upId) !== p) return;
+      this.byUp.delete(upId);
+      p.done(unknownAnswer(p.client, -32800, `${why}; the upstream did not answer within ${Math.round(this.cancelGraceMs / 1000)} s`));
+    }, this.cancelGraceMs);
+    p.cancelled.unref?.();
+  }
+
+  /** The connection that waited for these calls is gone (http): nobody can get their answers any more (since 0.24). */
+  clientGone(ids: Id[]) {
+    for (const id of ids) {
+      if (!this.calls.has(id)) continue;
+      const upId = this.calls.get(id);
+      if (upId === undefined) this.unwanted.add(id);
+      else this.grace(upId, "the client disconnected");
+    }
   }
 
   private fromDown(m: Record<string, unknown>) {
+    if (Array.isArray(m)) return; // a batch: MCP has none since 2025-06-18, and its members would pass unchecked
     const method = typeof m.method === "string" ? m.method : undefined;
     // Never let anything that may read as tools/call reach the server unchecked (review F-7).
     if (method !== undefined && looseMethod(method) === "tools/call" && !(isRequest(m) && method === "tools/call")) {
-      if (isRequest(m)) this.refuse(m.id, -32601, `method not found: ${method}`);
+      if (isRequest(m)) this.refuse(m.id, -32601, `method not found: ${shownName(method)}`);
       return;
     }
+    if (this.closed) return this.refuse(isRequest(m) ? m.id : undefined, -32603, "stet gateway: the session ended");
     if (isRequest(m)) {
       // A request with the id of a running checked call (any method), or an id from the gateway's own space.
       if (this.calls.has(m.id as Id) || (typeof m.id === "string" && this.byUp.has(m.id))) return this.refuse(m.id, -32600, "stet gateway: a tools/call with this id is still running");
@@ -680,32 +920,40 @@ export class ProxySession {
         if (!validId(m.id)) return; // not a request the gateway can answer: never forward it
         return void this.toolCall(m);
       }
+      const stop = this.stoppedFor(method);
+      if (stop) return this.refuse(m.id, -32000, `Blocked by stet gateway ${stop}`);
       if (method === "tools/list" && this.g.o.hideUnmapped) this.lists.add(m.id as Id);
       if (typeof m.id === "string" && m.id.startsWith("stet-gw-")) this.forwarded.add(m.id);
+      if (validId(m.id)) this.asked.add(m.id);
+    }
+    if (isNotification(m) && this.stoppedFor(method)) return; // a notification has no answer: dropped
+    // Not a request and not a notification: an answer to a request the server sent (sampling, elicitation, ping).
+    // While stopped only an answer the server waits for passes, once.
+    if (method === undefined) {
+      const id = m.id as Id | undefined;
+      const asked = id !== undefined && this.serverOpen.delete(id);
+      if (!asked && this.stoppedFor(undefined)) return;
     }
     if (isNotification(m) && method === "notifications/cancelled") {
       const params = (m.params ?? {}) as { requestId?: Id };
       if (params.requestId !== undefined && this.calls.has(params.requestId)) {
         // The call stays open: the upstream may still do it. Its answer (or the grace time) ends it (review F-1).
         const upId = this.calls.get(params.requestId);
-        if (upId === undefined) return; // not sent upstream yet: the check finishes and decides
-        const p = this.byUp.get(upId);
-        if (p && !p.cancelled) {
-          p.cancelled = setTimeout(() => {
-            if (this.byUp.get(upId) !== p) return;
-            this.byUp.delete(upId);
-            p.done(unknownAnswer(p.client, -32800, `cancelled by the client; the upstream did not answer within ${Math.round(this.cancelGraceMs / 1000)} s`));
-          }, this.cancelGraceMs);
-          p.cancelled.unref?.();
-        }
-        return this.send(this.up, { ...m, params: { ...params, requestId: upId } });
+        if (upId === undefined) return void this.unwanted.add(params.requestId); // not sent upstream yet: it never is
+        this.grace(upId, "cancelled by the client");
+        return void this.send(this.up, { ...m, params: { ...params, requestId: upId } });
       }
+      if (params.requestId !== undefined) this.asked.delete(params.requestId);
     }
-    this.send(this.up, m);
+    void this.send(this.up, m);
   }
 
   private fromUp(m: Record<string, unknown>) {
     const id = m.id as Id | undefined;
+    if (isRequest(m) && validId(id)) {
+      this.serverOpen.add(id);
+      if (this.serverOpen.size > MAX_SERVER_OPEN) this.serverOpen.delete(this.serverOpen.values().next().value as Id); // the oldest
+    }
     if (!isRequest(m) && !isNotification(m) && id !== undefined) {
       if (typeof id === "string" && id.startsWith("stet-gw-") && !this.forwarded.has(id)) {
         const p = this.byUp.get(id);
@@ -715,12 +963,13 @@ export class ProxySession {
         return p.done({ ...(m as unknown as Response), id: p.client });
       }
       if (typeof id === "string") this.forwarded.delete(id);
+      this.asked.delete(id);
       if (this.lists.delete(id)) {
         const r = m.result as { tools?: { name?: unknown }[] } | undefined;
         if (r && Array.isArray(r.tools)) m = { ...m, result: { ...r, tools: r.tools.filter((t) => typeof t?.name === "string" && this.g.listed(t.name)) } };
       }
     }
-    this.send(this.down, m);
+    if (!this.closed) void this.send(this.down, m);
   }
 
   private async toolCall(m: Record<string, unknown>) {
@@ -728,7 +977,8 @@ export class ProxySession {
     this.calls.set(id, undefined);
     const forward = () =>
       new Promise<Response>((resolve_) => {
-        if (this.closed) return resolve_(unknownAnswer(id, -32603, "stet gateway: upstream closed"));
+        // Never sent: an error, not an unknown outcome, so a client that went away does not use up the daily limit.
+        if (this.closed || this.unwanted.has(id)) return resolve_({ jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: ${this.closed ? "the session ended" : "the client cancelled or disconnected"} before the call was sent` } });
         const upId = `stet-gw-${randomUUID()}`;
         // A call may run at most 24 h (RECEIPTS.md): end it before, so its receipt can still be written.
         const timer = setTimeout(() => {
@@ -745,7 +995,7 @@ export class ProxySession {
         this.calls.set(id, upId);
         this.up.send({ ...m, id: upId } as unknown as JSONRPCMessage).catch((e) => {
           this.byUp.delete(upId);
-          done(unknownAnswer(id, -32603, `stet gateway: upstream send failed: ${(e as Error).message}`));
+          done(lostAnswer(id, `upstream send failed: ${(e as Error).message}`, true));
         });
       });
     let res: Response;
@@ -754,8 +1004,9 @@ export class ProxySession {
     } catch (e) {
       res = { jsonrpc: "2.0", id, error: { code: -32603, message: `stet gateway: ${(e as Error).message}` } };
     }
-    this.calls.delete(id);
-    if (!this.closed) this.send(this.down, res);
+    this.unwanted.delete(id);
+    if (this.calls.delete(id)) this.answer(res); // else close() has answered it
+    if (!this.calls.size) this.ended?.();
   }
 }
 
@@ -796,6 +1047,7 @@ export interface ServeOptions {
   upstreamCmd?: string;
   upstreamUrl?: string;
   listen?: string; // "stdio" (default) or http://127.0.0.1:PORT
+  listenToken?: string; // http, since 0.24: clients must send Authorization: Bearer <token>
   maxSessions?: number; // http: at most this many sessions (each has its own upstream); default 8
   sessionIdleMs?: number; // http: close a session without messages for this long; default 30 min
 }
@@ -804,55 +1056,85 @@ export const MAX_SESSIONS = 8;
 export const SESSION_IDLE_MS = 30 * 60 * 1000;
 const MAX_BODY = 4 * 1024 * 1024;
 
-/** Read a request body (at most 4 MiB). */
+/**
+ * Read a request body (at most 4 MiB). A larger one is read to its end, not kept (up to 64 MiB), so the client gets
+ * the answer; then the connection ends (json() below), because the client's next call must not wait behind the rest.
+ */
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > MAX_BODY) throw Object.assign(new Error("request body too large"), { status: 413 });
-    chunks.push(c as Buffer);
+    if (size > 16 * MAX_BODY) break;
+    if (size <= MAX_BODY) chunks.push(c as Buffer);
   }
+  if (size > MAX_BODY) throw Object.assign(new Error(`the request body is too large (at most ${MAX_BODY} bytes)`), { status: 413 });
   return Buffer.concat(chunks).toString("utf8");
 }
 
 /** The upstream transport: a child process (stdio) or a Streamable HTTP endpoint. */
-export async function upstreamTransport(o: ServeOptions): Promise<Transport> {
+/** The token of --listen-token: one line of 32 or more printable characters, as `openssl rand -hex 32` makes it. */
+export function readListenToken(file: string): string {
+  const t = readFileSync(file, "utf8").trim();
+  if (t.length < 32) throw new Error(`${file} must hold a random token of at least 32 characters (openssl rand -hex 32)`);
+  if (t.length > 4096 || !/^[\x21-\x7e]+$/.test(t)) throw new Error(`${file} must hold one token of printable characters without spaces`);
+  if (process.platform !== "win32" && statSync(file).mode & 0o077) warn(say`stet gateway: warning: other users of this computer may read or change ${file}, the token of --listen-token: chmod 600 it, and make a new token if they could`);
+  return t;
+}
+/** Compares hashes: the time says nothing about the token or its length. */
+function tokenOk(header: string | undefined, token: string): boolean {
+  const got = /^bearer +(\S+)$/i.exec(header ?? "")?.[1] ?? "";
+  return timingSafeEqual(Buffer.from(sha(got), "hex"), Buffer.from(sha(token), "hex"));
+}
+
+/** The connection to the real server. `log` ends when its stderr does, for --upstream-cmd. */
+export async function upstreamTransport(o: ServeOptions): Promise<{ up: Transport; log?: Promise<void> }> {
   if (o.upstreamCmd !== undefined === (o.upstreamUrl !== undefined)) throw new Error("pass exactly one of --upstream-cmd or --upstream-url");
   if (o.upstreamCmd !== undefined) {
     const [command, ...args] = splitCommand(o.upstreamCmd);
     const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
     const env = Object.fromEntries(Object.entries(process.env).filter((x): x is [string, string] => typeof x[1] === "string"));
-    return new StdioClientTransport({ command: command!, args, env, stderr: "inherit" });
+    const up = new StdioClientTransport({ command: command!, args, env, stderr: "pipe" });
+    // The SDK waits until every pipe of the process is closed, and a helper process that it started can hold them open.
+    const start = up.start.bind(up);
+    up.start = async () => {
+      await start();
+      (up as unknown as { _process?: ChildProcess })._process?.once("exit", () => setTimeout(() => up.onclose?.(), LAST_BYTES_MS));
+    };
+    return { up, log: relay(up.stderr as Readable, "upstream") };
   }
   const url = new URL(o.upstreamUrl!);
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("--upstream-url must be http(s)://");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
-  return new StreamableHTTPClientTransport(url);
+  return { up: new StreamableHTTPClientTransport(url) };
 }
 
 /** Run the gateway until the client goes away (stdio) or forever (http). */
 export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
   const listen = o.listen ?? "stdio";
+  process.stderr.on("error", () => {}); // nobody reads the log any more: the gateway goes on
   if (listen === "stdio") {
     const { StdioServerTransport } = await import("@modelcontextprotocol/sdk/server/stdio.js");
-    const up = await upstreamTransport(o);
+    const { up, log } = await upstreamTransport(o);
     const down = new StdioServerTransport();
     await new Promise<void>((ok, fail) => {
       const s = new ProxySession(g, down, up, ok);
+      // The client owns both pipes: closing one must end the session, not the process in the middle of a call.
+      process.stdout.on("error", () => s.end());
       process.stdin.once("end", () => s.end());
       process.stdin.once("close", () => s.end());
       s.start().catch(fail);
-    });
+    }).finally(() => Promise.race([log, sleep(2000)])); // its last words, for example why it did not start
     return;
   }
   const u = new URL(listen);
   if (u.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(u.hostname) || !u.port) throw new Error("--listen must be stdio or http://127.0.0.1:<port> (loopback only)");
   const { StreamableHTTPServerTransport } = await import("@modelcontextprotocol/sdk/server/streamableHttp.js");
+  const { isInitializeRequest, isJSONRPCRequest } = await import("@modelcontextprotocol/sdk/types.js");
   const hosts = [`127.0.0.1:${u.port}`, `localhost:${u.port}`, `[::1]:${u.port}`];
   type Live = { t: InstanceType<typeof StreamableHTTPServerTransport>; s: ProxySession };
   const sessions = new Map<string, Live>();
-  let starting = 0;
+  let upstreams = 0; // started and not ended yet: this counts against --max-sessions, not the open sessions
   const maxSessions = o.maxSessions ?? MAX_SESSIONS;
   const idleMs = o.sessionIdleMs ?? SESSION_IDLE_MS;
   // Idle sessions end, and so do their upstream processes (review F-3).
@@ -864,7 +1146,8 @@ export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
     }
   }, Math.max(50, Math.min(60_000, Math.floor(idleMs / 2))));
   sweep.unref?.();
-  const json = (res: ServerResponse, status: number, message: string) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message } }));
+  const json = (res: ServerResponse, status: number, message: string) => res.writeHead(status, { "content-type": "application/json", ...(status === 413 ? { connection: "close" } : {}) }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message } }));
+  const badBody = (res: ServerResponse, e: unknown, text: string) => ((e as { status?: number }).status === 413 ? json(res, 413, (e as Error).message) : json(res, 400, text));
   const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     try {
       // DNS rebinding: only loopback Host headers, and no foreign Origin.
@@ -873,29 +1156,53 @@ export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
         res.writeHead(403).end("forbidden");
         return;
       }
+      if (o.listenToken !== undefined && !tokenOk(req.headers.authorization, o.listenToken)) {
+        res.setHeader("www-authenticate", "Bearer");
+        return json(res, 401, "stet gateway: this listener needs Authorization: Bearer <token> (--listen-token)");
+      }
       const sid = req.headers["mcp-session-id"];
       const live = typeof sid === "string" ? sessions.get(sid) : undefined;
-      if (live) return void (await live.t.handleRequest(req, res));
+      if (live && req.method !== "POST") return void (await live.t.handleRequest(req, res));
+      if (live) {
+        // Read here, to know which calls wait on this connection when it goes away.
+        let body: unknown;
+        try {
+          body = JSON.parse(await readBody(req));
+        } catch (e) {
+          return badBody(res, e, "the body is not JSON");
+        }
+        const ids = (Array.isArray(body) ? body : [body]).flatMap((m) => (m?.method === "tools/call" && validId(m.id) ? [m.id] : []));
+        if (ids.length) res.on("close", () => void (res.writableFinished || live.s.clientGone(ids)));
+        return void (await live.t.handleRequest(req, res, body));
+      }
       if (sid !== undefined || req.method !== "POST") return json(res, 404, "session not found");
       // A new session only for an initialize request: no upstream process for anything else (review F-3).
       let body: unknown;
       try {
         body = JSON.parse(await readBody(req));
       } catch (e) {
-        return json(res, (e as { status?: number }).status ?? 400, "the body is not a JSON-RPC initialize request");
+        return badBody(res, e, "the body is not a JSON-RPC initialize request");
       }
       if (!body || typeof body !== "object" || Array.isArray(body) || (body as { method?: unknown }).method !== "initialize") return json(res, 400, "no session: send an initialize request first");
-      if (sessions.size + starting >= maxSessions) return json(res, 503, `too many sessions (at most ${maxSessions})`);
-      starting++;
+      // What the transport refuses, refused here, before an upstream process starts for it.
+      const accept = String(req.headers.accept ?? "");
+      if (!accept.includes("application/json") || !accept.includes("text/event-stream")) return json(res, 406, "Not Acceptable: Client must accept both application/json and text/event-stream");
+      if (String(req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json") return json(res, 415, "Unsupported Media Type: Content-Type must be application/json");
+      if (!isJSONRPCRequest(body) || !isInitializeRequest(body)) return json(res, 400, "the body is not a valid initialize request");
+      if (upstreams >= maxSessions) return json(res, 503, `too many sessions (at most ${maxSessions}, counted until the upstream of a closed session has ended): try again in a few seconds`);
+      upstreams++;
       let s: ProxySession | undefined;
       const nt = new StreamableHTTPServerTransport({ sessionIdGenerator: () => randomUUID(), onsessioninitialized: (id) => void sessions.set(id, { t: nt, s: s! }) });
       try {
-        const up = await upstreamTransport(o);
+        const { up } = await upstreamTransport(o);
         s = new ProxySession(g, nt, up, () => nt.sessionId && sessions.delete(nt.sessionId));
+        void s.upstreamGone.then(() => upstreams--);
         await s.start();
         await nt.handleRequest(req, res, body);
-      } finally {
-        starting--;
+      } catch (e) {
+        if (s) s.end("start failed");
+        else upstreams--;
+        throw e;
       }
       // The transport refused the initialize: no session, so the upstream goes too.
       if (!nt.sessionId || !sessions.has(nt.sessionId)) s?.end("initialize refused");
@@ -907,7 +1214,8 @@ export async function serveGateway(g: Gateway, o: ServeOptions): Promise<void> {
     server.once("error", fail);
     server.listen(Number(u.port), u.hostname.replace(/^\[|\]$/g, ""), () => ok());
   });
-  process.stderr.write(`stet gateway: listening on ${listen}\n`);
+  if (o.listenToken === undefined) warn(say`stet gateway: warning: any program on this machine can open a session on ${listen} and call tools as this agent. Use --listen-token <file>`);
+  warn(say`stet gateway: listening on ${listen}`);
   await new Promise<void>(() => {});
 }
 

@@ -48,7 +48,9 @@ async def call(hooks, n, tool, inp, response="done", error=None):
     tool_name, tid = f"mcp__shop__{tool}", f"toolu_{n}"
     base = dict(session_id="s1", transcript_path="/tmp/t.jsonl", cwd="/tmp", tool_name=tool_name, tool_input=inp, tool_use_id=tid)
     pre = await hooks["PreToolUse"][0].hooks[0]({**base, "hook_event_name": "PreToolUse"}, tid, {"signal": None})
-    out = pre["hookSpecificOutput"]
+    # {}: no objection. The SDK's own permission check decides then; here every tool is an allowed one.
+    out = pre["hookSpecificOutput"] if pre else {"permissionDecision": "allow", "permissionDecisionReason": "no objection ({})"}
+    check("the hook never answers allow itself", pre == {} or out["permissionDecision"] == "deny")
     if out["permissionDecision"] == "allow":
         if error is None:
             await hooks["PostToolUse"][0].hooks[0]({**base, "hook_event_name": "PostToolUse", "tool_response": response}, tid, {"signal": None})
@@ -81,10 +83,10 @@ async def main():
     check("approval asked only for the two asks", asked == ["A-2", "A-5"])
     lines = [json.loads(l) for l in receipts(d).splitlines()]
     print("  receipts:", [(l["action"], l.get("amount"), l["decision"], l["outcome"]) for l in lines])
-    check("receipts: allow ok, ask ok, ask blocked, deny blocked, error", [(l["action"], l.get("amount"), l["decision"], l["outcome"]) for l in lines] == [
+    check("receipts: allow ok, ask ok, ask blocked, deny blocked, unknown", [(l["action"], l.get("amount"), l["decision"], l["outcome"]) for l in lines] == [
         ("search_kb", None, "allow", "ok"), ("issue_refund", "50.00", "allow", "ok"), ("issue_refund", "150.00", "ask", "ok"),
         ("issue_refund", "180.00", "ask", "blocked"), ("issue_refund", "900.00", "deny", "blocked"),
-        ("delete_account", None, "deny", "blocked"), ("issue_refund", "20.00", "allow", "error"), ("issue_refund", None, "deny", "blocked")])
+        ("delete_account", None, "deny", "blocked"), ("issue_refund", "20.00", "allow", "unknown"), ("issue_refund", None, "deny", "blocked")])
     check("receipts keep hashes only (no order id)", "A-1" not in receipts(d) and all(len(l.get("args_sha256", "")) == 64 for l in lines))
     check("approved receipt names the person", any(l.get("approved_by") == "person:jane@acme.com" and l["outcome"] == "ok" for l in lines))
     r = verify(d, run)
@@ -93,7 +95,7 @@ async def main():
 
     # 2. Observe: every call runs, the receipt keeps the real decision, verify flags the over-limit one.
     d2, run2 = stet_folder()
-    hooks = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d2, observe=True)
+    hooks = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d2, observe=True, matcher="mcp__shop__.*")
     print("observe:")
     await call(hooks, 1, "issue_refund", {"order": "B-1", "amount": "50.00", "currency": "USD"})
     check("over limit runs in observe mode", await call(hooks, 2, "issue_refund", {"order": "B-2", "amount": "900.00", "currency": "USD"}) == "allow")
@@ -102,6 +104,9 @@ async def main():
     print("  verify:", r["status"], r["reasons"], probs)
     check("verify flags the over-limit call", "bad_receipts" in r["reasons"] and {"over_limit", "unapproved"} <= {p["problem"] for p in probs})
     check("verify flags only that call", len({p["id"] for p in probs}) == 1)
+    # Without a matcher that names the server, and without servers=, the full tool name is checked: not in the mandate.
+    other = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d2)
+    check("a server that nobody named -> deny", await call(other, 3, "search_kb", {"q": "x"}) == "deny")
 
     # 3. Signed approvals (the mandate lists approvers) and the kill switch (STET_CERT, stet act stop).
     d3, run3 = stet_folder()
@@ -112,6 +117,7 @@ async def main():
     run3("agent", "init", "--id", AGENT, "--operator", "Acme", "--domain", "acme.com", "--mandate", "mandate.json")
     assert run3("agent", "self-declare").returncode == 0
     os.environ["STET_CERT"] = ".stet/agent/self-declared.json"
+    os.environ["STET_ALLOW_SELF_DECLARED"] = "1"  # since 0.24; not needed with a Stet certificate
     guard_ref = {}
 
     async def approve_signed(action, args, why):
@@ -127,7 +133,7 @@ async def main():
         return "person:jane@acme.com"    # a name only: runs, but verify says unapproved (the mandate lists approvers)
 
     from stet_hooks import StetGuard
-    guard_ref["g"] = StetGuard(AGENT, "mandate.json", stet=" ".join(CLI), cwd=d3)
+    guard_ref["g"] = StetGuard(AGENT, "mandate.json", stet=" ".join(CLI), cwd=d3, servers=["shop"])
     hooks = stet_hooks(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3, approve=approve_signed, matcher="mcp__shop__.*")
     print("signed approvals + kill switch:")
     check("STET_CERT: allowed call runs with the certificate checked", await call(hooks, 1, "search_kb", {"q": "x"}) == "allow")
@@ -161,6 +167,12 @@ async def main():
     check("verify: only the name-only approval and the call without id are unapproved",
           sorted((p["id"], p["problem"]) for p in probs) == sorted([(name_only[0], "unapproved"), (unchecked[0], "unapproved")]))
     check("every receipt has started_at", all(l.get("started_at") for l in lines))
+
+    # Exit 1 with a receipt is "recorded, with a problem", never "no receipt".
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        await g.record("search_kb", {"q": "odd"}, "allow", "ok", approver="jane")
+    check("an odd flag: the receipt is there and the warning says so", len(seen) == 1 and "receipt written" in str(seen[0].message) and "--approved-by" in str(seen[0].message))
 
     print(f"\n{'OK' if not fails else 'FAILED'}: {len(fails)} failed")
     sys.exit(1 if fails else 0)

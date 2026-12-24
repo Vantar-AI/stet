@@ -1,9 +1,13 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attest } from "../src/attest";
 import { writeDefaultConfig } from "../src/config";
+import { generateEd25519, privateKeyFromPem } from "../src/keys";
+import { addPerson } from "../src/people";
 import { ensureKeys } from "../src/receipts";
 import { factPath, readFact } from "../src/scan";
 import { getFact } from "../src/serve";
@@ -45,7 +49,12 @@ test("F2: an agent cannot lower a high-risk fact to low risk", () => {
   attest(root, abs, { by: "agent:bot", result: "confirmed", evidence: "page", source: "https://a.example", risk: "high" });
   expect(() => attest(root, abs, { by: "agent:evil", result: "changed", evidence: "new price", risk: "low" })).toThrow(/only a person/);
   expect(factValidity(readFact(root, abs)).valid).toBe(false);
-  const byPerson = attest(root, abs, { by: "person:anna@a.example", result: "confirmed", evidence: "decided it is low risk", risk: "low" });
+  // Since 0.24 a typed name is not enough: the person must be listed and use their key.
+  const byAnna = { by: "person:anna@a.example", result: "confirmed", evidence: "decided it is low risk", risk: "low" } as const;
+  expect(() => attest(root, abs, byAnna)).toThrow(/no .stet\/people.yml/);
+  const k = generateEd25519();
+  addPerson(root, byAnna.by, k.publicPem);
+  const byPerson = attest(root, abs, { ...byAnna, key: privateKeyFromPem(k.privatePem) });
   expect(byPerson.risk).toBe("low");
 });
 
