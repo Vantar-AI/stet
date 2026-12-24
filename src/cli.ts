@@ -33,6 +33,7 @@ import { isPinnedArk } from "./tee-roots";
 import { canonical, generateEd25519, generateP256, keyFingerprint, loadPrivateKey, publicKeyAlg, publicPemOf, samePublicKey, sha, type SigningKey } from "./keys";
 import { addPerson, loadPeople, peoplePath } from "./people";
 import { DECISION_COMMANDS, flagValueProblems, KNOWN_FLAGS, NO_VALUE_FLAGS, suggestFlag } from "./flags";
+import { readStdin } from "./stdin";
 import { missedStop, stopRequest } from "./stopargs";
 import { mandateFileProblem, mandateSigStatus, signMandate } from "./mandatesig";
 import { hasFolderKey, pseudonym, queryHmac } from "./privacy";
@@ -1732,7 +1733,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
   const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
   const readArg = (k: string): string | Buffer | undefined => {
     const f = str(flags, `${k}-file`);
-    if (f === "-") return readFileSync(0);
+    if (f === "-") return readStdin();
     if (f) return readFileSync(resolve(f));
     return str(flags, k);
   };

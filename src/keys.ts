@@ -5,6 +5,7 @@
 // the raw r||s (IEEE P1363) with low S (s <= n/2), so every signature has one encoding (RECEIPTS.md, Signature).
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readStdin } from "./stdin";
 
 /** Canonical JSON: keys sorted by code point, undefined fields dropped, no whitespace. See RECEIPTS.md. */
 export function canonical(v: unknown): string {
@@ -114,7 +115,7 @@ export function privateKeyFromPem(pem: string, opts: { allowP256?: boolean } = {
  *   op read "op://Vault/item/private.pem" | stet issuer issue ... --key -
  */
 export function loadPrivateKey(pathOrDash: string, opts: { allowP256?: boolean } = {}): KeyObject {
-  const pem = pathOrDash === "-" ? readFileSync(0, "utf8") : readFileSync(pathOrDash, "utf8");
+  const pem = pathOrDash === "-" ? readStdin().toString("utf8") : readFileSync(pathOrDash, "utf8");
   return privateKeyFromPem(pem, opts);
 }
 
