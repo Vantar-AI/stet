@@ -23,7 +23,7 @@ on:
 permissions: {}
 env:
   FACTS_ROOT: brain # your fact folder: a folder in the repository, without ./ in front
-  STET_VERSION: 0.25.0
+  STET_VERSION: 0.26.0
 jobs:
   recheck:
     runs-on: ubuntu-latest

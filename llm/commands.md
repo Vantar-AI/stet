@@ -16,6 +16,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
 | `stet person lock` | a password for the key of a person |
 | `stet pin` | accepts the list of signers and the risk rules after a review |
 | `stet mandate sign` | the responsible person signs what the agent may do |
+| `stet answers sign` | a person stands behind an answer about the agent |
 | `stet act approve` | a person allows one call |
 | `stet act resume` | lets a stopped agent run again |
 | `stet receipts accept-head` | accepts a log that lost lines |
@@ -45,6 +46,9 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                (needs .stet/people.yml with the person's key; --unkeyed signs a typed name only, check warns UNKEYED_SIGN)
   person keygen --out <dir> [--password | --no-password]   A personal signing key, outside the fact folder. On a terminal it asks for a password
   person lock --key <private.pem>|- --out <dir>   The same key again, with a password
+  mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>
+              [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
+              [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   Write a mandate to read and sign
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -188,6 +192,23 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                valid, cancelled, disputed or invalid, with reasons and with the points that were not checked.
                                Exit 1 unless valid or cancelled; --strict: exit 1 also when a point is not checked
   deal bundle <deal.json> [records…] --certs a.json,b.json [--out f]   One file for an insurer or a payment provider
+```
+
+## Questions of buyers and auditors (see ANSWERS.md,)
+
+```text
+  ready [--rule payments|accounting|customer-service|<file>] [--lang en|de] [--answers a.json,b.json] [--offline]
+                               The 16 questions answered from this folder, what closes each gap, and if you can order Verified.
+                               Exit 1 when a rule is given and not met
+  answers questions [--lang en|de]   The list
+  answers draft <document…> --model-cmd "<absolute path> [words]" [--out f]   Your own model proposes answers with a quote.
+                               Stet checks that the quote is in the document. A person reads and signs
+  answers sign <answers.json> --by person:<email>|stet|org:<domain> (--key <pem>|- | --sign-cmd <cmd> --pub <pem>) [--cert <cert.json>]
+             [--expires YYYY-MM-DD] [--key-id <id>] [--out f]   Sign what no record can show (at most 90 days)
+  agent verify <target> --require <rule|file> [--answers f] [--auditors <domain,…>] [--lang de]   A buyer's rule: exit 0 only when it is met
+  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
+             [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
+                               against receipts, and the answers from the log as a file for stet answers sign
 ```
 
 ## Certified agents (see AGENT-CERT.md)

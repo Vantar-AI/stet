@@ -2,7 +2,7 @@
 
 > Stet is a command-line tool for the facts and the actions of AI agents. It keeps Markdown facts checked and dated, it decides before each tool call if a mandate allows it, it writes signed receipts, and it checks the certificates of other agents. Open source (MIT), npm package `@stetdev/stet`. The checks never call an LLM.
 
-Version: 0.25.0
+Version: 0.26.0
 
 These pages describe the version in the line above. `stet --version` says which one is installed.
 
@@ -17,9 +17,11 @@ Read this page, then only the file for your task. The same files are in the npm 
 - [Hooks](https://www.vantar.xyz/stet/llm/hooks.md): the same check inside your own agent code: Claude Agent SDK, OpenAI Agents SDK, PraisonAI, or any program that can start a command.
 - [Keys of people](https://www.vantar.xyz/stet/llm/keys.md): where a person keeps the key that signs for them, keys from a password manager, a new computer, a stolen key, computers of a company.
 - [Certificate](https://www.vantar.xyz/stet/llm/certificate.md): make the two files to order a certificate for an agent, or sign one yourself. Renew it.
+- [Ready](https://www.vantar.xyz/stet/llm/ready.md): the 16 questions of buyers and auditors, answered from your folder. Set a rule for the agents of others. Compare bank payments with receipts.
 - [Verify](https://www.vantar.xyz/stet/llm/verify.md): check the certificate, the receipts or the deal of another agent before you rely on them.
 - [Errors](https://www.vantar.xyz/stet/llm/errors.md): each code and message, what it means, the next command, and who may run it. Read it after a denial.
 - [Commands](https://www.vantar.xyz/stet/llm/commands.md): all commands and flags.
+- [Upgrade to 0.26](https://www.vantar.xyz/stet/llm/upgrade-0.26.md): the questions, the rules and the answers. Nothing to change.
 - [Upgrade to 0.25](https://www.vantar.xyz/stet/llm/upgrade-0.25.md): what changes for a user of 0.24, and what each person does once.
 - [Upgrade to 0.24](https://www.vantar.xyz/stet/llm/upgrade-0.24.md): what changes for a user of 0.23.
 
@@ -45,6 +47,7 @@ An LLM must not run these for the person, also when it has the key or the shell.
 | `stet person lock` | a password for a key of a person |
 | `stet pin` | the list of signers and the risk rules are right |
 | `stet mandate sign` | what the agent may do |
+| `stet answers sign` | an answer about the agent is true |
 | `stet act approve` | one call may run |
 | `stet act resume` | a stopped agent may run again |
 | `stet receipts accept-head` | a log that lost lines is right as it is |

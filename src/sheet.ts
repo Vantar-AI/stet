@@ -1,0 +1,200 @@
+// Finds what the answer sheet needs, from files and the network (answers.ts itself reads nothing).
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { certCheckFacts, requestPath, selfDeclare, type AgentRequest, type CertCheck } from "./agentcert";
+import { verifyDocument, type AgentVerifyOptions } from "./agentverify";
+import { checkHead, readHead } from "./anchor";
+import { answerSheet, type AnswerInput, type AnswerSheet, type Finding, type Text } from "./answers";
+import { checkAnswers, MAX_ANSWER_DOCS, MAX_NOTE, type SignedAnswer } from "./answersdoc";
+import { buildAuditReport, type AuditReport } from "./audit";
+import { applyRule, RULES, ruleProblems, type BuyerRule, type RuleResult } from "./buyrule";
+import { stetDir } from "./config";
+import { evidenceDir, keysDocProblems, keysUrl, loadKeysFiles, operatorControlled, type EvidenceKeys } from "./evidence";
+import { evidenceFacts } from "./frameworkmap";
+import type { LedgerResult } from "./ledger";
+import { readText } from "./net";
+import { gatewayPemOfFolder, publicKeyPemOfFolder } from "./folderkeys";
+import { readReceiptLines, type Receipt } from "./receipts";
+import { addDays, today } from "./spec";
+import { parseStrictJson } from "./strict-json";
+import { DEFAULT_REGISTRY } from "./trust";
+
+/** A rule by name, or from a file. An error in it is an error, never "fits". */
+export function loadRule(v: string): BuyerRule {
+  if (Object.hasOwn(RULES, v)) return RULES[v]!;
+  if (!existsSync(v)) throw new Error(`no rule "${v}": use ${Object.keys(RULES).join(", ")}, or the name of a file`);
+  const doc = parseStrictJson(readFileSync(v, "utf8"));
+  const p = ruleProblems(doc);
+  if (p.length) throw new Error(`${v}: ${p.join("; ")}`);
+  return doc as unknown as BuyerRule;
+}
+
+export interface SignedOptions {
+  files?: string[]; // answers files that the reader has
+  keysFiles?: string[]; // stet-evidence-keys.json of auditors, for offline use
+  auditors?: string[];
+  offline?: boolean;
+  on: string;
+  answersUrl?: (domain: string) => string; // tests
+  keysAt?: (domain: string) => string; // tests
+}
+export const answersAt = (domain: string) => `https://${domain}/.well-known/stet-answers.json`;
+
+/** Signed answers: the files of the reader, and what the domain of the company publishes. */
+export async function signedAnswers(cert: CertCheck | undefined, o: SignedOptions): Promise<{ signed: { id: string; finding: Finding }[]; notes: Text[] }> {
+  const notes: Text[] = [];
+  const note = (en: string, de: string) => notes.push({ en, de });
+  const f = cert && certCheckFacts(cert);
+  if (!cert || !f) return { signed: [], notes: o.files?.length ? [{ en: "the signed answers were not read: there is no certificate", de: "die unterschriebenen Antworten wurden nicht gelesen: es gibt kein Zertifikat" }] : [] };
+  const docs: { from: string; doc: unknown }[] = [];
+  const add = (from: string, doc: unknown) => {
+    for (const d of Array.isArray(doc) ? doc : [doc]) docs.push({ from, doc: d });
+  };
+  for (const p of o.files ?? []) add(p, parseStrictJson(readFileSync(p, "utf8")));
+  const domain = f.cert.operator.domain;
+  // Anyone can write a self-declared certificate: its addresses are not asked (the same rule as for evidence).
+  if (!o.offline && !f.self_declared && cert.valid) {
+    try {
+      const text = await readText((o.answersUrl ?? answersAt)(domain), { publicOnly: !o.answersUrl, max: 512 * 1024, timeoutMs: 10_000, headers: { accept: "application/json" } });
+      if (text !== undefined) add(domain, parseStrictJson(text));
+    } catch (e) {
+      note(`the answers that ${domain} publishes were not read: ${(e as Error).message}`, `die Antworten auf ${domain} wurden nicht gelesen: ${(e as Error).message}`);
+    }
+  }
+  if (docs.length > MAX_ANSWER_DOCS) throw new Error(`at most ${MAX_ANSWER_DOCS} files with signed answers`);
+  const keys: Map<string, EvidenceKeys> = o.keysFiles?.length ? loadKeysFiles(o.keysFiles) : new Map();
+  const keysErrors = new Map<string, string>();
+  const domains = new Set(docs.map((d) => (d.doc as { signer?: unknown } | null)?.signer).filter((s): s is string => typeof s === "string" && /^org:[a-z0-9.-]{4,253}$/.test(s)).map((s) => s.slice(4)));
+  await Promise.all(
+    [...domains].filter((d) => !keys.has(d) && !operatorControlled(d, domain)).map(async (d) => {
+      if (o.offline) return void keysErrors.set(d, "offline");
+      try {
+        const text = await readText((o.keysAt ?? keysUrl)(d), { publicOnly: !o.keysAt, max: 256 * 1024, timeoutMs: 10_000, headers: { accept: "application/json" } });
+        const doc = text === undefined ? undefined : JSON.parse(text);
+        if (doc === undefined || keysDocProblems(doc).length) throw new Error("no valid keys document");
+        keys.set(d, doc);
+      } catch (e) {
+        keysErrors.set(d, (e as Error).message);
+      }
+    }),
+  );
+  const signed: { id: string; finding: Finding }[] = [];
+  for (const d of docs) {
+    const r = checkAnswers(d.doc, { cert, on: o.on, keys, keysErrors, auditors: o.auditors });
+    if (r.problem) note(`signed answers from ${d.from} do not count: ${r.problem}`, `unterschriebene Antworten aus ${d.from} zählen nicht: ${r.problem}`);
+    signed.push(...r.findings);
+  }
+  return { signed, notes };
+}
+
+/** The audit report of a log, with the facts that the answers need. */
+export function logInput(report: AuditReport, lines: string[], cert: CertCheck | undefined): NonNullable<AnswerInput["log"]> {
+  const parsed = lines.flatMap((line) => {
+    try {
+      const r = JSON.parse(line) as Receipt;
+      return r && typeof r === "object" && !Array.isArray(r) ? [{ line, r }] : [];
+    } catch {
+      return [];
+    }
+  });
+  const inPeriod = parsed.filter((p) => typeof p.r.ts === "string" && p.r.ts.slice(0, 10) >= report.period.from && p.r.ts.slice(0, 10) <= report.period.to);
+  return { report, cert, facts: evidenceFacts({ report, totalLines: lines.length, all: parsed, period: inPeriod, cert, stopFile: false }) };
+}
+
+/** The answers that were calculated from the log, for the person who calculated them to sign. */
+export function draftFromRecords(sheet: AnswerSheet, report: AuditReport): SignedAnswer[] {
+  const head = report.log.head?.last_sha256;
+  return sheet.rows.flatMap((row) => {
+    const f = row.findings.find((x) => x.source === "records" && (x.answer === "yes" || x.answer === "no"));
+    // One "no" of any other source stays a "no" of that source: this is only what the log shows.
+    if (!f) return [];
+    const proof = [...(f.proof ?? []), ...(head ? [head] : [])];
+    return [{ id: row.id, answer: f.answer as "yes" | "no", on: f.on ?? sheet.on, note: `${report.period.from} to ${report.period.to}: ${f.why.en}`.slice(0, MAX_NOTE), ...(proof.length ? { proof } : {}) }];
+  });
+}
+
+export interface SheetResult {
+  sheet: AnswerSheet;
+  rule?: RuleResult;
+}
+export async function makeSheet(i: { on: string; cert?: CertCheck; log?: AnswerInput["log"]; ledger?: LedgerResult; notes?: Text[]; rule?: BuyerRule; signed: Omit<SignedOptions, "on"> }): Promise<SheetResult> {
+  const s = await signedAnswers(i.cert, { ...i.signed, on: i.on, auditors: [...(i.signed.auditors ?? []), ...(i.rule?.auditors ?? [])] });
+  const sheet = answerSheet({ on: i.on, cert: i.cert, log: i.log, ledger: i.ledger, signed: s.signed, notes: [...(i.notes ?? []), ...s.notes] });
+  return { sheet, ...(i.rule ? { rule: applyRule(sheet, i.rule) } : {}) };
+}
+
+export interface ReadyResult extends SheetResult {
+  certificate: "stet" | "self_declared" | "draft" | "none";
+  order: { ready: boolean; missing: Text[] }; // can the company order the level Verified now
+}
+
+/** `stet ready`: the folder of a company, before or after it has a certificate. Writes nothing. */
+export async function ready(root: string, o: { rule?: BuyerRule; offline?: boolean; registry?: string; signed: Omit<SignedOptions, "on"> }): Promise<ReadyResult> {
+  const on = today();
+  const agent = (f: string) => join(stetDir(root), "agent", f);
+  const notes: Text[] = [];
+  const reqFile = requestPath(root);
+  const req = existsSync(reqFile) ? (JSON.parse(readFileSync(reqFile, "utf8")) as AgentRequest) : undefined;
+  const mandate = existsSync(agent("mandate.json")) ? agent("mandate.json") : undefined;
+  const vo = { registry: o.registry ?? process.env.STET_REGISTRY ?? (o.offline ? undefined : DEFAULT_REGISTRY), offline: o.offline, on, evidenceDir: existsSync(evidenceDir(stetDir(root))) ? evidenceDir(stetDir(root)) : undefined } satisfies AgentVerifyOptions;
+  let doc: object | undefined;
+  let certificate: ReadyResult["certificate"] = "none";
+  const saved = ["certificate.json", "self-declared.json"].map(agent).find((f) => existsSync(f));
+  if (saved) {
+    doc = JSON.parse(readFileSync(saved, "utf8")) as object;
+    certificate = saved.endsWith("self-declared.json") ? "self_declared" : "stet";
+  } else if (req) {
+    // Not saved: only to answer as a certificate from this request would.
+    doc = selfDeclare(root, req, mandate ? { mandate: readFileSync(mandate) } : {});
+    certificate = "draft";
+  } else notes.push({ en: "no request and no certificate yet: run stet agent init", de: "noch keine Anfrage und kein Zertifikat: stet agent init ausführen" });
+
+  const { problem, lines } = readLog(root);
+  let cert: CertCheck | undefined;
+  let withLog: CertCheck | undefined;
+  if (doc) {
+    const one = async (x: Partial<AgentVerifyOptions>) => (await verifyDocument(doc!, { ...vo, ...x })).results[0];
+    // A Stet certificate offline has no fresh list: it does not count, and the note says why.
+    cert = await one({});
+    if (lines.length) withLog = await withLines(lines, (receiptsFile) => one({ receiptsFile }));
+  }
+  let log: AnswerInput["log"];
+  if (lines.length) {
+    const start = cert?.not_before && cert.not_before > addDays(on, -89) && cert.not_before <= on ? cert.not_before : addDays(on, -89);
+    const h = readHead(root);
+    const from = certificate === "draft" ? addDays(on, -89) : start;
+    const report = buildAuditReport({ lines, publicPem: publicKeyPemOfFolder(root), gatewayPem: gatewayPemOfFolder(root), from, to: on, source: root, folderHead: h ? { count: h.count, last_sha256: h.last_sha256 } : undefined, folderProblem: problem, cert: withLog });
+    log = logInput(report, lines, withLog);
+  }
+  const missing: Text[] = [];
+  const need = (ok: boolean, en: string, de: string) => ok || missing.push({ en, de });
+  need(!!req, "the request: stet agent init", "die Anfrage: stet agent init");
+  if (req) {
+    need(!!req.operator?.responsible_person, "the responsible person: stet agent init … --responsible person:<email>", "die verantwortliche Person: stet agent init … --responsible person:<email>");
+    need(!!mandate, "the copy of the mandate: run stet agent init again", "die Kopie des Mandats: stet agent init wiederholen");
+    need(!!req.mandate?.signature, "the signature of the mandate: stet mandate sign, then stet agent init again", "die Unterschrift unter dem Mandat: stet mandate sign, dann stet agent init wiederholen");
+  }
+  need(!lines.length || !!log?.facts.log_verified, "a receipt log without problems: stet receipts verify", "ein Protokoll ohne Fehler: stet receipts verify");
+  const s = await makeSheet({ on, cert, log, notes, rule: o.rule, signed: { ...o.signed, offline: o.offline } });
+  return { ...s, certificate, order: { ready: missing.length === 0, missing } };
+}
+
+function readLog(root: string) {
+  let lines: string[] = [];
+  if (!existsSync(join(stetDir(root), "keys", "public.pem"))) throw new Error(`no receipt key in ${stetDir(root)}: run in a Stet folder (stet init)`);
+  const problem = checkHead(root, () => (lines = readReceiptLines(root))).problem;
+  return { lines, problem };
+}
+
+/** stet agent verify reads receipts from a file: give it exactly these lines. */
+export async function withLines<T>(lines: string[], run: (file: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "stet-answers-"));
+  try {
+    const file = join(dir, "receipts.jsonl");
+    writeFileSync(file, lines.map((l) => `${l}\n`).join(""));
+    return await run(file);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

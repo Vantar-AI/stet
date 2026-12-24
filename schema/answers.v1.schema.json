@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/answers.v1.schema.json",
+  "title": "Stet signed answers v1",
+  "description": "Answers of a person, of Stet or of another company about one certificate. See ANSWERS.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "subject",
+    "questions",
+    "signer",
+    "answers",
+    "issued",
+    "expires",
+    "key_sha256",
+    "sig"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "const": "stet-answers"
+    },
+    "subject": {
+      "type": "object",
+      "required": [
+        "agent",
+        "cert_sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "cert_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "questions": {
+      "type": "object",
+      "required": [
+        "version",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "signer": {
+      "type": "string",
+      "pattern": "^(stet|person:[^\\s@]+@[^\\s@]+|org:[a-z0-9.-]+)$"
+    },
+    "key_id": {
+      "type": "string",
+      "description": "Only with the signer stet"
+    },
+    "answers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "answer",
+          "on"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "enum": [
+              "company_known",
+              "person_responsible",
+              "mandate_signed",
+              "amounts_limited",
+              "person_approves",
+              "approver_separate",
+              "checked_outside",
+              "inside_limits",
+              "log_unchanged",
+              "log_complete",
+              "stop_tested",
+              "build_named",
+              "changes_approved",
+              "tested_before_use",
+              "attacked_by_tester",
+              "people_review"
+            ]
+          },
+          "answer": {
+            "enum": [
+              "yes",
+              "no",
+              "does_not_apply"
+            ]
+          },
+          "on": {
+            "type": "string",
+            "format": "date",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "proof": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 10,
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "issued": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "expires": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "key_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "sig": {
+      "type": "string"
+    }
+  }
+}

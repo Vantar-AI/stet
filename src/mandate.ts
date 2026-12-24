@@ -258,7 +258,7 @@ function parseMandateStrict(text: string, where: string): ParsedMandate {
   const p: string[] = [];
   for (const k of Object.keys(d)) if (!MANDATE_KEYS.includes(k)) p.push(unknownField(k, MANDATE_KEYS, ""));
   const str = (k: string) => {
-    if (d[k] !== undefined && typeof d[k] !== "string") p.push(`${k} must be a string, not ${JSON.stringify(d[k])}`);
+    if (d[k] !== undefined && typeof d[k] !== "string") p.push(`${k} must be a string${k === "human_approval_over" ? ' like "1000.00 EUR"' : ""}, not ${JSON.stringify(d[k])}`);
   };
   for (const k of [...NOTE_KEYS, "agent", "counterparties", "human_approval_over", "expires", "signed_by"]) str(k);
   const actionsOk = Array.isArray(d.actions) && d.actions.every((a) => typeof a === "string" && a);

@@ -16,6 +16,7 @@ export const PERSON_ONLY: [string, string][] = [
   ["stet person lock", "a password for the key of a person"],
   ["stet pin", "accepts the list of signers and the risk rules after a review"],
   ["stet mandate sign", "the responsible person signs what the agent may do"],
+  ["stet answers sign", "a person stands behind an answer about the agent"],
   ["stet act approve", "a person allows one call"],
   ["stet act resume", "lets a stopped agent run again"],
   ["stet receipts accept-head", "accepts a log that lost lines"],

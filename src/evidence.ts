@@ -390,6 +390,7 @@ export interface EvidenceResult {
   label: string;
   summary?: EvidenceSummary;
   report_uri?: string;
+  issued?: string; // since 0.26: the time in the statement, when the statement was read
   problems: string[];
 }
 
@@ -558,7 +559,7 @@ export function judgeEvidence(cert: CertLike, r: Resolved, on: string, accredite
       const s = r.statements.get(e.sha256) as EvidenceStatement;
       const c = checkStatement(s, { agent: cert.agent.id, operatorDomain: cert.operator.domain, receiptKey: cert.agent.receipt_key, build: cert.agent.build, on, keys: r.keys.get(domain), keysError: r.keysErrors.get(domain), keysInvalid: r.keysInvalid.get(domain), entry: e });
       const keys_source: KeysSource | undefined = self ? "receipt_key" : r.keysSource.get(domain);
-      res = { ...base, status: c.status, problems: c.problems, ...(keys_source ? { keys_source } : {}), summary: s.summary, ...(s.report_uri ? { report_uri: s.report_uri } : {}) };
+      res = { ...base, status: c.status, problems: c.problems, ...(keys_source ? { keys_source } : {}), summary: s.summary, ...(typeof s.issued === "string" ? { issued: s.issued } : {}), ...(s.report_uri ? { report_uri: s.report_uri } : {}) };
       if (keys_source === "local_file") res.label += ", keys from local file";
     }
     out.results.push(res);

@@ -1173,6 +1173,9 @@ export interface CertCheckFacts {
   hidden_fields: number; // mandate or other fields that are hidden and were not disclosed for this check
   revocation: { given: boolean; verified: boolean; listed: boolean; updated?: string; next_update?: string }; // verified: signature, issuer and log head hold
   log: { given: boolean; verified: boolean; issue_entry: boolean; revoke_entry: boolean; renewed_on?: string }; // issue_entry: an entry for this serial and certificate hash
+  cert: AgentCert; // since 0.26 (answers.ts): the certificate that was checked, as given. Nothing in it is trusted before the fields above say so
+  issuer?: IssuerDoc; // since 0.26: the issuer document and the roots of this check, to judge an answer that Stet signed
+  roots: string[];
 }
 const CHECK_FACTS = new WeakMap<CertCheck, CertCheckFacts>();
 export const certCheckFacts = (c: CertCheck): CertCheckFacts | undefined => CHECK_FACTS.get(c);
@@ -1548,6 +1551,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
     hidden_fields: o.mandate ? o.mandate.hidden : Array.isArray(sdFields) ? sdFields.length : 0,
     revocation: { given: !!o.revoked, verified: false, listed: false },
     log: { given: !!o.log, verified: false, issue_entry: false, revoke_entry: false },
+    cert,
+    issuer: o.issuer,
+    roots: o.roots,
   };
   const withFacts = (c: CertCheck): CertCheck => {
     CHECK_FACTS.set(c, facts);

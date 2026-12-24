@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Vantar-AI/stet/blob/main/schema/rule.v1.schema.json",
+  "title": "Stet rule of a buyer v1",
+  "description": "Which answers a buyer needs, and from whom. See ANSWERS.md. Stet Standard, (c) Vantar Group LLC.",
+  "type": "object",
+  "required": [
+    "v",
+    "type",
+    "name",
+    "need"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "v": {
+      "const": 1
+    },
+    "type": {
+      "const": "stet-rule"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[\\w .-]{1,80}$"
+    },
+    "need": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "accept"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "enum": [
+              "company_known",
+              "person_responsible",
+              "mandate_signed",
+              "amounts_limited",
+              "person_approves",
+              "approver_separate",
+              "checked_outside",
+              "inside_limits",
+              "log_unchanged",
+              "log_complete",
+              "stop_tested",
+              "build_named",
+              "changes_approved",
+              "tested_before_use",
+              "attacked_by_tester",
+              "people_review"
+            ]
+          },
+          "accept": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "enum": [
+                "company",
+                "records",
+                "stet",
+                "independent",
+                "other"
+              ]
+            }
+          },
+          "max_age_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 366
+          }
+        }
+      }
+    },
+    "auditors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9.-]+$"
+      }
+    }
+  }
+}

@@ -189,6 +189,7 @@ A self-declared certificate shows what your agent is and may do, signed by you. 
 | [RECEIPTS.md](RECEIPTS.md) | verify receipts yourself, or need the mandate and `act` rules in full |
 | [GATEWAY.md](GATEWAY.md) | run the check outside the agent, as an MCP proxy |
 | [AGENT-CERT.md](AGENT-CERT.md) | issue, read or verify agent certificates; reason codes |
+| [ANSWERS.md](ANSWERS.md) | are asked 16 questions by a buyer or an auditor, or ask them |
 | [EVIDENCE.md](EVIDENCE.md) | are a tester (red team, guardrails) who signs what you tested |
 | [INFERENCE.md](INFERENCE.md) | run the model at an inference provider with hardware attestation |
 | [DEALS.md](DEALS.md) | let two agents sign the same terms |
