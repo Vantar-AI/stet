@@ -301,13 +301,14 @@ The server refused, and nothing changed there. `PAGE_REFUSED` has the code of th
 | `PAGE_REFUSED` | The page server said no, or did not answer | Look at `reason` in this table | You |
 | `PAGE_NOT_SENT` | Stet sent nothing: the certificate is not good, or it has the key of another folder | Read the message. Run it in the folder of the agent | You |
 | `not_authorized` | The file on the domain does not name this agent with this key and serial | `stet page domain` prints the entry. A person puts it on the website. Wait one minute, then try again | Person |
-| `bad_certificate` | The certificate is expired, revoked or changed | Renew it, then publish again | Person |
-| `older_certificate` | A newer certificate was on the page before | Send the newest one | You |
+| `bad_certificate` | The certificate is expired, revoked, changed or dated in the future | Renew it, then publish again. For a date in the future: correct the clock first | Person |
+| `older_certificate` | A newer certificate of the same key was on the page before | Send the newest one | You |
 | `older_request` | The server has seen this request, or a newer one | Run the command again | You |
 | `wrong_time` | The clock of this computer is wrong by minutes | Correct the clock | Person |
 | `wrong_site` | The request was made for another server | `--to` must be the address that the server says | You |
 | `cannot_check` | The server could not read the registry, a website, or a file of the tester. `message` says which | Look if your website serves the files of the certificate. Else try again later | You |
-| `too_many` | A limit of the server | Wait a minute, or end links that nobody needs | You |
+| `too_many` | A limit of the server. `message` says which one: requests, readings of your website, links, or the size of all together | Wait a minute, or end links that nobody needs | You |
+| `closed` | The server takes no new page of this domain now, for example because it works by invitation | Tell the person. `message` says whom to ask | Person |
 | `not_found` | There is no page or no open link. For a private link: it ended, or the company took it back | Ask the company for a new link | You |
 | `hidden` | The server hides this page now, for example after a report | Tell the person. The address of the server is on `<server>/report` | Person |
 | `bad_request` | The server does not take the request. `message` names the field, for example a name of the agent that is too long or says "Verified" | Change the field and make a new certificate, or install the newest Stet | You |

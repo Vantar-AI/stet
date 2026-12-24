@@ -8,8 +8,10 @@ import { answerSheet, SOURCE_LABEL, type Answer, type Finding, type Source } fro
 import { answersProblems, checkAnswers, MAX_ANSWER_DOCS, type AnswersDoc } from "./answersdoc";
 import { AGENT_ID_RE, certCheckFacts, certSha, certShapeProblems, LEVEL_LABEL, openWarnings, supersededSerials, verifyCert, type AgentCert, type CertCheck, type Level } from "./agentcert";
 import { applyDisclosures } from "./disclose";
-import { addEvidence, emptyResolved, EVIDENCE_DOMAIN_RE, MAX_EVIDENCE_ENTRIES, issuerDomain, keysDocProblems, operatorControlled, statementSha, type EvidenceKeys, type Resolved } from "./evidence";
+import { addEvidence, emptyResolved, EVIDENCE_DOMAIN_RE, MAX_EVIDENCE_ENTRIES, issuerDomain, keysDocProblems, operatorControlled, registrableDomain, statementSha, type EvidenceKeys, type Resolved } from "./evidence";
 import { STALE_GRACE_MS, testerAccredited, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
+import { saysWord } from "./lookalike";
+import { DEFAULT_REGISTRY } from "./trust";
 import { directoryHasKey } from "./wba";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sha, sealWith, verifySealed, type SigningKey } from "./keys";
 
@@ -75,31 +77,53 @@ export function siteProblem(v: unknown): string | undefined {
   return u.origin === v ? undefined : "must be only https:// and the host name";
 }
 
-const word = (w: string) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${w})(?![\\p{L}\\p{N}])`, "iu");
-const [STET, LEVELS] = [word("stet"), word("stet|verified|audited|certified")];
+const OURS = ["stet", "vantar"] as const;
+const LEVELS = ["verified", "audited", "certified"] as const;
+const MAX_LIST = 200; // entries of each list in a mandate
 /**
- * The texts that a company writes itself are short, one line, and do not look like a word of Stet. A Stet certificate
- * may carry such a word in the legal name: there Stet checked it.
+ * The texts that a company writes itself are short, one line, and do not look like a word of Stet (lookalike.ts). A Stet
+ * certificate may carry such a word in the legal name: there Stet checked it. And Stet may name itself on its own domain.
  */
 export function textProblems(cert: AgentCert): string[] {
   const p: string[] = [];
-  const text = (field: string, v: unknown, max: number, not?: RegExp) => {
+  const text = (field: string, v: unknown, max: number, not: readonly string[] = []) => {
     if (typeof v !== "string") return;
     if (v.length > max) p.push(`${field} is longer than ${max} characters`);
     if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v)) p.push(`${field} must be one line`);
-    if (not?.test(v.normalize("NFKC").replace(/\p{Cf}/gu, ""))) p.push(`${field} must not say ${not === STET ? "Stet" : "Stet, Verified, Audited or Certified"}: the page says that itself when it holds`);
+    if (v.length <= max && not.length && saysWord(v, not)) p.push(`${field} must not say ${not.includes("verified") ? "Stet, Vantar, Verified, Audited or Certified" : "Stet or Vantar"}: the page says that itself when it holds`);
   };
-  const self = cert.level === "self_declared" ? STET : undefined;
-  text("agent.name", cert.agent.name, 80, LEVELS);
+  const ours = registrableDomain(String(cert.operator.domain)) === registrableDomain(new URL(DEFAULT_REGISTRY).hostname) ? [] : OURS;
+  const self = cert.level === "self_declared" ? ours : [];
+  text("agent.name", cert.agent.name, 80, [...ours, ...LEVELS]);
   text("agent.purpose", cert.agent.purpose, 500, self);
-  text("agent.runtime.model", cert.agent.runtime?.model, 200);
-  text("agent.runtime.host", cert.agent.runtime?.host, 200);
+  text("agent.runtime.model", cert.agent.runtime?.model, 200, self);
+  text("agent.runtime.host", cert.agent.runtime?.host, 200, self);
   text("operator.legal_name", cert.operator.legal_name, 200, self);
-  for (const k of ["contact", "jurisdiction", "registration_id"] as const) text(`operator.${k}`, cert.operator[k], 200);
-  const actions = cert.mandate.summary?.actions ?? [];
-  if (actions.length > 200) p.push("mandate.summary.actions has more than 200 entries");
-  else actions.forEach((a) => text("mandate.summary.actions", a, 100));
+  for (const k of ["jurisdiction", "registration_id"] as const) text(`operator.${k}`, cert.operator[k], 200, self);
+  const contact = cert.operator.contact;
+  text("operator.contact", contact, 200, /\s/.test(String(contact)) ? self : []); // an address may have our name in it
+  const m = cert.mandate.summary;
+  const list = <T>(field: string, v: readonly T[] | undefined, each: (x: T) => void) => {
+    if (!v) return;
+    if (v.length > MAX_LIST) p.push(`mandate.summary.${field} has more than ${MAX_LIST} entries`);
+    else v.forEach(each);
+  };
+  list("actions", m?.actions, (a) => text("mandate.summary.actions", a, 100));
+  list("amount_actions", m?.amount_actions, (a) => text("mandate.summary.amount_actions", a, 100));
+  list("limits", m?.limits, (l) => {
+    text("mandate.summary.limits.action", l.action, 100);
+    for (const k of ["max_per_action", "max_per_day", "currency"] as const) text(`mandate.summary.limits.${k}`, l[k], 40);
+  });
+  list("approvers", m?.approvers, (a) => text("mandate.summary.approvers.id", a.id, 300));
+  list("arg_rules", Object.keys(m?.arg_rules ?? {}), (k) => text("mandate.summary.arg_rules", k, 100));
+  text("mandate.summary.human_approval_over", m?.human_approval_over, 60);
   return p;
+}
+
+/** Many honest companies have such a word in their name, so it is not refused. The page says what it does not mean. */
+function nameWarning(name: string): string | undefined {
+  const w = saysWord(name, LEVELS);
+  return w && `The word ${w[0]!.toUpperCase()}${w.slice(1)} is a part of this name. It does not say that somebody checked the company`;
 }
 
 export function pageRequestProblems(v: unknown): string[] {
@@ -160,7 +184,7 @@ export function signPageRequest(key: SigningKey, r: { site: string; agent: strin
   return doc;
 }
 
-export type PageRefusal = "bad_request" | "bad_signature" | "wrong_site" | "wrong_time" | "not_authorized" | "older_request" | "older_certificate" | "bad_certificate" | "cannot_check" | "not_found" | "too_many" | "hidden";
+export type PageRefusal = "bad_request" | "bad_signature" | "wrong_site" | "wrong_time" | "not_authorized" | "older_request" | "older_certificate" | "bad_certificate" | "cannot_check" | "not_found" | "too_many" | "hidden" | "closed";
 
 /** Shape, signature, server and time. Needs no network: a server calls this before it reads the domain. */
 export function checkPageRequest(v: unknown, o: { site: string; now: Date }): { ok: true; request: PageRequest } | { ok: false; code: PageRefusal; why: string } {
@@ -171,6 +195,13 @@ export function checkPageRequest(v: unknown, o: { site: string; now: Date }): { 
   if (r.site !== o.site) return { ok: false, code: "wrong_site", why: `the request is for ${r.site}, not for ${o.site}` };
   const age = o.now.getTime() - Date.parse(r.issued);
   if (age > MAX_REQUEST_AGE_MS || age < -MAX_REQUEST_AHEAD_MS) return { ok: false, code: "wrong_time", why: "the request must be at most 10 minutes old: check the clock of the computer that signed it" };
+  if (r.do === "publish") {
+    // A date that is still to come would stand over every newer certificate of the company.
+    const ahead = (x: string | undefined) => x !== undefined && !(Date.parse(x) <= o.now.getTime() + MAX_REQUEST_AHEAD_MS);
+    const b = r.body as PublishBody;
+    if (ahead(b.certificate.issued) || ahead(b.certificate.mandate.signature?.signed_at)) return { ok: false, code: "bad_certificate", why: "the certificate is dated in the future: check the clock of the computer that made it, and make a new one" };
+    if (b.answers.some((a) => ahead(a.issued))) return { ok: false, code: "bad_certificate", why: "a file of signed answers is dated in the future: check the clock of the computer that signed it" };
+  }
   if (r.do === "share") {
     const until = (r.body as ShareBody).until;
     const today = o.now.toISOString().slice(0, 10);
@@ -230,6 +261,7 @@ export interface PageContext {
   roots: string[];
   test?: boolean; // the roots are not the pinned ones
   registry?: RegistryDocs; // absent: it could not be read
+  registry_read?: string; // when somebody read it: absent means now
   domain?: { agents: NamedAgent[]; read: string }; // the last reading that worked
   statements?: Record<string, unknown>; // of testers, by sha256
   keys?: Record<string, unknown>; // key files, by domain
@@ -281,11 +313,12 @@ export interface AgentPage {
   on: string; // the time of this check
   domain_read?: string;
   named: boolean; // the domain names this agent with this key, in the last reading
+  short?: true; // the short form in a long list: no answers and no signatures here. The page of the agent has them
   /** Absent when the domain does not name the agent any more: then a page shows only the lines above. */
   details?: {
     name?: string;
     purpose?: string;
-    company: { name: string; by: "stet" | "company"; on?: string; jurisdiction?: string; registration_id?: string };
+    company: { name: string; by: "stet" | "company"; warning?: string; on?: string; jurisdiction?: string; registration_id?: string };
     contact?: string;
     model?: string; // as the company declares it
     host?: string;
@@ -389,6 +422,8 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
   if (has("superseded")) return s("replaced");
   if (has("expired")) return s("expired");
   if (has("not_yet_valid")) return s("not_yet_valid");
+  // The age of the reading, not of the list: the registry signs its list again every 12 hours.
+  if (!self && oldRegistry(c)) return s("unknown", `The registry of Stet could not be read since ${c.registry_read!.slice(0, 16).replace("T", " ")} UTC, so a new revocation can be missing.`);
   if (has("status_stale", "bad_revocation_list", "status_unchecked")) return s("unknown", "The revocation list of the registry is too old or does not fit, so a revocation can be missing.");
   if (!(check.valid || check.status === "self_declared")) {
     if (check.reasons.every((r) => r === "evidence_missing")) return s("unknown", NO_TEST);
@@ -403,6 +438,7 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
   if (open.length) return s("unknown", open.some((w) => w.startsWith("status_stale")) ? "The revocation list of the registry is late, so a new revocation can be missing." : open.some((w) => w.startsWith("evidence")) ? NO_TEST : "A part of the check could not run.");
   return s("current");
 }
+const oldRegistry = (c: PageContext) => c.registry_read !== undefined && !(Date.parse(c.now) - Date.parse(c.registry_read) <= FRESH_MS);
 const NO_TEST = "The statement of the tester or the keys of the tester could not be read, and the level needs them.";
 
 /** Texts of answers.ts that carry a name or an amount, without them. By question, answer and who says it. */
@@ -426,8 +462,11 @@ function publicFinding(id: string, f: Finding, show: ReadonlySet<Show>, signedNo
 }
 const signerName = (who: string, show: ReadonlySet<Show>) => (who.startsWith("person:") ? (show.has("people") ? who.slice(7) : "the person who signed the mandate") : who.startsWith("org:") ? who.slice(4) : who === "stet" ? "Stet" : who);
 
-/** Everything that a page shows about one agent, and nothing else. `share`: a private link shows also what has ended. */
-export function agentPage(p: Published, c: PageContext, o: { share?: boolean } = {}): AgentPage {
+/**
+ * Everything that a page shows about one agent, and nothing else. `share`: a private link shows also what has ended.
+ * `short`: the same state, without the work for the answers.
+ */
+export function agentPage(p: Published, c: PageContext, o: { share?: boolean; short?: boolean } = {}): AgentPage {
   const cert = p.certificate;
   const { check, state, note, named } = checkForPage(p, c);
   const self = cert.level === "self_declared";
@@ -452,6 +491,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
     on: c.now,
     ...(c.domain ? { domain_read: c.domain.read } : {}),
     named,
+    ...(o.short ? { short: true as const } : {}),
   };
   // Whoever has the domain today may be another company: without its word, no names and no answers.
   if (!o.share && (!named || state === "invalid")) return out;
@@ -460,8 +500,8 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
   const view = d.view;
   const m = view.mandate.summary;
   const keys = resolvedOf(c, cert).keys;
-  const docs = p.answers.map((a) => ({ a, r: checkAnswers(a, { cert: check, on: onDay(c), now: new Date(c.now), keys }) }));
-  const sheet = answerSheet({ on: onDay(c), cert: check, signed: docs.flatMap((x) => x.r.findings) });
+  const docs = (o.short ? [] : p.answers).map((a) => ({ a, r: checkAnswers(a, { cert: check, on: onDay(c), now: new Date(c.now), keys }) }));
+  const sheet = o.short ? { rows: [], counts: { yes: 0, no: 0, not_checked: 0, does_not_apply: 0 }, notes: [] } : answerSheet({ on: onDay(c), cert: check, signed: docs.flatMap((x) => x.r.findings) });
   const own = new Set(docs.flatMap((x) => x.r.findings.map((f) => f.finding.why)));
   const limits = m?.limits?.map((l) => ({ action: l.action, ...(l.max_per_action ? { per_action: l.max_per_action } : {}), ...(l.max_per_day ? { per_day: l.max_per_day } : {}), currency: l.currency }));
   const approvers = (m?.approvers ?? []).map((a) => a.id.replace(/^person:/, ""));
@@ -498,12 +538,14 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
   // The answers of ANSWERS.md are about a certificate that holds. "Names no person" would be wrong about one that ended.
   const over = state !== "current" && state !== "replaced";
   const why = state === "unknown" ? "the certificate cannot be checked at this time, so it answers nothing now" : "the certificate does not hold now, so it answers nothing";
+  const warning = !self && holds ? undefined : nameWarning(cert.operator.legal_name);
   out.details = {
     ...(cert.agent.name ? { name: cert.agent.name } : {}),
     ...(view.agent.purpose ? { purpose: view.agent.purpose.replace(/^declared: /, "") } : {}),
     company: {
       name: cert.operator.legal_name,
       by: !self && holds ? "stet" : "company",
+      ...(warning ? { warning } : {}),
       ...(!self && holds ? { on: cert.issued.slice(0, 10) } : {}),
       ...(cert.operator.jurisdiction ? { jurisdiction: cert.operator.jurisdiction } : {}),
       ...(view.operator.registration_id ? { registration_id: view.operator.registration_id } : {}),
@@ -517,7 +559,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
     ...(show.has("people") ? { people } : {}),
     hidden_fields: d.hidden,
     held,
-    signatures,
+    signatures: o.short ? [] : signatures,
     answers: sheet.rows.map((r) => ({
       no: r.no,
       id: r.id,
@@ -528,7 +570,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean } =
     })),
     counts: sheet.counts,
     notes: sheet.notes.map((n) => n.en),
-    ...(show.has("files") ? { files: { certificate: cert, answers: p.answers, ...(p.disclosures?.length ? { disclosures: p.disclosures } : {}) } } : {}),
+    ...(show.has("files") && !o.short ? { files: { certificate: cert, answers: p.answers, ...(p.disclosures?.length ? { disclosures: p.disclosures } : {}) } } : {}),
   };
   out.details.counts = { yes: 0, no: 0, not_checked: 0, does_not_apply: 0 };
   for (const r of out.details.answers) out.details.counts[r.answer]++;
@@ -583,7 +625,7 @@ export function earlierLine(e: EarlierCert, c: PageContext): EarlierLine {
     if (listed) return line("revoked", `Revoked by Stet on ${listed.revoked_at.slice(0, 10)}.`);
     if (logged) return line("revoked", `Revoked by Stet on ${logged.ts.slice(0, 10)}.`);
     if (r && log?.stops?.has(e.key_id)) return line("revoked", "Revoked with the key that signed it.");
-    if (!r || !log?.ok) return line(onDay(c) > e.expires ? "expired" : "unknown", onDay(c) > e.expires ? `Ended on ${e.expires}.` : "Cannot be checked at this time.");
+    if (!r || !log?.ok || oldRegistry(c)) return line(onDay(c) > e.expires ? "expired" : "unknown", onDay(c) > e.expires ? `Ended on ${e.expires}.` : "Cannot be checked at this time.");
     if (supersededSerials(log.entries, r.issuer, () => e.key_id).has(e.serial)) return line("replaced", "Replaced by a newer certificate of Stet.");
   }
   return onDay(c) > e.expires ? line("expired", `Ended on ${e.expires}.`) : line("ended", "");
@@ -594,7 +636,7 @@ export interface CompanyPage {
   v: 1;
   domain: string;
   punycode: boolean; // letters of other alphabets are in the name: the reader sees xn--
-  names: { name: string; by: "stet" | "company" }[];
+  names: { name: string; by: "stet" | "company"; warning?: string }[];
   contact?: string;
   agents: AgentPage[];
   named: string[]; // of these agents: the ones that the domain names now, with their key
@@ -606,15 +648,18 @@ export interface CompanyPage {
 }
 
 export function companyPage(domain: string, agents: AgentPage[], earlier: EarlierCert[], c: PageContext, more = 0): CompanyPage {
-  const names = new Map<string, "stet" | "company">();
-  for (const a of agents) if (a.details) names.set(a.details.company.name, names.get(a.details.company.name) === "stet" ? "stet" : a.details.company.by);
+  const names = new Map<string, CompanyPage["names"][number]>();
+  for (const a of agents) {
+    const x = a.details?.company;
+    if (x && names.get(x.name)?.by !== "stet") names.set(x.name, { name: x.name, by: x.by, ...(x.warning ? { warning: x.warning } : {}) });
+  }
   const contact = agents.map((a) => a.details?.contact).find((x) => x !== undefined);
   return {
     type: "stet-company-page",
     v: 1,
     domain,
     punycode: domain.split(".").some((l) => l.startsWith("xn--")),
-    names: [...names].map(([name, by]) => ({ name, by })),
+    names: [...names.values()],
     ...(contact ? { contact } : {}),
     agents: [...agents].sort((a, b) => (a.agent < b.agent ? -1 : 1)),
     named: agents.filter((a) => a.named).map((a) => a.agent).sort(),

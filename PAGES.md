@@ -46,10 +46,14 @@ A server must refuse a request:
 - older than 10 minutes, or more than 5 minutes in the future
 - not newer than the last accepted request of this agent, or the same as an accepted one. This stops a replay, also of two copies at the same time
 - when the domain does not name the agent with this key, and for `publish` with this serial. To end a link, or to say `search` `false`, the key of the last publish is enough, so this works while the website is down. Such a request does not count as the last one, so it cannot make a newer request of the company too old. When the domain names only another key for the agent, the old key can send nothing
-- when a text of the company is too long, has a line break, or looks like a word of Stet: `agent.name` up to 80 characters and without the words Stet, Verified, Audited and Certified, the legal name up to 200, the purpose up to 500
-- with a certificate that is expired, revoked, changed or older than one that was there before. A certificate of Stet needs the registry: when it cannot be read, nothing is accepted
+- when a text of the company is too long, has a line break, or looks like a word of Stet: `agent.name` up to 80 characters and without the words Stet, Vantar, Verified, Audited and Certified, the legal name up to 200, the purpose up to 500. In a self-declared certificate no text may name Stet or Vantar. Letters of other alphabets that look the same count as the same (`src/lookalike.ts`). A company name with Verified, Audited or Certified in it is accepted, because honest companies have such names, and the page then says that the word means no check
+- when a list of the mandate has more than 200 entries (`actions`, `limits`, `amount_actions`, `approvers`, `arg_rules`)
+- with a certificate that is expired, revoked, changed, or dated more than 5 minutes in the future. The same for signed answers
+- with a certificate that is older than one that was there before. This compares only with certificates of keys that the domain names now: somebody who stole an old key cannot stop the new one
+- with a certificate of Stet while the registry cannot be read
+- for a domain that it does not serve, for example because it works by invitation. It says so before it reads anything from the web
 
-A server reads the file of a domain at most once a minute, over https, from public addresses only, without redirects, with a limit for time and size. It counts per hour how often one sender makes it read something, and how often one website is read. For a self-declared certificate it reads nothing but this file: anybody can make such a certificate and name any address in it. It keeps what it read only when that is a valid file.
+A server reads the file of a domain over https, from public addresses only, without redirects, with a limit for time and size. For `publish` it always reads the file again, so a key that the company took out of the file is out at once. For the other requests a reading of the last minute is enough. Requests with a key that the last reading does not name can make a server read a domain once a minute, and it counts per hour how often one sender makes it read something, and how often one website is read. These limits are for strangers: they never stop a view, and they never stop a key that the domain names. For a self-declared certificate it reads nothing but this file: anybody can make such a certificate and name any address in it. It keeps what it read only when that is a valid file.
 
 Two requests of one agent at the same time: one is first, and the other one then counts for what the first one left. No line gets lost, and a link is stored only when the page is there. When another key publishes than before, the search is off again: another owner decides again.
 
@@ -79,16 +83,18 @@ Fields that are closed in the certificate (`--hide`, see AGENT-CERT.md) stay clo
 | Current | The certificate holds now, and the domain named it in the last hour (up to 3 hours when the website cannot be read) |
 | Expired, revoked | It does not hold any more. It stays on the page |
 | Not named by the domain | The file on the domain does not name this agent with this key now. The page shows no details |
-| Cannot be checked | The registry could not be read, or its revocation list is late. The domain could not be read for more than 3 hours. The statement or the keys of the tester could not be read (audited). The directory of the web request keys could not be read (certificates with `web_bot_auth`) |
+| Cannot be checked | The registry could not be read for more than 3 hours, or its revocation list is late. The domain could not be read for more than 3 hours. The statement or the keys of the tester could not be read (audited). The directory of the web request keys could not be read (certificates with `web_bot_auth`) |
 | Not valid | A signature or a file does not fit, a tester does not list the key any more, or the directory of the company does not list the web request key |
 
-A server reads the domain again before it answers when its last reading is older than one hour. A file that is gone (404) or that does not name the agent counts at once. Only when the website cannot be reached, the last reading counts for 3 hours. After that the names and texts stay for 7 days without "Current", and then the page shows only the certificate line. The files of testers follow the same hours. A server may keep a finished page or badge for one minute.
+A server reads the domain again before it answers when its last reading is older than one hour. A file that is gone (404) or that does not name the agent counts at once. Only when the website cannot be reached, the last reading counts for 3 hours. After that the names and texts stay for 7 days without "Current", and then the page shows only the certificate line. The files of testers and of the registry follow the same 3 hours. The time counts from the reading: the list of the registry itself is signed again every 12 hours, and it says until when it holds. A server may keep a finished page or badge for one minute, but not one that says "Cannot be checked".
+
+On the page of a company with many agents, an agent can have a short form (`"short": true` in the data): the same state and names, without the 16 answers and the signatures. They are on the page of the agent.
 
 The person who runs a server can hide one agent or one domain, for example after a report. The page and the badge then say that they are hidden, and show no state.
 
 A server never leaves out something in silence: when a page does not list all lines, it says how many are missing. Lines of revoked certificates come first.
 
-A certificate of the domain that the registry of Stet lists as revoked gets a line on the page also when the company never sent it, until one year after its last day.
+A certificate of the domain that the registry of Stet lists as revoked gets a line on the page also when the company never sent it, until one year after its last day. The server stores only this line, not the certificate.
 
 ## Private links
 

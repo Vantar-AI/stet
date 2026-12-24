@@ -138,13 +138,26 @@ const NO_MANDATE = (hidden: number) =>
 export function waits(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string }[]; amount_actions?: string[]; arg_rules?: unknown }): { yes: string[]; never: string[] } {
   const h = m.human_approval_over === undefined ? undefined : parseApproval(m.human_approval_over);
   const rules = (m.arg_rules ?? {}) as Record<string, unknown>;
+  const of = byAction(m.limits);
   const can = (a: string) => {
     if (Object.hasOwn(rules, a) && asks(rules[a])) return true;
-    const ls = (m.limits ?? []).filter((l) => l.action === a);
+    const ls = of.get(a) ?? [];
     return !!h && (!ls.length || ls.some((l) => l.currency !== h.currency || [l.max_per_action, l.max_per_day].every((x) => x === undefined || compareDecimal(x, h.amount) > 0)));
   };
   const acts = [...new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])])];
-  return { yes: acts.filter(can), never: acts.filter((a) => !can(a)) };
+  const w = { yes: [] as string[], never: [] as string[] };
+  for (const a of acts) w[can(a) ? "yes" : "never"].push(a);
+  return w;
+}
+/** The limits of each action. One look at the list, not one for each action: a stranger can send a long list. */
+function byAction<T extends { action: string }>(limits: T[] | undefined): Map<string, T[]> {
+  const of = new Map<string, T[]>();
+  for (const l of limits ?? []) {
+    const list = of.get(l.action);
+    if (list) list.push(l);
+    else of.set(l.action, [l]);
+  }
+  return of;
 }
 const asks = (r: unknown) => !!r && typeof r === "object" && Object.values(r).some((x) => (x as { on_fail?: unknown } | null)?.on_fail === "ask");
 
@@ -187,8 +200,9 @@ const RULES: Record<string, Rule> = {
     if (!m) return open(NO_MANDATE(hidden));
     const acts = [...amountActions(m)];
     if (!acts.length) return m.human_approval_over ? no(cert.by, t("the mandate names an amount for approvals, but no limit", "das Mandat nennt einen Betrag für Freigaben, aber keine Grenze")) : open(NO_MONEY);
+    const of = byAction(m.limits);
     const without = acts.filter((a) => {
-      const ls = (m.limits ?? []).filter((l) => l.action === a);
+      const ls = of.get(a) ?? [];
       return !ls.length || ls.some((l) => l.max_per_action === undefined || l.max_per_day === undefined);
     });
     if (without.length) return no(cert.by, t(`no limit per action and per day for: ${without.join(", ")}`, `keine Grenze je Handlung und je Tag für: ${without.join(", ")}`));
