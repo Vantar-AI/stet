@@ -36,7 +36,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "bun build src/cli.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
+    "build": "bun build src/main.ts --target node --outfile dist/cli.js && sed -i.bak '1s|^#!/usr/bin/env bun$|#!/usr/bin/env node|' dist/cli.js && rm -f dist/cli.js.bak && chmod +x dist/cli.js",
     "build:web": "bun scripts/build-web-verifier.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",

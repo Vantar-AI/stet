@@ -592,7 +592,30 @@ test("only show.ts and termstate.ts write to the terminal, and a value in a prin
   // raw(): the audit report as text and as Markdown, the Markdown report, stet brief, the lines for GitHub, the log lines that no list covers.
   expect(raws).toEqual({ "cli.ts": 8, "issuer.ts": 1 });
   // ours(): only words that our code chose. A text of others in here would start a line without the mark.
-  expect([...new Set(own)].sort()).toEqual(["act.ts bad.why", "act.ts sigProblem.why", "anchor.ts REPIN", "cli.ts D.NEVER_SHOWN", "cli.ts VERSION", "cli.ts f.code", "cli.ts f.level", 'cli.ts info.alg ?? ""', "cli.ts k", "cli.ts r.decision.toUpperCase()", "cli.ts r.status", "cli.ts t.risk", "cli.ts time()", "gateway.ts sigProblem.why", "issuer.ts NOT_YOURS", "renew.ts RENAME_FIRST", "report.ts title"]);
+  expect([...new Set(own)].sort()).toEqual(["act.ts bad.why", "act.ts sigProblem.why", "anchor.ts REPIN", "cli.ts D.NEVER_SHOWN", "cli.ts VERSION", "cli.ts f.code", "cli.ts f.level", 'cli.ts info.alg ?? ""', "cli.ts k", "cli.ts r.decision.toUpperCase()", "cli.ts r.status", "cli.ts t.risk", "cli.ts time()", "gateway.ts sigProblem.why", "issuer.ts NOT_YOURS", "renew.ts RENAME_FIRST", "report.ts title",
+    // The questions, labels and sentences of ANSWERS.md, all written in our code.
+    "cli.ts \"answers about an agent\"",
+    "cli.ts \"https://<your domain>/.well-known/stet-answers.json\"",
+    "cli.ts Q.questionById(a.id)!.text[lang]",
+    "cli.ts Q.questionById(o.id)!.text[lang]",
+    "cli.ts de ? \"Andere sehen das Protokoll nicht: was es zeigt, ist für sie Ihre Angabe, bis Stet oder ein Prüfer es nachrechnet.\" : \"Others do not see your log: what it shows is your word for them, until Stet or an auditor calculates it again.\"",
+    "cli.ts de ? \"✓ Die Anfrage für die Stufe Verified ist vollständig: die zwei Dateien in .stet/agent/ senden\" : \"✓ The request for the level Verified is complete: send the two files in .stet/agent/\"",
+    "cli.ts de ? \"✗ Für die Stufe Verified fehlt noch:\" : \"✗ For the level Verified you still need:\"",
+    "cli.ts m[lang]",
+    "cli.ts q.id",
+    "cli.ts q.text[lang]",
+    "paper.ts ANSWER_LABEL[r.answer][l].toUpperCase()",
+    "paper.ts l === \"de\" ? \"kein gültiges Zertifikat\" : \"no valid certificate\"",
+    "paper.ts m.question[l]",
+    "paper.ts mark[r.answer]",
+    "paper.ts r.next[l]",
+    "paper.ts r.question[l]",
+    "paper.ts summaryCounts(s, l)",
+    "paper.ts w[l].fits",
+    "paper.ts w[l].missing",
+    "paper.ts w[l].next",
+    "paper.ts w[l].not",
+  ].sort());
 
   const ways = ['process.stdout.write("x")', 'process["stdout"].write("x")', "const { stderr } = process", "const { stdout: o } = Bun", "Bun.write(Bun.stdout, v)", 'appendFileSync("/dev/stderr", v)', 'import { log } from "node:console"', 'import { stdout } from "node:process"', "process.emitWarning(v)", 'import { writeSync as w } from "node:fs"', "fs.writeSync(2, v)", "writeFileSync(1, v)", "const s = process.stderr", "console.log(v)"];
   for (const w of ways) {
