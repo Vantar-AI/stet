@@ -137,7 +137,7 @@ const UNIONS: [string, string][] = [
   ["gateway.ts", "GatewayReason"], ["onbehalfcheck.ts", "OnBehalfCode"], ["agentcert.ts", "Reason"], ["registry.ts", "AgentStatus"],
   ["receipts.ts", "problem"], ["compare.ts", "CompareResult"], ["witness.ts", "WitnessProblem"], ["evidence.ts", "EvidenceStatus"], ["evidence.ts", "EvidenceReason"],
   ["deal.ts", "DealStatus"], ["deal.ts", "DealReason"], ["deal.ts", "NotChecked"],
-  ["tee.ts", "AttestProblem"], ["inference.ts", "InferenceProblem"], ["scitt.ts", "ScittProblem"], ["auditrecord.ts", "RecordProblem"],
+  ["tee.ts", "AttestProblem"], ["inference.ts", "InferenceProblem"], ["scitt.ts", "ScittProblem"], ["auditrecord.ts", "RecordProblem"], ["page.ts", "PageRefusal"],
 ];
 const CODE = /^(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|stopped)$/;
 const LEAD = /^([a-z]+(?:_[a-z]+)+):(?: |$)/;

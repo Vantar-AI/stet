@@ -580,6 +580,31 @@ export function judgeEvidence(cert: CertLike, r: Resolved, on: string, accredite
   return out;
 }
 
+/** The part of a certificate check that evidence can change (agentcert.ts CertCheck). */
+interface Judged {
+  valid: boolean;
+  status: string;
+  label: string | null;
+  reasons: string[];
+  details: string[];
+  warnings: string[];
+  evidence?: EvidenceResult[];
+}
+/** Puts the result of judgeEvidence into a certificate check: a statement that fails and counts for the level makes it invalid. */
+export function addEvidence(r: Judged, cert: CertLike, resolved: Resolved, on: string, accredited?: Accredited): void {
+  const v = judgeEvidence(cert, resolved, on, accredited);
+  if (cert.evidence) r.evidence = v.results;
+  r.warnings.push(...v.warnings);
+  for (const f of v.failures) {
+    if (!r.reasons.includes(f.reason)) r.reasons.push(f.reason);
+    r.details.push(`${f.reason}: ${f.detail}`);
+  }
+  if (!v.failures.length) return;
+  r.valid = false;
+  r.status = "invalid";
+  r.label = null;
+}
+
 // ---------- issuer side ----------
 
 export interface IssueEvidence {

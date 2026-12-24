@@ -2,7 +2,7 @@
 import { applyDisclosures, isPresentation, unwrapCertificate } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
-import { AGENT_ID_RE, isLookup, supersededSerials, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
+import { AGENT_ID_RE, certCheckFacts, isLookup, openWarnings, supersededSerials, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
 import { isStopped, logHeadProblem, logKeyStops, revokeLineCounts, SERIAL_RE, STALE_GRACE_MS, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
 import { readText, type Net } from "./net";
 import { chosenRegistry, getText, isUrl, namedRegistry, parseJson, PATHS, readRegistryFile, type RegistryIndex, type WbaKeyDoc } from "./registry";
@@ -10,7 +10,7 @@ import { said, say } from "./show";
 import { recall, recallAlone, remember, type Recall } from "./seen";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey, KEYID_RE } from "./wba";
-import { judgeEvidence, resolveEvidence } from "./evidence";
+import { addEvidence, resolveEvidence } from "./evidence";
 import { today } from "./spec";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
@@ -216,18 +216,7 @@ async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions
   const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline || selfDeclared, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl, deadlineMs: o.evidenceDeadlineMs, forAgent: o.forAgent });
   const on = o.on ?? today();
   const accredited = cert.level === "self_declared" ? undefined : (d: string, k: string) => testerAccredited(ctx.issuer, roots.roots, d, k, on, ctx.logEntries);
-  const v = judgeEvidence(cert, resolved, on, accredited);
-  if (cert.evidence) r.evidence = v.results;
-  r.warnings.push(...v.warnings);
-  for (const f of v.failures) {
-    if (!r.reasons.includes(f.reason)) r.reasons.push(f.reason);
-    r.details.push(`${f.reason}: ${f.detail}`);
-  }
-  if (v.failures.length) {
-    r.valid = false;
-    r.status = "invalid";
-    r.label = null;
-  }
+  addEvidence(r, cert, resolved, on, accredited);
   return r;
 }
 
@@ -267,6 +256,8 @@ function withDisclosures(r: CertCheck, cert: AgentCert, disclosures: string[] | 
     r.status = "invalid";
     r.label = null;
   }
+  const f = certCheckFacts(r);
+  if (f && !a.problems.length) Object.assign(f, { opened: a.view, hidden_fields: a.hidden }); // for the questions of ANSWERS.md
   r.mandate = a.view.mandate.summary;
   r.disclosed = { revealed: a.revealed, hidden: a.hidden };
   if (a.hidden) r.warnings.push(`${a.hidden} field${a.hidden === 1 ? " is" : "s are"} hidden by the operator; ask for a presentation if you need them`);
@@ -448,7 +439,6 @@ export async function verifyDocument(doc: unknown, opts: AgentVerifyOptions = {}
  * withdraws a statement only by its keys file, so blocking that file must not help. And a receipt log that does not
  * have the last receipt which the certificate names: a log of the gateway that was started again looks like that.
  */
-const openWarnings = (r: CertCheck) => r.warnings.filter((w) => /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/.test(w));
 export function applyStrict(report: AgentVerifyReport, what: (r: CertCheck) => string[] = openWarnings): AgentVerifyReport {
   for (const r of report.results) {
     const unchecked = what(r);

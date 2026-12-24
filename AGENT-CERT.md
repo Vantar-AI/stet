@@ -432,6 +432,8 @@ The operator serves `https://<domain>/.well-known/stet-agent.json`:
 
 `stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`.
 
+Since 0.27 an entry can have `key_sha256`, the fingerprint of the `receipt_key` in the certificate. `stet agent verify` does not need it. A page server does: only this key can then change the page of the agent ([PAGES.md](PAGES.md)). `stet page domain` prints the entry.
+
 ## Web Bot Auth
 
 [Web Bot Auth](https://datatracker.ietf.org/wg/webbotauth/about/) (IETF webbotauth, used by Cloudflare for signed agents) lets an agent sign its HTTP requests (RFC 9421) with an Ed25519 key. The key is published at `https://<domain>/.well-known/http-message-signatures-directory` (a JWKS) and named by its RFC 7638 JWK thumbprint (`keyid`). A website then knows **who sends** a request. It does not know who owns the agent, what it may do, or what it did.
@@ -488,6 +490,8 @@ An operator may not want every site to see the full mandate or the responsible p
 - Deals fail closed: with no visible limit for the action and any field still hidden, the deal fails (`limit_hidden`) until the party presents the limit. Hidden actions fail (`action_not_in_mandate`) until presented. A changed or foreign disclosure fails the deal (`bad_disclosure`).
 - The digest is sha-256 over the UTF-8 bytes of the disclosure string. A disclosure with any character outside base64url is refused.
 - Verifiers before 0.11 reject a certificate with `_sd` (unknown field). They fail closed.
+- Some hashes in a certificate have no salt, and a guess for a hidden value can be checked against them when the rest of the file is known or easy to guess. `mandate.sha256` is the hash of the whole mandate file: put 32 random characters into `comment` of the mandate before you sign it (`openssl rand -hex 16`). `agent.build` holds hashes with the name of the model in them. `mandate.signed_by` names a person and is never hidden. `self-declare`, `issue` and `renew` warn when you hide such a field.
+- The serial of a self-declared certificate is random since 0.27. An older one was made from the request, with its hidden fields. If your self-declared certificate hides a field and is from an older stet, make a new one with `stet agent self-declare` and the same `--hide`, and change what names the old serial. `stet agent present` and `stet page` warn about such a certificate. A copy that somebody already has does not change: if a hidden value matters, change the value too (for example the limit).
 
 
 With `--receipts`, every hidden field must be disclosed (since 0.13). A hidden field may be `actions`, a limit or `human_approval_over`, and the receipts cannot be checked against a mandate the verifier cannot see. A certificate with undisclosed hidden fields gets the receipt problem `mandate_hidden` (so `bad_receipts`, not valid). Verify a presentation that reveals all hidden fields, with the disclosures the operator gives you. The revealed values are then used for the receipt checks.

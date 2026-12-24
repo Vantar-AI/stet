@@ -225,6 +225,43 @@ export const isStopped = (keyId: string, issuer: IssuerDoc | undefined, stops: K
 
 const stopWhy = (keyId: string, s: KeyStop) => `key ${keyId} was revoked by the root on ${s.on} (${s.reason}, log line ${s.seq})`;
 
+/** The three files of one reading of a registry. */
+export interface RegistryReading {
+  issuer: IssuerDoc;
+  revoked: RevocationList;
+  log: string[];
+}
+const JUDGED_MS = 60_000; // for a verdict that the clock can still change
+const READINGS = new WeakMap<string[], { issuer: IssuerDoc; revoked: RevocationList; kept: Map<string, { at: number; until: number; v: unknown }> }>();
+const freeze = <T>(v: T): T => {
+  if (v && typeof v === "object" && !Object.isFrozen(v)) Object.values(Object.freeze(v)).forEach(freeze);
+  return v;
+};
+/**
+ * Since 0.27, for a server that checks many certificates against the same reading: the log is judged once and not
+ * once per certificate. The clock is in a verdict only while a line or the list is dated later than now: such a verdict
+ * holds for a minute. Only for these three objects together, which nobody can change any more. Everything else is
+ * judged each time, as before.
+ */
+export function oneReading<T extends RegistryReading>(d: T): T {
+  freeze(d.issuer), freeze(d.revoked), Object.freeze(d.log);
+  if (!READINGS.has(d.log)) READINGS.set(d.log, { issuer: d.issuer, revoked: d.revoked, kept: new Map() });
+  return d;
+}
+const datedLater = (lines: string[], list: RevocationList | undefined, now: number): boolean => Date.parse(String(list?.updated)) > now || lines.some((l) => Date.parse(String(parsed(l)?.ts)) > now);
+function judgedOnce<T>(what: string, of: { lines?: string[]; issuer?: IssuerDoc; list?: RevocationList; plain: boolean }, roots: string[], judge: () => T): T {
+  const r = of.plain && Array.isArray(of.lines) ? READINGS.get(of.lines) : undefined;
+  if (!r || r.issuer !== of.issuer || (of.list && of.list !== r.revoked)) return judge();
+  const key = JSON.stringify([what, roots]);
+  const now = Date.now();
+  const old = r.kept.get(key);
+  if (old && now >= old.at && now < old.until) return old.v as T;
+  const v = judge();
+  if (r.kept.size > 20) r.kept.clear();
+  r.kept.set(key, { at: now, until: datedLater(of.lines!, r.revoked, now) ? now + JUDGED_MS : Infinity, v });
+  return v;
+}
+
 /**
  * Since 0.24: the key revocations in the log. Every one has a line that the root signed (event `key`, reason
  * `revoked: ...`), so an older issuer document, which nobody signs as a whole, cannot bring a revoked key back.
@@ -232,6 +269,9 @@ const stopWhy = (keyId: string, s: KeyStop) => `key ${keyId} was revoked by the 
  * earlier look at the same log (seen.ts); each says its own place.
  */
 export function logKeyStops(lines: string[] | undefined, issuer: IssuerDoc | undefined, roots: string[], remembered: string[] = []): Map<string, KeyStop> {
+  return judgedOnce("stops", { lines, issuer, plain: !remembered.length }, roots, () => findKeyStops(lines, issuer, roots, remembered));
+}
+function findKeyStops(lines: string[] | undefined, issuer: IssuerDoc | undefined, roots: string[], remembered: string[]): Map<string, KeyStop> {
   const out = new Map<string, KeyStop>();
   if (!Array.isArray(lines) || !issuer || typeof issuer.root !== "string" || !roots.length || !rootTrusted(issuer, roots)) return out;
   for (const [i, line] of [...lines, ...remembered].entries()) {
@@ -371,6 +411,9 @@ export function futureLines(entries: LogEntry[], now = Date.now()): LogEntry[] {
  * `list`: the revocation list that is served with this log. Pass it whenever it is there: see `coveredLines`.
  */
 export function verifyLog(lines: string[], issuer: IssuerDoc | undefined, roots: string[], remembered?: string[], list?: RevocationList): LogCheck {
+  return judgedOnce(list ? "log and list" : "log", { lines, issuer, list, plain: !remembered?.length }, roots, () => checkLog(lines, issuer, roots, remembered, list));
+}
+function checkLog(lines: string[], issuer: IssuerDoc | undefined, roots: string[], remembered?: string[], list?: RevocationList): LogCheck {
   const problems: LogCheck["problems"] = [];
   const entries: LogEntry[] = [];
   const stops = logKeyStops(lines, issuer, roots, remembered);

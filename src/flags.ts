@@ -200,6 +200,9 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "witness-min-entries",
   "witness-pub",
   "amount-actions", // mandate new
+  "show", // page publish (since 0.27)
+  "yes", // page publish, share, withdraw (since 0.27)
+  "no-contact", // page publish (since 0.27)
   "answers-draft", // report --audit (since 0.26)
   "answers", // ready, agent verify, report --audit (since 0.26)
   "auditors", // whose signed answers count as independent (since 0.26)
@@ -231,6 +234,7 @@ export const DECISION_COMMANDS = [
   "sources",
   "value",
   "fetch",
+  "page open",
   "receipts verify",
   "receipts compare",
   "receipts verify-proof",
@@ -254,7 +258,7 @@ export const NO_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "expect-revoked", "headers", "help", "hide-unmapped",
   "issuing", "json", "local-sources", "mandate-not-checked", "no-password", "no-receipt", "observe", "offline", "online", "password", "questions", "rebuild-from-log", "record-nonce", "replace",
   "require-presence", "reserve", "revocation", "skip-uncertified", "sources", "stats", "status", "strict", "term-state",
-  "trust-local-keys", "unkeyed", "version", "watch",
+  "no-contact", "trust-local-keys", "unkeyed", "version", "watch", "yes",
 ]);
 /** A value, or none: `agent diff --enforce` is `--enforce material`. */
 export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(["enforce"]);

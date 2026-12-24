@@ -8,16 +8,18 @@ import { commandsMd, LINKING, LLM_URL, PERSON_ONLY, withLinks, withVersion } fro
 import { blocks, llmFiles, readLlm, REPO, runBlocks, wrong } from "./helpers/llm-docs";
 import { at, world } from "./helpers/registry-world";
 
-const FILES = ["certificate.md", "commands.md", "errors.md", "facts.md", "gateway.md", "hooks.md", "index.md", "keys.md", "ready.md", "upgrade-0.24.md", "upgrade-0.25.md", "upgrade-0.26.md", "verify.md"];
+const FILES = ["certificate.md", "commands.md", "errors.md", "facts.md", "gateway.md", "hooks.md", "index.md", "keys.md", "page.md", "ready.md", "upgrade-0.24.md", "upgrade-0.25.md", "upgrade-0.26.md", "upgrade-0.27.md", "verify.md"];
 
 /** Blocks that need the network, a registry or a certificate from Stet: file and first command. */
 const NOT_RUN = [
   "certificate.md: stet agent verify .stet/agent/certificate.json",
   "facts.md: stet fetch example.com",
   "hooks.md: curl -fsSLO https://raw.githubusercontent.com/Vantar-AI/stet/main/examples/claude-agent-sdk/stet_hooks.py",
+  "page.md: stet page open 'https://pages.example/s/<id>#<key>'",
   "upgrade-0.24.md: npm i -g @stetdev/stet@latest",
   "upgrade-0.25.md: npm i -g @stetdev/stet@latest",
   "upgrade-0.26.md: npm i -g @stetdev/stet@latest",
+  "upgrade-0.27.md: npm i -g @stetdev/stet@latest",
   "verify.md: stet act check --action refund --amount 20.00 --currency USD --mandate mandate.json --cert agent:example.com/support-bot",
 ];
 /** Blocks for a person. The test plays the person, with keys of its own. */
@@ -32,6 +34,7 @@ const PERSON = [
   "gateway.md: stet person keygen --out ~/.stet-person",
   "hooks.md: stet act check --action refund --amount 40.00 --currency USD --agent agent:example.com/support-bot --reserve --approved-by person:owner@example.com > check.json",
   "keys.md: stet person keygen --out ~/.stet-person",
+  "page.md: stet page publish --to https://pages.example",
   "ready.md: stet answers sign answers.json --by person:jane@example.com --key ~/.stet-jane/person.pem --out signed-answers.json",
   "ready.md: stet person keygen --out ~/.stet-jane",
 ];
@@ -42,7 +45,7 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 const all = () => FILES.filter((f) => f !== "commands.md").flatMap((f) => blocks(f));
 
 describe("the command blocks", () => {
-  for (const f of ["certificate.md", "facts.md", "gateway.md", "hooks.md", "errors.md", "keys.md", "ready.md", "upgrade-0.24.md", "upgrade-0.25.md", "upgrade-0.26.md"]) {
+  for (const f of ["certificate.md", "facts.md", "gateway.md", "hooks.md", "errors.md", "keys.md", "page.md", "ready.md", "upgrade-0.24.md", "upgrade-0.25.md", "upgrade-0.26.md", "upgrade-0.27.md"]) {
     test(`${f}: each block gives what the file says`, async () => {
       expect(wrong(await runBlocks(join(tmp, f), blocks(f)))).toEqual([]);
     }, 120_000);

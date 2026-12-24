@@ -100,7 +100,8 @@ test("CLI: issuer renew writes the disclosures, names the hidden fields, and sto
   expect(readdirSync(join(w.state, "certs")).length).toBe(1);
   const f = join(tmp, "d.json");
   const yes = cli("--disclosures-out", f, "--json");
-  expect([yes.status, yes.stderr]).toEqual([0, ""]);
+  expect([yes.status, yes.stderr.split("\n").length]).toEqual([0, 2]);
+  expect(yes.stderr).toContain("mandate.summary.limits.pay: the certificate shows the sha256 of the mandate file"); // no random comment in it
   expect(JSON.parse(yes.stdout).hidden_fields).toEqual([...HIDE].sort());
   expect(existsSync(f)).toBe(true);
   expect(JSON.parse(readFileSync(f, "utf8")).length).toBe(3);
@@ -118,7 +119,7 @@ test("CLI: issuer renew writes the disclosures, names the hidden fields, and sto
   const asked = issue();
   expect([asked.status, asked.stdout + asked.stderr]).toEqual([2, expect.stringContaining("--reveal agent.purpose,mandate.summary.limits.pay,operator.contact")]);
   expect(readdirSync(join(w.state, "certs")).length).toBe(2);
-  expect(issue("--reveal", "agent.purpose,operator.contact", "--hide", "mandate.summary.limits.pay", "--disclosures-out", join(tmp, "d2.json"))).toMatchObject({ status: 0, stderr: "" });
+  expect(issue("--reveal", "agent.purpose,operator.contact", "--hide", "mandate.summary.limits.pay", "--disclosures-out", join(tmp, "d2.json"))).toMatchObject({ status: 0, stderr: expect.stringContaining("sha256 of the mandate file") });
 }, 60_000);
 
 test("G9-001: a limit that was shown and has another value now, and a field that one in the middle did not have", async () => {
