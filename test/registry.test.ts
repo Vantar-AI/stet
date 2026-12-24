@@ -1,10 +1,12 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, normalize } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { buildRequest, issueIntoState, type AgentCert } from "../src/agentcert";
+import { buildRequest, issueIntoState, type AgentCert } from "./helpers/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { delegate, revokeCert } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
@@ -60,7 +62,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-const opts = () => ({ registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-10", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json` });
+const opts = () => ({ registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-02", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json` });
 
 function snapshot(dir: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -96,7 +98,7 @@ test("verify by serial, agent id, domain and URL against a served registry", asy
     const r = await verifyTarget(target, opts());
     expect(r.valid).toBe(true);
     expect(r.results[0]).toMatchObject({ valid: true, serial: cert.serial, reasons: [] });
-    // The list was signed on 2026-12-01 with next_update a day later; on 2026-12-10 it is stale (0.13: a warning only).
+    // The list was signed on 2026-12-01 with next_update a day later; late on 2026-12-02 it is stale (a warning; 24 hours after next_update it fails, status-freshness.test.ts).
     expect(r.results[0]!.warnings).toEqual(["mandate not signed: signed_by person:jane@acme.example is a name only (stet mandate sign, since 0.20)", "trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root", "status_stale: the revocation list was due for an update at 2026-12-02T00:00:00.000Z; a newer revocation may be missing"]);
   }
   // a file with an explicit registry verifies; a plain-http status_uri is never followed on its own
@@ -146,12 +148,16 @@ test("fail closed: no revocation list or no log means not valid online; the log 
   expect(gone.results[0]!.reasons).toEqual(["status_unchecked"]);
 });
 
-const runCli = (args: string[], env: Record<string, string> = {}, stdin?: string) => {
+const runCliFixed = (args: string[], env: Record<string, string> = {}, stdin?: string) => {
   const p = Bun.spawnSync(["bun", CLI, ...args], { env: { ...process.env, STET_TODAY: "2026-12-01", ...env }, stdin: stdin === undefined ? "ignore" : Buffer.from(stdin) });
   return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
 };
+const runCli = runCliFixed;
 
 test("CLI: keygen, delegate and issue with keys on stdin, build, then agent verify (the demo flow)", () => {
+  // The real day, not the fixed one: agent verify compares the list with the real clock (since 0.24).
+  const runCli = (args: string[], env: Record<string, string> = {}, stdin?: string) => runCliFixed(args, { STET_TODAY: new Date().toISOString().slice(0, 10), ...env }, stdin);
+  const nextYear = `${new Date().getUTCFullYear() + 1}-12-31`;
   const keys = join(tmp, "keys");
   const st = join(tmp, "cli-state");
   const out = join(tmp, "cli-reg");
@@ -163,10 +169,10 @@ test("CLI: keygen, delegate and issue with keys on stdin, build, then agent veri
   expect(runCli(["issuer", "keygen", "--root", "--out", keys, "--json"]).code).toBe(2); // never overwrite a key
   const rootPem = readFileSync(join(keys, "root.private.pem"), "utf8");
   const issPem = readFileSync(join(keys, "issuing.private.pem"), "utf8");
-  expect(runCli(["issuer", "delegate", "--root-key", "-", "--pub", join(keys, "issuing.pub.pem"), "--role", "issuing", "--key-id", "demo-issuing-1", "--valid-until", "2027-12-31", "--state", st, "--json"], {}, rootPem).code).toBe(0);
+  expect(runCli(["issuer", "delegate", "--root-key", "-", "--pub", join(keys, "issuing.pub.pem"), "--role", "issuing", "--key-id", "demo-issuing-1", "--valid-until", nextYear, "--state", st, "--json"], {}, rootPem).code).toBe(0);
   const init = runCli(["agent", "init", "--root", op, "--id", "agent:acme.example/support-bot", "--operator", "Acme Example Inc.", "--domain", "acme.example", "--mandate", join(VEC, "mandate.json"), "--json"]);
   expect(init.code).toBe(0);
-  const issue = runCli(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(VEC, "checks.yml"), "--key", "-", "--state", st, "--json"], {}, issPem);
+  const issue = runCli(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--mandate", join(op, ".stet", "agent", "mandate.json"), "--level", "verified", "--checks", join(VEC, "checks.yml"), "--key", "-", "--state", st, "--json"], {}, issPem);
   expect(issue.code).toBe(0);
   const serial = JSON.parse(issue.out).serial;
   expect(runCli(["issuer", "registry", "build", "--state", st, "--out", out, "--json"]).code).toBe(0);
@@ -181,7 +187,7 @@ test("CLI: keygen, delegate and issue with keys on stdin, build, then agent veri
   expect(runCli(["issuer", "registry", "verify", out, "--json"], env).code).toBe(0);
   expect(runCli(["issuer", "revoke", serial, "--reason", "operator_request", "--key", "-", "--state", st, "--json"], {}, issPem).code).toBe(0);
   expect(runCli(["agent", "verify", "nonsense", "--json"]).code).toBe(2);
-});
+}, 30_000);
 
 test("MCP smoke test: stet_agent_verify returns the same JSON as the CLI", async () => {
   const env = { STET_TRUST_ROOTS: join(VEC, "root.pub.pem"), STET_TODAY: "2026-12-10" };
@@ -194,15 +200,17 @@ test("MCP smoke test: stet_agent_verify returns the same JSON as the CLI", async
   try {
     const tools = await client.listTools();
     expect(tools.tools.map((t) => t.name)).toEqual(expect.arrayContaining(["stet_agent_verify", "stet_deal_offer", "stet_deal_accept", "stet_deal_verify"]));
-    const res = (await client.callTool({ name: "stet_agent_verify", arguments: { target: join(VEC, "valid.json"), offline: true, issuer_file: join(VEC, "issuer.json") } })) as { content: { text: string }[] };
+    // The tool reads only files inside the fact folder (since 0.24).
+    for (const f of ["valid.json", "issuer.json"]) copyFileSync(join(VEC, f), join(tmp, f));
+    const res = (await client.callTool({ name: "stet_agent_verify", arguments: { target: "./valid.json", offline: true, issuer_file: "issuer.json" } })) as { content: { text: string }[] };
     const mcp = JSON.parse(res.content[0]!.text);
-    expect(mcp).toEqual(JSON.parse(cli.out));
+    expect({ ...mcp, target: join(VEC, "valid.json") }).toEqual(JSON.parse(cli.out));
     expect(mcp.valid).toBe(true);
     expect(mcp.results[0].warnings).toContain("revocation not checked");
   } finally {
     await client.close();
   }
-});
+}, 30_000);
 
 test("_headers sets Content-Type at most once for every registry path (Cloudflare joins matching rules)", () => {
   const src = readFileSync(join(import.meta.dir, "..", "src", "registry.ts"), "utf8");

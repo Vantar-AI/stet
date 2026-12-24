@@ -15,34 +15,59 @@ after_tool:  `stet act record`, a signed, hash-chained receipt for the call.
 observe=True never blocks a call but records the real decision, so `stet agent verify --receipts`
 shows what enforcing would have stopped. Switch to observe=False when the receipts look right.
 
+Kill switch: with cert= or STET_CERT, every check also checks the agent's certificate (revoked,
+expired, status unknown: deny). `stet act stop` or STET_STOP=1 denies every call. Both also in observe mode.
+
 Needs the stet CLI (npm i -g @stetdev/stet, or stet="npx @stetdev/stet") and a Stet folder (`stet init`) in `cwd`.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import subprocess
 import threading
 import warnings
 from collections import defaultdict, deque
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from praisonaiagents.hooks import HookResult, add_hook
 
 ALLOW, ASK, DENY = 0, 4, 3
-AMOUNT = re.compile(r"^\d+(\.\d{1,8})?$")
-CURRENCY = re.compile(r"^[A-Z]{3}$")
-ACTION = re.compile(r"^[A-Za-z0-9_.:/-]{1,128}$")
 
 # approve(tool_name, tool_input, why) -> "person:<email>" who approved, or None to refuse
 Approve = Callable[[str, Dict[str, Any], str], Optional[str]]
 
+# --- Stet rules: the same text in every Stet hook, tested against test/hook-rules.json with the rules of the CLI ---
+AMOUNT = re.compile(r"[0-9]{1,18}(\.[0-9]{1,8})?")
+CURRENCY = re.compile(r"[A-Z]{3}")
+ACTION = re.compile(r"[A-Za-z0-9_.:/-]{1,128}")
 
-def _sha(value: Any) -> str:
+
+def money(amount: Any, currency: Any) -> Optional[Tuple[str, str]]:
+    """Amount and currency as text when the stet CLI takes them, else None. Always fullmatch and [0-9]: in Python `$`
+    also matches before a last newline, and `\\d` also matches digits of other scripts. The CLI refuses both."""
+    a, c = "" if isinstance(amount, bool) else str(amount), str(currency)
+    return (a, c) if AMOUNT.fullmatch(a) and CURRENCY.fullmatch(c) else None
+
+
+def sha256_json(value: Any) -> str:
+    """sha256 of a text, or of any other value as compact JSON. Half a surrogate pair ("\\ud800", not valid UTF-8)
+    counts as U+FFFD, as JavaScript writes it, so the text of a tool result can never stop the receipt."""
     text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def hash_flag(name: str, value: Any) -> List[str]:
+    """The flag with the hash, or nothing for a value without a JSON form (it holds itself): the receipt matters more."""
+    try:
+        return [f"--{name}={sha256_json(value)}"]
+    except Exception:  # noqa: BLE001  (json calls str() of foreign objects)
+        return []
+# --- end of the Stet rules ---
 
 
 class _Refused(Exception):
@@ -59,87 +84,136 @@ def install(
     approve: Optional[Approve] = None,
     observe: bool = False,
     matcher: Optional[str] = None,
+    cert: Optional[str] = None,
+    failed_outcome: str = "unknown",
 ) -> Tuple[str, str]:
     """Register the two hooks. Returns the hook ids."""
+    if failed_outcome not in ("unknown", "error"):
+        raise ValueError('failed_outcome must be "unknown" or "error"')
+    # A tool that raised may have moved the money before (timeout, lost answer): unknown counts toward the daily limit.
     base = shlex.split(stet)
+    # The agent's own certificate: act check then denies when it is revoked or expired (kill switch).
+    cert = cert if cert is not None else (os.environ.get("STET_CERT") or None)
     lock = threading.Lock()
-    # (tool name, args hash) -> queue of (decision, approver): parallel calls with the same args keep their order.
-    pending: Dict[Tuple[str, str], Deque[Tuple[str, Optional[str]]]] = defaultdict(deque)
+    # (tool name, args hash) -> queue of (decision, approver, reservation): parallel calls with the same args keep their order.
+    pending: Dict[Tuple[str, str], Deque[Tuple[str, Optional[str], Optional[str]]]] = defaultdict(deque)
+
+    def key(tool: str, tool_input: Dict[str, Any]) -> Tuple[str, str]:
+        return tool, "".join(hash_flag("args-sha256", tool_input))
 
     def run(args: list[str]) -> subprocess.CompletedProcess:
         # Every value goes as --flag=value: a value can never become a flag of its own.
-        return subprocess.run(base + args + ["--json"], cwd=cwd, capture_output=True, text=True, timeout=30)
+        return subprocess.run(base + args + ["--json"], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
 
     def flags(tool: str, tool_input: Dict[str, Any]) -> list[str]:
-        if not ACTION.match(tool):
+        if not ACTION.fullmatch(tool):
             raise _Refused(f"tool name {tool!r} is not a plain action name")
         out = [f"--action={tool}"]
         has_amount, has_currency = amount_arg in tool_input, currency_arg in tool_input
         if has_amount or has_currency:
-            amount, currency = str(tool_input.get(amount_arg, "")), str(tool_input.get(currency_arg, ""))
-            if not AMOUNT.match(amount) or not CURRENCY.match(currency):
-                raise _Refused(f"amount {amount!r} / currency {currency!r} are not a decimal and an ISO 4217 code")
-            out += [f"--amount={amount}", f"--currency={currency}"]
+            amount, currency = tool_input.get(amount_arg, ""), tool_input.get(currency_arg, "")
+            ok = money(amount, currency)
+            if ok is None:
+                raise _Refused(f"amount {str(amount)!r} / currency {str(currency)!r} are not a decimal and an ISO 4217 code")
+            out += [f"--amount={ok[0]}", f"--currency={ok[1]}"]
         return out
 
-    def record(tool: str, tool_input: Dict[str, Any], decision: str, outcome: str, approver: Optional[str] = None, output: Any = None) -> None:
+    def record(tool: str, tool_input: Dict[str, Any], decision: str, outcome: str, approver: Optional[str] = None, output: Any = None,
+               reservation: Optional[str] = None) -> None:
         try:
             f = flags(tool, tool_input)
         except _Refused:
-            f = [f"--action={tool}" if ACTION.match(tool) else "--action=invalid_tool_name"]
+            f = [f"--action={tool}" if ACTION.fullmatch(tool) else "--action=invalid_tool_name"]
         args = ["act", "record", *f, f"--agent={agent}", f"--tool={f[0][9:]}", f"--decision={decision}",
-                f"--outcome={outcome}", f"--args-sha256={_sha(tool_input)}"]
+                f"--outcome={outcome}", *hash_flag("args-sha256", tool_input)]
         if output is not None:
-            args.append(f"--result-sha256={_sha(output)}")
+            args += hash_flag("result-sha256", output)
         if approver:
             args.append(f"--approved-by={approver}")
+        if reservation:
+            args.append(f"--reservation={reservation}")  # the receipt settles it
+        written = False
         try:
             p = run(args)
             ok, msg = p.returncode == 0, (p.stderr or p.stdout).strip()
-        except (OSError, subprocess.SubprocessError) as e:
+            try:
+                written = p.returncode == 1 and json.loads(p.stdout).get("written") is True
+            except (ValueError, AttributeError):
+                pass
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
             ok, msg = False, str(e)
-        if not ok:
+        if written:
+            # The receipt is there, but the reserved amount stays or a flag was ignored: the text says which.
+            warnings.warn(f"stet: receipt written for {tool}, but with a problem: {msg}", RuntimeWarning)
+        elif not ok:
             # The call already ran or was stopped: say so loudly, never hide a missing receipt.
             warnings.warn(f"stet: NO RECEIPT for {tool}: {msg}", RuntimeWarning)
 
     def before_tool(data) -> HookResult:
         tool, tool_input = data.tool_name, dict(data.tool_input or {})
         approver: Optional[str] = None
+        reservation: Optional[str] = None
+        halted = False
         try:
-            args = ["act", "check", *flags(tool, tool_input)]
+            if not hash_flag("args-sha256", tool_input):
+                raise _Refused("the arguments have no JSON form, so no receipt could name them")
+            # --reserve: the amount counts toward the daily limit from here on, not only after the receipt.
+            args = ["act", "check", *flags(tool, tool_input), f"--agent={agent}", "--reserve"]
             if mandate:
                 args.append(f"--mandate={mandate}")
+            if cert:
+                args.append(f"--cert={cert}")
             p = run(args)
             try:
-                why = json.loads(p.stdout).get("why", "")
-            except ValueError:
+                data = json.loads(p.stdout)
+                why, halted = data.get("why", "") or (data.get("error") or {}).get("message", ""), data.get("kill_switch") is True
+                reservation = data.get("reservation")
+            except (ValueError, AttributeError):
                 why = (p.stderr or p.stdout).strip()
             decision = {ALLOW: "allow", ASK: "ask", DENY: "deny"}.get(p.returncode, "deny")  # anything else fails closed
+            # With a certificate, any answer but allow/ask/deny means the status is unknown: stop, also in observe mode.
+            if cert and p.returncode not in (ALLOW, ASK, DENY):
+                halted, why = True, f"status check failed ({why or f'exit {p.returncode}'})"
         except _Refused as e:
             decision, why = "deny", str(e)
-        except (OSError, subprocess.SubprocessError) as e:
-            decision, why = "deny", f"stet check failed: {e}"
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            decision, why, halted = "deny", f"stet check failed: {e}", bool(cert)
+        # Kill switch (stopped, or the certificate is revoked, expired or unknown): blocks even in observe mode.
+        if halted:
+            record(tool, tool_input, "deny", "blocked", reservation=reservation)
+            return HookResult.deny(f"stet: {why}")
         # PraisonAI runs the tool on HookResult.ask, so a person must answer here, before the call.
         if decision == "ask" and not observe:
             approver = approve(tool, tool_input, why) if approve else None
             if not (approver and approver.startswith("person:")):
                 record(tool, tool_input, "ask", "blocked")
                 return HookResult.deny(f"stet: a person must approve and nobody did ({why})")
+            # The person said yes: check again (stopped, revoked, limits) and reserve the amount now.
+            try:
+                p = run([*args, f"--approved-by={approver}"])
+                data = json.loads(p.stdout)
+                problem = None if p.returncode in (ASK, ALLOW) else data.get("why") or f"exit {p.returncode}"
+                reservation = data.get("reservation")
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                problem = f"stet check failed: {e}"
+            if problem:
+                record(tool, tool_input, "ask", "blocked", reservation=reservation)
+                return HookResult.deny(f"stet: {problem}")
         runs = observe or decision == "allow" or (decision == "ask" and approver)
         if not runs:
             record(tool, tool_input, decision, "blocked")
             return HookResult.deny(f"stet: {why}")
         with lock:
-            pending[(tool, _sha(tool_input))].append((decision, approver))
+            pending[key(tool, tool_input)].append((decision, approver, reservation))
         # In observe mode the receipt keeps the real decision: verify shows what enforcing would stop.
         return HookResult.allow(f"stet{' (observe)' if observe and decision != 'allow' else ''}: {decision}: {why}")
 
     def after_tool(data) -> HookResult:
         tool, tool_input = data.tool_name, dict(data.tool_input or {})
         with lock:
-            q = pending.get((tool, _sha(tool_input)))
-            decision, approver = q.popleft() if q else ("deny", None)  # no check seen: report it as unchecked
-        record(tool, tool_input, decision, "error" if data.tool_error else "ok", approver, data.tool_output)
+            q = pending.get(key(tool, tool_input))
+            decision, approver, reservation = q.popleft() if q else ("deny", None, None)  # no check seen: report it as unchecked
+        record(tool, tool_input, decision, failed_outcome if data.tool_error else "ok", approver, data.tool_output, reservation)
         return HookResult.allow()
 
     return add_hook("before_tool", before_tool, matcher=matcher), add_hook("after_tool", after_tool, matcher=matcher)

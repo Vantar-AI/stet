@@ -5,7 +5,7 @@
 // The request: POST <https url>, body {"Nonce": base64(32-byte binding)}, header Authorization: Bearer <token> when
 // STET_INFERENCE_TOKEN is set (env only, never a flag, never printed), plus the operator's --header values.
 // The answer: {"AttestationDoc": base64(document)}. The document is checked by the adapter afterwards.
-import { assertPublicHost } from "./evidence";
+import { NotRead, proxyHint, readUrl } from "./net";
 import { parseStrictJson } from "./strict-json";
 
 export const FETCH_TIMEOUT_MS = 60_000;
@@ -33,8 +33,8 @@ export interface FetchInferenceOptions {
   token?: string; // from STET_INFERENCE_TOKEN
   headers?: string[]; // "Name: value"
   timeoutMs?: number;
-  /** Tests only: replaces the public-host check and fetch. */
-  checkHost?: (host: string, signal: AbortSignal) => Promise<void>;
+  /** Tests only: they replace the guarded read (net.ts). */
+  checkHost?: (host: string) => Promise<void>;
   fetchImpl?: typeof fetch;
 }
 
@@ -68,48 +68,24 @@ export async function fetchInferenceDocument(o: FetchInferenceOptions): Promise<
     if (!/^[\x21-\x7e]+$/.test(o.token)) throw new Error("STET_INFERENCE_TOKEN must be printable ASCII without spaces");
     headers.authorization = `Bearer ${o.token}`;
   }
-  const overall = AbortSignal.timeout(o.timeoutMs ?? FETCH_TIMEOUT_MS);
-  const where = `${url.origin}${url.pathname}`; // for messages: no query (it may carry a key), never the headers
-  await (o.checkHost ?? assertPublicHost)(url.hostname, overall);
-  let res: Response;
-  try {
-    res = await (o.fetchImpl ?? fetch)(url.toString(), { method: "POST", headers, body: JSON.stringify({ Nonce: o.binding.toString("base64") }), redirect: "error", signal: overall });
-  } catch (e) {
-    throw new Error(`cannot reach ${where} (${["TimeoutError", "AbortError"].includes((e as Error).name) ? "timeout" : e instanceof TypeError ? "connection error or redirect (redirects are not followed)" : `${(e as Error).message.slice(0, 200)}; redirects are not followed`})`); // a TypeError can quote a header value
-  }
   // The answer is JSON with the document in base64: 4 characters per 3 bytes, plus a little for the JSON around it.
-  const maxBody = Math.ceil(o.maxDocumentBytes / 3) * 4 + 4096;
-  if (!res.ok) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`POST ${where}: HTTP ${res.status}`);
-  }
-  const declared = Number(res.headers.get("content-length") ?? "NaN");
-  if (Number.isFinite(declared) && declared > maxBody) {
-    await res.body?.cancel().catch(() => {});
-    throw new Error(`${where} answers with ${declared} bytes: the adapter takes at most ${o.maxDocumentBytes} bytes of document`);
-  }
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error(`${where} sent no body`);
+  const max = Math.ceil(o.maxDocumentBytes / 3) * 4 + 4096;
+  const where = `${url.origin}${url.pathname}`; // for messages: no query (it may carry a key), never the headers
+  await o.checkHost?.(url.hostname);
+  let answer: Uint8Array;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBody) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`${where} sent more than ${maxBody} bytes: the adapter takes at most ${o.maxDocumentBytes} bytes of document`);
-      }
-      chunks.push(value);
-    }
+    answer = (await readUrl(url.toString(), { publicOnly: !o.fetchImpl, fetchImpl: o.fetchImpl, max, timeoutMs: o.timeoutMs ?? FETCH_TIMEOUT_MS, method: "POST", headers, body: JSON.stringify({ Nonce: o.binding.toString("base64") }) })).body;
   } catch (e) {
-    if ((e as Error).message.includes("adapter takes at most")) throw e;
-    throw new Error(`cannot read the answer of ${where} (timeout or connection error)`);
+    if (!(e instanceof NotRead)) throw e;
+    if (e.kind === "status") throw new Error(`POST ${where}: HTTP ${e.status}`);
+    if (e.kind === "too_large") throw new Error(`${where} sent more than ${max} bytes: the adapter takes at most ${o.maxDocumentBytes} bytes of document`);
+    if (e.kind === "refused") throw new Error(e.detail);
+    // Only the code of the error: its text can quote a header or the query.
+    throw new Error(`cannot reach ${where} (${/\((timeout|[A-Z][A-Z0-9_]+)\)/.exec(e.detail)?.[1] ?? "connection error"}; redirects are not followed)${proxyHint()}`);
   }
   let body: unknown;
   try {
-    body = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    body = parseStrictJson(new TextDecoder("utf-8", { fatal: true }).decode(answer));
   } catch (e) {
     throw new Error(`${where} did not answer with strict JSON: ${(e as Error).message.slice(0, 200)}`);
   }

@@ -2,8 +2,9 @@
 
 Tool guardrails for the [OpenAI Agents SDK](https://openai.github.io/openai-agents-python/guardrails/) in Python (`openai-agents`):
 
-- The tool input guardrail runs `stet act check`: the call runs only if the agent's mandate allows it. Over `human_approval_over` it calls your `approve` function before the tool runs. Without an approver, outside the mandate or over a limit it returns `ToolGuardrailFunctionOutput.reject_content(...)`: the tool does not run, the model gets the reason, and the attempt gets a `blocked` receipt. Tool arguments that are not a clean amount and currency are denied.
-- The tool output guardrail runs `stet act record`: a signed, hash-chained receipt with hashes of the arguments and the result, never the data. A tool that raises gets outcome `error`.
+- The tool input guardrail runs `stet act check`: the call runs only if the agent's mandate allows it. Over `human_approval_over` it calls your `approve` function before the tool runs. Without an approver, outside the mandate or over a limit it returns `ToolGuardrailFunctionOutput.reject_content(...)`: the tool does not run, the model gets the reason, and the attempt gets a `blocked` receipt. Tool arguments that are not a clean amount and currency are denied. Under a daily limit (`max_per_day`) the amount is reserved before the call and settled by its receipt (`--reserve`, needs stet 0.24 or newer).
+- The tool output guardrail runs `stet act record`: a signed, hash-chained receipt with hashes of the arguments and the result, never the data. A tool that raises gets outcome `unknown`, and its amount counts toward the daily limit until midnight UTC, because it may have done its work before; `failed_outcome="error"` does not count it (as up to 0.23). The same holds for `@function_tool(timeout=...)`: the SDK stopped waiting, but the tool may have done its work.
+- Do not use `timeout_behavior="raise_exception"` with this guard: the SDK then ends the run without the output guardrail, so the call gets no receipt. Under a daily limit its reserved amount still counts until midnight UTC, and the denial names the file of the reservation.
 
 ```python
 from agents import Agent, function_tool
@@ -15,7 +16,7 @@ def approve(tool, args, why):   # your approval step: Slack, a ticket, a console
 guard = StetGuard(agent="agent:acme.com/support-bot", mandate="mandate.json",
                   approve=approve, observe=True)   # watch first; observe=False enforces
 
-@function_tool(**guard.tool_options())   # tool_input_guardrails, tool_output_guardrails, failure_error_function
+@function_tool(**guard.tool_options())   # tool_input_guardrails, tool_output_guardrails, failure_error_function, timeout_error_function
 def issue_refund(order: str, amount: str, currency: str) -> str:
     ...
 
@@ -47,7 +48,7 @@ async def approve(action, args, why):
 
 ## Kill switch
 
-Set `STET_CERT` (or pass `cert=`) to the agent's certificate. Every check then also checks the certificate: revoked, expired or status unknown means deny. `stet act stop` (or `STET_STOP=1`) denies every call until `stet act resume`. Both deny in observe mode too.
+Set `STET_CERT` (or pass `cert=`) to the agent's certificate. Every check then also checks the certificate: revoked, expired or status unknown means deny. A self-declared certificate denies too, unless `STET_ALLOW_SELF_DECLARED=1` is set (since 0.24). `stet act stop` (or `STET_STOP=1`) denies every call until `stet act resume`. Both deny in observe mode too, and both are checked again after a person approved.
 
 ## Test
 

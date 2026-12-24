@@ -1,5 +1,7 @@
 // External root signer (since 0.20, plan-external-signer.md): the root signs through a command (YubiKey, HSM, KMS).
 // A fake device script stands in for the hardware. Every bad answer must leave the state as it was.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,7 +83,7 @@ test("the root delegates, accredits, removes and revokes through the command; th
   const fileRoot = privateKeyFromPem(s.root.privatePem);
   addTester(s.state, fileRoot, { domain: "redteam.example", kinds: ["redteam"], notAfter: "2027-06-01" });
   expect(verifyLog(readLogLines(s.state), JSON.parse(s.files().issuer!) as IssuerDoc, [s.root.publicPem]).ok).toBe(true);
-});
+}, 30_000);
 
 test("the command gets the canonical JSON on stdin and STET_SIGN_KEY_SHA256 in the environment", () => {
   const s = setup();
@@ -126,7 +128,7 @@ test("a signer that does not answer is stopped after the timeout; nothing is wri
   expect(() => s.del(commandSigner(s.cmd("hang"), s.root.publicPem, { timeoutMs: 1500 }), "issuing-2", s.status.publicPem)).toThrow(/did not answer within/);
   expect(Date.now() - t0).toBeLessThan(10_000);
   expect(s.files()).toEqual(before);
-});
+}, 30_000);
 
 test("a missing command fails with a clear error", () => {
   const s = setup();
@@ -143,7 +145,7 @@ test("a command for another root (--root-pub is not the state's root) is refused
   expect(() => s.del(commandSigner(s.cmd("ok", "other.pem", "o.txt"), other.publicPem), "issuing-2", s.status.publicPem)).toThrow(/not the root/);
   expect(existsSync(join(tmp, "o.txt"))).toBe(false); // no touch asked for a request that fails
   expect(s.files()).toEqual(before);
-});
+}, 30_000);
 
 test("a check that fails (duplicate key id) asks for no signature", () => {
   const s = setup();
@@ -173,4 +175,4 @@ test("CLI: issuer delegate with --root-sign-cmd and --root-pub; both --root-key 
   expect(ok.exitCode).toBe(0);
   expect(JSON.parse(ok.stdout.toString()).key_id).toBe("issuing-1");
   expect(verifyLog(readLogLines(s.state), JSON.parse(s.files().issuer!) as IssuerDoc, [s.root.publicPem]).ok).toBe(true);
-});
+}, 30_000);

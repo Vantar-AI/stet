@@ -1,0 +1,385 @@
+{
+  "note": "Delegation chain vectors (draft). Check each file at `now` against root_certificate with policy.json and the executor key gateway.pub.pem. TEST root: root.pub.pem.",
+  "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1",
+  "vectors": [
+    {
+      "file": "valid-1-link.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": true,
+      "codes": [],
+      "stage": "verify",
+      "narrowed": [
+        true
+      ],
+      "note": "One link: the root agent's receipt key signs, the audience is the gateway key."
+    },
+    {
+      "file": "valid-3-links.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": true,
+      "codes": [],
+      "stage": "verify",
+      "narrowed": [
+        true,
+        true,
+        true
+      ],
+      "note": "Three links. The second delegate holds a P-256 key and signs link 3 (ES256, low S)."
+    },
+    {
+      "file": "valid-literals.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": true,
+      "codes": [],
+      "stage": "verify",
+      "narrowed": [
+        true
+      ],
+      "note": "A one_of child under an email_domain parent (every literal passes the parent's rule), and a wildcard under a wildcard."
+    },
+    {
+      "file": "valid-equal-grant.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": true,
+      "codes": [],
+      "stage": "verify",
+      "narrowed": [
+        true,
+        false
+      ],
+      "note": "Link 2 hands on the same grant as link 1: allowed (the rule is subset, not strict subset), reported as narrowed false."
+    },
+    {
+      "file": "valid-ends-with-parent.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": true,
+      "codes": [],
+      "stage": "verify",
+      "narrowed": [
+        true,
+        true
+      ],
+      "note": "Link 2 ends at the same second as link 1: inside the parent's window."
+    },
+    {
+      "file": "bad-format-duplicate-key.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_format"
+      ],
+      "stage": "parse",
+      "note": "max_depth appears twice in the link. JSON.parse keeps the last one; a strict reader refuses the file."
+    },
+    {
+      "file": "bad-format-certificate-member.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_format"
+      ],
+      "stage": "parse",
+      "note": "The root certificate under the member name `certificate`: an older verifier would read the file as a certificate wrapper and ignore the links."
+    },
+    {
+      "file": "bad-format-unknown-field.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_format"
+      ],
+      "stage": "parse",
+      "note": "A grant with `counterparties` (a field a link cannot set), correctly signed."
+    },
+    {
+      "file": "bad-format-9-decimals.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_format"
+      ],
+      "stage": "parse",
+      "note": "A limit with 9 decimals, correctly signed."
+    },
+    {
+      "file": "bad-format-unlisted-limit.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_format"
+      ],
+      "stage": "parse",
+      "note": "A limit for an action the grant does not list, correctly signed."
+    },
+    {
+      "file": "too-long-4-links.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_too_long"
+      ],
+      "stage": "parse",
+      "note": "Four links: over the limit of 3."
+    },
+    {
+      "file": "root-invalid-unlogged-certificate.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_root_invalid"
+      ],
+      "stage": "root",
+      "note": "The file carries a certificate that the issuer signed but that is not in the public log: the certificate check fails, so no chain can hang on it. The link itself is signed for this certificate."
+    },
+    {
+      "file": "root-mismatch-other-certificate.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_root_mismatch"
+      ],
+      "stage": "verify",
+      "note": "The link was made for another certificate with the same serial (root.cert_sha256 differs from the certificate of the file)."
+    },
+    {
+      "file": "broken-chain-reordered.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_broken_chain"
+      ],
+      "stage": "verify",
+      "note": "Links 1 and 2 swapped."
+    },
+    {
+      "file": "broken-chain-dropped-link.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_broken_chain"
+      ],
+      "stage": "verify",
+      "note": "The middle link is left out."
+    },
+    {
+      "file": "bad-signature-gateway-key.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_signature"
+      ],
+      "stage": "verify",
+      "note": "Link 1 signed by the gateway key. The delegator's agent key (the root's receipt key) must sign."
+    },
+    {
+      "file": "bad-signature-wrong-delegate.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_bad_signature"
+      ],
+      "stage": "verify",
+      "note": "Link 2 signed by the root agent, not by the delegate key that link 1 names."
+    },
+    {
+      "file": "key-reuse-gateway-key.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_key_reuse"
+      ],
+      "stage": "verify",
+      "note": "The delegate key is the root's gateway key."
+    },
+    {
+      "file": "cross-operator.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_cross_operator"
+      ],
+      "stage": "verify",
+      "note": "The delegate id is in another domain than the root operator's."
+    },
+    {
+      "file": "delegate-id-other-agent.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "The delegate is named agent:acme.example/treasury, an id outside the delegator's name space (it could be another certified agent of the operator). A delegate id is the delegator's id, a dot and one label."
+    },
+    {
+      "file": "delegate-id-two-labels.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "Link 2 names buyer.s1.x.y below buyer.s1: two labels. One link adds exactly one label."
+    },
+    {
+      "file": "delegate-id-sibling.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_delegate_id"
+      ],
+      "stage": "verify",
+      "note": "Link 2 names buyer.s9, a name below the root agent and not below its own delegator buyer.s1."
+    },
+    {
+      "file": "audience-other-gateway.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_audience"
+      ],
+      "stage": "verify",
+      "note": "The link names another enforcement key than the root certificate's gateway key."
+    },
+    {
+      "file": "window-over-24h.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_window"
+      ],
+      "stage": "verify",
+      "note": "A window of 24 hours and 1 second."
+    },
+    {
+      "file": "window-1s-past-parent.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_window"
+      ],
+      "stage": "verify",
+      "note": "Link 2 ends 1 second after link 1."
+    },
+    {
+      "file": "expired.json",
+      "now": "2026-12-23T11:00:01Z",
+      "valid": false,
+      "codes": [
+        "delegation_expired"
+      ],
+      "stage": "verify",
+      "note": "A valid chain, checked 1 second after not_after: no grace."
+    },
+    {
+      "file": "not-yet-valid.json",
+      "now": "2026-12-23T09:58:59Z",
+      "valid": false,
+      "codes": [
+        "delegation_not_yet_valid"
+      ],
+      "stage": "verify",
+      "note": "A valid chain, checked 61 seconds before not_before (60 seconds are allowed)."
+    },
+    {
+      "file": "depth-equal-to-parent.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_depth"
+      ],
+      "stage": "verify",
+      "note": "Link 2 keeps max_depth 1, the value of link 1: it must be at most 0."
+    },
+    {
+      "file": "not-allowed-action.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_not_allowed"
+      ],
+      "stage": "verify",
+      "note": "export_data is in the root mandate but not in the delegation policy's actions."
+    },
+    {
+      "file": "widened-drops-limit.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "The child has no limit for refund; the root has one (no limit means no ceiling)."
+    },
+    {
+      "file": "widened-higher-limit.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "Link 2 raises max_per_action from 20.00 to 20.01: inside the root mandate, but over link 1."
+    },
+    {
+      "file": "widened-ask-under-deny.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "The child asks a person where the root denies (on_fail ask under deny)."
+    },
+    {
+      "file": "widened-apex-under-wildcard.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "acme.example under *.acme.example: a wildcard is subdomains only."
+    },
+    {
+      "file": "widened-drops-optional-argument.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "The child has no rule for subject, which the root checks when it is passed (optional). An enforcement point may let an argument without a rule pass, so leaving the rule out can widen."
+    },
+    {
+      "file": "widened-port.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "The root allows status.partner.example:8443; the child drops the port (port 443)."
+    },
+    {
+      "file": "widened-action-case.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_widened"
+      ],
+      "stage": "verify",
+      "note": "Refund is not refund: action names are compared as exact strings."
+    },
+    {
+      "file": "undecidable-rule-kinds.json",
+      "now": "2026-12-23T10:01:00Z",
+      "valid": false,
+      "codes": [
+        "delegation_undecidable"
+      ],
+      "stage": "verify",
+      "note": "A url_host child under an email_domain parent: the check does not decide it, so it is refused."
+    }
+  ]
+}

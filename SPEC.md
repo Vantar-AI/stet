@@ -23,6 +23,8 @@ stet:
   content_sha256: 9f2c…      # written by attest/sign: sha256 of the fact text that was checked
   source_sha256: 41ab…       # written by attest: sha256 of the source text (URL or file) at check time
   source_quote: "USD 49 per month"   # optional (--quote): text that must still be in the source
+  meta_sha256: 77d0…         # since 0.24, written by attest/sign when the fact has a `title` or `jsonld`: sha256 over both (see Public facts)
+  meta_signature: q1Zx…==    # since 0.24, written by sign --key: the same person's signature over meta_sha256
   signature: MEUC…==         # written by sign --key: the person's own Ed25519 signature (see "Who may sign")
 ---
 Pro plan: USD 49 per month.
@@ -37,15 +39,15 @@ A fact is **valid** on day D when all of these hold:
 3. `source` is set
 4. `expires` is set and `expires >= D`
 5. if `risk: high`, `checked_by` is a `person:`
-6. if `content_sha256` is set, it equals the sha256 of the fact text (line endings normalized to `\n`, outer whitespace trimmed). Editing the text after the check makes the fact invalid with reason `changed`. Frontmatter edits (tags, titles) do not.
+6. if `content_sha256` is set, it equals the sha256 of the fact text (line endings normalized to `\n`, outer whitespace trimmed). Editing the text after the check makes the fact invalid with reason `changed`. Frontmatter edits (tags, titles) do not; for `title` and `jsonld` see [Public facts](#public-facts-well-knownstetjson).
 7. if the folder has `.stet/people.yml` and the fact is `risk: high` with a `person:` in `checked_by`: `signature` verifies with that person's listed key (see [Who may sign](#who-may-sign)). Otherwise the reason is `bad_signer`.
 8. if `risk: high`, `content_sha256` is set. Otherwise the reason is `no_hash` (since 0.7).
-9. if the path matches `risk.high_paths` in `.stet/config.yml` (globs such as `pricing/**`), the fact says `risk: high`. Otherwise the reason is `risk_policy`. A hand edit to `risk: low` cannot remove the need for a person.
+9. if the path matches `risk.high_paths` in `.stet/config.yml` (globs such as `pricing/**`), the fact says `risk: high`. Otherwise the reason is `risk_policy`. The path is the real one on the disk and also the name the caller asked for: one match is enough (a link in `pricing/` to a file elsewhere). Globs tell upper and lower case apart. A hand edit to `risk: low` cannot remove the need for a person.
 10. if the signing policy is pinned (see [Pinned policy](#pinned-policy)), it is unchanged. Otherwise every fact in the folder is invalid with reason `policy_changed`.
 
 Everything else is invalid, with one reason: `no_cert`, `superseded`, `unconfirmed`, `no_source`, `no_expiry`, `expired`, `needs_sign`, `changed`, `bad_signer`, `no_hash`, `risk_policy`, `policy_changed`.
 
-Dates must be real calendar days (`2026-02-30` is not a date). Only a person can lower a fact from `high` to `low` risk (with `people.yml`: with their key); an agent gets `RISK_DOWNGRADE`.
+Dates must be real calendar days (`2026-02-30` is not a date). Only a person listed in `people.yml` can lower a fact from `high` to `low` risk, with their key; an agent gets `RISK_DOWNGRADE`, and a folder without `people.yml` `NEEDS_PEOPLE`. A `stet:` block that does not parse keeps its high risk.
 
 All dates are UTC days (`YYYY-MM-DD`). "Today" is the current UTC date, so every machine agrees on the day a fact expires.
 
@@ -93,11 +95,14 @@ people:
 
 `people.yml` lives in the folder, so someone who can write to the folder could delete it, and unsigned facts would count again. The pin stops that. It is the sha256 of `people.yml` plus `risk.high_paths`, kept **outside** the folder:
 
-- `stet person add` writes it, and `stet pin` writes it after a person reviewed a change. File: `$STET_STATE_DIR` (default `~/.local/state/stet`)`/pins/<folder id>.json`. The folder id is the hash of the folder's public key.
+- `stet person add` writes it (not while the policy is changed), and `stet pin` writes it after a person reviewed a change. File: `$STET_STATE_DIR` (default `~/.local/state/stet`)`/pins/<sha256 of the folder's real path>.json`, with the path and the key the folder had. Nothing in the folder can turn the pin off. (Up to 0.23 the file name was the hash of the folder's public key; these files still count and move at the first receipt.)
 - On a server or in CI, set `STET_POLICY_SHA256` (for example as a secret). It wins over the file.
 - When the policy differs from the pin, nothing is served (`policy_changed`) until a person runs `stet pin` again or restores the file.
+- When a pinned path has another folder key, or none (`key_changed`: the folder was deleted and made new, restored without `private.pem`, or its keys were replaced), nothing is served and no new key is made. Put the old key files back, or run `stet pin --root <folder>`: it makes a missing key and pins the folder as it is.
+- A moved folder keeps its pin. A copy with `private.pem` has the pin of the first folder. A clone without `private.pem` gets a new key and must still match the pin, but it counts as not pinned until a person runs `stet pin` there: anyone can copy a public key.
+- In CI, use one `STET_STATE_DIR` per job (for example `$RUNNER_TEMP/stet-state`): a kept state folder with a new checkout at the same path counts as another folder key.
 
-Without a pin and without the variable, nothing changes (as before 0.7).
+Without a pin and without the variable, nothing is enforced. `stet check`, `stet report`, `stet mcp` and `stet gateway` warn (`unpinned`) when the folder has a `people.yml` or `require_signature: true`. Set `STET_REQUIRE_PIN=1` outside the folder to serve nothing without a pin.
 
 ## Receipts
 
@@ -141,7 +146,7 @@ stet fetch acme.com                               # GET https://acme.com/.well-k
 
 The document carries `valid_until` (the earliest expiry): publish again before that day.
 
-`stet fetch` accepts a domain, the `stet.json` URL, or any page of the site: it follows `rel="stet-facts"` from the HTML or the `Link` header, same origin only.
+`stet fetch` accepts a domain, the `stet.json` URL, or any page of the site: it follows `rel="stet-facts"` from the HTML or the `Link` header, same origin only. Since 0.24 only `/.well-known/stet.json` speaks for a host, also as the goal of that link, because other paths can belong to other people (a user's page, an upload). A document at another path (a project page such as `user.github.io/project/`) is read only with the publisher's key: `stet fetch <url> --key <pem>`; it sets no pin.
 
 Site builds read values from checked facts with `stet value <subject>`: it prints the value of the one valid fact with that subject and exits 1 when there is none or a conflict. Then the page, the docs and the agents all show the same checked value.
 
@@ -149,9 +154,24 @@ People in published certificates: by default (`publish.people: pseudonym`) `chec
 
 `stet fetch` accepts the document only when the signature is valid, every `sha256` matches its `content`, and `origin` equals the host it was fetched from. Then it applies the validity rule again for today, so a fact that expired after publishing is withheld. Trust in the key comes from serving it over HTTPS on the company's own domain. Pin a key with `--key public.pem`. Without `--key`, Stet keeps the first key seen per origin (`known-origins.json` in the state folder, like SSH `known_hosts`) and refuses a different key later (`key_changed`) until `--accept-new-key`.
 
-Fetch limits (since 0.7): https only (plain http only for localhost), at most 2 MB, no redirects. Through MCP, where the agent picks the target, addresses that resolve to loopback, private, link-local or cloud metadata ranges are refused.
+Since 0.24 Stet also keeps the `published` of the last 16 documents per origin and key, each with the time when it saw that document first (`origins-seen.json` in the state folder). A document is refused (`rollback`) when a newer one was first seen more than 24 hours ago. Before that it is served with the warning `older_copy`, because a cache may keep the old one for a day. A machine that never saw the newer document cannot know. A `published` more than 5 minutes in the future (`future_published`) or without the form of an ISO UTC time (`bad_published`) is refused and not kept. A document past its `valid_until` is served with the warning `past_valid_until`: each fact in it is still checked on its own.
 
-A source that is not an `https://` URL (a file path, an internal wiki) is published as `internal`, without its quote.
+Size (since 0.24): at most 2,000 facts, each with a path of at most 1,024 characters (`too_many_facts`, `bad_fact`); `stet publish` refuses more. The answer names at most 20 problems. The receipt of a document that does not verify holds only its URL, its hash and the first problem; when the receipt of a good one does not fit into one line (1 MB), nothing is served.
+
+Fetch limits (since 0.7): https only (plain http only for localhost), at most 2 MB, no redirects. Through MCP, where the agent picks the target, only public addresses are read; loopback, private, link-local and cloud metadata ranges are refused, since 0.24 also the addresses of the machine itself and of its network, and the connection goes to the address that was checked. The answer to the agent does not say why an address was not read.
+
+Sources in published certificates (since 0.24): the address goes out only for an `https://` page of the origin, of `www.<origin>`, or of a host listed in `publish.sources` in `.stet/config.yml` (exact names, such as `[docs.example.com]`), without user name, query and fragment. When a user name or a query was cut off, `source_quote` and `source_sha256` stay home. Every other source (another company's page, a file path, an internal wiki) is published as `internal`, without its quote and hash. `stet publish` prints each address that it gives out. No reader needs them to judge a fact. Before 0.24 every `https://` address went out as it was.
+
+Title and `jsonld` (since 0.24): they stand in the frontmatter, outside `content_sha256`. `stet attest` and `stet sign` store `meta_sha256`, the sha256 of the canonical JSON of `{ jsonld, title }` (what is there). `stet sign --key` also stores `meta_signature`: the person's Ed25519 signature over the canonical JSON of `{ v: 1, type: "stet-sign-meta", file, meta_sha256, signature }`. Neither field changes the validity of the fact, and a Stet before 0.24 ignores them. They stay in the folder.
+
+| Title or `jsonld` | The fact is published |
+|---|---|
+| as they were checked (high risk with `people.yml`: and signed) | with them |
+| changed after the check, or the signature does not fit | without them |
+| no `meta_sha256` (checked before 0.24, or added later), high risk | without them |
+| the same, low risk | with them, and a warning |
+
+`stet publish` names each such fact under `meta`, with the command that repairs it (`stet sign` or `stet attest`). `stet sign` shows the title and the `jsonld` before it signs them, with a warning when they are not what the last check covers.
 
 ## Keeping certificates fresh
 
@@ -162,10 +182,26 @@ A certificate needs a new check when one of these happens. Stet notices each one
 | Time | `expires` passes; `EXPIRING` 7 days before | `stet renew` queue, `stet brief` |
 | Read | an invalid fact is requested | withheld, with `reason` and the exact `next` step |
 | Edit | `content_sha256` no longer matches the text | `CHANGED`, reason `changed` |
-| Source change | `stet sources` re-reads URL/file sources: `source_quote` missing, or `source_sha256` differs | `quote_missing` / `changed`; `stet renew --sources` puts them first |
+| Source change | `stet sources` re-reads the sources it may read (below): `source_quote` missing, or `source_sha256` differs | `quote_missing` / `changed`; `stet renew --sources` puts them first |
 | High risk | a person has not signed | `NEEDS_SIGN`, `stet report` lists owner and command |
 
 For web pages, prefer `--quote`: the hash of a whole page changes with every unrelated edit, the quote only when the fact does. Source text = HTML without scripts, styles and tags, whitespace collapsed.
+
+Which sources Stet reads (since 0.24; before, every file and every address):
+
+| Who names the source | Files | Web pages |
+|---|---|---|
+| a person: `stet attest --source` | every file the person can read | every address |
+| a fact: `stet sources`, `stet renew --sources` | inside the fact folder | public addresses; the rest, and a name that does not resolve, is `not_read` |
+| the same with `--local-sources` (only for a folder whose writers you trust) | every file | every address |
+| an agent: `stet_attest` over MCP | the fact files of the folder | public addresses |
+
+- A page may have 5 MB, a source file 50 MB.
+- Over MCP a source that is not read gives one answer, whatever the reason is. The attest goes on with a note and without a fingerprint; with a `quote` it is refused, because nobody checked the quote.
+- A fact file over 2 MB is not read as a fact: `UNREADABLE` in `stet check`, `unreadable` under `withheld` in a search. The other files go on.
+- At the command line a source that cannot be read (too large, HTTP error) gives a note. The fingerprint of the same source stays; for a new source there is none, and `stet sources` says why.
+- The machine's own addresses are not public here, also when they are global ones (IPv6, a server in a data centre): a service on such an address can be meant for this machine only. So Stet on the server that serves your website does not read that website over MCP, in `stet sources` or as evidence. A person reads it at the command line: `stet attest --source <url>`, `stet sources --local-sources`, `stet fetch <domain>`; evidence comes from files (`--evidence <dir>`, `--evidence-keys <file>`). Or run Stet on another machine. The same goes for public hosts of other people in the subnet that a provider put your server in, or in a shared /64: refused over MCP, not limited for `stet attest` at the command line and with `--local-sources`.
+- "Public" is judged for every address that the name has, and Stet connects to the address that it judged. Node uses no proxy for these reads, and Bun asks the proxy of the environment for the IP address. On a machine that reaches the web only through a proxy, such a read fails and the message names the proxy variable. On Bun, `https` on another port than 443 is refused for these reads.
 
 `stet init` writes `.stet/AGENT_RULES.md` (with `--agents-file`, also into your `AGENTS.md` or `CLAUDE.md`), so any agent knows the workflow.
 
@@ -175,6 +211,7 @@ For web pages, prefer `--quote`: the hash of a whole page changes with every unr
 |---|---|---|
 | NO_CERT | info (error with `--strict`) | nobody has checked this fact |
 | BAD_FRONTMATTER / BAD_CERT | error | YAML or certificate does not parse |
+| UNREADABLE | error | the file changed twice while Stet opened it: its certificate is unknown |
 | EXPIRED / NO_EXPIRY / NO_SOURCE | error | cannot be trusted |
 | NEEDS_SIGN | error | high risk, no person signed |
 | CONFLICT | error | same `subject`, different `value`, both valid |
@@ -184,5 +221,7 @@ For web pages, prefer `--quote`: the hash of a whole page changes with every unr
 | CHANGED | error | the text changed after it was checked (`content_sha256`) |
 | STALE_MARKER | warn | text says SUPERSEDED/OUTDATED/DEPRECATED but the certificate is valid |
 | UNKEYED_SIGN | warn | a high-risk fact signed by a `person:` while the folder has no `.stet/people.yml` (`stet sign --unkeyed`) |
+| BAD_NAME | warn | the file name has control or invisible characters, such as a line break |
+| UNPINNED | warn | the folder has a `people.yml` or `require_signature: true`, but nobody pinned the policy on this machine |
 | NO_FACTS | warn | no Markdown file in the folder |
 | NONE_VALID | warn | facts exist, but none has a valid certificate |

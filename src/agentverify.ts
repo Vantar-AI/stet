@@ -2,9 +2,12 @@
 import { applyDisclosures, isPresentation, unwrapCertificate } from "./disclose";
 import { existsSync, readFileSync } from "node:fs";
 import type { RequesterView } from "./act";
-import { AGENT_ID_RE, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
-import { logHeadProblem, SERIAL_RE, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
-import { PATHS, readRegistryFile, type RegistryIndex, type WbaKeyDoc } from "./registry";
+import { AGENT_ID_RE, isLookup, supersededSerials, verifyCert, type AgentCert, type CertCheck, type VerifyOptions } from "./agentcert";
+import { isStopped, logHeadProblem, logKeyStops, revokeLineCounts, SERIAL_RE, STALE_GRACE_MS, testerAccredited, verifyLog, type IssuerDoc, type LogEntry, type RevocationList, verifyRevocations } from "./issuer";
+import { readText, type Net } from "./net";
+import { chosenRegistry, getText, isUrl, namedRegistry, parseJson, PATHS, readRegistryFile, type RegistryIndex, type WbaKeyDoc } from "./registry";
+import { said, say } from "./show";
+import { recall, recallAlone, remember, type Recall } from "./seen";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey, KEYID_RE } from "./wba";
 import { judgeEvidence, resolveEvidence } from "./evidence";
@@ -40,6 +43,11 @@ export interface AgentVerifyOptions {
   evidenceDeadlineMs?: number; // all evidence fetches together; default 20 s
   forCerts?: string[]; // since 0.15: certificate files of requesters (on_behalf_of in the receipts)
   noFiles?: boolean; // web verifier: the target is never a local file (there is no file system)
+  staleGraceMs?: number; // how long past next_update a list from the registry still counts; default 24 hours
+  forAgent?: boolean; // MCP: an agent chose the target. A host that is not the chosen registry is read only when it is public, and a failure has one text (net.ts)
+  net?: Net; // tests
+  reads?: Map<string, Promise<string | undefined>>; // the registry files of this run: each is read once
+  readFile?: (path: string) => string; // MCP: how a file is read (only inside the fact folder); throws for any other
 }
 
 /**
@@ -47,42 +55,56 @@ export interface AgentVerifyOptions {
  * and issuer are trusted counts; a self-declared one or one that hides fields is left out with a warning, so the
  * receipts that need it get requester_not_allowed or requester_unsigned (fail closed). Revocation: a certificate
  * revoked for key_compromise (or for an unknown reason) makes every request signed at or after revoked_at not count;
- * other reasons give a warning. Expiry: a request after `expires` does not count (act.ts).
+ * for other reasons the signatures still count, with a warning. Its mandate counts for no call after a revocation or
+ * a renewal (since 0.24; give the new certificate too). Expiry: a request after `expires` does not count (act.ts).
  */
-function requesterViews(files: string[] | undefined, roots: TrustRoots, docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] }, warnings: string[]): Map<string, RequesterView> | undefined {
+function requesterViews(o: AgentVerifyOptions, roots: TrustRoots, docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] }, warnings: string[], mem: Recall, staleGraceMs: number | undefined): Map<string, RequesterView> | undefined {
+  const files = o.forCerts;
   if (!files?.length) return undefined;
   const out = new Map<string, RequesterView>();
+  const stops = logKeyStops(docs.log, docs.issuer, roots.roots, mem.seen?.keyLines);
   // A revocation list that is missing or does not verify is not available: a signed request then cannot be trusted
   // (requester_status_unknown, review N-3). Offline: pass --revoked <file> (and --log <file>) from the registry.
-  const listCheck = docs.revoked ? verifyRevocations(docs.revoked, docs.issuer, roots.roots) : { ok: false, why: "no revocation list" };
+  const listCheck = docs.revoked ? verifyRevocations(docs.revoked, docs.issuer, roots.roots, stops) : { ok: false, why: "no revocation list" };
   // Since 0.20: a list whose log_head the served log does not reach is not current either (review S-002).
   const head = listCheck.ok ? logHeadProblem(docs.revoked, docs.log) : undefined;
-  const statusUnknown = !listCheck.ok ? `the revocation list is not available (${listCheck.why ?? "invalid"}): pass --revoked <file> or a registry` : head ? `the revocation list does not match the log (${head})` : undefined;
-  const logEntries = docs.log ? verifyLog(docs.log, docs.issuer, roots.roots) : undefined;
+  const statusUnknown = !listCheck.ok ? `the revocation list is not available (${listCheck.why ?? "invalid"}): pass --revoked <file> or a registry` : head ? `the revocation list does not match the log (${head})` : !docs.log ? "the issuance log is not available, so a revocation or a renewal may be missing: pass --log <file> or a registry" : mem.fork?.exact();
+  const logEntries = docs.log ? verifyLog(docs.log, docs.issuer, roots.roots, mem.seen?.keyLines, docs.revoked) : undefined;
   for (const f of files) {
     let c: AgentCert;
     try {
-      c = unwrap(JSON.parse(readFile(f)));
+      c = unwrap(readJsonFile(o, f));
     } catch (e) {
       warnings.push(`--for-cert ${f}: ${(e as Error).message}`);
       continue;
     }
-    const v = verifyCert(c, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log });
-    const bad = v.reasons.filter((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
+    const v = verifyCert(c, { roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, seen: mem.seen, staleGraceMs });
+    // Since 0.24 the same age limit and the same memory as for the certificate itself.
+    const late = v.reasons.includes("status_stale") ? v.details.find((d) => d.startsWith("status_stale:")) : undefined;
+    const unknown = statusUnknown ?? late;
+    const bad = v.reasons.filter((x) => ["bad_format", "bad_signature", "untrusted_issuer", "not_in_log", "mandate_bad_signature"].includes(x));
     const sd = (c as unknown as { _sd?: unknown })._sd;
     if (bad.length) warnings.push(`--for-cert ${f}: not used (${bad.join(", ")})`);
     else if (c.level === "self_declared") warnings.push(`--for-cert ${f}: not used (self-declared: anyone can make one)`);
     else if (Array.isArray(sd) && sd.length) warnings.push(`--for-cert ${f}: not used (it hides fields, so its mandate cannot be checked)`);
     else {
-      const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires, ...(statusUnknown ? { status_unknown: statusUnknown } : {}) };
+      const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires, from: c.issued, ...(unknown ? { status_unknown: unknown } : {}) };
       if (v.reasons.includes("revoked")) {
         const hit = listCheck.ok ? docs.revoked?.entries?.find((e) => e.serial === c.serial) : undefined;
-        const inLog = logEntries?.ok ? logEntries.entries.find((e) => e.event === "revoke" && e.serial === c.serial) : undefined;
-        const reason = hit?.reason ?? inLog?.reason;
-        const at = hit?.revoked_at ?? inLog?.ts;
+        const inLog = logEntries?.ok ? logEntries.entries.find((e) => e.serial === c.serial && revokeLineCounts(e, docs.issuer, c.issuer.key_id)) : undefined;
+        const before = hit || inLog ? undefined : mem.seen?.revoked(c.serial, c.issuer.key_id, (id) => isStopped(id, docs.issuer, stops));
+        const reason = hit?.reason ?? inLog?.reason ?? before?.reason;
+        const at = hit?.revoked_at ?? inLog?.ts ?? before?.at;
+        view.ended = { at, why: `revoked${reason ? ` (${reason})` : ""}` };
         if (reason === undefined || reason === "key_compromise") view.revoked = { at };
         else warnings.push(`--for-cert ${f}: revoked (${reason}${at ? ` at ${at}` : ""}); its signatures still count, the key was not reported compromised`);
       }
+      // Since 0.24: a renewed certificate keeps its key, so a signature still counts, but its mandate ends there.
+      const renewed = logEntries?.entries.find((e) => supersededSerials([e], docs.issuer, (s) => (s === c.serial ? c.issuer.key_id : undefined)).has(c.serial));
+      if (renewed && (!view.ended || (view.ended.at !== undefined && Date.parse(renewed.ts) < Date.parse(view.ended.at)))) view.ended = { at: renewed.ts, why: `renewed as ${renewed.serial}` };
+      if (!logEntries?.ok) warnings.push(`--for-cert ${f}: the log is not available, so it is not known if the certificate was renewed: pass --log <file>`);
+      const other = out.get(c.agent.id);
+      if (other) view.earlier = [other, ...(other.earlier ?? [])];
       out.set(c.agent.id, view);
     }
   }
@@ -106,42 +128,50 @@ function unwrapPresentation(v: unknown): { cert: AgentCert; disclosures?: string
 // Since 0.24: only the known wrappers (disclose.ts unwrapCertificate), never any object with a `certificate` member.
 const unwrap = unwrapCertificate;
 
-async function getJson<T>(url: string): Promise<T> {
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(10_000) });
-  } catch (e) {
-    throw new Error(`cannot reach ${url} (${(e as Error).name === "TimeoutError" ? "timeout" : (e as Error).message})`);
-  }
-  if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
-  return (await res.json()) as T;
+/** A document at an address outside the registry: the target, a domain's list, a key directory. */
+async function getJson<T>(url: string, o: AgentVerifyOptions): Promise<T> {
+  const headers = { accept: "application/json" };
+  const text = o.forAgent ? await readText(url, { publicOnly: true, max: 1 << 20, headers, net: o.net }) : await getText(url, undefined, headers);
+  if (text === undefined) throw new Error(`GET ${url}: HTTP 404`);
+  return parseJson<T>(text, url);
 }
 
-async function registryJson<T>(registry: string, rel: string): Promise<T | undefined> {
-  const text = await readRegistryFile(registry, rel);
+/** One run reads each registry file once: two parties or a list of certificates are judged by the same state. */
+const oneRun = (o: AgentVerifyOptions): AgentVerifyOptions => (o.reads ? o : { ...o, reads: new Map() });
+function registryText(o: AgentVerifyOptions, registry: string, rel: string): Promise<string | undefined> {
+  const at = `${registry} ${rel}`;
+  const text = o.reads?.get(at) ?? readRegistryFile(registry, rel);
+  o.reads?.set(at, text);
+  return text;
+}
+
+async function registryJson<T>(o: AgentVerifyOptions, registry: string, rel: string): Promise<T | undefined> {
+  const text = await registryText(o, registry, rel);
   if (text === undefined) return undefined;
-  return JSON.parse(text) as T;
+  return parseJson<T>(text, `${registry}/${rel}`);
 }
 
 function needRegistry(o: AgentVerifyOptions): string {
-  const r = o.registry ?? process.env.STET_REGISTRY ?? (o.offline ? undefined : DEFAULT_REGISTRY);
+  const r = o.registry || process.env.STET_REGISTRY || (o.offline ? undefined : chosenRegistry());
   if (!r) throw new Error("no registry: pass --registry <url> or set STET_REGISTRY");
-  if (o.offline && /^https?:\/\//.test(r)) throw new Error("--offline cannot use a registry URL");
+  if (o.offline && isUrl(r)) throw new Error("--offline cannot use a registry URL");
   return r;
 }
 
-const readFile = (p: string) => {
+const fromDisk = (p: string) => {
   if (!existsSync(p)) throw new Error(`no such file: ${p}`);
   return readFileSync(p, "utf8");
 };
+const reader = (o: AgentVerifyOptions) => o.readFile ?? fromDisk;
+const readJsonFile = <T>(o: AgentVerifyOptions, p: string): T => parseJson<T>(reader(o)(p), p);
 
 /** Domain proof: the serials the operator domain lists. undefined (with a warning) when it cannot be read. */
 async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: string[]): Promise<string[] | undefined> {
   if (o.offline) return undefined;
   try {
-    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain));
+    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain), o);
     if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error("not a stet-agent-list");
-    return list.agents.map((a) => a.serial);
+    return list.agents.map((a) => a?.serial);
   } catch (e) {
     warnings.push(`domain not checked: ${(e as Error).message}`);
     return undefined;
@@ -170,6 +200,7 @@ interface EvidenceCtx {
  * Tester statements (EVIDENCE.md): read each one the certificate lists (local folder, else the operator's
  * .well-known), check it with the tester's published key. Only statements by accredited testers count for audited.
  * Runs only for a certificate whose signature and issuer are trusted, so a forged file makes no fetches (review F-6).
+ * Anyone can write a self-declared certificate: it makes no fetches either (since 0.24), only local statements count.
  */
 async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, ctx: EvidenceCtx): Promise<CertCheck> {
   if (!cert.evidence && cert.level !== "audited") return r;
@@ -177,7 +208,12 @@ async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions
     if (cert.evidence?.length) r.warnings.push("evidence not checked: the certificate itself is not trusted");
     return r;
   }
-  const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl, deadlineMs: o.evidenceDeadlineMs });
+  const selfDeclared = cert.level === "self_declared";
+  if (selfDeclared && !o.evidenceDir) {
+    r.warnings.push("evidence not read: the certificate is self-declared, so its addresses are not asked (--evidence <dir> for statements you have)");
+    return r;
+  }
+  const resolved = await resolveEvidence(cert.evidence ?? [], cert.operator.domain, { offline: o.offline || selfDeclared, dir: o.evidenceDir, keysFiles: o.evidenceKeysFiles, statementUrl: o.evidenceUrl, keysUrl: o.evidenceKeysUrl, deadlineMs: o.evidenceDeadlineMs, forAgent: o.forAgent });
   const on = o.on ?? today();
   const accredited = cert.level === "self_declared" ? undefined : (d: string, k: string) => testerAccredited(ctx.issuer, roots.roots, d, k, on, ctx.logEntries);
   const v = judgeEvidence(cert, resolved, on, accredited);
@@ -192,6 +228,19 @@ async function withEvidence(r: CertCheck, cert: AgentCert, o: AgentVerifyOptions
     r.status = "invalid";
     r.label = null;
   }
+  return r;
+}
+
+/** Since 0.24: a lookup answers with the certificate that was asked for, else it fails (the kill switch does the same). */
+function expectCert(r: CertCheck, asked: string, cert: AgentCert, want: { serial?: string; agent?: string }): CertCheck {
+  if ((want.serial === undefined || cert?.serial === want.serial) && (want.agent === undefined || cert?.agent?.id === want.agent)) return r;
+  if (!r.reasons.includes("cert_mismatch")) r.reasons.push("cert_mismatch");
+  r.details.push(`cert_mismatch: asked for ${asked}, got the certificate ${String(cert?.serial)} for ${String(cert?.agent?.id)}`);
+  r.valid = false;
+  r.status = "invalid";
+  r.label = null;
+  delete r.attested;
+  delete r.inference_attested;
   return r;
 }
 
@@ -237,26 +286,41 @@ function normUrl(u: string): string {
 /** Format, signature or issuer failed: nothing in the certificate may be trusted, not even its URLs. */
 const untrusted = (r: CertCheck) => r.reasons.some((x) => x === "bad_format" || x === "bad_signature" || x === "untrusted_issuer");
 
+/** A list from the registry must not be long out of date. One from a file, or offline, was given on purpose: a warning. */
+const graceOf = (o: AgentVerifyOptions): number | undefined => (!o.offline && !o.revokedFile ? (o.staleGraceMs ?? STALE_GRACE_MS) : undefined);
+/** All three files come from the registry now, none was given by hand. */
+const isCurrent = (o: AgentVerifyOptions, registry: string | undefined): boolean => !!registry && !o.offline && !o.issuerFile && !o.revokedFile && !o.logFile;
+
+/** What this machine saw at this registry before (seen.ts). Never in the browser, which has no state folder. */
+function memoryOf(o: AgentVerifyOptions, roots: TrustRoots, registry: string | undefined, docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] }, now: Date, warnings: string[]): Recall {
+  if (o.noFiles) return {};
+  const at = registry ?? (o.registry || process.env.STET_REGISTRY || DEFAULT_REGISTRY);
+  const mem = !docs.issuer ? recallAlone(at, roots.roots, now) : recall(at, docs, now, () => verifyLog(docs.log ?? [], docs.issuer, roots.roots, undefined, docs.revoked).ok, isCurrent(o, registry));
+  if (mem.bad) warnings.push(`rollback not checked: ${mem.bad}`);
+  if (mem.older) warnings.push(`status_rollback: ${mem.older}`);
+  return mem;
+}
+
 async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: TrustRoots, known: { registry?: string; domainSerials?: string[]; disclosures?: string[] }, ctx: EvidenceCtx = {}): Promise<CertCheck> {
   const warnings: string[] = [];
-  const receipts = o.receiptsFile ? readFile(o.receiptsFile).split("\n").filter(Boolean) : undefined;
+  const receipts = o.receiptsFile ? reader(o)(o.receiptsFile).split("\n").filter(Boolean) : undefined;
   const mandate = receipts ? mandateView(cert, known.disclosures) : undefined;
   if (cert?.level === "self_declared") {
     // The requesters' certificates need the issuer document (a file, or the registry when one is named).
     let requesters: Map<string, RequesterView> | undefined;
     if (receipts && o.forCerts?.length) {
       const docs: { issuer?: IssuerDoc; revoked?: RevocationList; log?: string[] } = {};
+      const reg0 = o.registry || process.env.STET_REGISTRY;
+      const reg = reg0 && !(o.offline && isUrl(reg0)) ? reg0 : undefined;
       try {
-        const reg0 = o.registry ?? process.env.STET_REGISTRY;
-        const reg = reg0 && !(o.offline && /^https?:\/\//.test(reg0)) ? reg0 : undefined;
-        docs.issuer = o.issuerFile ? JSON.parse(readFile(o.issuerFile)) : reg ? await registryJson<IssuerDoc>(reg, PATHS.issuer) : undefined;
-        docs.revoked = o.revokedFile ? JSON.parse(readFile(o.revokedFile)) : reg ? await registryJson<RevocationList>(reg, PATHS.revoked) : undefined;
-        const logText = o.logFile ? readFile(o.logFile) : reg ? await readRegistryFile(reg, PATHS.log) : undefined;
+        docs.issuer = o.issuerFile ? readJsonFile<IssuerDoc>(o, o.issuerFile) : reg ? await registryJson<IssuerDoc>(o, reg, PATHS.issuer) : undefined;
+        docs.revoked = o.revokedFile ? readJsonFile<RevocationList>(o, o.revokedFile) : reg ? await registryJson<RevocationList>(o, reg, PATHS.revoked) : undefined;
+        const logText = o.logFile ? reader(o)(o.logFile) : reg ? await registryText(o, reg, PATHS.log) : undefined;
         docs.log = logText === undefined ? undefined : logText.split("\n").filter(Boolean);
       } catch (e) {
         warnings.push(`registry not fully read for --for-cert: ${(e as Error).message}`);
       }
-      requesters = requesterViews(o.forCerts, roots, docs, warnings);
+      requesters = requesterViews(o, roots, docs, warnings, memoryOf(o, roots, reg, docs, new Date(), warnings), graceOf(o));
     }
     const r = verifyCert(cert, { roots: roots.roots, rootsSource: roots.source, receipts, on: o.on, mandate, requesters, act: o.act });
     r.warnings.push(...warnings);
@@ -264,35 +328,39 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   }
 
   // Where the issuer document, revocation list and log come from. Trust comes from the pinned roots, not from the location.
-  let registry = known.registry ?? o.registry ?? process.env.STET_REGISTRY;
+  let registry = known.registry || o.registry || process.env.STET_REGISTRY || undefined;
   // The registry named in the certificate is used on its own only when it is the public Stet registry. A forged
   // file could name any host, and reading it happens before any trust check (web verifier review S-004).
   // Without a status_uri (or with a non-https one) no registry is read, so the result is status_unchecked (fails closed).
   let namedElsewhere = false;
-  if (!registry && !o.offline && typeof cert?.status_uri === "string" && /^https:\/\/[^/]+\/.*v1\/agents\//.test(cert.status_uri)) {
-    const named = cert.status_uri.split("/v1/agents/")[0]!;
+  const named = namedRegistry(cert?.status_uri);
+  if (!registry && !o.offline && named) {
     registry = DEFAULT_REGISTRY;
     if (normUrl(named) !== normUrl(DEFAULT_REGISTRY)) {
       namedElsewhere = true;
       warnings.push(`the certificate names the registry ${named}; it is not read unless you pass --registry ${named} (or set STET_REGISTRY)`);
     }
   }
-  if (o.offline && registry && /^https?:\/\//.test(registry)) registry = undefined;
+  if (o.offline && registry && isUrl(registry)) registry = undefined;
 
   let issuer: IssuerDoc | undefined;
   let revoked: RevocationList | undefined;
   let log: string[] | undefined;
   try {
-    issuer = o.issuerFile ? JSON.parse(readFile(o.issuerFile)) : registry ? await registryJson<IssuerDoc>(registry, PATHS.issuer) : undefined;
-    revoked = o.revokedFile ? JSON.parse(readFile(o.revokedFile)) : registry ? await registryJson<RevocationList>(registry, PATHS.revoked) : undefined;
-    const logText = o.logFile ? readFile(o.logFile) : registry ? await readRegistryFile(registry, PATHS.log) : undefined;
+    issuer = o.issuerFile ? readJsonFile<IssuerDoc>(o, o.issuerFile) : registry ? await registryJson<IssuerDoc>(o, registry, PATHS.issuer) : undefined;
+    revoked = o.revokedFile ? readJsonFile<RevocationList>(o, o.revokedFile) : registry ? await registryJson<RevocationList>(o, registry, PATHS.revoked) : undefined;
+    const logText = o.logFile ? reader(o)(o.logFile) : registry ? await registryText(o, registry, PATHS.log) : undefined;
     log = logText === undefined ? undefined : logText.split("\n").filter(Boolean);
   } catch (e) {
     warnings.push(`registry not fully read: ${(e as Error).message}`);
   }
   if (!issuer) warnings.push(registry ? `no issuer document at ${registry}` : "no registry and no --issuer file: the issuer cannot be checked");
-  const requesters = receipts ? requesterViews(o.forCerts, roots, { issuer, revoked, log }, warnings) : undefined;
-  const base: VerifyOptions = { roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, receipts, on: o.on, mandate, requesters };
+  const now = new Date();
+  const current = isCurrent(o, registry);
+  const mem = memoryOf(o, roots, registry, { issuer, revoked, log }, now, warnings);
+  const staleGraceMs = graceOf(o);
+  const requesters = receipts ? requesterViews(o, roots, { issuer, revoked, log }, warnings, mem, staleGraceMs) : undefined;
+  const base: VerifyOptions = { seen: mem.seen, roots: roots.roots, rootsSource: roots.source, issuer, revoked, log, receipts, on: o.on, mandate, requesters, staleGraceMs };
   // Fetch the operator's domain list only for a certificate whose format, signature and issuer hold. A forged
   // document must not make the verifier fetch URLs it names (web verifier review R-002; evidence does the same).
   let ds = known.domainSerials;
@@ -304,8 +372,20 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
   const r = verifyCert(cert, { ...base, domainSerials: ds, act: o.act });
   ctx.issuer = issuer;
   if (log) {
-    const l = verifyLog(log, issuer, roots.roots);
+    const l = verifyLog(log, issuer, roots.roots, undefined, revoked);
     if (l.ok) ctx.logEntries = l.entries;
+    if (mem.fork) {
+      r.reasons.push("status_rollback");
+      const x = say`status_rollback: ${mem.fork}`;
+      r.details.push(x.exact());
+      Object.assign(r, said("details", x), { details: r.details });
+      r.valid = false;
+      r.status = "invalid";
+      r.label = null;
+    } else if (current && !o.noFiles && issuer && revoked && l.ok && verifyRevocations(revoked, issuer, roots.roots, l.stops).ok && logHeadProblem(revoked, log) === undefined) {
+      const lost = remember(registry!, { issuer, revoked, log }, l, now);
+      if (lost) warnings.push(`registry memory not kept: ${lost}`);
+    }
   }
   // Web Bot Auth: the request-signing key named in the certificate must be in the operator's key directory.
   const wba = cert?.agent?.web_bot_auth;
@@ -314,7 +394,7 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
     else if (o.offline) r.warnings.push("web bot auth key not checked (offline)");
     else {
       try {
-        const dir = await getJson<unknown>(o.wbaDirectory ? o.wbaDirectory(cert.operator.domain) : wba.directory);
+        const dir = await getJson<unknown>(o.wbaDirectory ? o.wbaDirectory(cert.operator.domain) : wba.directory, o);
         if (!directoryHasKey(dir, wba.keyid)) {
           r.reasons.push("wba_key_missing");
           r.details.push(`wba_key_missing: ${wba.directory} does not list the key ${wba.keyid}`);
@@ -340,8 +420,8 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
     r.status = "invalid";
     r.label = null;
   }
-  if (!o.offline && !namedElsewhere && registry && /^https?:\/\//.test(registry) && typeof cert?.status_uri === "string" && !normUrl(cert.status_uri).startsWith(normUrl(registry) + "/")) {
-    warnings.push(`registry ${registry} is not the one named in the certificate (${cert.status_uri})`);
+  if (!o.offline && !namedElsewhere && registry && isUrl(registry) && typeof cert?.status_uri === "string" && !normUrl(cert.status_uri).startsWith(normUrl(registry) + "/")) {
+    warnings.push(`registry ${registry} is not the one named in the certificate (${named ?? "its status_uri is not the address of a registry entry"})`);
   }
   // A missing revocation list or log means "not checked", which verifyCert reports as a warning.
   r.warnings.push(...warnings);
@@ -353,17 +433,24 @@ async function checkOneInner(cert: AgentCert, o: AgentVerifyOptions, roots: Trus
  * Check a certificate or presentation that is already parsed (the file branch of verifyTarget).
  * The web verifier calls this with pasted JSON, so the page and the CLI run the same checks.
  */
-export async function verifyDocument(doc: unknown, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+export async function verifyDocument(doc: unknown, opts: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+  const o = oneRun(opts);
   const roots = o.roots ?? trustRoots();
   const p = unwrapPresentation(doc);
   const results = [await checkOne(p.cert, o, roots, { disclosures: p.disclosures })];
   return { target: "document", valid: results.every((r) => r.valid), results };
 }
 
-/** --strict (outside review 12.2026): a step that could not run (revocation, log, domain) fails the check instead of a warning. */
+/**
+ * --strict (outside review 12.2026): a step that could not run (revocation, log, domain) fails the check instead of a
+ * warning. Since 0.24 also a revocation list that is out of date, or an older copy of the registry than this machine saw
+ * before: neither says "not revoked now". And an audited certificate whose tester evidence could not be read: a tester
+ * withdraws a statement only by its keys file, so blocking that file must not help. And a receipt log that does not
+ * have the last receipt which the certificate names: a log of the gateway that was started again looks like that.
+ */
 export function applyStrict(report: AgentVerifyReport): AgentVerifyReport {
   for (const r of report.results) {
-    const unchecked = r.warnings.filter((w) => /^(revocation|log|domain) not checked/.test(w));
+    const unchecked = r.warnings.filter((w) => /^(revocation|log|domain|rollback|evidence) not checked|^(status_stale|status_rollback|head_not_checked)\b/.test(w));
     if (!unchecked.length) continue;
     r.valid = false;
     r.label = null;
@@ -374,17 +461,33 @@ export function applyStrict(report: AgentVerifyReport): AgentVerifyReport {
   return report;
 }
 
-export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+const MAX_LISTED = 100; // certificates that one look at a domain checks
+
+export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+  const o = oneRun(opts);
   const roots = o.roots ?? trustRoots();
   const results: CertCheck[] = [];
   const done = (): AgentVerifyReport => ({ target, valid: results.length > 0 && results.every((r) => r.valid), results });
 
-  if (!o.noFiles && existsSync(target)) return { ...(await verifyDocument(JSON.parse(readFile(target)), o)), target };
-  if (/^https?:\/\//.test(target)) {
+  // Forms first: a file with the name of a serial, an agent id or a key id is never read (`./name` is a file). A
+  // domain can be a file name too: the CLI reads the file, the MCP tool only a name that ends in .json.
+  const asFile = async () => ({ ...(await verifyDocument(readJsonFile(o, target), o)), target });
+  const form = isLookup(target) || target.startsWith("wba:") || isUrl(target);
+  if (!o.noFiles && !form && (o.readFile ? !DOMAIN_RE.test(target) || /\.json$/i.test(target) : existsSync(target))) return asFile();
+  if (isUrl(target)) {
     if (o.offline) throw new Error("--offline cannot fetch a URL");
-    const p = unwrapPresentation(await getJson<unknown>(target));
-    const cert = p.cert;
-    results.push(await checkOne(cert, o, roots, { disclosures: p.disclosures, registry: o.registry ?? (target.includes("/v1/agents/") ? target.split("/v1/agents/")[0] : undefined) }));
+    // The URL gives the certificate. Its issuer document, list and log come from the chosen registry (since 0.24).
+    const registry = needRegistry(o);
+    const entry = /\/v1\/agents\/([^/?#]+)\.json$/.exec(target)?.[1];
+    // An entry of the chosen registry is no other host: it may be private, as the operator set it.
+    const own = entry && SERIAL_RE.test(entry) && normUrl(target) === normUrl(`${registry}/${PATHS.agent(entry)}`);
+    const p = unwrapPresentation(own ? await registryJson<unknown>(o, registry, PATHS.agent(entry)) : await getJson<unknown>(target, o));
+    const r = await checkOne(p.cert, o, roots, { disclosures: p.disclosures, registry });
+    const named = /\/v1\/agents\/([^/?#]+)\.json(?:[?#]|$)/.exec(target)?.[1];
+    if (named && SERIAL_RE.test(named)) expectCert(r, target, p.cert, { serial: named });
+    const host = namedRegistry(target);
+    if (host && normUrl(host) !== normUrl(registry) && r.level !== "self_declared") r.warnings.push(`the status was read from ${registry}, not from the host of the URL. If you trust that registry, choose it: --registry ${host} (or set STET_REGISTRY)`);
+    results.push(r);
     return done();
   }
   // Since 0.22: wba:<keyid>, the Web Bot Auth keyid of a signed request (RFC 7638 thumbprint).
@@ -392,9 +495,9 @@ export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): 
     const keyid = target.slice(4);
     if (!KEYID_RE.test(keyid)) throw new Error(`${target}: a Web Bot Auth keyid is 43 base64url characters`);
     const registry = needRegistry(o);
-    const k = await registryJson<WbaKeyDoc>(registry, PATHS.wbaKey(keyid));
+    const k = await registryJson<WbaKeyDoc>(o, registry, PATHS.wbaKey(keyid));
     if (!k || k.type !== "stet-wba-key" || k.keyid !== keyid || typeof k.serial !== "string" || !SERIAL_RE.test(k.serial)) throw new Error(`no current Stet certificate for the Web Bot Auth key ${keyid} in the registry ${registry}`);
-    const doc = await registryJson<unknown>(registry, PATHS.agent(k.serial));
+    const doc = await registryJson<unknown>(o, registry, PATHS.agent(k.serial));
     if (!doc) throw new Error(`${k.serial} is listed for the key ${keyid} but missing in the registry ${registry}`);
     const cert = unwrap(doc);
     const r = await checkOne(cert, o, roots, { registry });
@@ -411,35 +514,37 @@ export async function verifyTarget(target: string, o: AgentVerifyOptions = {}): 
   }
   if (SERIAL_RE.test(target)) {
     const registry = needRegistry(o);
-    const doc = await registryJson<unknown>(registry, PATHS.agent(target));
+    const doc = await registryJson<unknown>(o, registry, PATHS.agent(target));
     if (!doc) throw new Error(`${target} is not in the registry ${registry}`);
-    results.push(await checkOne(unwrap(doc), o, roots, { registry }));
+    const cert = unwrap(doc);
+    results.push(expectCert(await checkOne(cert, o, roots, { registry }), target, cert, { serial: target }));
     return done();
   }
   if (AGENT_ID_RE.test(target)) {
     const registry = needRegistry(o);
-    const index = await registryJson<RegistryIndex>(registry, PATHS.index);
+    const index = await registryJson<RegistryIndex>(o, registry, PATHS.index);
     const serial = index?.agents?.[target];
     if (!serial || !SERIAL_RE.test(serial)) throw new Error(`${target} is not in the registry ${registry}`);
-    const doc = await registryJson<unknown>(registry, PATHS.agent(serial));
+    const doc = await registryJson<unknown>(o, registry, PATHS.agent(serial));
     if (!doc) throw new Error(`${serial} is listed but missing in the registry ${registry}`);
-    results.push(await checkOne(unwrap(doc), o, roots, { registry }));
+    const cert = unwrap(doc);
+    results.push(expectCert(await checkOne(cert, o, roots, { registry }), target, cert, { serial, agent: target }));
     return done();
   }
   if (DOMAIN_RE.test(target)) {
     if (o.offline) throw new Error("--offline cannot look up a domain");
     const domain = target.toLowerCase();
-    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain));
+    const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain), o);
     if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error(`${domain}: not a stet-agent-list`);
     const registry = needRegistry(o);
-    const serials = list.agents.map((a) => a.serial);
+    const serials = [...new Set(list.agents.map((a) => a?.serial))].filter((s) => typeof s === "string" && SERIAL_RE.test(s));
+    if (serials.length > MAX_LISTED) throw new Error(`${domain} lists ${serials.length} certificates, more than ${MAX_LISTED}: check one by its serial`);
     for (const serial of serials) {
-      if (!SERIAL_RE.test(serial)) continue;
-      const doc = await registryJson<unknown>(registry, PATHS.agent(serial));
+      const doc = await registryJson<unknown>(o, registry, PATHS.agent(serial));
       if (!doc) continue;
       const cert = unwrap(doc);
       const r = await checkOne(cert, o, roots, { registry, domainSerials: cert.operator?.domain === domain ? serials : [] });
-      results.push(r);
+      results.push(expectCert(r, `${serial} (listed by ${domain})`, cert, { serial }));
     }
     if (!results.length) throw new Error(`${domain} lists no certificate found in the registry ${registry}`);
     return done();

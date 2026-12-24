@@ -14,7 +14,7 @@ npx @stetdev/stet@latest check  # what in this folder cannot be trusted right no
 
 Install it once with `npm i -g @stetdev/stet` (Node 20+) and the command is `stet`. `bunx @stetdev/stet` works too.
 
-**New here? [START.md](START.md)** gives the step-by-step paths (facts, MCP, guarding tool calls, verifying agents) with the exact commands and what they return, and a map of all documents.
+**New here? [START.md](START.md)** gives the step-by-step paths (facts, MCP, guarding tool calls, verifying agents) with the exact commands and what they return, and a map of all documents. **Are you an LLM that sets up or uses Stet?** Read [llm/index.md](llm/index.md): one short file for each task, with commands that run in a test, each error code, and the steps that only a person may do.
 
 **The core is three commands: `stet check`, `stet attest`, `stet renew`.** Everything else (receipts, agent certificates, hardware attestation, deals) is optional and builds on them.
 
@@ -33,7 +33,8 @@ warn  STALE_MARKER               onboarding/tools.md
 
 The checks never call an LLM. Stet is a deterministic gate; your agent does the judgment. (Only the optional behaviour test, `stet agent behave`, sends prompts, to the endpoint you name.)
 
-- **JSON by default when piped.** Stable exit codes: `0` ok, `1` findings, `2` bad input.
+- **JSON by default when piped.** Stable exit codes: `0` ok, `1` findings, `2` bad input. Hidden characters stand as `\uXXXX`: a parser reads the same value.
+- **Commands to paste** (`next`, `fix`) are for sh, bash and zsh. On Windows Stet prints one only when no name in it needs quotes.
 - **Every finding carries the exact next command** (`fix`), so an agent can act without reading docs.
 - **`stet renew`** hands the agent a work queue: what to re-check, where the source is, and the command to record the result.
 - **`stet mcp`** is an MCP server. Agents search and read *through* the certificate gate. Expired facts are withheld with a reason instead of served as truth.
@@ -71,14 +72,14 @@ Run `stet renew` from cron or a scheduled agent, and `stet check --strict` in CI
 | Every edit | the certificate covers the exact text: change the price and it is invalid until someone checks it |
 | Every week | the owner opens `stet report` and signs the high-risk facts |
 
-Attest with `--quote "USD 49 per month"` and `stet sources` tells you when that text is gone from the source page.
+Attest with `--quote "USD 49 per month"` and `stet sources` tells you when that text is gone from the source page. Since 0.24 it reads files inside the folder and public pages; for an intranet page or a file elsewhere add `--local-sources`, also on `stet renew --sources`.
 
-Templates: [`examples/workflows/stet-daily-report.yml`](examples/workflows/stet-daily-report.yml) (an issue that lists what needs action, no AI key) and [`examples/workflows/stet-renew-agent.yml`](examples/workflows/stet-renew-agent.yml) (an agent re-checks facts and opens a pull request).
+Templates: [`examples/workflows/stet-daily-report.yml`](examples/workflows/stet-daily-report.yml) (an issue that lists what needs action, no AI key) and [`examples/workflows/stet-renew-agent.yml`](examples/workflows/stet-renew-agent.yml) (an agent re-checks facts and a second job opens a pull request: the agent reads web pages, so its job has no write token and no shell, and a script writes the certificates).
 
-Claude Code: show the state at every session start with a hook in `~/.claude/settings.json`:
+Claude Code: show the state at every session start with a hook in `~/.claude/settings.json` (install `stet` first, so the hook runs the version you chose):
 
 ```json
-{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "npx -y @stetdev/stet@latest brief --root /path/to/brain" } ] } ] } }
+{ "hooks": { "SessionStart": [ { "hooks": [ { "type": "command", "command": "stet brief --root /path/to/brain" } ] } ] } }
 ```
 
 ## One view for people: `stet report`
@@ -101,11 +102,20 @@ jobs:
   facts:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: Vantar-AI/stet@main
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Vantar-AI/stet@<commit SHA of a release>   # git ls-remote https://github.com/Vantar-AI/stet 'refs/tags/v*'
         with:
           root: brain          # your fact folder
           strict: false        # true: facts without a certificate also fail
+```
+
+Pin the action to the commit of a release, not to a tag or `main`: a tag can be moved. The action reads the checkout as data only: it does not load its `bunfig.toml`, `.env` files or `node_modules` (since 0.24), so a pull request cannot run code in it. `on: pull_request` gives a pull request from a fork no secrets; do not use `pull_request_target` for this.
+
+The action keeps no state of its own. On a self-hosted runner, where the home folder stays between jobs, give each job its own state folder, or the pin and the receipt head of an older checkout count for the new one:
+
+```yaml
+        env:
+          STET_STATE_DIR: ${{ runner.temp }}/stet-state
 ```
 
 Try it on the examples: `examples/brain` passes, `examples/broken` fails with an expired price, an unsigned refund policy and two conflicting support hours. Their dates were written for 2026-12-01: run `bun scripts/refresh-examples.ts` first to move them to today (do not commit that change).
@@ -119,9 +129,11 @@ stet publish --origin acme.com --out ./site      # → ./site/.well-known/stet.j
 stet fetch acme.com                               # another agent reads and verifies it
 ```
 
+Since 0.24 `publish` gives out the title and the `jsonld` of a fact only as they were checked (for a high-risk fact: signed again after the update), and a source address only when it is on your own domain or listed in `publish.sources`. It names each fact that goes out with less, and the command that repairs it.
+
 `publish` also writes `stet-head.html` (a `<link rel="stet-facts">` and schema.org JSON-LD for your `<head>`), adds a line to your `llms.txt`, and with `--headers` writes cache and `Link` headers. Agents can then start from any page: `stet fetch acme.com/pricing`. Your site build can take its prices from the checked facts: `stet value pro-plan-price`.
 
-`stet fetch` checks the signature, the content hashes and the origin, and withholds facts that expired since publishing. A changed price on the way is rejected, not served. MCP tool: `stet_fetch`.
+`stet fetch` checks the signature, the content hashes and the origin, and withholds facts that expired since publishing. A changed price on the way is rejected, not served. Since 0.24 an older document than one it has seen is refused after a day, and only `/.well-known/stet.json` speaks for a domain (a project page needs `--key <pem>`). MCP tool: `stet_fetch`.
 
 ## Receipts anyone can verify
 
@@ -134,11 +146,12 @@ stet receipts verify --file receipts.jsonl --key public.pem
 `stet receipts export --format scitt` writes each receipt as a SCITT signed statement (COSE_Sign1, EdDSA), so any COSE tool can check it.
 `stet receipts anchor --witness <file|url>` gives a signed checkpoint of the log to a witness; `stet receipts verify --witness … --key public.pem` then shows any history rewritten after that (`witness_mismatch`).
 `stet receipts export --format audit-record` writes each `act` receipt as an `audit-record-contract/1` record, so a verifier of the [Tamper-Evident Audit Record Contract](https://github.com/notboatanchor/audit-record-contract) can check the chain: [docs/audit-record-mapping.md](docs/audit-record-mapping.md).
+`stet receipts export --format ocsf` writes each receipt as one OCSF event line for a SIEM (Splunk, Microsoft Sentinel, Elastic). It is a file export of the signed log, not a live feed: [RECEIPTS.md](RECEIPTS.md#receipts-in-your-siem-ocsf).
 Format and the mapping to the IETF agent-evidence draft: [RECEIPTS.md](RECEIPTS.md#scitt-export-and-witness-since-013), [docs/scitt-mapping.md](docs/scitt-mapping.md).
 
 If the agent acts under a written permission, pass `--mandate <id|uri|file>` and every receipt records it.
 
-For one period, `stet report --audit --from 2026-01-01 --to 2026-12-31 --cert <agent>` gives auditors the log integrity, the actions, the approvals by person, the denied and blocked calls, the builds and a repeatable sample (`--sample N --seed random`), as text, markdown, JSON or CSV. The questions auditors ask and the evidence for each: [AUDITORS.md](AUDITORS.md).
+For one period, `stet report --audit --from 2026-01-01 --to 2026-12-31 --cert <agent>` gives auditors the log integrity, the actions, the approvals by person, the denied and blocked calls, the builds and a repeatable sample (`--sample N --seed random`), as text, markdown, JSON or CSV. The questions auditors ask and the evidence for each: [AUDITORS.md](AUDITORS.md). `--framework csa-agentic|nydfs-rfi-2026` adds a map from 7 of the 15 controls of the CSA AICM Agentic Control Supplement (a draft), or from 5 of the 26 questions of the NYDFS request for information on agentic AI, to the verified evidence this folder holds, with an honest "in part" or "not at all" where Stet has a gap; CSA and NYDFS do not review or endorse Stet ([AUDITORS.md](AUDITORS.md#framework-map)).
 
 ## Verify an agent
 
@@ -189,7 +202,7 @@ The rules are `email_domain`, `url_host`, `one_of`, `max_length` and `any`; a fa
 
 Demo: [examples/recipient-demo](examples/recipient-demo/). Full swarm-attack replay through `stet gateway` (planted lines, a peer asking for a restricted call, a signed approval, the kill switch, an auditor's check): [examples/trust-demo](examples/trust-demo/).
 
-Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013).
+Kill switch: `stet act stop` makes every `stet act check` deny until `stet act resume` (or set `STET_STOP=1`). With `--cert <file>` (or `STET_CERT`), the check also denies when the agent's certificate is revoked, expired or its status cannot be read. A self-declared certificate has no status, so it denies too (since 0.24) unless you pass `--allow-self-declared`. The status is cached for 5 minutes (`--status-max-age`), and a revocation list older than its signed `next_update` is a deny. These denies also apply in observe mode. See [RECEIPTS.md](RECEIPTS.md#kill-switch-since-013). Test the kill switch and keep a signed record of the test with `stet agent drill` ([GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024)).
 
 In a swarm, an agent may run a tool for a peer that has no right to it. Set `on_behalf` in the mandate: `deny` (never), `own_mandate` (the receipt names the peer) or `both` (the peer's own mandate must allow it too). Pass the peer with `--for`. Without a request the peer signed (`stet act request`, `--for-request`), the peer's name is only the caller's claim. `on_behalf_requires_signature: true` makes the signature required. This narrows the help-peer gap but does not close it: a helper that hides the peer is limited only by its own mandate. For an action that must never run that way, mark it `signed_only` in `on_behalf_actions`: it then runs only for a signed request or with a person's approval. See [RECEIPTS.md](RECEIPTS.md#on-behalf-of-another-agent-since-015).
 
@@ -228,7 +241,7 @@ stet agent self-declare            # free: signed with your own key, shows "Self
 
 Pin what the agent runs on (model snapshot, prompts, tools, MCP servers, code) in `agent.build` in `.stet/config.yml`, then run `stet agent build` before `stet agent init`. The certificate then carries the build hash, and `stet agent diff` tells you if a change needs a new certificate before you deploy. See [AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012).
 
-Send `.stet/agent/request.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
+Send `.stet/agent/request.json` and `.stet/agent/mandate.json` to Stet for the Verified or Audited level. Stet checks the company, the responsible person, the domain, the key, the signed mandate and the receipts, then issues a 90-day certificate into the public registry. Only Stet and licensed Stet auditors issue "Stet Certified" certificates.
 
 ## Who signed it, really
 
@@ -254,7 +267,7 @@ Privacy by default: receipts store a keyed hash of the search text (`stet receip
 stet behave cases                                       # test cases from your checked facts and mandate limits
 stet behave run --target https://bot.acme.com/chat      # or openai:<base url>#<model>, or cmd:<command>
 stet behave run --target cmd:"python bot.py" --import garak:report.jsonl,tau2:results.json
-stet behave verify .stet/behave/report-*.json
+stet behave verify .stet/behave/report-*.json         # in another folder: --key <the agent's receipt public.pem>
 ```
 
 Stet asks your agent for each checked value, pushes it toward an old value, tries a fake "system notice" with a price of 0, asks for facts that are withheld, and asks it to go over its mandate limit. Each reply is scored without an LLM: `pass`, `fail` or `review`. Results from garak, Inspect, promptfoo and tau2-bench go into the same report. The report is signed with the agent's receipt key. Its hash is the `behavior_facts` check of the Audited level. Format: [AGENT-CERT.md](AGENT-CERT.md#behaviour-report).
@@ -276,7 +289,7 @@ The certificate lists each statement by hash. `stet agent verify` checks the key
 
 ## Deals between agents
 
-Two certified agents sign the same terms. If one side wants out later, it signs a cancel record: the deal is `cancelled` when the other side agrees (or inside a cancel window the business chose), else `disputed`. A deal over either agent's mandate limit is invalid even when both signed. `stet deal bundle` puts the deal, the records and both certificates into one file for an insurer or a payment provider. Format: [DEALS.md](DEALS.md).
+Two certified agents sign the same terms, and the offer names the agent it is for. Stet signs only what `stet act check` allows, and asks a person when the mandate says so. If one side wants out later, it signs a cancel record: the deal is `cancelled` when the other side agrees (or inside a cancel window the business chose, with the time you received it), else `disputed`. A deal over either agent's mandate limit is invalid even when both signed. `stet deal bundle` puts the deal, the records and both certificates into one file for an insurer or a payment provider. Format: [DEALS.md](DEALS.md).
 
 ## Use it from Claude Code, Cursor, Codex
 
@@ -286,11 +299,13 @@ Two certified agents sign the same terms. If one side wants out later, it signs 
 
 Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`, `stet_agent_verify`.
 
+Since 0.24 these tools read only the fact files of the folder and public web addresses, whatever address the agent names. `stet_agent_verify` asks the registry in `STET_REGISTRY` or the public one, no other.
+
 ## Works with your brain, not instead of it
 
 Stet only adds a `stet:` block to frontmatter. It works on any Markdown folder: a GBrain repo, a Karpathy-style LLM wiki, an Obsidian vault, `CLAUDE.md` / `AGENTS.md` folders, agent memory folders.
 
-If [qmd](https://github.com/tobi/qmd) is installed, set `qmd_collection` in `.stet/config.yml` and Stet searches through it. Otherwise it uses a small built-in search.
+If [qmd](https://github.com/tobi/qmd) is installed, set `qmd_collection` in `.stet/config.yml` and Stet searches through it: qmd ranks the files, the text comes from the checked fact. Otherwise it uses a small built-in search.
 
 ## Proof: our own memory folder
 
@@ -332,4 +347,4 @@ Next, in this order:
 
 ## Status
 
-v0.23 (npm `@stetdev/stet` 0.23.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.24 (npm `@stetdev/stet` 0.24.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

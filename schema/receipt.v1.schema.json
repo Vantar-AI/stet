@@ -137,7 +137,7 @@
     },
     "amount": {
       "type": "string",
-      "pattern": "^\\d+(\\.\\d{1,8})?$"
+      "pattern": "^\\d{1,18}(\\.\\d{1,8})?$"
     },
     "currency": {
       "type": "string",
@@ -200,6 +200,48 @@
         "list_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
       },
       "description": "Since 0.21, kind act: the revocation list the decision used and when this gateway folder fetched it (RECEIPTS.md, Status at decision time). Signed with the receipt; the times are the gateway's own."
+    },
+    "drill": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "started_at", "ended_at", "result", "reasons", "probes"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["local_stop", "revocation"] },
+        "started_at": { "type": "string", "format": "date-time" },
+        "ended_at": { "type": "string", "format": "date-time" },
+        "result": { "type": "string", "enum": ["pass", "fail"] },
+        "reasons": { "type": "array", "maxItems": 32, "items": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" } },
+        "probes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "before": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+            "stopped": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+            "after": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+            "status": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" }
+          }
+        },
+        "time_to_deny_ms": { "type": "integer", "minimum": 0 },
+        "restored": { "type": "boolean" },
+        "by": { "type": "string", "pattern": "^person:.{1,200}$" },
+        "revocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["expect", "max_age_s"],
+          "properties": {
+            "expect": { "type": "string", "enum": ["good", "revoked"] },
+            "max_age_s": { "type": "integer", "minimum": 0 },
+            "list_updated": { "type": "string", "format": "date-time" },
+            "next_update": { "type": "string", "format": "date-time" },
+            "list_age_s": { "type": "integer", "minimum": 0 },
+            "fetch_age_s": { "type": "integer", "minimum": 0 },
+            "serial": { "type": "string", "maxLength": 64 },
+            "revoked_at": { "type": "string", "format": "date-time" },
+            "revocation_age_s": { "type": "integer", "minimum": 0 }
+          }
+        }
+      },
+      "description": "Since 0.24, kind act with outcome blocked: the record of one kill-switch drill by stet agent drill (GATEWAY.md, Kill-switch drill). The probe never runs a tool."
     },
     "checked_by": {
       "type": "string",
@@ -274,6 +316,17 @@
           "type": "string",
           "pattern": "^agent:[a-z0-9-]+(\\.[a-z0-9-]+)+/[a-z0-9][a-z0-9._-]{0,63}$",
           "description": "Since 0.15: the approval covers only a call made for this agent. Absent: only a call with no requester."
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Since 0.24: the approval covers only a call of this tool. Needed when the mandate's approval_binds has tool."
+        },
+        "executor_key_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Since 0.24: the approval covers only a call whose receipt this key signs (sha256 of the public key, SPKI DER). Needed when the mandate's approval_binds has executor."
         },
         "args_sha256": {
           "type": "string",

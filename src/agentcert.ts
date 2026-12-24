@@ -1,22 +1,24 @@
 // Stet Certified Agent certificates: request, self-declare, issue, verify. Format: AGENT-CERT.md.
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, type KeyObject } from "node:crypto";
 import { parse as parseYaml } from "yaml";
-import { stetDir } from "./config";
+import { ignoreLines, stetDir } from "./config";
 import { createPublicKey } from "node:crypto";
 import { certMandateSignature } from "./mandatesig";
-import { claimsStetMandate, mandatePartProblems, parseMandate } from "./mandate";
+import { claimsStetMandate, mandatePartProblems, parseMandate, thresholdWarning } from "./mandate";
 import { canonical, keyAlgOf, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, verifyWith } from "./keys";
 import { folderPrivateKey, publicKeyPem, readReceipts, verifyLines, type Receipt } from "./receipts";
 import { buildManifest, buildPath, loadBuildInput, manifestProblems, type BuildManifest } from "./build";
+import { writeSecret } from "./safefs";
+import { command, failure, say } from "./show";
 import { addDays, today } from "./spec";
 import { jwkFromPem, jwkThumbprint, KEYID_RE, wbaDirectoryUrl } from "./wba";
-import { hideFields } from "./disclose";
+import { hideable, hideFields, newlyShown } from "./disclose";
 import { actProblemsAll, type RequesterView } from "./act";
-import { checkAct, pickActs, type ActCheck } from "./actcheck";
+import { checkAct, pickActs, problemsById, type ActCheck } from "./actcheck";
 import { parseOnBehalf, type ActionMode, type OnBehalfMode } from "./onbehalf";
-import { approversShapeProblems, parseApprovers, type Approver } from "./approval";
+import { approversShapeProblems, parseApprovers, type ApprovalBind, type Approver } from "./approval";
 import { parseArgRules } from "./argrules";
 import { isPinnedArk } from "./tee-roots";
 import { hardwarePath, readHardwareKeyFile } from "./hwkeys";
@@ -28,6 +30,12 @@ import {
   logHeadProblem,
   loadIssuer,
   loadRevocations,
+  logKeyStops,
+  isStopped,
+  refuseLater,
+  revokeLineCounts,
+  MAX_NEXT_UPDATE_HOURS,
+  NEXT_UPDATE_SKEW_MS,
   appendLog,
   withStateLock,
   nowIso,
@@ -47,6 +55,7 @@ import {
   type LogEntry,
   type RevocationList,
 } from "./issuer";
+import type { Seen } from "./seen";
 
 export type Level = "self_declared" | "verified" | "audited";
 export type Autonomy = "acts_alone" | "human_approves_over_limit" | "human_in_loop";
@@ -55,7 +64,7 @@ export const MANDATE_FORMATS = ["stet-mandate-v1", "ap2-intent-mandate", "other"
 export const DEFAULT_DAYS = 90;
 
 /** agent:<domain>/<name>. Lowercase, so it is safe as a path in the registry. */
-export const AGENT_ID_RE = /^agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
+export const AGENT_ID_RE = /^(?=.{1,324}$)agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 
 export interface MandateLimit {
@@ -76,6 +85,8 @@ export interface MandateSummary {
   on_behalf?: OnBehalfMode;
   on_behalf_actions?: Record<string, ActionMode>; // signed_only (0.15): see onbehalf.ts
   on_behalf_requires_signature?: true;
+  amount_actions?: string[]; // since 0.24: actions that need an amount (RECEIPTS.md). Only when set.
+  approval_binds?: ApprovalBind[]; // since 0.24: what a signed approval must name (RECEIPTS.md, Signed approvals). Only when set.
 }
 
 export interface AgentPart {
@@ -289,27 +300,34 @@ export interface RequestInput {
   buildFile?: string; // stet-build manifest; default .stet/agent/build.json when it exists
   keyStorage?: string; // since 0.14: --key-storage <kind>; default from the folder (hardware.json or private.pem)
   warnings?: string[]; // receives notes, for example evidence statements that were left out
+  onMandate?: (bytes: Buffer) => void; // receives the bytes that the request names
 }
 
-function mandateFrom(file: string, uri: string | undefined, format: MandatePart["format"] | undefined): MandatePart {
-  if (!existsSync(file)) throw new Error(`no such mandate file: ${file}`);
-  const bytes = readFileSync(file);
+/**
+ * The mandate part of a request, from the bytes of the mandate, and the mandate's agent and last day. The only place
+ * that makes a summary: stet agent init uses it, and the issuer makes the summary with it again (mandateDocCheck), so a
+ * new summary field is in both. `file` is only for messages.
+ */
+function mandateFrom(bytes: Buffer, file: string, uri: string | undefined, format: MandatePart["format"] | undefined, warnings?: string[]): { part: MandatePart; agent?: string; expires?: string } {
   const text = bytes.toString("utf8");
   // A document that says it is a stet-mandate v1 goes through the strict parser (since 0.24): a key twice, an unknown
-  // field or a value of the wrong type fails here, before a certificate names this mandate. Before, a mandate with
-  // a typo got a certificate whose summary silently missed the limit.
+  // field or a value of the wrong type fails here, before a certificate names this mandate.
   // Since 0.24 also a near-mandate: the format stet-mandate-v1 was asked for, or the parsed document's top-level
   // `type` starts like "stet-mandate" (mandate.ts claimsStetMandate: under a BOM, in another letter case, with
-  // "v": 2, with `type` twice). Before, such a file became format "other" with no summary and no warning.
+  // "v": 2, with `type` twice).
   const isStet = format === "stet-mandate-v1" || claimsStetMandate(bytes, file);
   const fmt = format ?? (isStet ? "stet-mandate-v1" : "other");
   if (!MANDATE_FORMATS.includes(fmt)) throw new Error(`--mandate-format must be one of ${MANDATE_FORMATS.join(", ")}`);
   if (isStet && fmt !== "stet-mandate-v1") throw new Error(`${file} says it is a stet-mandate: it cannot be filed as --mandate-format ${fmt}`);
   let summary: MandateSummary | undefined;
   let signed_by: string | undefined;
+  let agent: string | undefined;
+  let expires: string | undefined;
   if (isStet) {
     const m = parseMandate(text, file);
-    signed_by = m.signed_by;
+    ({ signed_by, agent, expires } = m);
+    const w = thresholdWarning(m);
+    if (w) warnings?.push(w);
     summary = {
       actions: m.actions,
       limits: m.limits,
@@ -319,11 +337,42 @@ function mandateFrom(file: string, uri: string | undefined, format: MandatePart[
       ...(m.on_behalf !== undefined ? { on_behalf: m.on_behalf } : {}),
       ...(m.on_behalf_actions !== undefined ? { on_behalf_actions: m.on_behalf_actions } : {}),
       ...(m.on_behalf_requires_signature !== undefined ? { on_behalf_requires_signature: m.on_behalf_requires_signature } : {}),
+      ...(m.approval_binds !== undefined ? { approval_binds: m.approval_binds } : {}),
+      ...(m.amount_actions !== undefined ? { amount_actions: m.amount_actions } : {}),
     };
     if (m.arg_rules_raw !== undefined) summary.arg_rules = m.arg_rules_raw; // as written (receipts carry its hash)
   }
-  return { summary, uri, sha256: sha(bytes), format: fmt, signed_by };
+  return { part: { summary, uri, sha256: sha(bytes), format: fmt, signed_by }, agent, expires };
 }
+
+/** The summary of a mandate file, as an issuer makes it: for the owner of a certificate that hides a part of it. */
+export const mandateFileSummary = (bytes: Buffer): MandateSummary | undefined => mandateFrom(bytes, "the mandate file", undefined, undefined).part.summary;
+
+function refuseExpired(expires: string | undefined, day: string): void {
+  if (expires !== undefined && expires < day) throw new Error(`the mandate expired on ${expires}: a certificate for it would say what the agent may no longer do. Get a new mandate`);
+}
+
+/**
+ * Since 0.24: the request's mandate part is what the mandate file says, and the file still counts on `day`.
+ * The hash and the person's signature cover only the file, so without it nobody compared the summary. Returns the
+ * mandate's last day: the certificate ends then at the latest.
+ */
+function mandateDocCheck(req: AgentRequest, bytes: Buffer, day: string): string | undefined {
+  const { uri, signature: _s, ...asked } = req.mandate;
+  if (sha(bytes) !== asked.sha256) throw new Error(`the mandate file is not the mandate that the request names (sha256 ${sha(bytes).slice(0, 16)}…, the request has ${String(asked.sha256).slice(0, 16)}…)`);
+  const doc = mandateFrom(bytes, "the mandate file", uri, asked.format);
+  const { uri: _u, ...real } = clean(doc.part);
+  const fields = (m: Partial<MandatePart>): Record<string, unknown> => ({ ...m, ...Object.fromEntries(Object.entries(m.summary ?? {}).map(([k, v]) => [`summary.${k}`, v])), summary: m.summary !== undefined });
+  const [a, b] = [fields(clean(asked)), fields(real)];
+  const differ = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => canonical([a[k]]) !== canonical([b[k]]));
+  // The names are for the message; the whole part decides.
+  const { uri: _v, ...whole } = clean(asked as MandatePart);
+  if (differ.length || canonical(whole) !== canonical(real)) throw new Error(`the request does not say what the mandate says: mandate.${differ.sort().join(", mandate.")}. The operator runs stet agent init again with this mandate (stet 0.24 or later) and sends the new request`);
+  if (doc.agent !== undefined && doc.agent !== req.agent.id) throw new Error(`the mandate is for ${doc.agent}, the request for ${req.agent.id}`);
+  refuseExpired(doc.expires, day);
+  return doc.expires;
+}
+const earlier = (day: string, end: string | undefined) => (end !== undefined && end < day ? end : day);
 
 /** Build and sign a certificate request with the folder key (.stet/keys), which becomes agent.receipt_key. */
 export function buildRequest(root: string, input: RequestInput, created = nowIso()): AgentRequest {
@@ -348,7 +397,11 @@ export function buildRequest(root: string, input: RequestInput, created = nowIso
     if (p) throw new Error(`--gateway-key: ${p}`);
     gateway_key = createPublicKey(input.gatewayKey).export({ type: "spki", format: "pem" }).toString();
   }
-  const mandate = mandateFrom(input.mandateFile, input.mandateUri, input.mandateFormat);
+  if (!existsSync(input.mandateFile)) throw new Error(`no such mandate file: ${input.mandateFile}`);
+  const mandateBytes = readFileSync(input.mandateFile);
+  const { part: mandate, expires } = mandateFrom(mandateBytes, input.mandateFile, input.mandateUri, input.mandateFormat, input.warnings);
+  refuseExpired(expires, created.slice(0, 10));
+  input.onMandate?.(mandateBytes);
   // Since 0.20: a signed mandate (stet mandate sign) carries its signature into the request and the certificate.
   if (!mandate.summary) input.warnings?.push(`the mandate is filed as format ${mandate.format}, by hash only: the certificate gets no summary, and act receipts cannot be checked against it (stet agent verify --receipts warns mandate_not_checkable)`);
   const signature = certMandateSignature(root, input.mandateFile, mandate.sha256);
@@ -425,10 +478,11 @@ export function verifyRequest(req: AgentRequest): boolean {
 
 export const requestPath = (root: string) => join(stetDir(root), "agent", "request.json");
 
+/** Since 0.24 only for this user and not for git: the request shows each limit, also one that --hide hides later. */
 export function writeRequest(root: string, req: AgentRequest): string {
   const p = requestPath(root);
-  mkdirSync(join(stetDir(root), "agent"), { recursive: true });
-  writeFileSync(p, JSON.stringify(req, null, 2) + "\n");
+  ignoreLines(root, ["agent/request.json", "agent/mandate.json"]);
+  writeSecret(root, p, JSON.stringify(req, null, 2) + "\n");
   return p;
 }
 
@@ -473,8 +527,8 @@ function requestKeyStorageCheck(req: AgentRequest): void {
   if (p.length) throw new Error(`request: ${p.join("; ")}`);
 }
 
-/** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. */
-export function selfDeclare(root: string, req: AgentRequest, opts: { days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
+/** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. `mandate`: the file's bytes (mandateDocCheck). */
+export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: Buffer; days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void } = {}): AgentCert {
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   requestKeyStorageCheck(req);
   requestMandateShapeCheck(req);
@@ -483,6 +537,7 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { days?: numb
   if (!samePublicKey(publicPemOf(priv), req.agent.receipt_key)) throw new Error("the folder key is not the request's receipt_key");
   const issued = opts.issued ?? nowIso();
   const day = issued.slice(0, 10);
+  const mandateEnd = opts.mandate ? mandateDocCheck(req, opts.mandate, day) : undefined;
   const { sig: _s, ...reqBody } = req;
   const body = {
     v: 1 as const,
@@ -494,7 +549,7 @@ export function selfDeclare(root: string, req: AgentRequest, opts: { days?: numb
     auditor: { id: "self", license: null },
     issued,
     not_before: day,
-    expires: addDays(day, opts.days ?? DEFAULT_DAYS),
+    expires: earlier(addDays(day, opts.days ?? DEFAULT_DAYS), mandateEnd),
     issuer: { name: `${req.operator.legal_name} (self-declared)`, key_id: "self" },
   };
   return clean(sealWith(priv, withHidden(body, opts))) as AgentCert;
@@ -527,6 +582,8 @@ export function parseChecks(text: string): Check[] {
 
 export interface IssueOptions {
   level: "verified" | "audited";
+  mandate?: Buffer; // since 0.24: the bytes of the mandate file (--mandate). Required, or:
+  mandateNotChecked?: boolean; // the issuer says that nobody compared a mandate of another format (--mandate-not-checked)
   checks: Check[];
   priv: KeyObject;
   keyDoc: KeyDoc;
@@ -537,6 +594,7 @@ export interface IssueOptions {
   registry?: string; // base URL of the registry, for status_uri
   license?: string; // auditor license id, for auditor keys
   hide?: string[]; // fields to replace with salted digests (disclose.ts HIDEABLE)
+  reveal?: string[]; // since 0.24: fields to show although an earlier certificate of the agent may hide them
   onDisclosures?: (disclosures: string[]) => void; // receives the disclosures for the operator; never published
   evidence?: IssueEvidence; // the statements the request lists and the testers' keys (EVIDENCE.md)
   accredited?: Accredited; // accredited testers (issuer document); set by issueIntoState and renewIntoState
@@ -573,7 +631,12 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
   if (!samePublicKey(publicPemOf(o.priv), o.keyDoc.public_key)) throw new Error("the private key does not match the key document");
   const issued = o.issued ?? nowIso();
   const day = issued.slice(0, 10);
-  const expires = addDays(day, o.days ?? DEFAULT_DAYS);
+  // A mandate of another format has a hash and no more: a summary or signer in the request needs the file too.
+  if (o.mandate && o.mandateNotChecked) throw new Error("--mandate and --mandate-not-checked do not go together: with the file, it is checked");
+  if (!o.mandate && (req.mandate.format === "stet-mandate-v1" || req.mandate.summary !== undefined || req.mandate.signed_by !== undefined)) throw new Error("--mandate <file> is required: the mandate that the request names, from the operator (stet agent init keeps a copy in .stet/agent/mandate.json). Without it nobody compared the summary in the request with the mandate that the person signed");
+  // Another format shows here only as a word in the request, and the operator wrote that word.
+  if (!o.mandate && !o.mandateNotChecked) throw new Error(`pass --mandate <file>: the mandate that the request names, from the operator. The request says that its format is ${JSON.stringify(req.mandate.format)}, and only the file shows that it is no Stet mandate. When you cannot get the file: --mandate-not-checked`);
+  const expires = earlier(addDays(day, o.days ?? DEFAULT_DAYS), o.mandate ? mandateDocCheck(req, o.mandate, day) : undefined);
   // Every listed statement must verify; audited needs a tester's red-team statement for this build (EVIDENCE.md).
   checkIssueEvidence(req, o.level, o.evidence, day, expires, o.accredited);
   // Attestation (since 0.13): only with the issuer's policy, and only when it verifies. Never on a partial pass.
@@ -619,7 +682,21 @@ export function issueCert(req: AgentRequest, o: IssueOptions): AgentCert {
     status_uri: o.registry ? `${o.registry.replace(/\/+$/, "")}/v1/agents/${o.serial}.json` : undefined,
     issuer: { name: o.issuerName, key_id: o.keyDoc.key_id },
   };
-  return clean(sealWith(o.priv, withHidden(body, o))) as AgentCert;
+  // Since 0.24: no verifier accepts a certificate of the wrong shape, and one in the log stops the check of the
+  // whole registry. So the finished one is checked before anybody stores it, or the disclosures.
+  let disclosures: string[] | undefined;
+  const cert = clean(sealWith(o.priv, withHidden(body, { hide: o.hide, onDisclosures: o.onDisclosures && ((d) => void (disclosures = d)) }))) as AgentCert;
+  const bad = certShapeProblems(cert);
+  if (bad.length) throw new Error(`request: every verifier would refuse this certificate: ${bad.join("; ")}`);
+  if (disclosures) o.onDisclosures!(disclosures);
+  return cert;
+}
+
+/** A certificate of the state. A file that holds something else (null, a list) is damaged: name it, do not trip over it. */
+function readCert(file: string): AgentCert {
+  const c = readJson<AgentCert | null>(file);
+  if (typeof c?.serial !== "string" || typeof c.agent?.id !== "string") throw new Error(`${file} is not an agent certificate (damaged): restore this file from your own copy of the state`);
+  return c;
 }
 
 export function listCerts(state: string): AgentCert[] {
@@ -628,11 +705,12 @@ export function listCerts(state: string): AgentCert[] {
   return readdirSync(dir)
     .filter((f) => /^sac_\d{4}_\d{6}\.json$/.test(f))
     .sort()
-    .map((f) => readJson<AgentCert>(join(dir, f)));
+    .map((f) => readCert(join(dir, f)));
 }
 
-function nextSerial(state: string, year: string): string {
-  const n = listCerts(state).filter((c) => c.serial.startsWith(`sac_${year}_`)).length + 1;
+/** One more than the highest serial of the files and of the log: a serial whose file was taken away is not used again. */
+function nextSerial(state: string, year: string, log: LogEntry[]): string {
+  const n = Math.max(0, ...[...listCerts(state), ...log].map((x) => (x.serial?.startsWith(`sac_${year}_`) ? Number(x.serial.slice(9)) : 0))) + 1;
   return `sac_${year}_${String(n).padStart(6, "0")}`;
 }
 
@@ -651,9 +729,43 @@ export function issueIntoState(state: string, req: AgentRequest, o: Omit<IssueOp
 function wbaKeyClash(state: string, req: AgentRequest, logEntries: LogEntry[], issued: string): void {
   const keyid = req.agent.web_bot_auth?.keyid;
   if (!keyid) return;
-  const revokedNow = new Set([...(loadRevocations(state)?.entries.map((e) => e.serial) ?? []), ...logEntries.filter((e) => e.event === "revoke").map((e) => e.serial)]);
-  const clash = listCerts(state).find((c) => c.agent.web_bot_auth?.keyid === keyid && c.agent.id !== req.agent.id && !revokedNow.has(c.serial) && c.expires >= issued.slice(0, 10));
+  const listed = new Set(loadRevocations(state)?.entries.map((e) => e.serial));
+  const issuer = loadIssuer(state);
+  const revokedNow = (c: AgentCert) => listed.has(c.serial) || logEntries.some((e) => e.serial === c.serial && revokeLineCounts(e, issuer, c.issuer.key_id));
+  const clash = listCerts(state).find((c) => c.agent.web_bot_auth?.keyid === keyid && c.agent.id !== req.agent.id && !revokedNow(c) && c.expires >= issued.slice(0, 10));
   if (clash) throw new Error(`the Web Bot Auth key ${keyid} is already bound to ${clash.agent.id} (${clash.serial}, until ${clash.expires} unless revoked): one key, one agent`);
+}
+
+type RevokedCerts = { list?: { serial: string; reason: string }[]; log: LogEntry[]; issuer: IssuerDoc | undefined };
+
+/**
+ * Since 0.24: fingerprint of each receipt and gateway key in a certificate that was revoked for
+ * key_compromise -> that serial. Nobody knows which of the two keys was meant, so both count.
+ */
+export function compromisedKeys(certs: AgentCert[], r: RevokedCerts): Map<string, string> {
+  const listed = new Set((r.list ?? []).filter((e) => e?.reason === "key_compromise").map((e) => e.serial));
+  const hit = certs.filter((c) => listed.has(c.serial) || r.log.some((e) => e.serial === c.serial && e.reason === "key_compromise" && revokeLineCounts(e, r.issuer, c.issuer?.key_id)));
+  return new Map(hit.flatMap((c) => agentKeys(c.agent).map((k) => [k.sha256, c.serial] as const)));
+}
+
+/** The receipt key and the gateway key, with their fingerprints. One that cannot be read is left out: other checks name it. */
+export function agentKeys(agent: AgentPart): { name: "receipt key" | "gateway key"; sha256: string }[] {
+  return ([["receipt key", agent?.receipt_key], ["gateway key", agent?.gateway_key]] as const).flatMap(([name, key]) => {
+    try {
+      return key === undefined ? [] : [{ name, sha256: keyFingerprint(key) }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** A key that this issuer revoked as compromised gets no new certificate, whatever agent asks (since 0.24). */
+function refuseCompromised(state: string, req: AgentRequest, issuer: IssuerDoc, log: LogEntry[]): void {
+  const bad = compromisedKeys(listCerts(state), { list: loadRevocations(state)?.entries, log, issuer });
+  const k = agentKeys(req.agent).find((x) => bad.has(x.sha256));
+  if (!k) return;
+  const how = k.name === "receipt key" ? say`a new folder for the agent (${command("stet init")}), or ${command("stet keys new --replace")} when the folder has no receipts` : command("stet gateway keygen --out <dir>");
+  throw failure(say`the ${k.name} of this request (sha256 ${k.sha256.slice(0, 16)}…) is in ${bad.get(k.sha256)}, which was revoked for key_compromise: who has that key could sign as this agent. The operator makes a new key (${how}) and a new request (${command("stet agent init")})`);
 }
 
 function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOptions, "keyDoc" | "issuerName" | "serial"> & { serial?: string }): AgentCert {
@@ -663,15 +775,22 @@ function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOpt
   if (Number.isNaN(Date.parse(issued))) throw new Error("bad issued time");
   const inWindow = trustedKey(issuer, keyDoc.key_id, [issuer.root], { on: issued.slice(0, 10) });
   if (!inWindow.ok) throw new Error(`cannot issue on ${issued.slice(0, 10)}: ${inWindow.why}`);
-  const serial = o.serial ?? nextSerial(state, issued.slice(0, 4));
+  refuseLater(issued);
   const p = statePaths(state);
-  if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
   // Accreditation reads the log: fail closed when it does not verify (review N-1).
   const logCheck = verifyLog(readLogText(p.log), issuer, [issuer.root]);
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
   const logEntries = logCheck.entries;
+  const serial = o.serial ?? nextSerial(state, issued.slice(0, 4), logEntries);
+  if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, issued.slice(0, 10), logEntries);
+  refuseCompromised(state, req, issuer, logEntries);
   wbaKeyClash(state, req, logEntries, issued);
+  // Not a renewal, so nothing is kept hidden by itself. Asked before the signature: a registry publishes every
+  // certificate of the state, a revoked one too.
+  const shown = newlyShown(listCerts(state).filter((c) => c.agent.id === req.agent.id).reverse(), certBody(req));
+  const open = [...shown.fields, ...shown.changed].filter((x) => !o.hide?.includes(x) && !o.reveal?.includes(x));
+  if (open.length) throw new Error(`the new certificate would show ${open.join(", ")}, and an earlier certificate of ${req.agent.id} hides fields. If everyone may read them: --reveal ${open.join(",")}. If not: --hide ${open.join(",")} --disclosures-out <file>`);
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logEntries, issued);
   const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logEntries, issued);
   const cert = issueCert(req, { ...o, issued, keyDoc, issuerName: issuer.name, serial, accredited });
@@ -683,6 +802,9 @@ function issueIntoStateLocked(state: string, req: AgentRequest, o: Omit<IssueOpt
   appendLog(state, o.priv, keyDoc.key_id, { event: "issue", serial, cert_sha256: certSha(cert), ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot), ...inferenceLogField(cert, inferenceFields, o.extraRoot) }, issued);
   return cert;
 }
+
+/** Since 0.24: a serial or an agent id is always looked up in the registry, never read as a file name (`./name` is one). */
+export const isLookup = (ref: string): boolean => SERIAL_RE.test(ref) || AGENT_ID_RE.test(ref);
 
 export const RENEW_REASONS = ["build_change", "scheduled"] as const;
 export type RenewReason = (typeof RENEW_REASONS)[number];
@@ -712,10 +834,10 @@ export function buildChangeClass(old: AgentBuild | undefined, next: AgentBuild |
  * The checks of an attestation that need the issuer state (review N-1), before issue or renew. The evidence is used
  * once in the whole state (certificates and log), unless the policy sets allow_evidence_reuse. A nonce must be signed
  * by a key of this issuer that was valid on its day, not be newer than the issue time, be at most max_age_days old,
- * and be used once. Returns the fields for the log line: evidence_sha256, attest_nonce, and min_tcb "none" when the
+ * and be used once. Returns the fields for the log line: evidence_sha256, attest_nonce, launch_tcb, and min_tcb "none" when the
  * policy accepts any firmware.
  */
-export function attestStateFields(state: string, req: AgentRequest, policy: AttestPolicy | undefined, issuer: IssuerDoc, entries: LogEntry[], issued: string): Pick<LogEntry, "evidence_sha256" | "attest_nonce" | "min_tcb"> {
+export function attestStateFields(state: string, req: AgentRequest, policy: AttestPolicy | undefined, issuer: IssuerDoc, entries: LogEntry[], issued: string): Pick<LogEntry, "evidence_sha256" | "attest_nonce" | "min_tcb" | "launch_tcb"> {
   const a = req.attestation;
   if (!policy || !a || typeof a !== "object") return {};
   const snp = policy["sev-snp"];
@@ -726,7 +848,7 @@ export function attestStateFields(state: string, req: AgentRequest, policy: Atte
   }
   const n = a.nonce;
   if (n !== undefined) checkStateNonce(state, req, n, snp, reuse, issuer, entries, issued, "the attestation does not verify", "stet issuer attest-nonce");
-  return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) };
+  return { ...(typeof a.evidence_sha256 === "string" ? { evidence_sha256: a.evidence_sha256 } : {}), ...(n ? { attest_nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}), ...(snp?.min_tcb && snp.allow_live_update ? { launch_tcb: "not_checked" as const } : {}) };
 }
 
 /**
@@ -811,7 +933,7 @@ export function inferenceStateFields(state: string, req: AgentRequest, policy: I
       }
       checkStateNonce(state, req, n, snp, reuse, issuer, entries, issued, prefix, "stet issuer attest-nonce");
     }
-    out.push({ provider: String(ia.provider), ...(typeof ia.evidence_sha256 === "string" ? { evidence_sha256: ia.evidence_sha256 } : {}), ...(n ? { nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}) } as InferenceLogItem);
+    out.push({ provider: String(ia.provider), ...(typeof ia.evidence_sha256 === "string" ? { evidence_sha256: ia.evidence_sha256 } : {}), ...(n ? { nonce: n.nonce } : {}), ...(snp && !snp.min_tcb ? { min_tcb: "none" as const } : {}), ...(snp?.min_tcb && snp.allow_live_update ? { launch_tcb: "not_checked" as const } : {}) } as InferenceLogItem);
   }
   return out;
 }
@@ -852,30 +974,68 @@ function extraRootField(cert: AgentCert, extraRoot: string | undefined): Pick<Lo
   return r && extraRoot && r === extraRoot && !isPinnedArk(r) ? { extra_root_sha256: r } : {};
 }
 
-type RenewOptions = Omit<IssueOptions, "keyDoc" | "issuerName" | "serial" | "level"> & { reason: RenewReason; level?: "verified" | "audited" };
+export type RenewOptions = Omit<IssueOptions, "keyDoc" | "issuerName" | "serial" | "level"> & {
+  reason: RenewReason;
+  level?: "verified" | "audited";
+  reveal?: string[]; // since 0.24: fields that the old certificate may hide and the new one shows on purpose
+};
+type Renewed = { cert: AgentCert; change: "none" | "minor" | "material"; hidden: string[] };
 
 /** Replace a certificate: a new serial, a renew line in the log that names the old serial. Under the state lock (M-3). */
-export function renewIntoState(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): { cert: AgentCert; change: "none" | "minor" | "material" } {
+export function renewIntoState(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): Renewed {
   return withStateLock(state, () => renewIntoStateLocked(state, oldSerial, req, o));
 }
 
-function renewIntoStateLocked(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): { cert: AgentCert; change: "none" | "minor" | "material" } {
+/**
+ * A certificate and all that it replaced, the newest first, by the renew lines of the log. One that cannot be read
+ * counts as one that hides something: nobody can say what it showed.
+ */
+export function renewChain(cert: AgentCert, log: string[], read: (serial: string) => AgentCert | undefined): object[] {
+  const from = new Map<string, string>();
+  for (const line of log) {
+    try {
+      const e = JSON.parse(line) as LogEntry | null;
+      if (e?.event === "renew" && typeof e.serial === "string" && typeof e.renews === "string") from.set(e.serial, e.renews);
+    } catch {} // verifyLog names a broken line
+  }
+  const out: object[] = [cert];
+  const seen = new Set([cert.serial]);
+  for (let s = from.get(cert.serial); s !== undefined && !seen.has(s); s = from.get(s)) {
+    seen.add(s);
+    out.push((SERIAL_RE.test(s) ? read(s) : undefined) ?? { _sd: ["unknown"] });
+  }
+  return out;
+}
+
+function renewIntoStateLocked(state: string, oldSerial: string, req: AgentRequest, o: RenewOptions): Renewed {
   if (!RENEW_REASONS.includes(o.reason)) throw new Error(`--reason must be one of ${RENEW_REASONS.join(", ")}`);
   if (!SERIAL_RE.test(oldSerial)) throw new Error("bad serial");
   const p = statePaths(state);
   const oldFile = join(p.certs, `${oldSerial}.json`);
   if (!existsSync(oldFile)) throw new Error(`no certificate ${oldSerial} in ${state}`);
-  const old = readJson<AgentCert>(oldFile);
+  const old = readCert(oldFile);
   if (old.level === "self_declared") throw new Error("a self-declared certificate cannot be renewed by an issuer: issue a new one");
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key (key possession not proven)");
   if (req.agent.id !== old.agent.id) throw new Error(`the request is for ${req.agent.id}, the certificate for ${old.agent.id}`);
   if (req.operator.domain !== old.operator.domain) throw new Error("the operator domain changed: issue a new certificate");
   if (!samePublicKey(req.agent.receipt_key, old.agent.receipt_key)) throw new Error("the receipt key changed: issue a new certificate");
+  // Since 0.24: what the old certificate hides stays hidden. The request has all fields in clear text.
+  const reveal = new Set(o.reveal);
+  for (const x of reveal) if (!hideable(x)) throw new Error(`--reveal ${x}: this field cannot be hidden, so it is always shown`);
+  const both = o.hide?.filter((x) => reveal.has(x)) ?? [];
+  if (both.length) throw new Error(`${both.join(", ")}: in --hide and in --reveal`);
+  const shown = newlyShown(renewChain(old, readLogText(p.log), (s) => (existsSync(join(p.certs, `${s}.json`)) ? readCert(join(p.certs, `${s}.json`)) : undefined)), certBody(req));
+  // A limit that everyone could read and that now has another value: only a person knows if the new one may be public.
+  const asked = shown.changed.filter((x) => !reveal.has(x) && !o.hide?.includes(x));
+  if (asked.length) throw new Error(`${asked.join(", ")}: the new limit is not the one that ${oldSerial} shows, and this certificate or one before it hides fields. If everyone may read the new limit: --reveal ${asked.join(",")}. If not: --hide ${asked.join(",")} --disclosures-out <file>`);
+  const hidden = [...new Set([...(o.hide ?? []), ...shown.fields.filter((x) => !reveal.has(x))])].sort();
+  if (hidden.length && !o.onDisclosures) throw new Error(`the new certificate hides ${hidden.join(", ")}${o.hide?.length ? "" : `, because ${oldSerial} or one before it hides fields, and nobody could read these`}: add --disclosures-out <file> (send that file to the operator, never publish it). To show a field to everyone on purpose: --reveal <field>`);
   const issuerDoc = loadIssuer(state);
   const logCheck = verifyLog(readLogText(p.log), issuerDoc, [issuerDoc.root]);
   if (!logCheck.ok) throw new Error(`the issuer log does not verify: ${logCheck.problems.slice(0, 3).map((x) => `line ${x.seq} ${x.problem}`).join("; ")}`);
+  refuseCompromised(state, req, issuerDoc, logCheck.entries);
   // Revoked in the list or in the log (review G-010).
-  if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.event === "revoke" && e.serial === oldSerial)) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
+  if (loadRevocations(state)?.entries.some((e) => e.serial === oldSerial) || logCheck.entries.some((e) => e.serial === oldSerial && revokeLineCounts(e, issuerDoc, old.issuer.key_id))) throw new Error(`${oldSerial} is revoked: issue a new certificate`);
   if (supersededSerials(logCheck.entries, issuerDoc, (s) => (s === oldSerial ? old.issuer.key_id : undefined)).has(oldSerial)) throw new Error(`${oldSerial} was renewed already: renew the newest certificate`);
   const level = o.level ?? old.level;
   const issued = o.issued ?? nowIso();
@@ -912,16 +1072,17 @@ function renewIntoStateLocked(state: string, oldSerial: string, req: AgentReques
   const inWindow = trustedKey(issuer, keyDoc.key_id, [issuer.root], { on: day });
   if (!inWindow.ok) throw new Error(`cannot issue on ${day}: ${inWindow.why}`);
   if (keyDoc.role === "auditor" && old.issuer.key_id !== keyDoc.key_id) throw new Error(`only an issuing key or ${old.issuer.key_id} can renew ${oldSerial}`);
-  const serial = nextSerial(state, issued.slice(0, 4));
+  refuseLater(issued);
+  const serial = nextSerial(state, issued.slice(0, 4), logCheck.entries);
   if (existsSync(join(p.certs, `${serial}.json`))) throw new Error(`${serial} exists already`);
   const accredited: Accredited = (d, k) => testerAccredited(issuer, [issuer.root], d, k, day, logCheck.entries);
   // A renewal with attestation needs a fresh report, not the old certificate's or any other (review F-5, N-1).
   const attestFields = attestStateFields(state, req, o.attestPolicy, issuer, logCheck.entries, issued);
   const inferenceFields = inferenceStateFields(state, req, o.inferencePolicy, issuer, logCheck.entries, issued);
-  const cert = issueCert(req, { ...o, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
+  const cert = issueCert(req, { ...o, hide: hidden, checks, days, level, issued, keyDoc, issuerName: issuer.name, serial, accredited });
   writeJson(join(p.certs, `${serial}.json`), cert);
   appendLog(state, o.priv, keyDoc.key_id, { event: "renew", serial, cert_sha256: certSha(cert), renews: oldSerial, reason: o.reason, ...(cert.hardware ? attestFields : {}), ...extraRootField(cert, o.extraRoot), ...inferenceLogField(cert, inferenceFields, o.extraRoot) }, issued);
-  return { cert, change };
+  return { cert, change, hidden };
 }
 
 /** The parts of a certificate body that a minor renewal must keep: all but agent.build and the receipts head. */
@@ -947,7 +1108,10 @@ export type Reason =
   | "not_in_log"
   | "domain_mismatch"
   | "bad_receipts"
+  | "cert_mismatch" // since 0.24: a lookup by serial, agent id, URL or domain list gave another certificate
   | "status_unchecked"
+  | "status_rollback" // since 0.24: the registry log differs from the one this machine saw before
+  | "status_stale" // since 0.24: the revocation list from the registry is long past its next_update
   | "wba_key_missing"
   | "bad_disclosure"
   | "self_declared"
@@ -976,7 +1140,7 @@ export interface CertCheck {
   details: string[];
   warnings: string[];
   /** mandate_checked (since 0.24): false when the receipts were not compared with a mandate summary (the certificate has none). */
-  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number }; mandate_checked?: boolean };
+  receipts?: { ok: boolean; count: number; problems: { id: string; problem: string; detail?: string }[]; warnings?: string[]; checked_by?: { gateway: number; agent: number; drill?: number }; mandate_checked?: boolean };
   disclosed?: { revealed: string[]; hidden: number }; // certificates with hidden fields (disclose.ts)
   // since 0.20: a mandate signature that verifies. key_confirmed: the issuer named this key in its mandate_signed check
   // (always false for self-declared: the operator's word only).
@@ -991,6 +1155,28 @@ export interface CertCheck {
   acts?: ActCheck[]; // since 0.23: with VerifyOptions.act, two questions per past action; never changes valid
 }
 
+/**
+ * Read-only facts of one certificate check: what each step did and found (stet report --audit --framework reads them,
+ * src/frameworkmap.ts). They change no decision, reason or warning. They are kept beside the result, not in it, so
+ * no existing output changes: certCheckFacts(result) gives them for a result object that verifyCert returned.
+ */
+export interface CertCheckFacts {
+  check_ms: number; // the time the dates and next_update were judged at (VerifyOptions.now, else the end of `on`, else the clock)
+  self_declared: boolean; // the certificate's level
+  signature_verified: boolean; // the certificate signature verifies: with the issuer key (Stet) or agent.receipt_key (self-declared). For a Stet certificate this means nothing without issuer_trusted: the key can be one that no root vouches for
+  issuer_trusted: boolean; // Stet only: the issuer key is trusted under the roots for the issue date (and belongs to the auditor named)
+  receipt_key_sha256?: string; // fingerprint of agent.receipt_key
+  gateway_key_sha256?: string; // fingerprint of agent.gateway_key, when the certificate names one
+  mandate_sha256: string; // the mandate hash the certificate carries
+  receipts_given: boolean;
+  accepted: Map<string, "agent" | "gateway">; // sha256 of each receipt line whose signature verified, and with which of the certificate's keys; "gateway" only for an act receipt with checked_by gateway (the rule of checkReceipts)
+  hidden_fields: number; // mandate or other fields that are hidden and were not disclosed for this check
+  revocation: { given: boolean; verified: boolean; listed: boolean; updated?: string; next_update?: string }; // verified: signature, issuer and log head hold
+  log: { given: boolean; verified: boolean; issue_entry: boolean; revoke_entry: boolean; renewed_on?: string }; // issue_entry: an entry for this serial and certificate hash
+}
+const CHECK_FACTS = new WeakMap<CertCheck, CertCheckFacts>();
+export const certCheckFacts = (c: CertCheck): CertCheckFacts | undefined => CHECK_FACTS.get(c);
+
 export interface VerifyOptions {
   roots: string[];
   rootsSource?: "pinned" | "override";
@@ -1001,6 +1187,8 @@ export interface VerifyOptions {
   receipts?: string[]; // receipt lines to check against agent.receipt_key and the mandate hash
   on?: string;
   now?: Date; // for next_update of the revocation list; default the clock
+  staleGraceMs?: number; // since 0.24: a list this long past its next_update fails (status_stale); default only a warning
+  seen?: Seen; // since 0.24: what this machine saw at the registry before (seen.ts)
   mandate?: { summary?: MandateSummary; hidden: number }; // the disclosed view (disclose.ts) for the receipts check
   extraTeeRoots?: string[]; // since 0.14: vendor root keys (sha256) to accept for `attested` besides the pinned AMD roots
   requesters?: Map<string, RequesterView>; // since 0.15: certificates of agents that receipts name in on_behalf_of
@@ -1130,7 +1318,7 @@ export function certShapeProblems(c: unknown, warnings?: string[]): string[] {
  * as undisclosed. Hidden fields may be mandate fields (actions, limits, human_approval_over), so the receipts cannot
  * be checked against the full mandate: problem mandate_hidden (fail closed).
  */
-export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }, requesters?: Map<string, RequesterView>, signers?: Map<string, Signer>): NonNullable<CertCheck["receipts"]> {
+export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary?: MandateSummary; hidden: number }, requesters?: Map<string, RequesterView>, signers?: Map<string, Signer>, refusedTimes?: Set<string>): NonNullable<CertCheck["receipts"]> {
   const sd = (cert as unknown as { _sd?: unknown })._sd;
   const hidden = view ? view.hidden : Array.isArray(sd) ? sd.length : 0;
   const summary = view ? view.summary : cert.mandate.summary;
@@ -1141,7 +1329,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
   const signerOf = new Map<Receipt, Signer>();
   const gk = cert.agent.gateway_key;
   const acts: Receipt[] = [];
-  const by = { gateway: 0, agent: 0 };
+  const by: { gateway: number; agent: number; drill?: number } = { gateway: 0, agent: 0 };
   let unproven = 0;
   const notVia: string[] = [];
   const otherName: string[] = []; // act receipts that name another agent, without an approval or a signed request
@@ -1169,8 +1357,11 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     }
     acts.push(r);
     if (r.kind !== "act" || !signer) continue;
-    if (signer === "gateway") by.gateway++;
-    else {
+    if (signer === "gateway") {
+      by.gateway++;
+      // Since 0.24: a drill record. stet agent drill wrote it with the gateway key; no running gateway checked it.
+      if (r.drill !== undefined) by.drill = (by.drill ?? 0) + 1;
+    } else {
       by.agent++;
       if (r.checked_by === "gateway") unproven++;
       // With a gateway key in the certificate, a call that ran without it skipped the gateway.
@@ -1178,6 +1369,14 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     }
   }
   const warnings: string[] = [];
+  // Since 0.24: the certificate names the last receipt at check time. A log without that line was cut or started
+  // again, and what it held then is not shown. A log that the gateway writes in a folder of its own never had it.
+  const head = cert.receipts?.head_sha256;
+  if (head !== undefined && !lines.some((l) => sha(l) === head)) {
+    const detail = `no line of this log is the last receipt that the certificate names (${head}): the log was cut, or it is another one`;
+    if (lines.length && by.gateway && acts.every((r) => signerOf.get(r) === "gateway")) warnings.push(`head_not_checked: ${detail}. All its receipts are of the gateway: check the agent's own log with --strict, and the gateway's log in a second run without it`);
+    else problems.push({ id: "certificate", problem: "head_missing", detail });
+  }
   if (otherName.length) warnings.push(`agent_name_differs: ${otherName.length} act receipt${otherName.length === 1 ? " names" : "s name"} another agent than the certificate's ${cert.agent.id} (first ${otherName[0]}): record with --agent ${cert.agent.id}`);
   if (notVia.length) {
     const d = "the certificate names a gateway key, but this call was not checked by the gateway";
@@ -1189,7 +1388,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
     const k = signerOf.has(r) ? signerOf.get(r) : receiptSigner(cert, r);
     return k === "gateway" ? cert.agent.gateway_key : k === "agent" ? cert.agent.receipt_key : undefined;
   };
-  problems.push(...actProblemsAll(summary, acts, warnings, requesters, signerKey));
+  for (const p of actProblemsAll(summary, acts, warnings, requesters, signerKey, refusedTimes)) problems.push(p);
   // Since 0.24: without a mandate summary no act receipt can be checked against the mandate. Never a silent ok.
   // Formats other and ap2-intent-mandate are documented as stored by hash only: ok as before, with a warning.
   // Any other certificate without a summary (stet-mandate-v1 from 0.23 or a hand-built file): a problem.
@@ -1327,11 +1526,49 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   const m = AGENT_ID_RE.exec(cert.agent.id);
   if (!m || m[1] !== cert.operator.domain) add("bad_format", "agent id domain does not match operator.domain");
 
+  // Facts only (CertCheckFacts): nothing below reads them.
+  const fp = (pem: unknown) => {
+    try {
+      return typeof pem === "string" ? keyFingerprint(pem) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const sdFields = (cert as unknown as { _sd?: unknown })._sd;
+  const facts: CertCheckFacts = {
+    check_ms: o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now(),
+    self_declared: cert.level === "self_declared",
+    signature_verified: false,
+    issuer_trusted: false,
+    receipt_key_sha256: fp(cert.agent.receipt_key),
+    gateway_key_sha256: fp(cert.agent.gateway_key),
+    mandate_sha256: cert.mandate.sha256,
+    receipts_given: !!o.receipts,
+    accepted: new Map(),
+    hidden_fields: o.mandate ? o.mandate.hidden : Array.isArray(sdFields) ? sdFields.length : 0,
+    revocation: { given: !!o.revoked, verified: false, listed: false },
+    log: { given: !!o.log, verified: false, issue_entry: false, revoke_entry: false },
+  };
+  const withFacts = (c: CertCheck): CertCheck => {
+    CHECK_FACTS.set(c, facts);
+    return c;
+  };
+
   let receipts: CertCheck["receipts"];
   let retest_due = false;
   const signers = new Map<string, Signer>(); // by line: each receipt signature is checked once
+  const refusedTimes = new Set<string>();
   if (o.receipts) {
-    receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers);
+    receipts = checkReceipts(cert, o.receipts, o.mandate, o.requesters, signers, refusedTimes);
+    for (const [line, signer] of signers) {
+      if (!signer) continue;
+      // Not for a line that checkReceipts rejects: the gateway key signs only act receipts with checked_by gateway.
+      if (signer === "gateway") {
+        const r = JSON.parse(line) as Receipt;
+        if (r.kind !== "act" || r.checked_by !== "gateway") continue;
+      }
+      facts.accepted.set(sha(line), signer);
+    }
     if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
@@ -1364,49 +1601,63 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Set below by the revocation and log steps (declared here: the self-declared return calls actsOf first).
   let revokedOk: RevocationList | undefined;
   let revokedHeadProblem = false;
+  let revokedFuture = false;
   let logOk: LogEntry[] | undefined;
+  const trustedRevoke = (e: LogEntry) => e.serial === cert.serial && revokeLineCounts(e, o.issuer, cert.issuer.key_id);
   const actsOf = (): { acts?: ActCheck[] } => {
     if (!o.act) return {};
     if (!o.receipts) throw new Error("--act needs --receipts");
-    const bySig = new Map<Receipt, Signer>();
-    const signerOf = (r: Receipt) => {
-      if (!bySig.has(r)) bySig.set(r, receiptSigner(cert, r));
-      return bySig.get(r);
-    };
+    const lineOf = new Map<Receipt, string>();
+    const picked = pickActs(o.receipts, o.act, lineOf);
+    const seenSummary = o.mandate ? o.mandate.summary : cert.mandate.summary;
     const ctx = {
       reasons,
       revoked: revokedOk,
       revokedListSha: revokedOk ? sha(canonical(revokedOk)) : undefined,
       revokedHeadProblem,
+      revokedFuture,
       nowMs: o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now(),
       logEntries: logOk,
       logGiven: !!o.log,
       revokedGiven: !!o.revoked,
-      problems: receipts?.problems ?? [],
-      signerOf,
+      problems: problemsById(receipts?.problems ?? []),
+      refusedTimes,
+      signerOf: (r: Receipt) => signers.get(lineOf.get(r)!), // checkReceipts saw every line
+      mandateChecked: !!seenSummary,
+      approversListed: Array.isArray(seenSummary?.approvers),
+      mandateKeyConfirmed: key_confirmed,
       certSha256: certSha(cert),
+      trustedRevoke,
       trustedRenew: (e: LogEntry) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial),
     };
-    return { acts: pickActs(o.receipts, o.act).map((r) => checkAct(cert, r, ctx)) };
+    return { acts: picked.map((r) => checkAct(cert, r, ctx)) };
   };
   if (cert.level === "self_declared") {
     if (!verifySealed(cert.agent.receipt_key, cert, { allowP256: true })) add("bad_signature", "not signed by agent.receipt_key");
+    facts.signature_verified = verifySealed(cert.agent.receipt_key, cert, { allowP256: true });
     add("self_declared", "signed by the operator itself, not checked by Stet");
     const ok = reasons.length === 1;
-    return { valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...actsOf() };
+    return withFacts({ valid: false, status: ok ? "self_declared" : "invalid", label: ok ? LEVEL_LABEL.self_declared : null, ...base, ...(ok ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...actsOf() });
   }
 
   if (o.rootsSource === "override") warnings.push("trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root");
   // Only issuing and auditor keys sign certificates; a status key (since 0.20) never does.
-  const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10), roles: CERT_ROLES });
+  // Since 0.24 a revoked key is learned from the log too: an older issuer document does not bring it back. Every
+  // certificate of a revoked key fails, whatever the reason: its key holder writes `issued`, so "signed before the
+  // revocation" is not provable from the certificate.
+  const stops = logKeyStops(o.log, o.issuer, o.roots, o.seen?.keyLines);
+  const key = trustedKey(o.issuer, cert.issuer.key_id, o.roots, { on: cert.issued.slice(0, 10), roles: CERT_ROLES, stops });
   if (!key.ok) add("untrusted_issuer", key.why);
   const pub = key.ok ? key.key.public_key : key.key?.public_key;
   if (!pub || !verifySealed(pub, cert)) add("bad_signature", pub ? `not signed by ${cert.issuer.key_id}` : "no key to check the signature");
   if (key.ok && key.key.role === "auditor" && cert.auditor.id !== key.key.auditor) add("untrusted_issuer", `key ${key.key.key_id} belongs to ${key.key.auditor}, not ${cert.auditor.id}`);
+  facts.signature_verified = !!pub && verifySealed(pub, cert);
+  facts.issuer_trusted = key.ok && !(key.key.role === "auditor" && cert.auditor.id !== key.key.auditor);
 
   if (o.revoked) {
-    const r = verifyRevocations(o.revoked, o.issuer, o.roots);
+    const r = verifyRevocations(o.revoked, o.issuer, o.roots, stops);
     const head = r.ok ? logHeadProblem(o.revoked, o.log) : undefined;
+    if (r.ok) facts.revocation = { given: true, verified: !head, listed: o.revoked.entries.some((e) => e.serial === cert.serial), updated: o.revoked.updated, next_update: o.revoked.next_update };
     if (!r.ok) add("bad_revocation_list", r.why ?? "invalid");
     else {
       revokedOk = o.revoked;
@@ -1427,14 +1678,24 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
           warnings.push(`acted_after_revocation: ${after.length} signed act receipt${after.length === 1 ? "" : "s"} ran with a revocation list from ${hit.revoked_at} or later, which already revoked this certificate (first ${after[0]!.id}; ${certain} name this exact list, the rest a list of the same issuer signed after the revocation)`);
         }
       }
-      const nu = o.revoked.next_update;
+      // A list of an issuer before 0.13 names no next_update: due after the longest time that a newer issuer may name.
+      const nu = o.revoked.next_update ?? new Date(Date.parse(o.revoked.updated) + MAX_NEXT_UPDATE_HOURS * 3_600_000).toISOString();
       const nowMs = o.now ? o.now.getTime() : o.on ? Date.parse(`${o.on}T23:59:59.999Z`) : Date.now();
-      if (typeof nu === "string" && nowMs > Date.parse(nu)) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
+      const late = nowMs - Date.parse(nu);
+      if (o.staleGraceMs !== undefined && late > o.staleGraceMs) add("status_stale", `the revocation list was due for an update at ${nu}, more than ${o.staleGraceMs / 3_600_000 >= 1 ? `${Math.round(o.staleGraceMs / 3_600_000)} hours` : `${Math.round(o.staleGraceMs / 60_000)} minutes`} ago: a newer revocation may be missing`);
+      else if (late > NEXT_UPDATE_SKEW_MS) warnings.push(`status_stale: the revocation list was due for an update at ${nu}; a newer revocation may be missing`);
+      // A list of an issuer before 0.13: nothing says when a newer one was due, so its age is not known.
+      if (o.revoked.next_update === undefined) warnings.push("status_stale: the revocation list names no next_update: its age is not known, a newer revocation may be missing");
+      // Against the real clock only: with --on (a past day) a list signed later is what a verifier should hold.
+      if ((o.now || !o.on) && Date.parse(String(o.revoked.updated)) > nowMs + NEXT_UPDATE_SKEW_MS) {
+        revokedFuture = true;
+        warnings.push(`status_stale: the revocation list is dated in the future (updated ${String(o.revoked.updated)}); check this machine's clock, else do not rely on the list`);
+      }
     }
   } else warnings.push("revocation not checked");
 
   if (o.log) {
-    const l = verifyLog(o.log, o.issuer, o.roots);
+    const l = verifyLog(o.log, o.issuer, o.roots, o.seen?.keyLines, o.revoked);
     if (!l.ok) add("not_in_log", `log is invalid: ${l.problems.slice(0, 3).map((p) => `line ${p.seq} ${p.problem}`).join("; ")}`);
     else {
       logOk = l.entries;
@@ -1442,15 +1703,24 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       if (!l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h)) add("not_in_log", `no issue entry for ${cert.serial} with this certificate hash`);
       // The log is append-only and signed line by line: a revoke entry there counts even when an
       // older revocation list (from before the revocation) is served.
-      const rev = l.entries.find((e) => e.event === "revoke" && e.serial === cert.serial);
+      const rev = l.entries.find(trustedRevoke);
+      facts.log = { given: true, verified: true, issue_entry: l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === cert.serial && e.cert_sha256 === h), revoke_entry: !!rev };
       if (rev) add("revoked", `revoke entry in the log${(rev as { reason?: string }).reason ? ` (${(rev as { reason?: string }).reason})` : ""}`);
       const trustedRenew = (e: (typeof l.entries)[number]) => supersededSerials([e], o.issuer, (s) => (s === cert.serial ? cert.issuer.key_id : undefined)).has(cert.serial);
       const by = l.entries.find((e) => e.event === "renew" && e.renews === cert.serial && trustedRenew(e));
       if (by) {
+        facts.log.renewed_on = by.ts.slice(0, 10);
         add("superseded", `renewed as ${by?.serial}${by?.reason ? ` (${by.reason})` : ""} on ${by?.ts.slice(0, 10)}: verify that certificate`);
       }
     }
   } else warnings.push("log not checked");
+
+  // Seen before, not shown now: an older copy of the registry never brings a certificate back (since 0.24).
+  const before = o.seen?.revoked(cert.serial, cert.issuer.key_id, (id) => isStopped(id, o.issuer, stops));
+  if (before && !reasons.includes("revoked")) {
+    add("revoked", `${before.why}; what is served now does not show it`);
+    revokedHeadProblem = true; // for `acts`: this list and log do not say when
+  }
 
   if (o.domainSerials) {
     if (!o.domainSerials.includes(cert.serial)) add("domain_mismatch", `${cert.operator.domain} does not list ${cert.serial}`);
@@ -1468,7 +1738,7 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
   // Provider identity is not proven (INFERENCE.md, Provider identity): the label names a deployment the issuer lists.
   const infLabel = inference_attested.length ? `, attested inference (deployment listed for ${inference_attested.map(providerDomain).join(", ")})` : "";
   const label = valid ? `${attested ? `${LEVEL_LABEL[cert.level]}, attested (${cert.hardware!.platform})` : LEVEL_LABEL[cert.level]}${infLabel}` : null;
-  return { valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}), ...actsOf() };
+  return withFacts({ valid, status: valid ? "certified" : "invalid", label, ...base, ...(valid ? mandate_signature : {}), reasons, details, warnings, receipts, ...(retest_due ? { retest_due } : {}), ...(attested ? { attested } : {}), ...(inference_attested.length ? { inference_attested } : {}), ...actsOf() });
 }
 
 

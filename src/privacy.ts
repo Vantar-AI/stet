@@ -2,13 +2,14 @@
 // and people's ids in published facts. The key is derived from the folder's private key, so only
 // the folder owner can recompute a hash (to prove or find a query); nobody else can guess it.
 import { createHmac, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { stetDir } from "./config";
 import { sha } from "./keys";
 import { folderPrivateKey } from "./receipts";
 import { isSigner } from "./keys";
 import { hardwarePath } from "./hwkeys";
+import { readKey, writeInside } from "./safefs";
 
 const cache = new Map<string, Buffer>();
 
@@ -26,8 +27,8 @@ function secret(root: string, label: string): Buffer {
 
 function hmacFile(root: string): Buffer {
   const f = join(stetDir(root), "keys", "hmac.key");
-  if (!existsSync(f)) writeFileSync(f, randomBytes(32).toString("base64") + "\n", { mode: 0o600, flag: "wx" });
-  const b = Buffer.from(readFileSync(f, "utf8").trim(), "base64");
+  if (!existsSync(f)) writeInside(root, f, randomBytes(32).toString("base64") + "\n", { mode: 0o600, exclusive: true });
+  const b = Buffer.from(readKey(f).trim(), "base64");
   if (b.length !== 32) throw new Error(`${f} must hold 32 random bytes, base64`);
   return b;
 }

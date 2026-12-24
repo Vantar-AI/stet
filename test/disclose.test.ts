@@ -1,11 +1,14 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRequest, certShapeProblems, selfDeclare, type AgentCert } from "../src/agentcert";
 import { verifyTarget } from "../src/agentverify";
-import { acceptDeal, offerDeal, verifyDeal } from "../src/deal";
+import { verifyDeal } from "../src/deal";
 import { applyDisclosures, hideFields, present, type Presentation } from "../src/disclose";
+import { acceptDeal, offerDeal } from "./helpers/deals";
 
 let dirs: string[] = [];
 beforeEach(() => {

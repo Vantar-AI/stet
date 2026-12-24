@@ -13,6 +13,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { homedir, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { keyAlgOf, keyFingerprint, samePublicKey, type KeyAlg, type Signer } from "./keys";
+import { makeDir, readKey, refuseLinks, writeInside } from "./safefs";
 
 export const HARDWARE_KINDS = ["secure-enclave", "tpm", "pkcs11"] as const;
 export type HardwareKind = (typeof HARDWARE_KINDS)[number];
@@ -87,7 +88,7 @@ export function readHardwareKeyFile(keysDir: string): HardwareKeyFile {
   const file = hardwarePath(keysDir);
   let h: HardwareKeyFile;
   try {
-    h = JSON.parse(readFileSync(file, "utf8")) as HardwareKeyFile;
+    h = JSON.parse(readKey(file)) as HardwareKeyFile;
   } catch (e) {
     throw new Error(`${file}: ${(e as Error).message}`);
   }
@@ -104,7 +105,7 @@ export function loadHardwareSigner(keysDir: string): Signer {
   const file = hardwarePath(keysDir);
   const h = readHardwareKeyFile(keysDir);
   const pub = join(keysDir, "public.pem");
-  if (!existsSync(pub) || !samePublicKey(readFileSync(pub, "utf8"), h.public_key)) throw new Error(`${pub} is not the public key in ${file}: restore it from hardware.json, never make a new key`);
+  if (!existsSync(pub) || !samePublicKey(readKey(pub), h.public_key)) throw new Error(`${pub} is not the public key in ${file}: restore it from hardware.json, never make a new key`);
   const backend = HARDWARE_BACKENDS[h.kind];
   if (!backend) throw new Error(`${file}: unknown hardware kind ${h.kind}`);
   return { alg: "p256", kind: h.kind, publicPem: h.public_key, signRaw: (data) => backend.sign(h.handle, data) };
@@ -129,11 +130,13 @@ export function createHardwareKey(keysDir: string, kind: string, o: { hasReceipt
   const doc: HardwareKeyFile = { v: 1, type: "stet-hardware-key", kind, alg: "p256", public_key: pem, key_sha256: keyFingerprint(pem), handle: made.handle, created: o.now ?? new Date().toISOString() };
   const p = shapeProblems(doc);
   if (p.length) throw new Error(`the ${kind} backend returned a bad key: ${p.join("; ")}`);
-  mkdirSync(keysDir, { recursive: true });
+  const root = resolve(keysDir, "..", ".."); // <root>/.stet/keys
+  for (const f of [priv, pub, hw]) refuseLinks(root, f); // all, before the old keys are moved
+  makeDir(root, keysDir);
   const stamp = doc.created.replace(/[:.]/g, "-");
   for (const f of [priv, pub, hw]) if (existsSync(f)) renameSync(f, `${f}.replaced-${stamp}`);
-  writeFileSync(hw, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
-  writeFileSync(pub, pem);
+  writeInside(root, hw, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+  writeInside(root, pub, pem);
   return doc;
 }
 

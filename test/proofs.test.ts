@@ -60,12 +60,30 @@ test("tampering is caught: edited receipt, wrong key, edited root, moved index",
   expect(verifyProof({ ...p, index: 1 }, key).problems).toContain("the path does not lead to the checkpoint root");
 });
 
-test("after someone rewrites an old receipt, the old checkpoint is not reused and the proof fails", () => {
+test("after someone rewrites an old receipt, the old checkpoint is not reused and there is no proof", () => {
   const rs = write(3);
   const old = writeCheckpoint(root);
   const f = join(root, ".stet", "receipts", readdirSync(join(root, ".stet", "receipts")).filter((x) => x.endsWith(".jsonl"))[0]!);
   writeFileSync(f, readFileSync(f, "utf8").replace('"agent:t"', '"agent:z"'));
-  const p = proveReceipt(root, rs[0]!.id);
-  expect(p.checkpoint.root).not.toBe(old.root);
-  expect(verifyProof(p, publicKeyPem(root)).problems).toContain("receipt signature does not match the key");
+  // Since 0.24 (F121) no new checkpoint is signed over the changed log.
+  expect(() => proveReceipt(root, rs[0]!.id)).toThrow("bad_signature");
+  expect(listCheckpoints(root)).toEqual([old]);
+});
+
+test("F121: no checkpoint over a log that does not verify; a proof with an old checkpoint signs nothing and still works", () => {
+  const rs = write(3);
+  const old = writeCheckpoint(root);
+  write(1);
+  const f = join(root, ".stet", "receipts", readdirSync(join(root, ".stet", "receipts")).filter((x) => x.endsWith(".jsonl"))[0]!);
+  const good = readFileSync(f, "utf8");
+  const all = good.split("\n").filter(Boolean);
+  // The last line changed, and the last line gone (the folder's own head knows it).
+  for (const [bad, why] of [[[...all.slice(0, 3), all[3]!.replace('"search"', '"other"'), ""].join("\n"), "bad_signature"], [`${all.slice(0, 3).join("\n")}\n`, "truncated"]] as const) {
+    writeFileSync(f, bad);
+    expect(() => writeCheckpoint(root)).toThrow(why);
+    expect(listCheckpoints(root)).toEqual([old]);
+    expect(verifyProof(proveReceipt(root, rs[0]!.id), publicKeyPem(root)).valid).toBe(true);
+  }
+  writeFileSync(f, good);
+  expect(writeCheckpoint(root).size).toBe(4);
 });

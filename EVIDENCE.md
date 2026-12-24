@@ -95,7 +95,7 @@ Before it signs a certificate (`stet issuer issue` and `stet issuer renew`, code
 
 `stet agent verify` reads each listed statement from `--evidence <dir>`, else from the operator's `.well-known` (online only). It reads tester keys from `--evidence-keys`, else from the tester's `.well-known`.
 
-The evidence step runs only when the certificate's signature and issuer are trusted (no `bad_format`, `bad_signature` or `untrusted_issuer`), so a forged file makes no requests. Fetches use HTTPS, no redirects, at most 256 KB each, 10 s per request, and run in parallel under one deadline of 20 s for all of them. Before a fetch, the host name is resolved: a name that resolves to a loopback, private, link-local, site-local, CGNAT, documentation, benchmark, discard, multicast or reserved address is not fetched. IPv4 inside IPv6 is checked too (mapped, compatible, NAT64, 6to4), and Teredo addresses are refused, and internal names (`localhost`, `.local`, `.internal`, `.corp`, `.lan`, `.home`, `.arpa` and similar) are refused as issuers.
+The evidence step runs only when the certificate's signature and issuer are trusted (no `bad_format`, `bad_signature` or `untrusted_issuer`), so a forged file makes no requests. Anyone can write a self-declared certificate, so since 0.24 it makes no requests either: only statements in `--evidence <dir>` are read for it. Fetches use HTTPS, no redirects, at most 256 KB each, 10 s per request, and run in parallel under one deadline of 20 s for all of them. Before a fetch, the host name is resolved: a name that resolves to a loopback, private, link-local, site-local, CGNAT, documentation, benchmark, discard, multicast or reserved address is not fetched. IPv4 inside IPv6 is checked too (mapped, compatible, NAT64, 6to4), and Teredo addresses are refused, and internal names (`localhost`, `.local`, `.internal`, `.corp`, `.lan`, `.home`, `.arpa` and similar) are refused as issuers.
 
 | Statement | Result per entry | Reason |
 |---|---|---|
@@ -103,15 +103,16 @@ The evidence step runs only when the certificate's signature and issuer are trus
 | `build_sha256`, `prompts_sha256` or `manifest_sha256` differs from the certificate's `agent.build` | `build_mismatch` | `evidence_build_mismatch` |
 | Today is after `expires` | `expired` | `evidence_expired` |
 | Online: the operator does not serve the listed statement, or serves another file | `missing` | `evidence_missing` |
-| Offline: the statement is not in `--evidence`; or the keys cannot be reached | `unchecked` | warning `evidence_unchecked` |
+| Offline: the statement is not in `--evidence`; or, also online, the keys cannot be reached | `unchecked` | warning `evidence_unchecked` |
 | All checks hold | `pass` | |
 
 - At `verified` and `self_declared`, all evidence problems are warnings. At `audited`, `evidence_bad`, `evidence_expired`, `evidence_build_mismatch` and `evidence_missing` are failures (`valid: false`) for statements by accredited testers. Problems of self-issued and not-accredited statements stay warnings.
-- `evidence_unchecked` is a warning at every level. The entry's status stays `unchecked`; it is never reported as `pass`.
+- `evidence_unchecked` is a warning at every level. When it leaves an audited certificate without one accredited red-team statement that passed, the warning `evidence not checked` is added, and since 0.24 `--strict` fails for it: a tester withdraws a statement only in its keys file, so whoever blocks that file could hide it. The entry's status stays `unchecked`; it is never reported as `pass`.
 - Accreditation is checked again at verify, against the issuer document and its log. An audited certificate whose only red-team statement comes from a tester that is no longer accredited for `redteam` fails with `evidence_bad`. So does an audited certificate that lists evidence but no accredited `redteam` statement. An audited certificate from before 0.13 (no `evidence` field) gets a warning.
 - A certificate without a build fingerprint cannot be compared with `subject.build_sha256`. The entry passes with the note "build not compared". The issuer does not allow this at audited.
 - Each result carries `kind`, `issuer`, `sha256`, `expires`, `status`, `self_issued`, `accredited`, `counts_for_audited`, `keys_source` (`receipt_key`, `online` or `local_file`), `label`, `summary` and `report_uri`.
 - `stet evidence verify <statement>` without `--cert` checks only the shape, key and signature. A good statement then has status `signature_only` (exit 1), not `pass`: nothing was compared with an agent, a build or an operator.
+- With `--cert`, the certificate is verified too (since 0.24), as `stet agent verify` does it: the issuer comes from `--issuer <file>`, `--registry`, `STET_REGISTRY` or the Stet registry. When its signature or its issuer does not verify, when the issuer's log does not have it (`not_in_log`), or when it was revoked for `key_compromise` or for a reason that Stet does not know, a good statement has status `not_checked` (exit 1). A self-declared certificate needs `--allow-self-declared`. `certificate` in the JSON output has `checked`, `level`, `reasons` and `warnings` (`revocation not checked`, `log not checked`: with `--issuer` alone nobody looked there). A certificate that is expired, or revoked for another reason, is still compared, with a note.
 
 ## Commands
 
@@ -122,7 +123,7 @@ stet evidence sign report.pdf --agent agent:acme.com/support-bot --build-file bu
   --kind redteam --by org:redteam.example --key - --summary summary.json [--expires 2027-03-01] [--report-uri https://…]
 
 # Operator
-stet evidence verify stet-evidence-….json [--cert certificate.json] [--evidence-keys keys.json]
+stet evidence verify stet-evidence-….json [--cert certificate.json [--issuer issuer.json]] [--evidence-keys keys.json]
 stet evidence add stet-evidence-….json                          # then stet agent init again
 stet behave evidence .stet/behave/report-….json                 # self-issued, from stet behave
 

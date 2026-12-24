@@ -9,6 +9,7 @@
 import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { randomUUID, type KeyObject } from "node:crypto";
 import { canonical, keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
+import { readUrl } from "./net";
 import { merkleRoot, verifyConsistency } from "./merkle";
 import type { Checkpoint } from "./proofs";
 
@@ -62,13 +63,13 @@ export type WitnessProblem =
 
 export type WitnessWarning =
   | "witness_key_changed" // the same agent name is in the witness log under other receipt keys (names are not authenticated)
-  | "witness_unpinned"; // no pinned head, minimum, signed head or saved entry: a cut witness log would not show
+  | "witness_unpinned"; // no pinned head, minimum or signed head: a cut witness log would not show
 
 export interface WitnessCheck {
   ok: boolean;
   entries: number; // entries in the witness log
   checkpoints: number; // entries for this receipt key that were checked
-  witness_pinned: boolean; // a head, a minimum, a signed head or a saved entry bounded the witness log
+  witness_pinned: boolean; // a head, a minimum or a signed head bounded the witness log
   problems: { id: string; problem: WitnessProblem; detail?: string }[];
   warnings: { id: string; warning: WitnessWarning; detail: string; keys?: string[] }[];
 }
@@ -199,11 +200,20 @@ export function checkAgainstWitness(receiptLines: string[], receiptPublicPem: st
     if (!Number.isFinite(age) || age > maxAge || age < -300_000) problems.push({ id: "witness", problem: "witness_stale_head", detail: `the signed head is from ${h.ts}, older than ${maxAge / 1000} s or in the future` });
     if (lines.length < h.count || (h.count > 0 && shas[h.count - 1] !== h.head_sha256)) problems.push({ id: "witness", problem: "witness_truncated", detail: `the witness signed a head at ${h.count} entries that this log does not reach` });
   }
-  for (const k of pins.known ?? []) {
-    if (lines[k.seq] !== JSON.stringify(k)) problems.push({ id: `witness ${k.seq + 1}`, problem: "witness_truncated", detail: "an entry saved when anchoring is not in the log at its place" });
+  let reach = 0; // the last entry that the folder saved
+  for (const k of (pins.known ?? []) as (WitnessEntry | null)[]) {
+    const at = k?.seq;
+    if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) {
+      problems.push({ id: "witness", problem: "witness_bad", detail: "a line saved when anchoring (.stet/witness) is not a witness entry" });
+      continue;
+    }
+    reach = Math.max(reach, at + 1);
+    if (lines[at] !== JSON.stringify(k)) problems.push({ id: `witness ${at + 1}`, problem: "witness_truncated", detail: "an entry saved when anchoring is not in the log at its place" });
   }
-  const pinned = pins.head !== undefined || pins.minEntries !== undefined || !!pins.signedHead || (pins.known?.length ?? 0) > 0;
-  if (!pinned) warnings.push({ id: "witness", warning: "witness_unpinned", detail: "no --witness-head, --witness-min-entries, signed head or saved entry: a witness log cut at the end would not show" });
+  // Since 0.24 saved entries are no pin: they come from the folder under check, and an old one says nothing about
+  // what came after it.
+  const pinned = pins.head !== undefined || pins.minEntries !== undefined || !!pins.signedHead;
+  if (!pinned) warnings.push({ id: "witness", warning: "witness_unpinned", detail: `no --witness-head, --witness-min-entries or signed head: a witness log cut at the end would not show${reach ? ` (the entries saved in this folder show it only up to entry ${reach})` : ""}` });
   return { ok: problems.length === 0, entries: lines.length, checkpoints: mine.length, witness_pinned: pinned, problems, warnings };
 }
 
@@ -387,26 +397,13 @@ export function witnessUrl(ref: string): URL {
   return u;
 }
 
-async function fetchCapped(u: URL, init: RequestInit, maxBytes: number): Promise<string> {
-  const res = await fetch(u, { ...init, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
-  if (!res.ok) throw new Error(`witness: ${u.href} answered ${res.status}`);
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) throw new Error(`witness: answer larger than ${maxBytes} bytes`);
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel();
-      throw new Error(`witness: answer larger than ${maxBytes} bytes`);
-    }
-    chunks.push(value);
+async function fetchCapped(u: URL, max: number, post?: string): Promise<string> {
+  try {
+    const { body } = await readUrl(u.href, { max, timeoutMs: TIMEOUT_MS, ...(post === undefined ? {} : { method: "POST" as const, headers: { "content-type": "application/json" }, body: post }) });
+    return new TextDecoder("utf-8", { fatal: true }).decode(body);
+  } catch (e) {
+    throw new Error(`witness: ${(e as Error).message}`);
   }
-  return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
 /** Check an entry a remote witness returned for a request: every field, and the pinned witness key. */
@@ -427,7 +424,7 @@ export function entryProblems(e: WitnessEntry, req: WitnessRequest, witnessPubli
 /** A remote witness: POST the request as JSON, get the signed entry back. The witness key must be pinned. */
 export async function submitWitness(url: string, req: WitnessRequest, witnessPublicPem: string): Promise<WitnessEntry> {
   if (!witnessPublicPem) throw new Error("witness: a URL witness needs the pinned witness key (--witness-pub)");
-  const text = await fetchCapped(witnessUrl(url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(req) }, ENTRY_MAX_BYTES);
+  const text = await fetchCapped(witnessUrl(url), ENTRY_MAX_BYTES, JSON.stringify(req));
   let e: WitnessEntry;
   try {
     e = JSON.parse(text) as WitnessEntry;
@@ -441,7 +438,7 @@ export async function submitWitness(url: string, req: WitnessRequest, witnessPub
 
 /** Witness log text from a file or a URL (GET, capped). */
 export async function readWitness(ref: string, maxBytes = LOG_MAX_BYTES): Promise<string> {
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref)) return fetchCapped(witnessUrl(ref), {}, maxBytes);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(ref)) return fetchCapped(witnessUrl(ref), maxBytes);
   return readFileSync(ref, "utf8");
 }
 
@@ -449,7 +446,7 @@ export async function readWitness(ref: string, maxBytes = LOG_MAX_BYTES): Promis
 export async function readWitnessHead(url: string, witnessPublicPem: string): Promise<WitnessHead> {
   const u = witnessUrl(url);
   u.pathname = u.pathname.replace(/\/?$/, "/head");
-  const h = JSON.parse(await fetchCapped(u, {}, ENTRY_MAX_BYTES)) as WitnessHead;
+  const h = JSON.parse(await fetchCapped(u, ENTRY_MAX_BYTES)) as WitnessHead;
   const ok = h && typeof h === "object" && sameKeys(h, ["v", "type", "count", "head_sha256", "ts", "witness_key_sha256", "sig"]) && h.v === 1 && h.type === "stet-witness-head" && Number.isSafeInteger(h.count) && h.count >= 0 && (h.count === 0 ? h.head_sha256 === null : typeof h.head_sha256 === "string" && HEX64.test(h.head_sha256)) && h.witness_key_sha256 === fingerprintOrNull(witnessPublicPem) && verifySealed(witnessPublicPem, h);
   if (!ok) throw new Error("witness: the signed head does not verify with the pinned witness key");
   return h;

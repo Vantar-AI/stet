@@ -52,7 +52,7 @@ try {
   delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "demo-issuing-1", validUntil: nextYear });
   writeFileSync(join(dir, "mandate.json"), JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.com/refund-bot", actions: ["issue_refund", "read_order"], limits: [{ action: "issue_refund", max_per_action: "50.00", currency: "USD" }], human_approval_over: "40.00 USD", signed_by: "person:jane@acme.com" }));
   const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain", "wba_key_possession"].map((id) => ({ id, result: "pass" as const }));
-  const cert = issueIntoState(state, buildRequest(op, { id: "agent:acme.com/refund-bot", name: "Acme refund bot", operator: "Acme Inc.", domain: "acme.com", mandateFile: join(dir, "mandate.json"), wbaKey: web.publicPem }), { level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base });
+  const cert = issueIntoState(state, buildRequest(op, { id: "agent:acme.com/refund-bot", name: "Acme refund bot", operator: "Acme Inc.", domain: "acme.com", mandateFile: join(dir, "mandate.json"), wbaKey: web.publicPem }), { mandate: readFileSync(join(dir, "mandate.json")), level: "verified", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base });
   buildRegistry(state, reg, { url: base });
   mkdirSync(join(reg, "domains", "acme.com"), { recursive: true });
   writeFileSync(join(reg, "domains", "acme.com", "stet-agent.json"), JSON.stringify({ v: 1, type: "stet-agent-list", domain: "acme.com", agents: [{ id: cert.agent.id, serial: cert.serial }] }));
@@ -62,6 +62,7 @@ try {
   const edge = stetEdge({
     stet: { registry: base, roots: { roots: [root.publicPem], source: "override" }, wellKnown: (d) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d) => `${base}/domains/${d}/wba.json` },
     directory: (d) => `${base}/domains/${d}/wba.json`,
+    authority: "any", // the demo has a port of its own on localhost; your site: authority: "shop.example"
     maxAgeMs: 5_000,
     origin: (r) => {
       const h = (k: string) => r.headers.get(k);

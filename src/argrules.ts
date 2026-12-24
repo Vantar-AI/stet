@@ -88,6 +88,8 @@ export function normDomain(d: string): string | undefined {
   let x = d.toLowerCase();
   if (x.endsWith(".")) x = x.slice(0, -1);
   if (!x || x.startsWith("[")) return undefined;
+  // Letters, digits, dot and hyphen only: Node's domainToASCII cuts at / ? # \ and drops tabs and line ends, Bun does not.
+  if (/[\x00-\x7f]/.test(x.replace(/[a-z0-9.-]/g, ""))) return undefined;
   // ß, ς, ZWJ, ZWNJ: transitional IDNA tools map them to other domains (straße.de -> strasse.de). Refused (review N-2).
   if (DEVIATION.test(x)) return undefined;
   const a = domainToASCII(x).toLowerCase();
@@ -196,6 +198,8 @@ export function emailProblem(v: string, list: string[]): string | undefined {
   if (at <= 0 || v.indexOf("@") !== at) return "not one plain address local@domain";
   const local = v.slice(0, at);
   if (local.length > 64 || !LOCAL.test(local)) return "the part before @ is not a plain local part";
+  // "=?" opens an encoded word (RFC 2047): some mail libraries decode it into another address.
+  if (local.includes("=?")) return "the part before @ has an encoded word (=?)";
   const d = normDomain(v.slice(at + 1));
   if (!d) return "the domain is not a plain DNS name";
   if (!domainMatches(d, list)) return `domain ${d} is not allowed`;

@@ -1,4 +1,6 @@
 // Signed sequence numbers in receipts (RECEIPTS.md, Sequence numbers, since 0.17) and stet receipts compare.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createPrivateKey } from "node:crypto";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -268,7 +270,7 @@ test("R-009 / R2-004: seq continues from the last line when the head agrees, els
   const l = lines();
   writeFileSync(join(dir, f), [l[0]!, l[1]!, resign({ ...parse(l[2]!), seq: 41 })].join("\n") + "\n");
   expect(w().seq).toBe(3);
-  expect(verifyReceipts(root).problems.map((p) => p.problem)).toEqual(["bad_seq"]);
+  expect(verifyReceipts(root).problems.map((p) => p.problem)).toEqual(["bad_seq", "truncated"]); // the rewritten line stays known after the next receipt
 });
 
 test("R-010: a caller cannot set v, prev or seq at runtime; key order stays as before", () => {

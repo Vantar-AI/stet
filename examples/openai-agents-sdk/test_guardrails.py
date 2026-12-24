@@ -103,10 +103,10 @@ async def main():
     lines = [json.loads(l) for l in receipts(d).splitlines()]
     got = [(l["action"], l.get("amount"), l["decision"], l["outcome"]) for l in lines]
     print("  receipts:", got)
-    check("receipts: allow ok, ask ok, ask blocked, deny blocked, error", got == [
+    check("receipts: allow ok, ask ok, ask blocked, deny blocked, unknown", got == [
         ("search_kb", None, "allow", "ok"), ("issue_refund", "50.00", "allow", "ok"), ("issue_refund", "150.00", "ask", "ok"),
         ("issue_refund", "180.00", "ask", "blocked"), ("issue_refund", "900.00", "deny", "blocked"),
-        ("delete_account", None, "deny", "blocked"), ("issue_refund", "20.00", "allow", "error"), ("issue_refund", None, "deny", "blocked")])
+        ("delete_account", None, "deny", "blocked"), ("issue_refund", "20.00", "allow", "unknown"), ("issue_refund", None, "deny", "blocked")])
     check("receipts keep hashes only (no order id)", "A-1" not in receipts(d) and all(len(l.get("args_sha256", "")) == 64 for l in lines))
     check("approved receipt names the person", lines[2].get("approved_by") == "person:jane@acme.com")
     r = verify(d, run)
@@ -136,6 +136,7 @@ async def main():
     run3("agent", "init", "--id", AGENT, "--operator", "Acme", "--domain", "acme.com", "--mandate", "mandate.json")
     assert run3("agent", "self-declare").returncode == 0
     os.environ["STET_CERT"] = ".stet/agent/self-declared.json"
+    os.environ["STET_ALLOW_SELF_DECLARED"] = "1"  # since 0.24; not needed with a Stet certificate
     ref = {}
 
     async def approve_signed(tool, args, why):
@@ -181,6 +182,12 @@ async def main():
     print("  verify:", r["status"], r["reasons"], probs)
     name_only = [l["id"] for l in lines if l.get("approved_by") and not l.get("approval") and l["outcome"] == "ok"]
     check("verify: only the name-only approval is unapproved", [(p["id"], p["problem"]) for p in probs] == [(name_only[0], "unapproved")])
+
+    # Exit 1 with a receipt is "recorded, with a problem", never "no receipt".
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        await StetGuard(agent=AGENT, mandate="mandate.json", stet=" ".join(CLI), cwd=d3).record("search_kb", {"q": "odd"}, "allow", "ok", approver="jane")
+    check("an odd flag: the receipt is there and the warning says so", len(seen) == 1 and "receipt written" in str(seen[0].message) and "--approved-by" in str(seen[0].message))
 
     print(f"\n{'OK' if not fails else 'FAILED'}: {len(fails)} failed")
     sys.exit(1 if fails else 0)

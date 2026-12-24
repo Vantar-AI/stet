@@ -95,6 +95,7 @@ export interface SnpPolicy {
   measurements: string[]; // 96 hex: the launch measurements the issuer accepts
   vmpl?: number; // the VMPL the report must come from; default 0 (the most privileged level)
   min_tcb?: SnpTcb; // the oldest firmware the issuer accepts (strongly recommended)
+  allow_live_update?: boolean; // since 0.24: accept a guest that started on firmware below min_tcb (LAUNCH_TCB is not compared)
   allow_debug?: boolean; // tests only
   allow_migrate_ma?: boolean; // accept a guest policy with MIGRATE_MA (bit 18)
   allow_evidence_reuse?: boolean; // the issuer may take a report (or nonce) it took before
@@ -136,7 +137,7 @@ export function attestPolicyProblems(p: unknown, extraRoots: readonly string[] =
   const s = x["sev-snp"] as Record<string, unknown> | undefined;
   if (s === undefined) return out;
   if (!s || typeof s !== "object" || Array.isArray(s)) return [...out, "sev-snp must be an object"];
-  for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce", "max_age_days"].includes(k)) out.push(`unknown field sev-snp.${k}`);
+  for (const k of Object.keys(s)) if (!["ark_sha256", "measurements", "vmpl", "min_tcb", "allow_live_update", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce", "max_age_days"].includes(k)) out.push(`unknown field sev-snp.${k}`);
   if (s.ark_sha256 !== undefined) {
     if (!isHexList(s.ark_sha256, 64)) out.push("sev-snp.ark_sha256 must be a non-empty list of 64 lowercase hex characters");
     else {
@@ -151,7 +152,8 @@ export function attestPolicyProblems(p: unknown, extraRoots: readonly string[] =
     // The report has no time of its own: only the issuer's nonce gives one (AGENT-CERT.md, Freshness).
     if (s.requires_nonce !== true) out.push("sev-snp.max_age_days needs requires_nonce: true (the SEV-SNP report carries no time; only the nonce does)");
   }
-  for (const k of ["allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce"]) if (s[k] !== undefined && typeof s[k] !== "boolean") out.push(`sev-snp.${k} must be true or false`);
+  for (const k of ["allow_live_update", "allow_debug", "allow_migrate_ma", "allow_evidence_reuse", "requires_nonce"]) if (s[k] !== undefined && typeof s[k] !== "boolean") out.push(`sev-snp.${k} must be true or false`);
+  if (s.allow_live_update === true && s.min_tcb === undefined) out.push("sev-snp.allow_live_update needs min_tcb: without it no firmware version is compared");
   if (s.min_tcb !== undefined) {
     const t = s.min_tcb as Record<string, unknown> | null;
     if (!t || typeof t !== "object" || Array.isArray(t) || Object.keys(t).sort().join(",") !== "bl,snp,tee,ucode" || !["bl", "tee", "snp", "ucode"].every((k) => isByte(t[k]))) out.push("sev-snp.min_tcb must be {bl, tee, snp, ucode}, each 0..255");
@@ -324,6 +326,8 @@ const SNP = {
   reportData: 0x50,
   measurement: 0x90,
   reportedTcb: 0x180,
+  committedTcb: 0x1e0,
+  launchTcb: 0x1f0,
   chipId: 0x1a0,
   signature: 0x2a0, // r (72 bytes LE), s (72 bytes LE), over bytes 0..0x29f
 } as const;
@@ -455,10 +459,20 @@ function verifySevSnpInner(report: Buffer, certPems: string[], expectedReportDat
   const wantVmpl = policy.vmpl ?? 0;
   if (vmpl !== wantVmpl) add("vmpl_mismatch", `the report comes from VMPL ${vmpl}, the policy needs VMPL ${wantVmpl}`);
   if (policy.min_tcb) {
-    const t = report.subarray(SNP.reportedTcb, SNP.reportedTcb + 8);
-    const got = { bl: t[0]!, tee: t[1]!, snp: t[6]!, ucode: t[7]! };
-    const low = (["bl", "tee", "snp", "ucode"] as const).filter((k) => got[k] < policy.min_tcb![k]);
-    if (low.length) add("tcb_too_old", `REPORTED_TCB ${low.map((k) => `${k} ${got[k]} < ${policy.min_tcb![k]}`).join(", ")}`);
+    // REPORTED_TCB is only what the host lets the firmware report. COMMITTED_TCB is the oldest firmware that the host can
+    // go back to, LAUNCH_TCB what ran when the guest started or was imported (AMD SEV-SNP Firmware ABI, 56860).
+    const old: string[] = [];
+    for (const [name, at, hint] of [
+      ["REPORTED_TCB", SNP.reportedTcb, ""],
+      ["COMMITTED_TCB", SNP.committedTcb, ""],
+      ["LAUNCH_TCB", SNP.launchTcb, ": the guest started on older firmware. Start it again, or set allow_live_update: true in the policy"],
+    ] as const) {
+      if (name === "LAUNCH_TCB" && policy.allow_live_update === true) continue;
+      const got = { bl: report[at]!, tee: report[at + 1]!, snp: report[at + 6]!, ucode: report[at + 7]! };
+      const low = (["bl", "tee", "snp", "ucode"] as const).filter((k) => got[k] < policy.min_tcb![k]);
+      if (low.length) old.push(`${name} ${low.map((k) => `${k} ${got[k]} < ${policy.min_tcb![k]}`).join(", ")}${hint}`);
+    }
+    if (old.length) add("tcb_too_old", old.join("; "));
   }
   const rd = report.subarray(SNP.reportData, SNP.reportData + 64);
   if (!rd.equals(expectedReportData)) add("report_data_mismatch", mismatch);

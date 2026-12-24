@@ -1,10 +1,12 @@
 // The certificate carries the mandate signature (plan-signed-mandate.md B2). Vectors: test/vectors/mandate-sig
 // (scripts/make-mandate-sig-vectors.ts, a TEST root).
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, mandateSignatureProblem, parseChecks, renewIntoState, selfDeclare, verifyCert, type AgentCert, type AgentRequest, type Check } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, mandateSignatureProblem, parseChecks, renewIntoState, selfDeclare, verifyCert, type AgentCert, type AgentRequest, type Check } from "./helpers/agentcert";
 import { delegate } from "../src/issuer";
 import type { IssuerDoc, RevocationList } from "../src/issuer";
 import { generateEd25519, keyFingerprint, privateKeyFromPem, sealWith } from "../src/keys";

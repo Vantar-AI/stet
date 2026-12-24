@@ -4,24 +4,26 @@
 // SECURITY CODE (rope 1): a mandate decides what an agent may do. A field this code does not know, a key that appears
 // twice, or a value of the wrong type must never be read as "no limit". Everything here fails closed.
 import type { MandateLimit } from "./agentcert";
-import { parseApprovers, type Approver } from "./approval";
+import { APPROVAL_BINDS, parseApprovers, type ApprovalBind, type Approver } from "./approval";
 import { parseArgRules, type ArgRules } from "./argrules";
+import { AMOUNT_RE, bounded } from "./bounds";
 import { parseOnBehalf, type OnBehalfPolicy } from "./onbehalf";
+import { command, failure, say } from "./show";
 import { parseStrictJson } from "./strict-json";
 
-/** A decimal amount: digits, and at most 8 decimals (the same rule as receipts, approvals and deals). */
-export const MANDATE_AMOUNT_RE = /^\d+(?:\.\d{1,8})?$/;
+/** A decimal amount: at most 18 digits before the point and 8 after it (the same rule as receipts, approvals and deals). */
+export const MANDATE_AMOUNT_RE = AMOUNT_RE;
 const CURRENCY_RE = /^[A-Z]{3}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 // Notes for people: strings at the top level only. They cannot change what is enforced and are not copied into the
 // certificate summary; the mandate hash and signature cover them like every other byte of the file.
 const NOTE_KEYS = ["$schema", "description", "comment"];
-const MANDATE_KEYS = [...NOTE_KEYS, "v", "type", "agent", "actions", "limits", "counterparties", "human_approval_over", "approvers", "tool_map", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "arg_rules", "expires", "signed_by"];
+const MANDATE_KEYS = [...NOTE_KEYS, "v", "type", "agent", "actions", "limits", "counterparties", "human_approval_over", "approvers", "tool_map", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "arg_rules", "approval_binds", "amount_actions", "expires", "signed_by"];
 const LIMIT_KEYS = ["action", "max_per_action", "max_per_day", "currency"];
 /** The fields of a certificate's `mandate` and `mandate.summary` (schema/agent-cert.v1.schema.json). */
 const PART_KEYS = ["summary", "uri", "sha256", "format", "signed_by", "signature"];
-const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature"];
+const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
 
 /** YYYY-MM-DD that is a day of the calendar (2027-02-31 is not). */
 const isRealDate = (v: string): boolean => {
@@ -53,9 +55,19 @@ function unknownField(k: string, known: string[], at: string): string {
   return `${at ? `${at}: ` : ""}unknown field ${JSON.stringify(k)}${near ? ` (did you mean ${JSON.stringify(near[0])}?)` : ""}`;
 }
 
+/** Since 0.24, approval_binds: a list of "tool" and "executor", each once. Returns why not. */
+function bindsProblem(v: unknown): string | undefined {
+  return Array.isArray(v) && v.length > 0 && new Set(v).size === v.length && v.every((x) => APPROVAL_BINDS.includes(x)) ? undefined : 'approval_binds must be a list with "tool", "executor" or both';
+}
+
+/** Since 0.24, amount_actions: action names, each once. Returns why not. */
+function amountActionsProblem(v: unknown): string | undefined {
+  return Array.isArray(v) && v.length > 0 && new Set(v).size === v.length && v.every((x) => typeof x === "string" && x) ? undefined : "amount_actions must be a list of action names, each once";
+}
+
 /** "250.00 USD" → { amount, currency }, else undefined. */
 export function parseApproval(v: string): { amount: string; currency: string } | undefined {
-  const m = /^(\d+(?:\.\d{1,8})?)\s+([A-Z]{3})$/.exec(v.trim());
+  const m = /^(\d{1,18}(?:\.\d{1,8})?)\s+([A-Z]{3})$/.exec(v.trim());
   return m ? { amount: m[1]!, currency: m[2]! } : undefined;
 }
 
@@ -93,7 +105,7 @@ export function limitsProblems(v: unknown, at: string, o: LimitRules): string[] 
     for (const k of ["max_per_action", "max_per_day"]) {
       if (l[k] !== undefined && (typeof l[k] !== "string" || !MANDATE_AMOUNT_RE.test(l[k] as string))) p.push(`${here}.${k} must be a decimal string with at most 8 decimals like "250.00", not ${JSON.stringify(l[k])}`);
     }
-    if (o.needMax && l.max_per_action === undefined && l.max_per_day === undefined) p.push(`${here} sets neither max_per_action nor max_per_day: add one of them (0.23 read such a limit as "an amount in this currency is needed"; write the amount limit you mean)`);
+    if (o.needMax && l.max_per_action === undefined && l.max_per_day === undefined) p.push(`${here} sets neither max_per_action nor max_per_day: add one of them (write the amount limit you mean)`);
   });
   return p;
 }
@@ -161,12 +173,17 @@ export interface ParsedMandate extends Partial<OnBehalfPolicy> {
   counterparties?: string;
   human_approval_over?: string;
   approvers?: Approver[];
+  approval_binds?: ApprovalBind[];
+  amount_actions?: string[];
   tool_map?: Map<string, ToolMapEntry>;
   arg_rules?: ArgRules;
   arg_rules_raw?: Record<string, unknown>;
   expires?: string;
   signed_by?: string;
 }
+
+/** The action in a receipt when stet act record could not read it (recordargs.ts). No mandate may list it. */
+export const UNKNOWN_ACTION = "unknown_action";
 
 const NEAR_TYPE_RE = /^stet[-_ ]?mandat/i;
 const PAIR_RE = /("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")/g;
@@ -216,6 +233,19 @@ export function claimsStetMandate(bytes: Buffer, file: string): boolean {
  * `actions` does not list (each is a typo that would silently remove a restriction).
  */
 export function parseMandate(text: string, where: string): ParsedMandate {
+  try {
+    return parseMandateStrict(text, where);
+  } catch (e) {
+    // Another file has another hash, and a certificate names the hash of the old one.
+    if (e instanceof FieldProblem) throw failure(say`${e.message}. A corrected mandate is another file: a certificate that names the old one needs a new request (${command("stet agent init")}) and a new certificate`);
+    throw e;
+  }
+}
+
+/** The text is a mandate, and a field of it is wrong. */
+class FieldProblem extends Error {}
+
+function parseMandateStrict(text: string, where: string): ParsedMandate {
   if (text.charCodeAt(0) === 0xfeff) throw new Error(`${where} starts with a byte order mark (BOM): save it as UTF-8 without a BOM`);
   let d: unknown;
   try {
@@ -234,6 +264,7 @@ export function parseMandate(text: string, where: string): ParsedMandate {
   const actionsOk = Array.isArray(d.actions) && d.actions.every((a) => typeof a === "string" && a);
   if (!actionsOk) p.push("actions must be a list of action names (non-empty strings)");
   const actions = actionsOk ? (d.actions as string[]) : [];
+  if (actions.includes(UNKNOWN_ACTION)) p.push(`actions: ${UNKNOWN_ACTION} is the name in the receipt of a call whose action nobody could read, so no mandate can allow it: use another name`);
   const listed = (action: string, at: string) => {
     if (actionsOk && !actions.includes(action)) p.push(`${at}: ${JSON.stringify(action)} is not in actions (${actions.join(", ")}): a rule for an action the mandate does not list never applies`);
   };
@@ -243,17 +274,26 @@ export function parseMandate(text: string, where: string): ParsedMandate {
     if (!lp.length) (d.limits as MandateLimit[]).forEach((l, i) => listed(l.action, `limits[${i}].action`));
   }
   if (typeof d.human_approval_over === "string" && !parseApproval(d.human_approval_over)) p.push(`human_approval_over must be "<amount> <currency>" like "250.00 USD" (at most 8 decimals), not ${JSON.stringify(d.human_approval_over)}`);
+  const binds = d.approval_binds === undefined ? undefined : bindsProblem(d.approval_binds);
+  if (binds) p.push(binds);
+  else if (d.approval_binds !== undefined && !(Array.isArray(d.approvers) && d.approvers.length)) p.push("approval_binds needs approvers: without them no signed approval counts, so nothing would be bound");
+  const money = d.amount_actions === undefined ? undefined : amountActionsProblem(d.amount_actions);
+  if (money) p.push(money);
+  else (d.amount_actions as string[] | undefined)?.forEach((a, i) => listed(a, `amount_actions[${i}]`));
   if (typeof d.expires === "string" && !isRealDate(d.expires)) p.push(`expires must be a date YYYY-MM-DD, not ${JSON.stringify(d.expires)}`);
-  if (p.length) throw new Error(`${where}: ${p.join("; ")}`);
+  if (p.length) throw new FieldProblem(`${where}: ${p.join("; ")}`);
   // The parsers below throw with `where` and the path (approvers[0], tool_map.<tool>, arg_rules.<action>.<argument>).
   const approvers = parseApprovers(d.approvers, where);
   const tool_map = parseToolMap(d.tool_map, where);
   const arg_rules = parseArgRules(d.arg_rules, where);
   const onBehalf = parseOnBehalf(d, where);
-  for (const [tool, e] of tool_map ?? []) listed(e.action, `tool_map.${tool}.action`);
+  for (const [tool, e] of tool_map ?? []) {
+    listed(e.action, `tool_map.${tool}.action`);
+    if (e.amount_arg === undefined && (d.amount_actions as string[] | undefined)?.includes(e.action)) p.push(`tool_map.${tool}: ${JSON.stringify(e.action)} is in amount_actions, so the tool needs amount_arg and currency_arg (else each of its calls is denied)`);
+  }
   for (const action of arg_rules?.keys() ?? []) listed(action, `arg_rules.${action}`);
   for (const action of Object.keys(onBehalf?.on_behalf_actions ?? {})) listed(action, `on_behalf_actions.${action}`);
-  if (p.length) throw new Error(`${where}: ${p.join("; ")}`);
+  if (p.length) throw new FieldProblem(`${where}: ${p.join("; ")}`);
   return {
     raw: d,
     agent: d.agent as string | undefined,
@@ -267,8 +307,22 @@ export function parseMandate(text: string, where: string): ParsedMandate {
     arg_rules_raw: d.arg_rules as Record<string, unknown> | undefined,
     expires: d.expires as string | undefined,
     signed_by: d.signed_by as string | undefined,
+    ...(d.approval_binds !== undefined ? { approval_binds: d.approval_binds as ApprovalBind[] } : {}),
+    ...(d.amount_actions !== undefined ? { amount_actions: d.amount_actions as string[] } : {}),
     ...onBehalf,
   };
+}
+
+/**
+ * Since 0.24, a note for the author (stet agent init, stet gateway): under human_approval_over, a call without an
+ * amount is not compared. Names the actions with no limit and no mapped amount, unless amount_actions is set.
+ */
+export function thresholdWarning(m: ParsedMandate): string | undefined {
+  if (m.human_approval_over === undefined || m.amount_actions !== undefined) return undefined;
+  const known = new Set([...[...(m.tool_map?.values() ?? [])].filter((e) => e.amount_arg !== undefined).map((e) => e.action), ...(m.limits ?? []).map((l) => l.action)]);
+  const open = m.actions.filter((a) => !known.has(a));
+  if (!open.length) return undefined;
+  return `human_approval_over (${m.human_approval_over}) is not compared for a call without an amount, and the mandate does not say whether these actions move money: ${open.slice(0, 10).map((a) => bounded(a, 128)).join(", ")}${open.length > 10 ? `, and ${open.length - 10} more` : ""}. List the ones that do in "amount_actions" (a call without an amount is then denied), or map their amount in tool_map`;
 }
 
 // ---------- the mandate part of a certificate ----------
@@ -323,5 +377,9 @@ export function mandatePartProblems(m: unknown, o: PartRules): string[] {
   }
   if (s.counterparties !== undefined && typeof s.counterparties !== "string") p.push("mandate.summary.counterparties must be a string");
   if (s.human_approval_over !== undefined && (typeof s.human_approval_over !== "string" || !parseApproval(s.human_approval_over))) p.push('mandate.summary.human_approval_over must be "<amount> <currency>" like "250.00 USD"');
+  const binds = s.approval_binds === undefined ? undefined : bindsProblem(s.approval_binds);
+  if (binds) p.push(`mandate.summary.${binds}`);
+  const money = s.amount_actions === undefined ? undefined : amountActionsProblem(s.amount_actions);
+  if (money) p.push(`mandate.summary.${money}`);
   return p;
 }

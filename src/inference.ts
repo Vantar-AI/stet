@@ -6,6 +6,7 @@
 // Neutral core: no provider names and no provider types here. A provider either emits the generic
 // `stet-inference-evidence` document (adapter "generic/1", below) or has a thin adapter that only parses its own
 // document. Hardware verification stays in tee.ts against the pinned vendor roots. No network in this file.
+import { command, failure, say, shellFlag } from "./show";
 import { manifestProblems, type BuildManifest } from "./build";
 import { canonical, keyFingerprint, sha } from "./keys";
 import { isPinnedArk } from "./tee-roots";
@@ -447,7 +448,7 @@ export function makeInferenceAttestation(provider: string, adapterId: string, do
   if (pp.length) throw new Error(`${adapterId}: ${pp.join("; ")}`);
   const binding = inferenceBinding(receiptKeyPem, build.sha256, provider, nonce?.nonce);
   const want = parsed.expectedReportData(binding);
-  if (parsed.platform === "sev-snp" && (parsed.report.length !== 0x4a0 || !parsed.report.subarray(0x50, 0x90).equals(want))) throw new Error(`inference_binding_mismatch: the report does not carry the inference binding of this agent and provider: give the provider the nonce ${binding.toString("hex")} (stet agent attest-inference --binding --provider ${provider})`);
+  if (parsed.platform === "sev-snp" && (parsed.report.length !== 0x4a0 || !parsed.report.subarray(0x50, 0x90).equals(want))) throw failure(say`inference_binding_mismatch: the report does not carry the inference binding of this agent and provider: give the provider the nonce ${binding.toString("hex")} (${command(`stet agent attest-inference --binding ${shellFlag("provider", provider) ?? "--provider <provider>"}`)})`);
   const model = buildModelSha256(build);
   if (!model) throw new Error(`model_not_in_build: ${modelNotBoundWhy(build)}`);
   if (!parsed.models.includes(model)) throw new Error(`model_not_in_deployment: the attested deployment does not prove model ${model} (it proves ${parsed.models.join(", ")})`);

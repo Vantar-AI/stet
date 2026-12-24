@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "xyz.vantar/stet",
   "title": "Stet",
-  "description": "Certificates for AI agents and their facts. Agents read only checked facts, with signed receipts.",
-  "version": "0.23.0",
+  "description": "Agents read only checked facts, with signed receipts. Verify the certificate of another agent.",
+  "version": "0.24.0",
   "websiteUrl": "https://www.vantar.xyz/stet",
   "repository": {
     "url": "https://github.com/Vantar-AI/stet",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@stetdev/stet",
-      "version": "0.23.0",
+      "version": "0.24.0",
       "transport": {
         "type": "stdio"
       },

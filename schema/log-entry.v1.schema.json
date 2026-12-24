@@ -91,6 +91,9 @@
       "const": "none",
       "description": "issue, renew with sev-snp hardware (since 0.13): the attestation policy had no min_tcb, so any firmware version passed."
     },
+    "launch_tcb": {
+      "const": "not_checked"
+    },
     "inference": {
       "type": "array",
       "minItems": 1,
@@ -117,6 +120,9 @@
           },
           "min_tcb": {
             "const": "none"
+          },
+          "launch_tcb": {
+            "const": "not_checked"
           },
           "extra_root_sha256": {
             "type": "string",

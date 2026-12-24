@@ -2,6 +2,7 @@
 // authorization: what supported the action, from facts fixed before it ran.
 // applicability: was that authority still in force when it ran.
 // Nothing here changes `valid`: it is an after-the-fact audit view next to it.
+import { idKey } from "./act";
 import type { AgentCert, Reason } from "./agentcert";
 import type { LogEntry, RevocationList } from "./issuer";
 import type { Receipt } from "./receipts";
@@ -29,6 +30,17 @@ export interface ActCheck {
   applicability: ActBlock;
 }
 
+type ReceiptProblem = { id: string; problem: string; detail?: string };
+export function problemsById(problems: ReceiptProblem[]): Map<string, ReceiptProblem[]> {
+  const by = new Map<string, ReceiptProblem[]>();
+  for (const p of problems) {
+    const of = by.get(idKey(p.id));
+    if (of) of.push(p);
+    else by.set(idKey(p.id), [p]);
+  }
+  return by;
+}
+
 /** What verifyCert already found, so nothing is verified twice. */
 export interface ActContext {
   reasons: Reason[];
@@ -38,15 +50,25 @@ export interface ActContext {
   revokedListSha?: string;
   /** The list verified but does not fit the log (log_head), so it may be a replay. */
   revokedHeadProblem?: boolean;
+  /** The list verified but its `updated` is later than the verifier's clock (plus skew). */
+  revokedFuture?: boolean;
   /** The log entries, only when the log verified. */
   logEntries?: LogEntry[];
   logGiven: boolean;
   revokedGiven: boolean;
-  /** Receipt problems by receipt id (from checkReceipts). */
-  problems: { id: string; problem: string; detail?: string }[];
+  /** Receipt problems by receipt id (problemsById, from checkReceipts). */
+  problems: Map<string, ReceiptProblem[]>;
+  /** Ids (idKey) of the receipts whose started_at the receipts check refused. */
+  refusedTimes: Set<string>;
+  /** Since 0.24, what the receipts could be compared with. False gives unknown, never pass. */
+  mandateChecked: boolean; // the certificate has a mandate summary
+  approversListed: boolean; // the mandate names the approvers and their keys
+  mandateKeyConfirmed: boolean; // the issuer confirmed the key of mandate.signed_by
   /** Which key signed a receipt line. */
   signerOf: (r: Receipt) => "agent" | "gateway" | undefined;
   certSha256: string;
+  /** A revoke line for the certificate by a key that may revoke it (revokeLineCounts). */
+  trustedRevoke: (e: LogEntry) => boolean;
   /** A renew line by a key this issuer trusts for the certificate (supersededSerials). */
   trustedRenew: (e: LogEntry) => boolean;
   /** The verifier's clock, for next_update of the list in hand. */
@@ -56,7 +78,7 @@ export interface ActContext {
 const ROLLOUT_MS = 24 * 3600 * 1000;
 const SKEW_MS = 5 * 60 * 1000; // as the kill switch (AGENT-CERT.md, Revocation)
 // Problems of the receipt itself (signature, chain, order): its fields, its time included, cannot be trusted.
-const INTEGRITY = new Set(["bad_signature", "broken_chain", "bad_seq", "seq_missing", "truncated", "ts_backwards", "bad_json"]);
+const INTEGRITY = new Set(["bad_signature", "broken_chain", "bad_seq", "seq_missing", "truncated", "ts_backwards", "bad_ts", "bad_json"]);
 // Problems that live in the other block or are reported per check there.
 const ELSEWHERE = new Set(["mandate_mismatch"]);
 const KNOWN_SAFE_REASONS = new Set(["mandate_breach", "operator_request", "non_payment", "misstatement"]);
@@ -70,8 +92,8 @@ const ms = (s: unknown) => (typeof s === "string" ? Date.parse(s) : NaN);
 const le = (a: number, b: number) => !Number.isNaN(a) && !Number.isNaN(b) && a <= b;
 const short = (x: unknown) => (typeof x === "string" ? `${x.slice(0, 12)}…` : "?");
 
-/** The act receipts to check: all, or the one with id `which`. Throws when `which` names no act receipt. */
-export function pickActs(lines: string[], which: string): Receipt[] {
+/** The act receipts to check: all, or the one with id `which`. Throws when `which` names no act receipt. `lineOf` gets the line of each. */
+export function pickActs(lines: string[], which: string, lineOf?: Map<Receipt, string>): Receipt[] {
   const out: Receipt[] = [];
   for (const line of lines) {
     let r: Receipt;
@@ -80,7 +102,10 @@ export function pickActs(lines: string[], which: string): Receipt[] {
     } catch {
       continue;
     }
-    if (r && typeof r === "object" && r.kind === "act" && (which === "all" || r.id === which)) out.push(r);
+    if (r && typeof r === "object" && r.kind === "act" && (which === "all" || r.id === which)) {
+      out.push(r);
+      lineOf?.set(r, line);
+    }
   }
   if (which !== "all" && !out.length) throw new Error(`no act receipt with id ${which} in the receipts`);
   return out;
@@ -101,13 +126,13 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   const t = ms(atStr);
   const badTime = Number.isNaN(t);
   const day = badTime ? "" : new Date(t).toISOString().slice(0, 10);
-  const mine = c.problems.filter((p) => p.id === r.id);
+  const mine = c.problems.get(idKey(r.id)) ?? [];
   const signer = c.signerOf(r);
   const integrity = mine.filter((p) => INTEGRITY.has(p.problem));
   // The time and every other field are the signer's claim; a broken or unsigned receipt proves nothing.
   // A started_at the receipts check refused (not UTC, after ts, over 24 h before ts, out of order) is no time (R-002).
-  const badStart = mine.find((p) => p.problem === "bad_act" && typeof p.detail === "string" && p.detail.includes("started_at"));
-  const untrusted = !signer ? "the receipt is not signed by receipt_key or gateway_key" : integrity.length ? `the receipt has ${integrity.map((p) => p.problem).join(", ")}` : badTime ? "the receipt has no valid time" : badStart ? `the action time is not trusted: ${badStart.detail}` : undefined;
+  const badStart = c.refusedTimes.has(idKey(r.id)) ? mine.find((p) => p.problem === "bad_act")?.detail ?? "the receipts check refused started_at" : undefined;
+  const untrusted = !signer ? "the receipt is not signed by receipt_key or gateway_key" : integrity.length ? `the receipt has ${integrity.map((p) => p.problem).join(", ")}` : badTime ? "the receipt has no valid time" : badStart ? `the action time is not trusted: ${badStart}` : undefined;
   const ran = (r.outcome === "ok" || r.outcome === "error" || r.outcome === "unknown") && r.decision !== "deny";
 
   // ---------- authorization ----------
@@ -129,6 +154,7 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   else if (!sig) auth.push({ id: "mandate_signed", result: "unknown", detail: cert.mandate.signed_by ? `signed_by ${cert.mandate.signed_by} is a name only` : "the mandate is not signed" });
   else if (badTime) auth.push({ id: "mandate_signed", result: "unknown", detail: "the action time is not valid" });
   else if (!le(ms(sig.signed_at), t)) auth.push({ id: "mandate_signed", result: "fail", detail: `signed at ${sig.signed_at}, after the action at ${atStr}` });
+  else if (!c.mandateKeyConfirmed) auth.push({ id: "mandate_signed", result: "unknown", detail: `the signature holds, but the issuer has not confirmed that its key belongs to ${cert.mandate.signed_by ?? "the signer"}` });
   else auth.push({ id: "mandate_signed", result: "pass", detail: `${cert.mandate.signed_by ?? "signed"} at ${sig.signed_at}` });
 
   const badSig = mine.find((p) => p.problem === "bad_signature");
@@ -138,8 +164,9 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   else auth.push({ id: "receipt_signed", result: "pass", detail: signer === "gateway" ? "gateway_key" : "receipt_key (the times are the agent's own claim)" });
 
   // Every other problem the receipts check found for this receipt, and hidden mandate fields for all of them.
-  const scope = [...mine.filter((p) => !INTEGRITY.has(p.problem) && !ELSEWHERE.has(p.problem)), ...c.problems.filter((p) => p.id === "certificate" && p.problem === "mandate_hidden")];
+  const scope = [...mine.filter((p) => !INTEGRITY.has(p.problem) && !ELSEWHERE.has(p.problem)), ...(c.problems.get("certificate") ?? []).filter((p) => p.problem === "mandate_hidden")];
   if (scope.length) auth.push({ id: "action_in_scope", result: "fail", detail: scope.map((p) => (p.detail ? `${p.problem}: ${p.detail}` : p.problem)).join("; ") });
+  else if (!c.mandateChecked) auth.push({ id: "action_in_scope", result: "unknown", detail: "the certificate has no mandate summary (stored by hash only): the action was not compared with the mandate" });
   else auth.push({ id: "action_in_scope", result: "pass", ...(Array.isArray(r.args_checked) && r.args_checked.length ? { detail: `args_checked: ${r.args_checked.map(String).join(", ")}` } : {}) });
 
   // ---------- applicability ----------
@@ -155,10 +182,10 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   const hits: { at: string; reason?: string }[] = [];
   const listHit = c.revoked?.entries.find((e) => e.serial === cert.serial);
   if (listHit) hits.push({ at: listHit.revoked_at, reason: listHit.reason });
-  const logHit = c.logEntries?.find((e) => e.event === "revoke" && e.serial === cert.serial);
+  const logHit = c.logEntries?.find(c.trustedRevoke);
   if (logHit) hits.push({ at: logHit.ts, reason: (logHit as { reason?: string }).reason });
   const listStale = !!c.revoked && typeof c.revoked.next_update === "string" && !le(c.nowMs, ms(c.revoked.next_update));
-  const gap = c.revokedGiven && !c.revoked ? "the revocation list did not verify" : c.logGiven && !c.logEntries ? "the log did not verify" : c.revokedHeadProblem ? "the revocation list does not fit the log (log_head)" : listStale ? "the revocation list is stale: a newer revocation may be missing" : !c.revoked && !c.logEntries ? "revocation not checked" : undefined;
+  const gap = c.revokedGiven && !c.revoked ? "the revocation list did not verify" : c.logGiven && !c.logEntries ? "the log did not verify" : c.revokedHeadProblem ? "the revocation list does not fit the log (log_head)" : c.revokedFuture ? "the revocation list is dated in the future" : listStale ? "the revocation list is stale: a newer revocation may be missing" : !c.revoked && !c.logEntries ? "revocation not checked" : undefined;
   const badHit = hits.find((h) => Number.isNaN(ms(h.at)));
   if (badHit) app.push({ id: "not_revoked_at_act", result: "fail", detail: `revoked at a time that is not valid (${String(badHit.at)})` });
   else if (hits.length) {
@@ -189,9 +216,10 @@ function checkActInner(cert: AgentCert, r: Receipt, c: ActContext): ActCheck {
   const apBad = mine.filter((p) => p.problem === "approval_bad" || p.problem === "approval_reused" || p.problem === "unapproved");
   if (apBad.length) app.push({ id: "approval_valid_at_act", result: "fail", detail: apBad.map((p) => p.problem).join(", ") });
   else if (a && typeof a === "object") {
-    if (le(ms(a.approved_at), t) && le(t, ms(a.expires_at))) app.push({ id: "approval_valid_at_act", result: "pass", detail: `${String(a.approver)} approved ${String(a.approved_at)} until ${String(a.expires_at)}` });
+    if (le(ms(a.approved_at), t) && le(t, ms(a.expires_at))) app.push(!c.approversListed ? { id: "approval_valid_at_act", result: "unknown", detail: `the mandate lists no approvers: the signature of ${String(a.approver)} was not checked against a key` } : { id: "approval_valid_at_act", result: "pass", detail: `${String(a.approver)} approved ${String(a.approved_at)} until ${String(a.expires_at)}` });
     else app.push({ id: "approval_valid_at_act", result: "fail", detail: `approved ${String(a.approved_at)} until ${String(a.expires_at)}, action at ${atStr}` });
   } else if (r.decision === "ask") app.push({ id: "approval_valid_at_act", result: "unknown", detail: typeof r.approved_by === "string" && r.approved_by ? `approved_by ${r.approved_by} is a name only, no signed approval with a time` : "an ask with no approval" });
+  else if (!c.mandateChecked && ran) app.push({ id: "approval_valid_at_act", result: "unknown", detail: "no approval on the receipt, and no mandate summary that says whether one was needed" });
   else app.push({ id: "approval_valid_at_act", result: "pass", detail: "no approval needed" });
 
   const st = r.status as { fetched_at?: unknown; list_updated?: unknown; list_sha256?: unknown } | undefined;

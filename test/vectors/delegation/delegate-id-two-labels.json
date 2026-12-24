@@ -1,0 +1,229 @@
+{
+  "v": 1,
+  "type": "stet-delegation-chain",
+  "root_certificate": {
+    "v": 1,
+    "type": "stet-agent-cert",
+    "serial": "sac_2026_000001",
+    "level": "verified",
+    "agent": {
+      "id": "agent:acme.example/buyer",
+      "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAS+GtLepj2MVpqVMKH0yP2Cya8JWrDFVQZdyrgV2Q+m0=\n-----END PUBLIC KEY-----\n",
+      "gateway_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA0U3YPlfj170a6NP2QMLDq/6sYIFRQpHnrPQR5/qsTKQ=\n-----END PUBLIC KEY-----\n",
+      "autonomy": "human_approves_over_limit"
+    },
+    "operator": {
+      "legal_name": "Acme Example Inc.",
+      "domain": "acme.example",
+      "responsible_person": "person:jane@acme.example"
+    },
+    "mandate": {
+      "summary": {
+        "actions": [
+          "search",
+          "refund",
+          "send_email",
+          "fetch_url",
+          "export_data"
+        ],
+        "limits": [
+          {
+            "action": "refund",
+            "max_per_action": "50.00",
+            "max_per_day": "100.00",
+            "currency": "USD"
+          }
+        ],
+        "human_approval_over": "25.00 USD",
+        "arg_rules": {
+          "send_email": {
+            "to": {
+              "email_domain": [
+                "acme.example",
+                "*.acme.example"
+              ]
+            },
+            "subject": {
+              "max_length": 80,
+              "optional": true
+            }
+          },
+          "fetch_url": {
+            "url": {
+              "url_host": [
+                "*.acme.example",
+                "status.partner.example:8443"
+              ],
+              "on_fail": "ask"
+            }
+          }
+        }
+      },
+      "sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c",
+      "format": "stet-mandate-v1",
+      "signed_by": "person:jane@acme.example",
+      "signature": {
+        "signed_at": "2026-11-30T08:00:00Z",
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAVid0nW6MIook42gbPh1+W0Uzn5Vakf3hFNqg3bC3z/Y=\n-----END PUBLIC KEY-----\n",
+        "sig": "vtLrDzRpTkkYEv+3KMdySxrtDmH9y0LQCJWu4N/XcHQZHJllxiKwkOp+y5xjUE4nKf9WFChJvwfPPlvsZQHJCA=="
+      }
+    },
+    "facts": {
+      "origin": "acme.example",
+      "key_sha256": "d4ba9a0ac522ee1e4ea54ef63be9ce86147e792ba5f666c5dc23a95b3efa0445"
+    },
+    "receipts": {
+      "head_sha256": "882d5069677a083c1efa6ef09e3d5441cb3ab856581133cbf24fd49c0e0b8a68"
+    },
+    "checks": [
+      {
+        "id": "entity",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet"
+      },
+      {
+        "id": "responsible_person",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet"
+      },
+      {
+        "id": "domain",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet"
+      },
+      {
+        "id": "key_possession",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet"
+      },
+      {
+        "id": "mandate_signed",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet",
+        "key_sha256": "ca6e96d18d5fd8c699522814dcfb556d8ac0fe9b4bb6a2d561b9a0b8d275e32c"
+      },
+      {
+        "id": "receipts_chain",
+        "result": "pass",
+        "on": "2026-11-30",
+        "by": "auditor:stet"
+      }
+    ],
+    "auditor": {
+      "id": "auditor:stet",
+      "license": null
+    },
+    "issued": "2026-12-01T12:00:00.000Z",
+    "not_before": "2026-12-01",
+    "expires": "2027-03-01",
+    "issuer": {
+      "name": "TEST issuer, not Stet",
+      "key_id": "test-issuing-1"
+    },
+    "sig": "GEvBVdygiHLsoIPDJrISg5OPBWFbmwqGP2xz2a+gtfM9PuGuUvp6r169yZzaxX7+9Ep2VScZ9Bc/okDiYeZiCw=="
+  },
+  "links": [
+    {
+      "type": "stet-delegation",
+      "v": 1,
+      "id": "77da17fa5a43bda730d41242e078f359",
+      "root": {
+        "serial": "sac_2026_000001",
+        "cert_sha256": "aa25047a70a79a7f7599518802a28ce44ee9481863b5b8423746c82098eb9912",
+        "mandate_sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c"
+      },
+      "depth": 1,
+      "delegator": {
+        "agent": "agent:acme.example/buyer",
+        "key_sha256": "d4ba9a0ac522ee1e4ea54ef63be9ce86147e792ba5f666c5dc23a95b3efa0445"
+      },
+      "delegate": {
+        "agent": "agent:acme.example/buyer.s1",
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAATwyqW4kQZkXPQeabFdB6Kh3da7yoQKJo/p93YoFvLY=\n-----END PUBLIC KEY-----\n"
+      },
+      "audience": {
+        "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1"
+      },
+      "issued_at": "2026-12-23T10:00:00Z",
+      "not_before": "2026-12-23T10:00:00Z",
+      "not_after": "2026-12-23T11:00:00Z",
+      "max_depth": 2,
+      "grant": {
+        "actions": [
+          "refund",
+          "send_email"
+        ],
+        "limits": [
+          {
+            "action": "refund",
+            "currency": "USD",
+            "max_per_action": "20.00",
+            "max_per_day": "40.00"
+          }
+        ],
+        "human_approval_over": "10.00 USD",
+        "arg_rules": {
+          "send_email": {
+            "to": {
+              "email_domain": [
+                "*.acme.example"
+              ]
+            },
+            "subject": {
+              "max_length": 80,
+              "optional": true
+            }
+          }
+        }
+      },
+      "sig": "C7oorGZdYEv+ckcmMJ7AKaOXWc3c99m56floHHe7TTfxQkr843QnW28eTjaCJFhWiJ207RQfDyFB0DNzWEJvCQ=="
+    },
+    {
+      "type": "stet-delegation",
+      "v": 1,
+      "id": "47af446a8dbb0aee663b374b0fae6a2b",
+      "root": {
+        "serial": "sac_2026_000001",
+        "cert_sha256": "aa25047a70a79a7f7599518802a28ce44ee9481863b5b8423746c82098eb9912",
+        "mandate_sha256": "25a84a60431ee25f454f9863471ed53cb36a22fe614e91500dc264a37ea1c36c"
+      },
+      "depth": 2,
+      "parent_sha256": "6ee445736be813b3332a1424561c7221ec72972a6652bcafe983444822129dbf",
+      "delegator": {
+        "agent": "agent:acme.example/buyer.s1",
+        "key_sha256": "313d6d1fdfe0fed3a7da0fae1ccd9df11779170befdb74c6ab0c2582bb382115"
+      },
+      "delegate": {
+        "agent": "agent:acme.example/buyer.s1.x.y",
+        "key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAfnTGEh+SykYz49o8ZWkvUstYKBl+Qw+3ir50Q9HSSlU=\n-----END PUBLIC KEY-----\n"
+      },
+      "audience": {
+        "executor_key_sha256": "f9968af3dfaa60e421cee2fe28a1146afbb5a5464cf54706f4def5ad9242d6a1"
+      },
+      "issued_at": "2026-12-23T10:00:00Z",
+      "not_before": "2026-12-23T10:00:00Z",
+      "not_after": "2026-12-23T11:00:00Z",
+      "max_depth": 1,
+      "grant": {
+        "actions": [
+          "refund"
+        ],
+        "limits": [
+          {
+            "action": "refund",
+            "currency": "USD",
+            "max_per_action": "10.00",
+            "max_per_day": "20.00"
+          }
+        ],
+        "human_approval_over": "10.00 USD"
+      },
+      "sig": "V5Ejm3nf6W4eMi5kw51yb3t8ACXyMCXcSFBTExyfSAnKbTMtFFa/fyq5Ls7/2PW+T5t8E6hnXlzxHAfVCHLhDQ=="
+    }
+  ]
+}

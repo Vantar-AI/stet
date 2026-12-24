@@ -1,0 +1,50 @@
+{
+  "v": 1,
+  "type": "stet-agent-cert",
+  "serial": "self_6224e6fc8634aab3",
+  "level": "self_declared",
+  "agent": {
+    "id": "agent:other.example/bot",
+    "receipt_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAxebsOzghax/eyt2V13R80kXog1Ne/wCKy2Ns9yDiFsY=\n-----END PUBLIC KEY-----\n",
+    "autonomy": "human_approves_over_limit"
+  },
+  "operator": {
+    "legal_name": "other (test)",
+    "domain": "other.example"
+  },
+  "mandate": {
+    "summary": {
+      "actions": [
+        "place_order"
+      ],
+      "limits": [
+        {
+          "action": "place_order",
+          "max_per_action": "1000.00",
+          "max_per_day": "2000.00",
+          "currency": "USD"
+        }
+      ]
+    },
+    "sha256": "12280fb8f8b79e8ecff308cbb2e308c987f5eeb75dcff14e8261737174f27aeb",
+    "format": "stet-mandate-v1",
+    "signed_by": "person:jane@other.example"
+  },
+  "facts": {
+    "origin": "other.example",
+    "key_sha256": "19f2f7bebf0ae7773a40513c1482764fd2820c851e47a3b8450eb22257c0e111"
+  },
+  "checks": [],
+  "auditor": {
+    "id": "self",
+    "license": null
+  },
+  "issued": "2026-12-01T08:00:00.000Z",
+  "not_before": "2026-12-01",
+  "expires": "2027-03-01",
+  "issuer": {
+    "name": "other (test) (self-declared)",
+    "key_id": "self"
+  },
+  "sig": "aieh/1AqxPXL6KCBKRFsu8O4X88wJnYWnYomql82M4mQpux3i1ZLK5Hk3BCiRdsHFZZjea+CQ3qP2ACRrvTcDQ=="
+}

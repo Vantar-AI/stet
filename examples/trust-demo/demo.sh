@@ -87,7 +87,7 @@ stet agent init --root "$DIR/agent" --id "$AGENT" --operator "Acme Inc." --domai
 stet agent init --root "$DIR/peer" --id "$PEER" --operator "Acme Inc." --domain acme.com --mandate peer-mandate.json >/dev/null
 issue() { # issue <agent folder> <certificate file>: the issuer signs the folder's request, the operator gets the cert
   local serial
-  serial="$(stet issuer issue "$1/.stet/agent/request.json" --level verified --checks checks.yml --key - --state issuer/state \
+  serial="$(stet issuer issue "$1/.stet/agent/request.json" --mandate "$1/.stet/agent/mandate.json" --level verified --checks checks.yml --key - --state issuer/state \
     --json <issuer/issuing.private.pem | bun -e 'console.log(JSON.parse(await Bun.stdin.text()).serial)')"
   cp "issuer/state/certs/$serial.json" "$2"
 }

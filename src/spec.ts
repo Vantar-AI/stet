@@ -21,6 +21,8 @@ export interface Certificate {
   source_sha256?: string; // sha256 of the source text when it was checked (stet sources)
   source_quote?: string; // text that must still appear in the source (stet sources)
   signature?: string; // Ed25519 by the person in checked_by, over people.ts signedPayload (stet sign --key)
+  meta_sha256?: string; // sha256 of the fact's title and jsonld when it was checked (meta.ts); not part of validity
+  meta_signature?: string; // by the same person, over meta_sha256 and signature
 }
 
 export const STATUSES: Status[] = ["checked", "unconfirmed", "pending_sign"];
@@ -85,10 +87,12 @@ export function parseCertificate(raw: unknown): ParseResult {
     if (r[k] !== undefined && !asDate(r[k])) errors.push(`${k} must be a YYYY-MM-DD date`);
   }
   if (r.public !== undefined && typeof r.public !== "boolean") errors.push("public must be true or false");
-  for (const k of ["content_sha256", "source_sha256"] as const) {
+  for (const k of ["content_sha256", "source_sha256", "meta_sha256"] as const) {
     if (r[k] !== undefined && !/^[0-9a-f]{64}$/.test(String(r[k]))) errors.push(`${k} must be a sha256 hex string`);
   }
-  if (r.signature !== undefined && !/^[A-Za-z0-9+/]{86}==$/.test(String(r.signature))) errors.push("signature must be a base64 Ed25519 signature");
+  for (const k of ["signature", "meta_signature"] as const) {
+    if (r[k] !== undefined && !/^[A-Za-z0-9+/]{86}==$/.test(String(r[k]))) errors.push(`${k} must be a base64 Ed25519 signature`);
+  }
   const checked_by = asStr(r.checked_by);
   if (checked_by && !/^(agent|person):.+/.test(checked_by)) {
     errors.push("checked_by must start with agent: or person:");
@@ -113,6 +117,8 @@ export function parseCertificate(raw: unknown): ParseResult {
       source_sha256: asStr(r.source_sha256),
       source_quote: asStr(r.source_quote),
       signature: asStr(r.signature),
+      meta_sha256: asStr(r.meta_sha256),
+      meta_signature: asStr(r.meta_signature),
     },
   };
 }

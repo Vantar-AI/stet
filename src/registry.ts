@@ -1,10 +1,15 @@
 // Static Stet registry: built offline from the issuer state, served as plain files (Cloudflare Pages or any host).
+import { clean, shellFlag } from "./show";
+import { newlyShown } from "./disclose";
 import { KEYID_RE } from "./wba";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { AGENT_ID_RE, LEVEL_LABEL, listCerts, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
-import { logHeadProblem, loadIssuer, loadRevocations, readLogLines, SERIAL_RE, verifyLog, verifyRevocations, type IssuerDoc, type RevocationEntry, type RevocationList } from "./issuer";
+import { AGENT_ID_RE, agentKeys, compromisedKeys, LEVEL_LABEL, renewChain, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
+import { CERT_ROLES, futureLines, headFileProblem, keyRevoked, logHeadOf, logKeyStops, logHeadProblem, loadIssuer, loadRevocations, readLogLines, revokeLineCounts, SERIAL_RE, trustedKey, verifyLog, verifyRevocations, type IssuerDoc, type KeyStops, type LogEntry, type LogHead, type RevocationEntry, type RevocationList } from "./issuer";
+import { verifySealed } from "./keys";
+import { NotRead, readText } from "./net";
 import { today } from "./spec";
+import { DEFAULT_REGISTRY } from "./trust";
 
 export type AgentStatus = "active" | "revoked" | "superseded" | "expired" | "not_yet_valid";
 
@@ -46,9 +51,11 @@ export const PATHS = {
 
 const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
-export function statusOf(cert: AgentCert, revoked: RevocationList | undefined, on: string, superseded?: Set<string>): { status: AgentStatus; revocation?: RevocationEntry } {
+/** `stopped`: the serials whose key the root revoked (keyRevokedSerials). Every check fails for them, so they are revoked too. */
+export function statusOf(cert: AgentCert, revoked: RevocationList | undefined, on: string, superseded?: Set<string>, stopped?: ReadonlyMap<string, string>): { status: AgentStatus; revocation?: RevocationEntry } {
   const hit = revoked?.entries.find((e) => e.serial === cert.serial);
   if (hit) return { status: "revoked", revocation: hit };
+  if (stopped?.has(cert.serial)) return { status: "revoked" };
   if (superseded?.has(cert.serial)) return { status: "superseded" };
   if (on > cert.expires) return { status: "expired" };
   if (on < cert.not_before) return { status: "not_yet_valid" };
@@ -72,7 +79,7 @@ ${row("Agent", `<code>${esc(cert.agent.id)}</code>`)}
 ${row("Operator", `${esc(cert.operator.legal_name)} (${esc(cert.operator.domain)})`)}
 ${cert.agent.purpose ? row("Purpose", esc(cert.agent.purpose)) : ""}
 ${row("Autonomy", esc(cert.agent.autonomy))}
-${s ? row("May do", esc(s.actions.join(", "))) : ""}
+${s ? row("May do", Array.isArray(s.actions) ? esc(s.actions.join(", ")) : "not shown by the operator") : ""}
 ${limits ? row("Limits", `<ul>${limits}</ul>`) : ""}
 ${s?.human_approval_over ? row("Human approval over", esc(s.human_approval_over)) : ""}
 ${cert.agent.build ? row("Build", `<code>${esc(cert.agent.build.material_sha256.slice(0, 16))}</code> (material hash, ${esc(cert.agent.build.proof)} by the operator). A material change to model, tools, MCP servers or mandate makes this certificate invalid.${buildChangedOn ? ` Last build change: ${esc(buildChangedOn)}.` : ""}`) : ""}
@@ -82,7 +89,7 @@ ${row("Checked by", esc(cert.auditor.id))}
 ${row("Checks", esc(cert.checks.map((c) => `${c.id}: ${c.result}`).join(", ")))}
 </table>
 <p>This page is a summary. Check the signature yourself:</p>
-<p><code>npx @stetdev/stet agent verify ${esc(cert.serial)} --registry ${esc(registryUrl)}</code></p>
+<p><code>npx @stetdev/stet agent verify ${esc(cert.serial)} ${esc(shellFlag("registry", registryUrl) ?? "--registry <url>")}</code></p>
 <p><small>Stet certifies only the listed checks. "Stet" and "Stet Certified" are trademarks of Vantar Group LLC.</small></p>
 </body></html>
 `;
@@ -124,34 +131,72 @@ const HEADERS = `/*
   Cache-Control: public, max-age=3600
 `;
 
-/** Build the static registry from the issuer state. Same state and same day give the same bytes. */
-export function buildRegistry(state: string, out: string, opts: { on?: string; url?: string } = {}): { files: string[]; agents: number; warnings: string[] } {
+export interface Skipped {
+  serial: string;
+  why: string;
+}
+
+/** The certificates of the state. A file that cannot be read is named, not fatal: the others still publish. */
+function readCerts(state: string, logged: LogEntry[]): { certs: AgentCert[]; skipped: Skipped[] } {
+  const dir = join(state, "certs");
+  const certs: AgentCert[] = [];
+  const skipped: Skipped[] = [];
+  for (const f of (existsSync(dir) ? readdirSync(dir) : []).filter((n) => /^sac_\d{4}_\d{6}\.json$/.test(n)).sort()) {
+    const serial = f.slice(0, -5);
+    try {
+      const c = parseJson<AgentCert>(readFileSync(join(dir, f), "utf8"), "its file");
+      // Serial and agent id become paths: check them again, never trust the state folder blindly.
+      const m = AGENT_ID_RE.exec(c.agent.id);
+      if (c.serial !== serial || !m || m[1] !== c.operator.domain) throw new Error("bad serial or agent id");
+      certs.push(c);
+    } catch (e) {
+      skipped.push({ serial, why: (e as Error).message });
+    }
+  }
+  const there = new Set([...certs, ...skipped].map((c) => c.serial));
+  for (const { event, serial } of logged) {
+    if ((event !== "issue" && event !== "renew") || !serial || there.has(serial)) continue;
+    there.add(serial);
+    skipped.push({ serial, why: "its file is missing, the log has it" });
+  }
+  return { certs, skipped };
+}
+
+/** The certificate an agent id points to: its newest serial that is not gone (or the newest one if all are). `certs`: by serial. */
+function currentSerials(certs: AgentCert[], gone: (serial: string) => boolean): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const c of certs) {
+    const cur = out.get(c.agent.id);
+    if (!cur || !gone(c.serial) || gone(cur)) out.set(c.agent.id, c.serial);
+  }
+  return out;
+}
+
+/**
+ * Build the static registry from the issuer state. Same state and same day give the same bytes. Since 0.24 a
+ * certificate that cannot be shown is left out and named in `skipped`: the rest, and the revocation list above all,
+ * still publishes. Nothing is written before every page is made.
+ */
+export function buildRegistry(state: string, out: string, opts: { on?: string; url?: string } = {}): { files: string[]; agents: number; warnings: string[]; skipped: Skipped[] } {
   const on = opts.on ?? today();
   const url = opts.url ?? process.env.STET_REGISTRY ?? "<registry-url>";
   const issuer = loadIssuer(state);
   const revoked = loadRevocations(state);
   const logPath = join(state, "log.jsonl");
-  const certs = listCerts(state);
-  const files: string[] = [];
-  const put = (rel: string, content: string) => {
-    const p = join(out, rel);
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, content);
-    files.push(rel);
-  };
+  const made = new Map<string, string>();
+  const put = (rel: string, content: string) => void made.set(rel, content);
   const json = (v: unknown) => JSON.stringify(v, null, 2) + "\n";
-  // Since 0.22: the Web Bot Auth key files and cards list only current, active agents. A rebuild into the same
-  // folder must not leave the files of a revoked or expired agent online, so these two folders start empty.
-  for (const d of ["v1/wba/k", "v1/wba/cards"]) rmSync(join(out, d), { recursive: true, force: true });
   put(PATHS.issuer, json(issuer));
   if (revoked) put(PATHS.revoked, json(revoked));
   put(PATHS.log, existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const index: RegistryIndex = { v: 1, built_on: on, agents: {}, domains: {} };
-  const logEntries = verifyLog(existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [], undefined, []).entries;
-  const keyOf = new Map(certs.map((c) => [c.serial, c.issuer.key_id]));
+  const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [];
+  const logEntries = verifyLog(lines, undefined, []).entries;
+  const { certs: all, skipped } = readCerts(state, logEntries);
+  const keyOf = new Map(all.map((c) => [c.serial, c.issuer?.key_id]));
   const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));
   // Last build change: a renew whose new certificate names another build than the one it replaces, whatever the reason.
-  const bySerial = new Map(certs.map((c) => [c.serial, c]));
+  const bySerial = new Map(all.map((c) => [c.serial, c]));
   const buildChange = new Map<string, string>();
   for (const e of logEntries) {
     if (e.event !== "renew" || !e.serial || !e.renews) continue;
@@ -161,26 +206,35 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     if (a !== b) buildChange.set(e.serial, e.ts.slice(0, 10));
     else if (prev) buildChange.set(e.serial, prev);
   }
+  const stopped = keyRevokedSerials(all, issuer, [issuer.root], logKeyStops(lines, issuer, [issuer.root]));
+  const gone = (s: string) => !!revoked?.entries.some((e) => e.serial === s) || superseded.has(s) || stopped.has(s);
+  const current = currentSerials(all, gone);
+  // The page is the part that reads every field: a certificate it cannot show is left out everywhere.
+  const pages = new Map<string, string>();
+  const certs = all.filter((cert) => {
+    try {
+      const keyid = cert.agent.web_bot_auth?.keyid;
+      if (keyid !== undefined && !KEYID_RE.test(keyid)) throw new Error("bad web_bot_auth keyid");
+      pages.set(cert.serial, verifyPage(cert, statusOf(cert, revoked, on, superseded, stopped).status, url, buildChange.get(cert.serial)));
+      return true;
+    } catch (e) {
+      skipped.push({ serial: cert.serial, why: `it cannot be shown (${(e as Error).message})` });
+      return false;
+    }
+  });
   for (const cert of certs) {
-    // Serial and agent id become paths: check them again, never trust the state folder blindly.
-    const m = AGENT_ID_RE.exec(cert.agent.id);
-    if (!SERIAL_RE.test(cert.serial) || !m || m[1] !== cert.operator.domain) throw new Error(`refusing to publish ${cert.serial}: bad serial or agent id`);
-    const { status, revocation } = statusOf(cert, revoked, on, superseded);
+    const { status, revocation } = statusOf(cert, revoked, on, superseded, stopped);
     const doc: RegistryAgentDoc = { v: 1, serial: cert.serial, agent: cert.agent.id, status, status_on: on, revocation, certificate: cert };
     put(PATHS.agent(cert.serial), json(doc));
-    put(`a/${cert.serial}/index.html`, verifyPage(cert, status, url, buildChange.get(cert.serial)));
+    put(`a/${cert.serial}/index.html`, pages.get(cert.serial)!);
     put(`badge/${cert.serial}.svg`, badge(cert, status));
     (index.domains[cert.operator.domain] ??= []).push(cert.serial);
-    // The agent id points to its newest serial that is not revoked (or the newest one if all are).
-    const cur = index.agents[cert.agent.id];
-    const gone = (s: string) => !!revoked?.entries.some((e) => e.serial === s) || superseded.has(s);
-    const curGone = cur ? gone(cur) : true;
-    if (!cur || !gone(cert.serial) || curGone) index.agents[cert.agent.id] = cert.serial;
+    if (current.get(cert.agent.id) === cert.serial) index.agents[cert.agent.id] = cert.serial;
   }
   for (const cert of certs) {
     if (index.agents[cert.agent.id] !== cert.serial) continue;
     const [, domain, name] = AGENT_ID_RE.exec(cert.agent.id)!;
-    put(`a/${domain}/${name}/index.html`, verifyPage(cert, statusOf(cert, revoked, on, superseded).status, url, buildChange.get(cert.serial)));
+    put(`a/${domain}/${name}/index.html`, pages.get(cert.serial)!);
   }
   // Web Bot Auth registry (draft-meunier-webbotauth-registry-04): one Signature Agent Card per current
   // certificate that binds a request-signing key, and a plain list of card URLs. Since -03 a card is an
@@ -191,7 +245,7 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   const warnings: string[] = [];
   // Review E-004: a key that two active agents name is left out (no card, no key file), with a warning; the rest of
   // the registry, the revocation list above all, still publishes.
-  const activeWba = certs.filter((c) => index.agents[c.agent.id] === c.serial && c.agent.web_bot_auth && statusOf(c, revoked, on, superseded).status === "active");
+  const activeWba = certs.filter((c) => index.agents[c.agent.id] === c.serial && c.agent.web_bot_auth && statusOf(c, revoked, on, superseded, stopped).status === "active");
   const owners = new Map<string, string[]>();
   for (const c of activeWba) owners.set(c.agent.web_bot_auth!.keyid, [...(owners.get(c.agent.web_bot_auth!.keyid) ?? []), c.serial]);
   const disputed = new Set([...owners].filter(([, s]) => s.length > 1).map(([k]) => k));
@@ -213,7 +267,6 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     cards.push(cardUrl);
     // Since 0.22: keyid -> certificate, for a site that sees only the keyid of a signed request.
     const keyid = wba.keyid;
-    if (!KEYID_RE.test(keyid)) throw new Error(`refusing to publish ${cert.serial}: bad web_bot_auth keyid`);
     index.wba ??= {};
     index.wba[keyid] = cert.serial;
     const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
@@ -223,32 +276,120 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   // a site learns "revoked" and not "no certificate" (the index `wba` lists only the active ones).
   for (const cert of [...certs].reverse()) {
     const keyid = cert.agent.web_bot_auth?.keyid;
-    if (!keyid || index.wba?.[keyid] !== undefined || disputed.has(keyid) || !KEYID_RE.test(keyid) || existsSync(join(out, PATHS.wbaKey(keyid)))) continue;
+    if (!keyid || index.wba?.[keyid] !== undefined || disputed.has(keyid) || made.has(PATHS.wbaKey(keyid))) continue;
     const keyDoc: WbaKeyDoc = { v: 1, type: "stet-wba-key", keyid, serial: cert.serial, agent: cert.agent.id };
     put(PATHS.wbaKey(keyid), json(keyDoc));
   }
   put("v1/wba/registry.txt", `# Web Bot Auth signature agent cards for Stet Certified Agents (current, not revoked).\n# Built ${on}. Each card links to its Stet certificate.\n${cards.join("\n")}${cards.length ? "\n" : ""}`);
   put(PATHS.index, json(index));
   put("_headers", HEADERS);
-  return { files, agents: certs.length, warnings };
+  // Since 0.22: the Web Bot Auth key files and cards list only current, active agents. A rebuild into the same
+  // folder must not leave the files of a revoked or expired agent online, so these two folders start empty. Nor does
+  // a certificate that is left out keep the page of an earlier build.
+  for (const d of ["v1/wba/k", "v1/wba/cards"]) rmSync(join(out, d), { recursive: true, force: true });
+  for (const { serial } of skipped) for (const p of [PATHS.agent(serial), `a/${serial}`, `badge/${serial}.svg`]) rmSync(join(out, p), { recursive: true, force: true });
+  for (const [id, serial] of current) if (index.agents[id] !== serial) rmSync(join(out, "a", ...id.slice("agent:".length).split("/")), { recursive: true, force: true });
+  for (const [rel, content] of made) {
+    const p = join(out, rel);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, content);
+  }
+  return { files: [...made.keys()], agents: certs.length, warnings, skipped };
 }
 
-/** Read one registry file from a folder or a URL. Returns undefined when it does not exist (404). */
-export async function readRegistryFile(base: string, rel: string): Promise<string | undefined> {
-  if (/^https?:\/\//.test(base)) {
-    const url = `${base.replace(/\/+$/, "")}/${rel}`;
-    let res: Response;
-    try {
-      res = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-    } catch (e) {
-      throw new Error(`cannot reach ${url} (${(e as Error).name === "TimeoutError" ? "timeout" : (e as Error).message})`);
-    }
-    if (res.status === 404) return undefined;
-    if (!res.ok) throw new Error(`GET ${url}: HTTP ${res.status}`);
-    return res.text();
+/**
+ * The registry that says which certificates are revoked: the one the verifier chose (`--registry`, STET_REGISTRY),
+ * else the Stet registry. Never one that a certificate, a file or a pasted URL names: whoever made that file would
+ * then answer for its own revocation (since 0.24).
+ */
+export const chosenRegistry = (option?: string): string => option || process.env.STET_REGISTRY || DEFAULT_REGISTRY;
+
+/**
+ * The registry in the address of an entry (`<registry>/v1/agents/<serial>.json`, https only), else undefined. Only to
+ * name it in a message: the address comes from a file that is not checked yet, so nothing but a plain URL is returned.
+ */
+export function namedRegistry(address: unknown): string | undefined {
+  if (typeof address !== "string" || address.length > 500) return undefined;
+  try {
+    const u = new URL(address);
+    const i = u.pathname.indexOf("/v1/agents/");
+    const base = `${u.origin}${u.pathname.slice(0, i)}`;
+    return u.protocol === "https:" && i >= 0 && /^https:\/\/[a-z0-9.:[\]-]+[A-Za-z0-9/._~-]*$/.test(base) ? base : undefined;
+  } catch {
+    return undefined;
   }
+}
+
+/**
+ * One spelling per registry, for the cache: no trailing slashes; for a URL, scheme and host in lower case and no
+ * default port. The path keeps its case. So "https://Stet.example/" and "https://stet.example" share one cache.
+ */
+export function normRegistry(registry: string): string {
+  const r = registry.trim();
+  if (isUrl(r)) {
+    try {
+      const u = new URL(r);
+      return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+    } catch {}
+  }
+  return r.replace(/\/+$/, "") || r;
+}
+
+/** JSON.parse whose error names the source and never repeats its text: the file may be another one than meant. */
+export function parseJson<T>(text: string, name: string): T {
+  if (!text.trim()) throw new Error(`${name} is empty`);
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${name} is not JSON`);
+  }
+}
+
+/** Plain http only to this machine: over a network anyone on the way could answer. Throws and names the https address. */
+export function requireHttps(url: string): void {
+  const u = new URL(url);
+  if (u.protocol === "http:" && !/^(localhost|127(\.\d{1,3}){3}|\[::1\])$/.test(u.hostname)) throw new Error(`${u.origin} is plain http, which is read only on this machine (localhost): use https://${u.host}`);
+}
+
+const MB = 1 << 20;
+/** The most that is read of one registry file. The log grows by about 500 bytes per certificate. */
+const limitOf = (rel: string) => (rel === PATHS.log ? 50 * MB : rel === PATHS.issuer || rel === PATHS.revoked || rel === PATHS.index ? 5 * MB : MB);
+
+/**
+ * GET over https as text, at most `max` bytes in 10 seconds (or `timeoutMs`), without redirects; undefined for a 404. The server may be
+ * anyone's, so its answer must not fill the memory.
+ */
+export async function getText(url: string, max = MB, headers: Record<string, string> = {}, timeoutMs?: number): Promise<string | undefined> {
+  requireHttps(url);
+  try {
+    return await readText(url, { max, headers, timeoutMs });
+  } catch (e) {
+    if (e instanceof NotRead && e.status === 404) return undefined;
+    throw e;
+  }
+}
+
+/** An address on the web, in any case ("HTTPS://…"); anything else is a folder. */
+export const isUrl = (registry: string): boolean => /^https?:\/\//i.test(registry.trim());
+
+/** Read one registry file from a folder or a URL. Returns undefined when it does not exist (404). */
+export async function readRegistryFile(base: string, rel: string, timeoutMs?: number): Promise<string | undefined> {
+  if (isUrl(base)) return getText(`${base.trim().replace(/\/+$/, "")}/${rel}`, limitOf(rel), undefined, timeoutMs);
   const p = join(base, rel);
   return existsSync(p) ? readFileSync(p, "utf8") : undefined;
+}
+
+/** The key id, when a key of this issuer signed the certificate and only the root's revocation of that key speaks against it. */
+export function keyOnlyRevoked(cert: AgentCert, issuer: IssuerDoc | undefined, roots: string[], stops: KeyStops): string | undefined {
+  const id = cert.issuer?.key_id;
+  if (!issuer || typeof id !== "string" || typeof cert.issued !== "string" || !(stops.has(id) || keyRevoked(issuer, id))) return undefined;
+  const k = trustedKey(issuer, id, roots, { on: cert.issued.slice(0, 10), roles: CERT_ROLES, evenRevoked: true });
+  return k.ok && verifySealed(k.key.public_key, cert) && (k.key.role !== "auditor" || cert.auditor?.id === k.key.auditor) ? id : undefined;
+}
+
+/** Serial -> key id, for the certificates that fail because the root revoked their key. */
+export function keyRevokedSerials(certs: AgentCert[], issuer: IssuerDoc | undefined, roots: string[], stops: KeyStops): Map<string, string> {
+  return new Map(certs.flatMap((c) => ((k) => (k ? [[c.serial, k] as const] : []))(keyOnlyRevoked(c, issuer, roots, stops))));
 }
 
 export interface RegistryCheck {
@@ -257,10 +398,11 @@ export interface RegistryCheck {
   problems: string[];
   warnings: string[];
   agents: { serial: string; status: string; valid: boolean; reasons: string[] }[];
+  log_head?: LogHead; // since 0.24: the log that was checked
 }
 
 /** Check a whole registry: trusted issuer, valid log and revocation list, every certificate signed and logged, statuses honest. */
-export async function verifyRegistry(source: string, opts: { roots: string[]; rootsSource?: "pinned" | "override"; on?: string }): Promise<RegistryCheck> {
+export async function verifyRegistry(source: string, opts: { roots: string[]; rootsSource?: "pinned" | "override"; on?: string; leftOut?: string[]; futureLines?: number[]; headFile?: string }): Promise<RegistryCheck> {
   const on = opts.on ?? today();
   const problems: string[] = [];
   const warnings: string[] = opts.rootsSource === "override" ? ["trust roots come from STET_TRUST_ROOTS (test or demo), not from the pinned Stet root"] : [];
@@ -276,21 +418,30 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   const issuer = parse<IssuerDoc>(await readRegistryFile(source, PATHS.issuer), PATHS.issuer);
   if (!issuer) problems.push(`missing ${PATHS.issuer}`);
   const revoked = parse<RevocationList>(await readRegistryFile(source, PATHS.revoked), PATHS.revoked);
-  if (revoked) {
-    const r = verifyRevocations(revoked, issuer, opts.roots);
-    if (!r.ok) problems.push(`revocation list: ${r.why}`);
-  }
   const logText = await readRegistryFile(source, PATHS.log);
   const log = (logText ?? "").split("\n").filter(Boolean);
-  const l = verifyLog(log, issuer, opts.roots);
+  const l = verifyLog(log, issuer, opts.roots, undefined, revoked);
+  if (revoked) {
+    const r = verifyRevocations(revoked, issuer, opts.roots, l.stops);
+    if (!r.ok) problems.push(`revocation list: ${r.why}`);
+  }
   for (const p of l.problems) problems.push(`log line ${p.seq}: ${p.problem}`);
+  // Since 0.24. No line can be taken back, so the operator must see it before it is published. futureLines: known ones.
+  // Not for a line of the root: on that day it would move the day that every later line must reach.
+  for (const e of futureLines(l.entries)) {
+    const root = e.key_id === "root";
+    (!root && opts.futureLines?.includes(e.seq) ? warnings : problems).push(`log line ${e.seq}: dated ${e.ts}, later than now: a clock was wrong. The next line of the root puts it right (stet issuer delegate)${root ? ", and it is needed before the registry goes live: --future-lines does not cover a line of the root" : `; to go on until then: --future-lines ${e.seq}`}`);
+  }
   const head = logHeadProblem(revoked, log);
   if (head) problems.push(`revocation list: ${head}`);
+  const older = opts.headFile === undefined ? undefined : headFileProblem(opts.headFile, source, log);
+  if (older) problems.push(older);
   const index = parse<RegistryIndex>(await readRegistryFile(source, PATHS.index), PATHS.index);
   if (!index) problems.push(`missing ${PATHS.index}`);
   const serials = [...new Set(Object.values(index?.domains ?? {}).flat())].sort();
   const logged = new Set(l.entries.filter((e) => e.event === "issue" || e.event === "renew").map((e) => e.serial));
-  for (const s of logged) if (s && !serials.includes(s)) problems.push(`${s} is in the log but not in the index`);
+  // leftOut: what the build itself named as left out. Only the caller can say so, never the (unsigned) index.
+  for (const s of logged) if (s && !serials.includes(s)) (opts.leftOut?.includes(s) ? warnings : problems).push(`${s} is in the log but not in the index`);
   const agents: RegistryCheck["agents"] = [];
   const certKey = new Map<string, string>();
   const docs = new Map<string, RegistryAgentDoc | undefined>(); // read once, used by every loop below (review R-004)
@@ -299,7 +450,36 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     docs.set(serial, d);
     if (d?.certificate?.issuer?.key_id) certKey.set(serial, d.certificate.issuer.key_id);
   }
+  // Since 0.24: what the log revokes must be in the list. Pages, badges and older verifiers read only the list.
+  const listed = new Set((Array.isArray(revoked?.entries) ? revoked.entries : []).map((e) => e?.serial));
+  const keyIn = new Map(l.entries.filter((e) => e.event === "issue" || e.event === "renew").map((e) => [e.serial, e.key_id]));
+  for (const e of l.entries) {
+    if (!e.serial || listed.has(e.serial) || !revokeLineCounts(e, issuer, certKey.get(e.serial) ?? keyIn.get(e.serial))) continue;
+    listed.add(e.serial);
+    problems.push(`${e.serial}: the log revokes it (line ${e.seq}), the revocation list does not: run stet issuer revoke for it again on the issuer, it only signs the list again`);
+  }
+  // Since 0.24: a renewal must not show what the certificate before it hides.
+  for (const e of l.entries) {
+    const [was, now] = [docs.get(e.renews ?? "")?.certificate, docs.get(e.serial ?? "")?.certificate] as (AgentCert & { _sd?: string[] } | undefined)[];
+    if (e.event !== "renew" || !was || !now) continue;
+    const open = newlyShown(renewChain(was, log, (s) => docs.get(s)?.certificate), now);
+    const what = [...(open.fields.length ? [`shows ${open.fields.join(", ")}, and ${was.serial}, which it renews, or one before it hides fields`] : []), ...(open.changed.length ? [`shows ${open.changed.join(", ")} with another value than ${was.serial}, which it renews, and one of them hides fields`] : [])];
+    if (what.length) warnings.push(`${now.serial}: ${what.join("; ")}. If nobody wanted that, tell the operator: these values are public. Issue a new certificate with --hide, and build the registry again`);
+  }
   const superseded = supersededSerials(l.entries, issuer, (s) => certKey.get(s));
+  // Since 0.24: a certificate with a key of one that was revoked for key_compromise. When it was issued after
+  // the revocation, that is a problem. An older one is a warning: the job that publishes the revocation must go on.
+  const allCerts = [...docs].flatMap(([s, d]) => (d?.certificate?.serial === s && d.certificate.agent ? [d.certificate] : []));
+  const stolen = compromisedKeys(allCerts, { list: revoked?.entries, log: l.entries, issuer });
+  for (const c of allCerts) {
+    const k = agentKeys(c.agent).find((x) => stolen.has(x.sha256));
+    if (!k || listed.has(c.serial) || superseded.has(c.serial) || on > c.expires) continue;
+    const from = stolen.get(k.sha256)!;
+    const at = l.entries.find((e) => e.event === "revoke" && e.serial === from)?.seq ?? Infinity;
+    const later = l.entries.some((e) => (e.event === "issue" || e.event === "renew") && e.serial === c.serial && e.seq > at);
+    (later ? problems : warnings).push(`${c.serial}: compromised_key: its ${k.name} is in ${from}, which was revoked for key_compromise: revoke ${c.serial} too, and issue a new certificate for a new key`);
+  }
+  const stopped = keyRevokedSerials([...docs].flatMap(([s, d]) => (d?.certificate?.serial === s ? [d.certificate] : [])), issuer, opts.roots, l.stops);
   for (const serial of serials) {
     if (!SERIAL_RE.test(serial)) {
       problems.push(`bad serial in index: ${serial}`);
@@ -312,12 +492,30 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     }
     if (doc.certificate.serial !== serial) problems.push(`${serial}: file holds ${doc.certificate.serial}`);
     const c: CertCheck = verifyCert(doc.certificate, { roots: opts.roots, issuer, revoked: revoked ?? undefined, log, on });
-    const hard = c.reasons.filter((r) => !["expired", "revoked", "superseded", "not_yet_valid"].includes(r));
+    // Since 0.24: the root revoked the key that signed it. That is a state of the registry, like a revoked
+    // certificate, and no fault in it: the job that signs the list again must go on.
+    const keyId = stopped.get(serial);
+    if (keyId) warnings.push(`${serial}: its key ${keyId} was revoked by the root, so the certificate is not valid: issue it again with another key`);
+    const hard = c.reasons.filter((r) => !["expired", "revoked", "superseded", "not_yet_valid"].includes(r) && !(keyId && r === "untrusted_issuer"));
     for (const r of hard) problems.push(`${serial}: ${r}`);
-    const want = statusOf(doc.certificate, revoked, doc.status_on ?? on, superseded).status;
+    const want = statusOf(doc.certificate, revoked, doc.status_on ?? on, superseded, stopped).status;
     if (doc.status !== want) problems.push(`${serial}: status says ${doc.status}, should be ${want} on ${doc.status_on}`);
-    agents.push({ serial, status: statusOf(doc.certificate, revoked, on, superseded).status, valid: c.valid, reasons: c.reasons });
+    agents.push({ serial, status: statusOf(doc.certificate, revoked, on, superseded, stopped).status, valid: c.valid, reasons: c.reasons });
   }
+  // Since 0.24: the index is unsigned, and a lookup by agent id follows it. Each id points to its current certificate.
+  const held = [...docs].flatMap(([s, d]) => (d?.certificate?.serial === s && typeof d.certificate.agent?.id === "string" ? [d.certificate] : []));
+  const current = currentSerials(held, (s) => !!revoked?.entries?.some((e) => e.serial === s) || superseded.has(s) || stopped.has(s));
+  for (const [id, serial] of current) {
+    const has = index?.agents?.[id];
+    if (has === undefined) problems.push(`index: ${id} is missing, should point to ${serial}`);
+    else if (has !== serial) problems.push(`index: ${id} points to ${String(has)}, should be ${serial}`);
+  }
+  for (const [id, serial] of Object.entries(index?.agents ?? {})) if (!current.has(id)) problems.push(`index: ${id} points to ${String(serial)}, but no certificate is for it`);
+  for (const [domain, list] of Object.entries(index?.domains ?? {}))
+    for (const s of list) {
+      const of = docs.get(s)?.certificate?.operator?.domain;
+      if (of !== undefined && of !== domain) problems.push(`index: ${s} is listed under ${domain}, its operator is ${of}`);
+    }
   // Since 0.22: each keyid entry names an active, current certificate with that key, and its key file agrees.
   for (const [keyid, serial] of Object.entries(index?.wba ?? {})) {
     if (!KEYID_RE.test(keyid) || !SERIAL_RE.test(serial)) {
@@ -326,7 +524,7 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     }
     const doc = parse<RegistryAgentDoc>(await readRegistryFile(source, PATHS.agent(serial)), PATHS.agent(serial));
     if (doc?.certificate?.agent?.web_bot_auth?.keyid !== keyid) problems.push(`wba index: ${serial} does not carry the key ${keyid}`);
-    else if (statusOf(doc.certificate, revoked, on, superseded).status !== "active") problems.push(`wba index: ${serial} for key ${keyid} is not active`);
+    else if (statusOf(doc.certificate, revoked, on, superseded, stopped).status !== "active") problems.push(`wba index: ${serial} for key ${keyid} is not active`);
     const k = parse<WbaKeyDoc>(await readRegistryFile(source, PATHS.wbaKey(keyid)), PATHS.wbaKey(keyid));
     if (!k || k.type !== "stet-wba-key" || k.keyid !== keyid || k.serial !== serial) problems.push(`${PATHS.wbaKey(keyid)} does not match the index (${serial})`);
   }
@@ -335,7 +533,7 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   for (const serial of serials.filter((s) => SERIAL_RE.test(s))) {
     const d = docs.get(serial);
     const k = d?.certificate?.agent?.web_bot_auth?.keyid;
-    if (k && index?.agents?.[d!.certificate.agent.id] === serial && statusOf(d!.certificate, revoked, on, superseded).status === "active") wbaActive.set(k, [...(wbaActive.get(k) ?? []), serial]);
+    if (k && index?.agents?.[d!.certificate.agent.id] === serial && statusOf(d!.certificate, revoked, on, superseded, stopped).status === "active") wbaActive.set(k, [...(wbaActive.get(k) ?? []), serial]);
   }
   for (const [k, s] of wbaActive) {
     if (s.length > 1) {
@@ -345,5 +543,6 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     else if (index?.wba?.[k] !== s[0]) problems.push(`wba index: active ${s[0]} with key ${k} is not listed`);
   }
   if (!revoked && serials.length) problems.push(`missing ${PATHS.revoked}`);
-  return { ok: problems.length === 0, source, problems, warnings, agents };
+  // The files come from others: no control characters in the text for a person.
+  return { ok: problems.length === 0, source, problems: problems.map(clean), warnings: warnings.map(clean), agents: agents.map((a) => ({ ...a, serial: clean(a.serial) })), log_head: logHeadOf(log) };
 }

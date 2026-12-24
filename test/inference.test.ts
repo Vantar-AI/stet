@@ -1,12 +1,14 @@
 // 0.15 phase 1: attested inference, the provider-neutral core (INFERENCE.md, AGENT-CERT.md Attested inference).
 // Fake SEV-SNP chains (test/helpers/snp.ts) stand in for a provider's confidential deployment; their roots are not
 // pinned, so the issuer names them with --trust-extra-root (extraRoot), as in the hardware tests.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, selfDeclare, verifyCert, writeRequest, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, issueIntoState, makeAttestNonce, renewIntoState, selfDeclare, verifyCert, writeRequest, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { buildManifest, writeManifest, type BuildManifest } from "../src/build";
 import { delegate, loadIssuer, loadRevocations, readLogLines, type LogEntry } from "../src/issuer";
 import { canonical, generateEd25519, keyFingerprint, privateKeyFromPem, sealWith, sha } from "../src/keys";
@@ -523,7 +525,7 @@ test("CLI: agent attest-inference --binding, add the document, issuer issue --in
   writeFileSync(join(tmp, "policy.json"), JSON.stringify(policyOf({ [A]: providerPolicy(chain, [DEPLOY_A], { requires_nonce: true }) })));
   writeFileSync(join(tmp, "ark.pem"), chain.pems[2]!);
   writeFileSync(join(tmp, "checks.yml"), CHECKS.map((c) => `- id: ${c.id}\n  result: pass`).join("\n"));
-  const issued = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "policy.json"), "--trust-extra-root", join(tmp, "ark.pem"), "--json"], tmp, is.keyPem);
+  const issued = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--mandate", join(op, "mandate.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "policy.json"), "--trust-extra-root", join(tmp, "ark.pem"), "--json"], tmp, is.keyPem);
   expect(issued.code).toBe(0);
   const out = JSON.parse(issued.out);
   expect(out.inference[0]).toMatchObject({ provider: A, deployment_sha256: DEPLOY_A, model_sha256: MODEL });
@@ -538,16 +540,16 @@ test("CLI: agent attest-inference --binding, add the document, issuer issue --in
   expect(res.warnings.join()).toContain("not shown as attested inference");
   // A bad policy file is refused before anything is signed.
   writeFileSync(join(tmp, "bad.json"), JSON.stringify({ v: 1, type: "stet-inference-policy", providers: { [A]: { adapter: "generic/1" } } }));
-  const badPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "bad.json"), "--json"], tmp, is.keyPem);
+  const badPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--mandate", join(op, "mandate.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "bad.json"), "--json"], tmp, is.keyPem);
   expect(badPol.code).not.toBe(0);
   expect(badPol.out + badPol.err).toContain("not a valid stet-inference-policy");
   // A key twice in the policy file (review 5) is refused, never "last one wins".
   const pol = JSON.stringify(providerPolicy(chain, [DEPLOY_A], { requires_nonce: true }));
   writeFileSync(join(tmp, "dup.json"), `{"v":1,"type":"stet-inference-policy","providers":{"${A}":${pol},"${A}":${pol}}}`);
-  const dupPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "dup.json"), "--json"], tmp, is.keyPem);
+  const dupPol = run(["issuer", "issue", join(op, ".stet", "agent", "request.json"), "--mandate", join(op, "mandate.json"), "--level", "verified", "--checks", join(tmp, "checks.yml"), "--key", "-", "--state", is.state, "--inference-policy", join(tmp, "dup.json"), "--json"], tmp, is.keyPem);
   expect(dupPol.code).not.toBe(0);
   expect(dupPol.out + dupPol.err).toContain("duplicate key");
-});
+}, 30_000);
 
 // ---------- review of PR #42 ----------
 

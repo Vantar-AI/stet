@@ -1,12 +1,15 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildRequest, certShapeProblems, selfDeclare, type AgentCert, type CertCheck } from "../src/agentcert";
+import { buildRequest, certSha, certShapeProblems, selfDeclare, type AgentCert, type CertCheck } from "../src/agentcert";
 import { hideFields, present } from "../src/disclose";
-import { acceptCancel, acceptDeal, cancelDeal, compareDecimal, dealBundle, dealSha, offerDeal, termsProblems, verifyDeal, type Deal, type DealTerms } from "../src/deal";
+import { acceptCancel, cancelDeal, compareDecimal, dealBundle, dealSha, termsProblems, verifyDeal, type Deal, type DealTerms } from "../src/deal";
 import { sealWith } from "../src/keys";
 import { folderPrivateKey, readReceipts, verifyReceipts } from "../src/receipts";
+import { acceptDeal, offerDeal } from "./helpers/deals";
 
 let dirs: string[] = [];
 beforeEach(() => {
@@ -93,13 +96,15 @@ test("both signed, but over one agent's limit or outside its actions: invalid", 
 test("a certificate revoked after the deal: the deal stands with a warning; revoked before: invalid", () => {
   const { deal, certs } = pair();
   const [b, s] = certs;
-  const revokedAt = (at: string): CertCheck => ({ ...ok(b!.serial), valid: false, status: "invalid", label: null, reasons: ["revoked"], details: [`revoked: key_compromise at ${at}`] });
-  const after = verifyDeal(deal, { certs, certChecks: { [b!.serial]: revokedAt("2099-01-01T00:00:00Z"), [s!.serial]: ok(s!.serial) } });
+  const revokedAt = (at: string, reason = "operator_request"): CertCheck => ({ ...ok(b!.serial), valid: false, status: "invalid", label: null, reasons: ["revoked"], details: [`revoked: ${reason} at ${at}`] });
+  const after = verifyDeal(deal, { certs, certChecks: { [certSha(b!)]: revokedAt("2099-01-01T00:00:00Z"), [certSha(s!)]: ok(s!.serial) } });
   expect(after.status).toBe("valid");
   expect(after.warnings.join(" ")).toContain("after the deal");
-  const before = verifyDeal(deal, { certs, certChecks: { [b!.serial]: revokedAt("2020-01-01T00:00:00Z"), [s!.serial]: ok(s!.serial) } });
+  // Since 0.24: not when the key was reported stolen, and not for a reason that this version does not know.
+  for (const reason of ["key_compromise", "something_new"]) expect(verifyDeal(deal, { certs, certChecks: { [certSha(b!)]: revokedAt("2099-01-01T00:00:00Z", reason) } }).status).toBe("disputed");
+  const before = verifyDeal(deal, { certs, certChecks: { [certSha(b!)]: revokedAt("2020-01-01T00:00:00Z"), [certSha(s!)]: ok(s!.serial) } });
   expect(before.reasons).toEqual(["cert_not_valid_at_deal"]);
-  const expired = verifyDeal(deal, { certs, certChecks: { [b!.serial]: { ...revokedAt("x"), reasons: ["expired"], details: [] }, [s!.serial]: ok(s!.serial) } });
+  const expired = verifyDeal(deal, { certs, certChecks: { [certSha(b!)]: { ...revokedAt("x"), reasons: ["expired"], details: [] }, [certSha(s!)]: ok(s!.serial) } });
   expect(expired.reasons).toEqual(["cert_not_valid_at_deal"]);
 });
 

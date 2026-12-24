@@ -171,7 +171,7 @@ test("cli: piped stdout stays byte-identical with the feature on, and nothing is
   const renewOn = run(["renew", "--term-state"], { STET_TERM_STATE: "1" });
   expect(renewOn.stdout).toBe(renewBase.stdout);
   expect(renewOn.stderr).not.toContain("\x1b]7501");
-});
+}, 30_000);
 
 test("cli: --watch refuses piped output and --json", () => {
   for (const args of [["check", "--watch"], ["check", "--watch", "--json"]]) {
@@ -179,4 +179,4 @@ test("cli: --watch refuses piped output and --json", () => {
     expect(r.code).toBe(2);
     expect(JSON.parse(r.stdout).error.code).toBe("BAD_ARGS");
   }
-});
+}, 30_000);

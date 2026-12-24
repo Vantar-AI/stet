@@ -1,12 +1,15 @@
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, normalize } from "node:path";
-import { buildRequest, issueIntoState } from "../src/agentcert";
+import { buildRequest, issueIntoState } from "./helpers/agentcert";
 import { verifyTarget } from "../src/agentverify";
 import { delegate } from "../src/issuer";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
 import { ensureKeys, publicKeyPem } from "../src/receipts";
+import { forgetRegistry } from "../src/seen";
 import { buildRegistry, verifyRegistry } from "../src/registry";
 import { directoryHasKey, jwkFromPem, jwkThumbprint, wbaDirectory } from "../src/wba";
 
@@ -72,7 +75,7 @@ test("an agent certificate binds the Web Bot Auth key; verify checks the operato
   mkdirSync(join(reg, "domains", "acme.example"), { recursive: true });
   writeFileSync(join(reg, "domains", "acme.example", "stet-agent.json"), JSON.stringify({ v: 1, type: "stet-agent-list", domain: "acme.example", agents: [{ id: cert.agent.id, serial: cert.serial }] }));
   const dirFile = join(reg, "domains", "acme.example", "wba.json");
-  const opts = { registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-10", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d: string) => `${base}/domains/${d}/wba.json` };
+  const opts = { registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-02", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d: string) => `${base}/domains/${d}/wba.json` };
 
   writeFileSync(dirFile, JSON.stringify(wbaDirectory([web.publicPem])));
   const ok = await verifyTarget(cert.serial, opts);
@@ -98,13 +101,14 @@ test("an agent certificate binds the Web Bot Auth key; verify checks the operato
 // Since 0.22 (plan-edge-demo.md): a site that sees only the keyid of a signed request finds the certificate.
 test("lookup by keyid: wba:<keyid> verifies the current certificate; forged pointers, revoked and duplicate keys fail closed", async () => {
   rmSync(reg, { recursive: true, force: true });
+  forgetRegistry(base); // another issuer state at the same address, with the same first log line (a fixed day)
   const state = join(tmp, "state-keyid");
   const op = join(tmp, "op-keyid");
   mkdirSync(op);
   ensureKeys(op);
   delegate(state, privateKeyFromPem(root.privatePem), { publicPem: issuing.publicPem, role: "issuing", keyId: "t-issuing-1", validUntil: "2027-12-31" });
   const mandate = join(tmp, "mandate-keyid.json");
-  writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", agent: "agent:acme.example/refund-bot", actions: ["issue_refund"], limits: [{ action: "issue_refund", max_per_action: "50.00", currency: "USD" }], signed_by: "person:jane@acme.example" }));
+  writeFileSync(mandate, JSON.stringify({ v: 1, type: "stet-mandate", actions: ["issue_refund"], limits: [{ action: "issue_refund", max_per_action: "50.00", currency: "USD" }], signed_by: "person:jane@acme.example" }));
   const key = generateEd25519();
   const keyid = jwkThumbprint(jwkFromPem(key.publicPem));
   const CHECKS = ["entity", "responsible_person", "domain", "mandate_signed", "receipts_chain", "wba_key_possession"].map((id) => ({ id, result: "pass" as const }));
@@ -115,14 +119,14 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   mkdirSync(join(reg, "domains", "acme.example"), { recursive: true });
   writeFileSync(join(reg, "domains", "acme.example", "stet-agent.json"), JSON.stringify({ v: 1, type: "stet-agent-list", domain: "acme.example", agents: [cert, plain].map((c) => ({ id: c.agent.id, serial: c.serial })) }));
   writeFileSync(join(reg, "domains", "acme.example", "wba.json"), JSON.stringify(wbaDirectory([key.publicPem])));
-  const opts = { registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-10", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d: string) => `${base}/domains/${d}/wba.json` };
+  const opts = { registry: base, roots: { roots: [root.publicPem], source: "override" as const }, on: "2026-12-02", wellKnown: (d: string) => `${base}/domains/${d}/stet-agent.json`, wbaDirectory: (d: string) => `${base}/domains/${d}/wba.json` };
 
   const index = JSON.parse(readFileSync(join(reg, "v1", "index.json"), "utf8"));
   expect(index.wba).toEqual({ [keyid]: cert.serial });
   const ok = await verifyTarget(`wba:${keyid}`, opts);
   expect(ok.valid).toBe(true);
   expect(ok.results[0]).toMatchObject({ serial: cert.serial, agent: cert.agent.id });
-  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-10" })).ok).toBe(true);
+  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-02" })).ok).toBe(true);
 
   // Unknown or malformed keyid.
   await expect(verifyTarget(`wba:${jwkThumbprint(jwkFromPem(generateEd25519().publicPem))}`, opts)).rejects.toThrow(/no current Stet certificate/);
@@ -135,7 +139,7 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   const forged = await verifyTarget(`wba:${keyid}`, opts);
   expect(forged.valid).toBe(false);
   expect(forged.results[0]!.reasons).toContain("wba_key_missing");
-  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-10" })).problems.join("\n")).toContain("does not match the index");
+  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-02" })).problems.join("\n")).toContain("does not match the index");
   writeFileSync(kfile, good);
 
   // Revoked: the key file stays and points at the revoked certificate, so the lookup answers "revoked", not
@@ -146,7 +150,7 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   expect(JSON.parse(readFileSync(join(reg, "v1", "index.json"), "utf8")).wba).toBeUndefined();
   expect(JSON.parse(readFileSync(kfile, "utf8")).serial).toBe(cert.serial);
   expect(existsSync(join(reg, "v1", "wba", "cards", `${cert.serial}.json`))).toBe(false);
-  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-10" })).ok).toBe(true);
+  expect((await verifyRegistry(base, { roots: [root.publicPem], on: "2026-12-02" })).ok).toBe(true);
   const stale = await verifyTarget(`wba:${keyid}`, opts);
   expect(stale.valid).toBe(false);
   expect(stale.results[0]!.reasons).toContain("revoked");
@@ -158,7 +162,7 @@ test("lookup by keyid: wba:<keyid> verifies the current certificate; forged poin
   issue("agent:acme.example/again", key.publicPem); // the revoked refund bot's key may be bound again
   // Review R-002: renew runs the same check (a material change may swap the key).
   const twinC = issue("agent:acme.example/twin-c", generateEd25519().publicPem);
-  const { renewIntoState } = await import("../src/agentcert");
+  const { renewIntoState } = await import("./helpers/agentcert");
   const swap = buildRequest(op, { id: "agent:acme.example/twin-c", name: "agent:acme.example/twin-c", operator: "Acme Example Inc.", domain: "acme.example", mandateFile: mandate, wbaKey: key2.publicPem });
   expect(() => renewIntoState(state, twinC.serial, swap, { reason: "scheduled", checks: CHECKS, priv: privateKeyFromPem(issuing.privatePem), registry: base })).toThrow(/already bound to agent:acme.example\/twin-a/);
   // Review E-004: a certificate that binds a Web Bot Auth key needs the issuer's wba_key_possession check.

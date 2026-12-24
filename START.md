@@ -1,8 +1,8 @@
 # Start here
 
-This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. Every command below was run on `@stetdev/stet` 0.23.0.
+This page is for people and for AI agents. It tells you which part of Stet you need, the exact commands, and what each one returns. An LLM that sets up Stet alone starts with [llm/index.md](llm/index.md): one short file for each task, and each command block in them runs in a test of this repository.
 
-The checks never call an LLM. Only `stet agent behave` (an optional behaviour test) sends prompts, to the agent or model endpoint you name. Stet is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
+The checks never call an LLM. Only `stet behave run` (an optional behaviour test) sends prompts, to the agent or model endpoint you name. Stet is a command-line tool with stable exit codes and JSON output, so an agent can run it and read the result.
 
 ## Install
 
@@ -20,8 +20,8 @@ npx @stetdev/stet@latest check     # or run it without installing (@latest: npx 
 | Code | Meaning |
 |---|---|
 | 0 | ok (for `act check`: allow) |
-| 1 | the check found problems (for `agent verify`: not a valid Stet Certified agent) |
-| 2 | bad input or usage |
+| 1 | the check found problems (for `agent verify`: not a valid Stet Certified agent, or self-declared) |
+| 2 | bad input or usage: nothing was checked, so never read it as a yes |
 | 3 | `act check`: deny |
 | 4 | `act check`: ask (a person must approve) |
 
@@ -34,6 +34,10 @@ npx @stetdev/stet@latest check     # or run it without installing (@latest: npx 
 | Stop an agent from doing what it is not allowed to do | [3. Guard tool calls](#3-guard-every-tool-call) |
 | Check another company's agent before you trust it | [4. Verify an agent](#4-verify-another-agent) |
 | Give your agent a certificate others can check | [5. Certificate](#5-a-certificate-for-your-agent) |
+| Understand a code or a denial, and repair it | [llm/errors.md](llm/errors.md) |
+| Update from 0.23 | [llm/upgrade-0.24.md](llm/upgrade-0.24.md) |
+
+**Only a person** runs these: `stet sign`, `stet person add`, `stet pin`, `stet mandate sign`, `stet act approve`, `stet act resume`, `stet receipts accept-head`, `stet agent forget-registry`, `stet evidence sign` and all `stet issuer` commands. An agent shows the command, says why, and waits.
 
 ## 1. Facts your agents read
 
@@ -91,7 +95,7 @@ Add this to the MCP config of Claude Code, Cursor or Codex:
 { "mcpServers": { "stet": { "command": "npx", "args": ["-y", "@stetdev/stet@latest", "mcp", "--root", "/path/to/my-facts"] } } }
 ```
 
-Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`, `stet_agent_verify`.
+Tools: `stet_search`, `stet_get`, `stet_check`, `stet_renew_queue`, `stet_attest`, `stet_receipts`, `stet_fetch`, `stet_deal_offer`, `stet_deal_accept`, `stet_deal_verify`, `stet_agent_verify`.
 
 Rules for the agent (also in `.stet/AGENT_RULES.md` after `stet init`, and in [AGENTS.md](AGENTS.md)):
 
@@ -130,6 +134,8 @@ stet act record --action issue_refund --agent agent:example.com/support-bot \
 # a signed receipt; it counts toward max_per_day ("spent_today": "20.00" on the next check)
 ```
 
+Two calls at the same moment: `stet act check --reserve` holds the amount, and `stet act record --reservation <id>` ends it. Record each call that ran, with its real amount: a receipt without an amount blocks the daily limit until a person repairs it. Ready hooks: [llm/hooks.md](llm/hooks.md).
+
 **Sign the mandate** (since 0.20). `signed_by` alone is a name. The person it names signs the mandate with the key listed for them in `.stet/people.yml`:
 
 ```bash
@@ -141,11 +147,11 @@ stet mandate verify mandate.json
 # ✓ signed by person:owner@example.com; exit 1 for "not signed" or "bad"
 ```
 
-A mandate edited after signing, or signed with another key, makes `act check` deny (`mandate_bad_signature`, exit 3) and `stet gateway` refuse to start. To deny unsigned mandates too, set `mandate: { require_signature: true }` in `.stet/config.yml` (off by default) and run `stet pin`, or set `STET_REQUIRE_MANDATE_SIGNATURE=1` in the environment of the agent's runner. A hand edit of `people.yml` or of that flag after the pin makes every mandate check deny until a person runs `stet pin`.
+A mandate edited after signing, or signed with another key, makes `act check` deny (`mandate_bad_signature`, exit 3) and `stet gateway` refuse to start. To deny unsigned mandates too, set `mandate: { require_signature: true }` in `.stet/config.yml` (off by default) and run `stet pin`, or set `STET_REQUIRE_MANDATE_SIGNATURE=1` in the environment of the agent's runner. A hand edit of `people.yml` or of that flag after the pin makes every mandate check deny until a person runs `stet pin`. A limit with `max_per_day` also needs a whole receipt log: when lines were deleted, the check denies until a person runs `stet receipts accept-head --reason "..."`.
 
 Kill switch: `stet act stop --reason "..."` makes every check deny (exit 3) until `stet act resume`.
 
-`act check` in a hook runs inside the agent, so a broken agent can skip it. To run the check outside the agent, put `stet gateway` in front of the real MCP server. Every tool call then gets the kill switch, the mandate check and a receipt signed with the gateway key. See [GATEWAY.md](GATEWAY.md).
+`act check` in a hook runs inside the agent, so a broken agent can skip it. To run the check outside the agent, put `stet gateway` in front of the real MCP server ([llm/gateway.md](llm/gateway.md) has the setup step by step). Every tool call then gets the kill switch, the mandate check and a receipt signed with the gateway key. See [GATEWAY.md](GATEWAY.md).
 
 ## 4. Verify another agent
 
@@ -155,7 +161,7 @@ stet agent verify acme.com --receipts receipts.jsonl   # also check its receipts
 stet agent verify acme.com --receipts receipts.jsonl --act all   # per past action: authorization, and was it still in force then
 ```
 
-Exit 0 only for a valid Stet Certified agent. It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. A step that cannot run (offline, or the domain does not answer) is a warning such as `revocation not checked`. Add `--strict` to make it fail (`strict_unchecked`, exit 1): use it where a decision depends on the result. Agents use the MCP tool `stet_agent_verify`.
+Exit 0 only for a valid Stet Certified agent. It checks the signature, the chain to the Stet root, expiry, revocation, the public issuance log, and that the operator's domain lists the certificate. A step that cannot run (offline, or the domain does not answer) is a warning such as `revocation not checked`. Add `--strict` to make it, a revocation list that is out of date, or a receipt log without the last receipt that the certificate names, fail (`strict_unchecked`, exit 1): use it where a decision depends on the result. Agents use the MCP tool `stet_agent_verify`.
 
 In a browser: [vantar.xyz/stet/verify](https://vantar.xyz/stet/verify) runs the same check on a pasted certificate. The certificate stays in your browser; the page only reads the public registry.
 
@@ -163,18 +169,19 @@ In a browser: [vantar.xyz/stet/verify](https://vantar.xyz/stet/verify) runs the 
 
 ```bash
 stet agent init --id agent:example.com/support-bot --operator "Example Inc" \
-  --domain example.com --mandate mandate.json      # writes .stet/agent/request.json
+  --domain example.com --mandate mandate.json      # writes .stet/agent/request.json and .stet/agent/mandate.json
 stet agent self-declare --days 90                  # free, signed with your own key
 stet agent verify .stet/agent/self-declared.json
 # "status": "self_declared", "label": "Self-declared, not checked by Stet", exit 1
 ```
 
-A self-declared certificate shows what your agent is and may do, signed by you. It never shows the Stet mark, and `agent verify` exits 1 for it. Verified and Audited certificates are issued by Stet on request: hello@vantar.xyz.
+A self-declared certificate shows what your agent is and may do, signed by you. It never shows the Stet mark, and `agent verify` exits 1 for it. In `stet act check --cert` and `stet gateway --cert` it counts only with `--allow-self-declared`. Verified and Audited certificates are issued by Stet on request: a person sends `.stet/agent/request.json` and `.stet/agent/mandate.json` to hello@vantar.xyz. The steps before and after that: [llm/certificate.md](llm/certificate.md).
 
 ## All documents
 
 | Document | Read it when you |
 |---|---|
+| [llm/index.md](llm/index.md) | are an LLM that sets up or uses Stet: facts, gateway, hooks, certificate, verify, errors, commands, upgrade |
 | [README.md](README.md) | want the overview and every feature in short |
 | [AGENTS.md](AGENTS.md) | are an agent that works on a fact folder or on this code |
 | [SPEC.md](SPEC.md) | implement or parse the fact certificate (the `stet:` frontmatter block) |

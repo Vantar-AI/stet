@@ -24,10 +24,12 @@ Status: not done. Owner: Malte. Decision: `~/Business/VantarGroup/Projects/Stet/
 4. Move to the new root: option B, fresh start (Malte, 17.12.2026). Make a new state folder; delegate the new
    issuing and status keys with root A. The old state and its log stay archived, not served.
 5. Release a Stet version that pins the new root(s) in `src/trust.ts`.
-6. Delegate the status key with root A (`--role status`, valid 1 year). Put the status private key on matproof-prod
+6. Delegate the status key with root A (`--role status`, valid 90 days: KEY-MANAGEMENT.md, Rules). Put the status private key on matproof-prod
    (mode 0600), install `ops/stet-status-refresh.sh` with runner.sh every 12 h, run `/opt/cron-jobs/kuma_sync.py`.
 7. Move the issuing key: into 1Password item `stet-issuing-2026-1`, delete `~/.stet-issuer/issuing.private.pem`,
-   remove the launchd job `xyz.vantar.stet-refresh`.
+   remove the launchd job `xyz.vantar.stet-refresh`. Do this before you rely on the status-key job of step 6: as long
+   as a job signs with the issuing key, a stolen Mac session signs more than the list, and two jobs write the same state.
+   Check with `launchctl list | grep stet` that nothing is left, then run the status-key job once by hand.
 8. After the release is live: delete the old root from 1Password, shred its paper backup. YubiKey B goes to the safe.
 9. Write the record (step 1 plus all fingerprints, no private data) into `KEY-MANAGEMENT.md` and merge it.
 

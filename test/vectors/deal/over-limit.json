@@ -1,0 +1,48 @@
+{
+  "v": 2,
+  "type": "stet-deal",
+  "id": "deal_20261205_0f0e0d0c0b0a",
+  "terms": {
+    "action": "place_order",
+    "amount": "1000.01",
+    "currency": "USD",
+    "items": [
+      {
+        "ref": "sku-118",
+        "qty": 40,
+        "unit": "12.00"
+      }
+    ],
+    "payment": {
+      "provider": "invoice",
+      "ref": "INV-118"
+    },
+    "cancel": {
+      "mode": "mutual"
+    }
+  },
+  "to": {
+    "agent": "agent:other.example/bot",
+    "cert_sha256": "b676fcc132d88aa9534d8d0d0fc8ed705137eabc98147dbc1e027a5f49fd56a1"
+  },
+  "parties": [
+    {
+      "role": "seller",
+      "agent": "agent:seller.example/bot",
+      "cert": "self_7a43ce7408e51c2f",
+      "cert_sha256": "0dfcf6652040d7d4111dc12899b855f56849ebdd909df1ab0ab9ea32540c4702",
+      "mandate_sha256": "8444d9c9320402587fed85ed21f18e93154aa4c50ee113619ca81210a0aa8471",
+      "ts": "2026-12-05T10:05:00.000Z",
+      "sig": "uPjRLIjIOFNnI0z6Bl1ymFQDh1uJ5RISm2UCnfRpow6jaC1udQMMGDaTaAQMpD0d+WThQDA8+KVWt87IsS6GDw=="
+    },
+    {
+      "role": "buyer",
+      "agent": "agent:other.example/bot",
+      "cert": "self_6224e6fc8634aab3",
+      "cert_sha256": "b676fcc132d88aa9534d8d0d0fc8ed705137eabc98147dbc1e027a5f49fd56a1",
+      "mandate_sha256": "12280fb8f8b79e8ecff308cbb2e308c987f5eeb75dcff14e8261737174f27aeb",
+      "ts": "2026-12-05T11:00:00.000Z",
+      "sig": "qv8N04JKuLSSOWx0bxAchTvw/EXRkmxeZnzeMREBHEkO5yd+nsx388evD7Qk25sVOcInDgFDOG/wyegXM5JiAw=="
+    }
+  ]
+}

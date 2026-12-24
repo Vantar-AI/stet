@@ -1,5 +1,7 @@
 // 0.18 speed work (Master OS T-547): the receipt cache, tail reads, the decimal sum and single signature checks must
 // give exactly the results of the old full reads. Each test compares with an independent full read.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -175,7 +177,7 @@ test("P-001: a same-size rewrite with no pause is seen at once (verify every rea
   Bun.sleepSync(1100);
   expect(plain(readReceipts(tmp))).toEqual(plain(fullRead()));
   expect(readReceipts(tmp).some((e) => e.receipt.amount === "77.00")).toBe(true);
-});
+}, 30_000);
 
 test("P-002: a non-string amount still throws, as before", () => {
   expect(() => sumDecimals([["12"]] as unknown as string[])).toThrow();

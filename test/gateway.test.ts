@@ -1,20 +1,23 @@
 // 0.13 part D: stet gateway (GATEWAY.md). A real MCP client talks to `stet gateway` (stdio), which talks to a
 // fake MCP server (examples/gateway/fake-upstream.ts). FAKE_UPSTREAM_LOG shows which calls reached the server.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { actedAfterRevocation, buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "../src/agentcert";
+import { ResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { actedAfterRevocation, buildRequest, checkReceipts, issueIntoState, selfDeclare, verifyCert, type AgentCert } from "./helpers/agentcert";
 import { makeApproval, type Approval } from "../src/approval";
 import { statusShapeProblem, actProblemsAll } from "../src/act";
 import { argsHash, looseMethod, mapTool, moneyArg, nameParts, parseToolMap, splitCommand } from "../src/gateway";
 import { delegate, revokeCert } from "../src/issuer";
 import { canonical, generateEd25519, privateKeyFromPem, sha, signWith } from "../src/keys";
-import { certStatus, statusAsOf, stopAgent } from "../src/killswitch";
-import { readReceipts, verifyReceipts, writeReceipt, type Receipt } from "../src/receipts";
+import { certStatus, clearingPath, resumeAgent, statusAsOf, stopAgent, stopPath } from "../src/killswitch";
+import { acceptLog, readReceipts, verifyReceipts, writeReceipt, type Receipt } from "../src/receipts";
 import { buildRegistry } from "../src/registry";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -79,7 +82,7 @@ function selfCert(withGateway = true): string {
 async function start(extra: string[] = [], env: Record<string, string> = {}, certFile = selfCert()) {
   const t = new StdioClientTransport({
     command: "bun",
-    args: [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", certFile, "--key", join(tmp, "gateway.pem"), ...extra],
+    args: [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", certFile, "--key", join(tmp, "gateway.pem"), ...extra],
     env: { ...(process.env as Record<string, string>), FAKE_UPSTREAM_LOG: upstreamLog, ...env },
     stderr: "pipe",
   });
@@ -206,7 +209,7 @@ test("ask: no approval blocks with the exact request; a valid signed approval ru
 
 test("raw JSON-RPC: a tools/call notification is dropped, a duplicate id while running is refused", async () => {
   const cert = selfCert();
-  const t = new StdioClientTransport({ command: "bun", args: [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], env: { ...(process.env as Record<string, string>), FAKE_UPSTREAM_LOG: upstreamLog }, stderr: "pipe" });
+  const t = new StdioClientTransport({ command: "bun", args: [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], env: { ...(process.env as Record<string, string>), FAKE_UPSTREAM_LOG: upstreamLog }, stderr: "pipe" });
   const got: any[] = [];
   t.onmessage = (m) => void got.push(m);
   await t.start();
@@ -279,6 +282,21 @@ test("kill switch: a STOP file and STET_STOP deny every call, also in observe mo
   expect(detailOf(await c2.callTool({ name: "answer", arguments: { question: "x" } }))).toMatchObject({ reason: "stopped" });
 }, 30_000);
 
+test("X-001: a running gateway counts a STOP that a drill has moved to STOP.clearing: calls and other methods are refused until resume", async () => {
+  const c = await start([]);
+  const call = () => c.callTool({ name: "answer", arguments: { question: "x" } });
+  const other = () => c.request({ method: "resources/list" }, ResultSchema).then(() => "sent", (e: Error) => e.message);
+  expect((await call()).isError).toBeFalsy(); // the certificate and mandate state of the running gateway is warm now
+  expect(await other()).not.toContain("Blocked by stet gateway");
+  stopAgent(gw, "incident 42");
+  renameSync(stopPath(gw), clearingPath(gw));
+  expect(detailOf(await call())).toMatchObject({ decision: "deny", reason: "stopped" });
+  expect(await other()).toContain("Blocked by stet gateway (stopped): stopped by the operator (STOP.clearing file");
+  expect(reached().length).toBe(1);
+  resumeAgent(gw);
+  expect((await call()).isError).toBeFalsy();
+}, 30_000);
+
 test("kill switch: a revoked certificate denies; a certificate without this gateway key denies", async () => {
   const state = join(tmp, "state");
   const reg = join(tmp, "registry");
@@ -303,7 +321,7 @@ test("kill switch: a revoked certificate denies; a certificate without this gate
   expect(detailOf(r).cert.reasons).toContain("revoked");
   expect(reached().length).toBe(1);
   // In process: a certificate without agent.gateway_key, or with another one, is not this gateway's.
-  const o = { offline: true };
+  const o = { offline: true, allowSelfDeclared: true };
   expect((await certStatus(gw, selfCert(false), { ...o, gatewayKey: gkey.publicPem })).why).toContain("names no gateway key");
   expect((await certStatus(gw, selfCert(true), { ...o, gatewayKey: generateEd25519().publicPem })).why).toContain("another gateway key");
   expect((await certStatus(gw, selfCert(true), { ...o, gatewayKey: gkey.publicPem })).ok).toBe(true);
@@ -429,7 +447,7 @@ test("http: --listen http and --upstream-url chain two gateways; foreign Host he
   const gw2 = join(tmp, "gw2");
   mkdirSync(gw2);
   const cert = selfCert();
-  const http = Bun.spawn(["bun", CLI, "gateway", "--root", gw2, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], { env: { ...process.env, FAKE_UPSTREAM_LOG: upstreamLog }, stderr: "pipe" });
+  const http = Bun.spawn(["bun", CLI, "gateway", "--allow-self-declared", "--root", gw2, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], { env: { ...process.env, FAKE_UPSTREAM_LOG: upstreamLog }, stderr: "pipe" });
   try {
     for (let i = 0; i < 100; i++) {
       const ok = await fetch(`http://127.0.0.1:${port}/mcp`, { method: "GET" }).then(() => true, () => false);
@@ -444,7 +462,7 @@ test("http: --listen http and --upstream-url chain two gateways; foreign Host he
     expect(textOf(await direct.callTool({ name: "answer", arguments: { question: "hi" } }))).toBe("answer: 2 characters received");
     expect(detailOf(await direct.callTool({ name: "delete_customer", arguments: { id: "1" } }))).toMatchObject({ reason: "mandate_deny" });
     // A stdio gateway in front of the http one (--upstream-url).
-    const t = new StdioClientTransport({ command: "bun", args: [CLI, "gateway", "--root", gw, "--upstream-url", `http://127.0.0.1:${port}/mcp`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], env: process.env as Record<string, string>, stderr: "pipe" });
+    const t = new StdioClientTransport({ command: "bun", args: [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-url", `http://127.0.0.1:${port}/mcp`, "--mandate", join(tmp, "mandate.json"), "--cert", cert, "--key", join(tmp, "gateway.pem")], env: process.env as Record<string, string>, stderr: "pipe" });
     const c = new Client({ name: "t2", version: "1" });
     await c.connect(t);
     clients.push(c);
@@ -555,9 +573,9 @@ test("vector: a chain with a receipt-key line and a gateway-key act line (test/v
 // ---------- review fixes (attack scripts a1, a2, a5, a6, a7 as regression tests) ----------
 
 /** Raw JSON-RPC lines to a gateway over stdio. */
-function raw(extra: string[] = [], env: Record<string, string> = {}) {
+function raw(extra: string[] = [], env: Record<string, string> = {}, upstream = `bun ${FAKE}`) {
   const { spawn } = require("node:child_process") as typeof import("node:child_process");
-  const p = spawn("bun", [CLI, "gateway", "--root", gw, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), ...extra], {
+  const p = spawn("bun", [CLI, "gateway", "--allow-self-declared", "--root", gw, "--upstream-cmd", upstream, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), ...extra], {
     env: { ...process.env, FAKE_UPSTREAM_LOG: upstreamLog, ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -648,6 +666,97 @@ test("N-1: the upstream gone after the send writes unknown; the upstream's own e
   expect(receipts().map((r) => `${r.action} ${r.outcome}`)).toEqual(["fail error", "refund unknown"]);
 }, 30_000);
 
+/** A server that answers `initialize`, and at a call with `last` in it dies in the middle of a line. A helper process of it keeps every pipe open. */
+const crashing = (last: string) => {
+  const f = join(tmp, "crash.mjs");
+  writeFileSync(f, `import { spawn } from "node:child_process";
+let b = "";
+process.stdin.on("data", (d) => {
+  b += d;
+  for (let i; (i = b.indexOf("\\n")) >= 0; b = b.slice(i + 1)) {
+    const m = JSON.parse(b.slice(0, i));
+    if (m.method === "initialize") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "x", version: "1" } } }) + "\\n");
+    if (m.params?.name === "fail") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: "the last answer" }] } }) + "\\n");
+    if (!JSON.stringify(m.params ?? {}).includes(${JSON.stringify(last)})) continue;
+    spawn("sleep", ["12"], { stdio: "inherit", detached: true }).unref();
+    process.stdout.write('{"jsonrpc":"2.0","id":"' + m.id, () => process.kill(process.pid, "SIGKILL"));
+  }
+});
+`);
+  return `${process.execPath} ${f}`;
+};
+
+test("the upstream dies while calls are open and a helper of it lives on: each id gets its answer at once, the receipts say unknown, the amount counts", async () => {
+  dailyMandate();
+  const g = raw([], {}, crashing("issue_refund"));
+  try {
+    await g.init();
+    g.send({ jsonrpc: "2.0", id: 3, method: "resources/list" });
+    const from = Date.now();
+    g.send(call(1, "issue_refund", refund({ amount: "200.00" })));
+    g.send(call("two", "issue_refund", refund({ amount: "50.00" }))); // waits for its turn: never sent
+    const code = new Promise<number | null>((ok) => g.p.on("exit", ok));
+    await g.wait(() => [1, "two", 3].every((id) => g.msgs.some((m) => m.id === id)), 5000);
+    expect(Date.now() - from).toBeLessThan(4000);
+    expect(g.msgs.length).toBe(4);
+    expect(g.msgs.find((m) => m.id === 1).error).toEqual({ code: -32603, message: "stet gateway: upstream closed: the call may have run (outcome unknown)", data: { stet_gateway: { reason: "upstream_closed", why: "upstream closed", outcome: "unknown" } } });
+    expect(g.msgs.find((m) => m.id === "two").error.message).toBe("stet gateway: the session ended before the call was sent");
+    expect(g.msgs.find((m) => m.id === 3).error.data).toEqual({ stet_gateway: { reason: "upstream_closed", why: "upstream closed" } });
+    expect(receipts().map((r) => `${r.tool} ${r.outcome} ${r.amount ?? "-"}`)).toEqual(["issue_refund unknown 200.00", "issue_refund error 50.00"]);
+    expect(await Promise.race([code, Bun.sleep(8000).then(() => "stuck")])).toBe(0);
+    expect(Date.now() - from).toBeLessThan(8000);
+  } finally {
+    g.kill();
+  }
+  // Several calls at once (calls without an amount run beside each other).
+  const k = raw([], {}, crashing("last"));
+  try {
+    await k.init();
+    for (const i of [1, 2, 3]) k.send(call(i, "answer", { question: i === 3 ? "last" : "a" }));
+    await k.wait(() => [1, 2, 3].every((id) => k.msgs.some((m) => m.id === id)), 5000);
+    expect(k.msgs.slice(1).map((m) => m.error.data.stet_gateway.outcome)).toEqual(["unknown", "unknown", "unknown"]);
+    expect(receipts().slice(2).map((r) => `${r.tool} ${r.outcome}`)).toEqual(["answer unknown", "answer unknown", "answer unknown"]);
+  } finally {
+    k.kill();
+  }
+  // The amount that may have moved still counts today.
+  const h = raw();
+  try {
+    await h.init();
+    h.send(call(1, "issue_refund", refund({ amount: "200.00" })));
+    await h.wait(() => h.msgs.some((m) => m.id === 1));
+    expect(detailOf(h.msgs.find((m) => m.id === 1).result)).toMatchObject({ reason: "mandate_deny" });
+  } finally {
+    h.kill();
+  }
+}, 40_000);
+
+test("the client closes stdin and still reads stdout: an open call, one that waits for its turn and a list get an answer, and the last answer of a server that ends is not lost", async () => {
+  dailyMandate();
+  const g = raw([], { FAKE_SLOW_MS: "5000" });
+  await g.init();
+  g.send(call(1, "issue_refund", refund({ amount: "100.00" })));
+  await Bun.sleep(700);
+  g.send(call(2, "issue_refund", refund({ amount: "100.00" })));
+  await Bun.sleep(300);
+  g.p.stdin.end();
+  await new Promise((ok) => g.p.stdout.on("end", ok));
+  expect(g.msgs.filter((m) => m.id === 1)).toMatchObject([{ error: { data: { stet_gateway: { reason: "upstream_closed", outcome: "unknown", why: "client closed" } } } }]);
+  expect(g.msgs.filter((m) => m.id === 2).length).toBe(1);
+  expect(receipts()[0]).toMatchObject({ outcome: "unknown", amount: "100.00" });
+
+  const h = raw([], {}, crashing("question"));
+  try {
+    await h.init();
+    h.send(call(1, "fail", {}));
+    h.send(call(2, "answer", { question: "a" }));
+    await h.wait(() => h.msgs.some((m) => m.id === 2), 5000);
+    expect(h.msgs.find((m) => m.id === 1).result.content[0].text).toBe("the last answer");
+  } finally {
+    h.kill();
+  }
+}, 40_000);
+
 test("F-2 (a2): a request reusing a running call's id is refused; the call keeps its own upstream answer", async () => {
   dailyMandate();
   const g = raw([], { FAKE_SLOW_MS: "300" });
@@ -709,7 +818,7 @@ test("F-7: method lookalikes, bad ids and tools/call notifications never reach t
 test("F-3 (a5): http starts an upstream only for initialize, caps sessions, and ends idle ones", async () => {
   const starts = join(tmp, "starts.log");
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const http = Bun.spawn(["bun", CLI, "gateway", "--root", gw, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), "--max-sessions", "1", "--session-idle", "1"], { env: { ...process.env, FAKE_UPSTREAM_STARTS: starts }, stderr: "pipe" });
+  const http = Bun.spawn(["bun", CLI, "gateway", "--allow-self-declared", "--root", gw, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem"), "--max-sessions", "1", "--session-idle", "1"], { env: { ...process.env, FAKE_UPSTREAM_STARTS: starts }, stderr: "pipe" });
   const marks = () => (existsSync(starts) ? readFileSync(starts, "utf8").split("\n").filter(Boolean) : []);
   const url = `http://127.0.0.1:${port}/mcp`;
   const H = { "content-type": "application/json", accept: "application/json, text/event-stream" };
@@ -728,12 +837,12 @@ test("F-3 (a5): http starts an upstream only for initialize, caps sessions, and 
     expect(junk.status).toBe(400);
     await Bun.sleep(300);
     expect(marks()).toEqual([]); // no upstream process for any of them
-    // An initialize the transport refuses (no Accept header): the upstream it started is stopped again.
+    // Since 0.24 (F125): an initialize the transport would refuse (no Accept header) starts no upstream either.
     const refused = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } } }) });
     expect(refused.status).toBeGreaterThanOrEqual(400);
     await refused.text();
-    for (let i = 0; i < 50 && marks().filter((m) => m.startsWith("stop")).length < 1; i++) await Bun.sleep(100);
-    expect(marks().filter((m) => m.startsWith("stop")).length).toBe(1);
+    await Bun.sleep(300);
+    expect(marks()).toEqual([]);
     // One session at most.
     const a = await init("a");
     expect(a.status).toBe(200);
@@ -743,9 +852,13 @@ test("F-3 (a5): http starts an upstream only for initialize, caps sessions, and 
     expect(b.status).toBe(503);
     await b.text();
     // Idle for more than 1 s: the session and its upstream end, and a new client fits.
-    for (let i = 0; i < 60 && marks().filter((m) => m.startsWith("stop")).length < 2; i++) await Bun.sleep(100);
-    expect(marks().filter((m) => m.startsWith("stop")).length).toBe(2);
-    const c = await init("c");
+    for (let i = 0; i < 60 && marks().filter((m) => m.startsWith("stop")).length < 1; i++) await Bun.sleep(100);
+    expect(marks().filter((m) => m.startsWith("stop")).length).toBe(1);
+    let c = await init("c");
+    for (let i = 0; i < 50 && c.status === 503; i++) {
+      await Bun.sleep(100); // the place is free when the upstream process has ended
+      c = await init("c");
+    }
     expect(c.status).toBe(200);
     await c.text();
   } finally {
@@ -852,7 +965,7 @@ test("F-6 (a6): stet receipts verify accepts gateway.pub.pem only for act receip
     b.sig = signWith(privateKeyFromPem(key), b);
     return JSON.stringify(b);
   };
-  const p = (o: Record<string, unknown>, key: string) => checkReceipts(cert, [line(o, key)]).problems.map((x) => x.problem);
+  const p = (o: Record<string, unknown>, key: string) => checkReceipts({ ...cert, receipts: undefined }, [line(o, key)]).problems.map((x) => x.problem);
   expect(p({ checked_by: "gateway" }, gkey.privatePem)).toEqual([]);
   expect(p({ checked_by: "GATEWAY" }, gkey.privatePem)).toEqual(["bad_signature", "bad_act"]);
   expect(p({}, gkey.privatePem)).toEqual(["bad_signature"]);
@@ -866,3 +979,171 @@ test("receipts verify --file --key --gateway-key accepts gateway act receipts", 
   expect(run([]).exitCode).toBe(1);
   expect(run(["--gateway-key", join(VEC, "gateway.pub.pem")]).exitCode).toBe(0);
 });
+
+test("F25: a log cut while the gateway runs denies calls with a daily limit until a person accepts the log", async () => {
+  dailyMandate();
+  process.env.STET_STATE_DIR = join(tmp, "state");
+  try {
+    const c = await start();
+    await c.callTool({ name: "issue_refund", arguments: refund({ amount: "200.00" }) });
+    const dir = join(gw, ".stet", "receipts");
+    writeFileSync(join(dir, readdirSync(dir).find((f) => f.endsWith(".jsonl"))!), "");
+    for (let i = 0; i < 2; i++) {
+      const r = await c.callTool({ name: "issue_refund", arguments: refund({ amount: "200.00", order: `X-${i}` }) });
+      expect(detailOf(r)).toMatchObject({ reason: "mandate_deny", why: expect.stringContaining("stet receipts accept-head") });
+    }
+    expect(reached()).toHaveLength(1);
+    expect(lastReceipt()).toMatchObject({ decision: "deny", outcome: "blocked" });
+  } finally {
+    delete process.env.STET_STATE_DIR;
+  }
+}, 30_000);
+
+test("G2-002: a running gateway keeps the daily limit while the log is swapped all the time", async () => {
+  dailyMandate();
+  process.env.STET_STATE_DIR = join(tmp, "state");
+  let swap: ReturnType<typeof Bun.spawn> | undefined;
+  try {
+    const c = await start();
+    await c.callTool({ name: "issue_refund", arguments: refund({ amount: "200.00" }) });
+    const dir = join(gw, ".stet", "receipts");
+    const log = join(dir, readdirSync(dir).find((f) => f.endsWith(".jsonl"))!);
+    // Someone without a key puts a log with a small amount in place, and the good one back, by rename.
+    const code = `import { readFileSync, renameSync, writeFileSync } from "node:fs"; const f = process.argv[1]; const good = readFileSync(f, "utf8"), low = good.replace('"amount":"200.00"', '"amount":"1.00"'); if (low === good) throw 1; console.log("go"); for (let i = 0; ; i++) { writeFileSync(f + ".x", i % 2 ? good : low); renameSync(f + ".x", f); }`;
+    swap = Bun.spawn(["bun", "-e", code, log], { stdout: "pipe" });
+    await (swap.stdout as ReadableStream).getReader().read();
+    const heads = join(tmp, "state", "heads");
+    const head = join(heads, readdirSync(heads)[0]!);
+    const kept = readFileSync(head);
+    for (let i = 0; i < 150; i++) {
+      writeFileSync(head, kept); // the receipt of the call before moved it: start each call from the same state
+      await c.callTool({ name: "issue_refund", arguments: refund({ amount: "200.00", order: `X-${i}` }) }).catch(() => {});
+    }
+    expect(reached()).toHaveLength(1);
+  } finally {
+    swap?.kill();
+    delete process.env.STET_STATE_DIR;
+  }
+}, 60_000);
+
+// ---------- the gateway's own sum of the day ----------
+
+const pay = (c: Client, amount: string, order: string) => c.callTool({ name: "issue_refund", arguments: refund({ amount, order }) }) as Promise<{ isError?: boolean }>;
+const logPath = () => join(gw, ".stet/receipts", readdirSync(join(gw, ".stet/receipts")).filter((f) => f.endsWith(".jsonl")).at(-1)!);
+const paid = () => reached().filter((x) => x.tool === "issue_refund").map((x) => x.args.amount);
+/** Key files that nobody can read, and back. */
+const keyFiles = () => ["public.pem", "private.pem"].map((f) => join(gw, ".stet/keys", f));
+
+test("G2-013: a receipt line that is cut after the keys were unreadable does not free the daily limit", async () => {
+  dailyMandate();
+  process.env.STET_STATE_DIR = join(tmp, "state");
+  try {
+    const c = await start([], { FAKE_SLOW_MS: "300" });
+    await pay(c, "5.00", "A");
+    const base = readFileSync(logPath(), "utf8");
+    const keys = keyFiles().map((f) => readFileSync(f));
+    for (let i = 0; i < 3; i++) {
+      const p = pay(c, "200.00", `B-${i}`);
+      await Bun.sleep(120);
+      keyFiles().forEach((f) => writeFileSync(f, "x"));
+      const r = await p;
+      keyFiles().forEach((f, j) => writeFileSync(f, keys[j]!));
+      writeFileSync(logPath(), base);
+      expect(r.isError ?? false).toBe(i > 0);
+    }
+    expect(paid()).toEqual(["5.00", "200.00"]);
+    expect(verifyReceipts(gw)).toMatchObject({ ok: false, problems: [{ problem: "truncated" }] }); // the head went on
+  } finally {
+    delete process.env.STET_STATE_DIR;
+  }
+}, 30_000);
+
+test("G2-013, F38: while no receipt can be written, no call runs, with a limit or without; the lost ones count", async () => {
+  dailyMandate();
+  const c = await start([], { STET_RECEIPT_LOCK_TIMEOUT_MS: "100", FAKE_SLOW_MS: "400" });
+  await pay(c, "100.00", "A");
+  const lock = join(gw, ".stet/receipts/.lock");
+  const hold = () => writeFileSync(lock, JSON.stringify({ pid: process.pid, host: hostname(), ts: Date.now(), token: "a" }));
+  hold();
+  expect((await pay(c, "150.00", "A2")).isError).toBe(true); // since 0.24: it cannot be reserved, so it does not go out
+  rmSync(lock);
+  expect((await pay(c, "1.00", "A3")).isError).toBe(true); // this denial writes a receipt again
+  const b = pay(c, "150.00", "B");
+  await Bun.sleep(200);
+  hold(); // during the call: nobody can know before it
+  expect((await b).isError).toBeFalsy();
+  for (const o of ["C", "D"]) expect(detailOf(await pay(c, "1.00", o))).toMatchObject({ reason: "mandate_deny", why: expect.stringContaining("receipt could not be written") });
+  const answer = () => c.callTool({ name: "answer", arguments: { question: "q" } });
+  expect(detailOf(await answer())).toMatchObject({ reason: "mandate_deny", why: expect.stringContaining("receipt could not be written") }); // F38
+  rmSync(lock);
+  expect((await answer()).isError).toBe(true); // this denial has a receipt again
+  expect(lastReceipt()).toMatchObject({ outcome: "blocked", action: "answer" });
+  expect((await answer()).isError).toBeFalsy();
+  expect(detailOf(await pay(c, "51.00", "F")).why).toContain("301.00 USD today would be over the daily limit");
+  expect((await pay(c, "50.00", "G")).isError).toBeFalsy();
+  expect(paid()).toEqual(["100.00", "150.00", "50.00"]);
+}, 30_000);
+
+test("G2-013: a refusal of the upstream is taken off the sum, an unknown outcome is not", async () => {
+  dailyMandate();
+  const g = raw(["--cancel-grace", "1"], { FAKE_SLOW_MS: "1500" });
+  const send = async (id: number, args: Record<string, unknown>) => {
+    g.send(call(id, "issue_refund", args));
+    if (id === 3) {
+      await Bun.sleep(150);
+      g.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } });
+    }
+    await g.wait(() => g.msgs.some((m) => m.id === id));
+    return g.msgs.find((m) => m.id === id);
+  };
+  const { order: _o, ...bad } = refund({ amount: "200.00" });
+  try {
+    await g.init();
+    for (const id of [1, 2]) await send(id, bad); // the tool refuses the arguments: nothing ran
+    expect(receipts().map((r) => r.outcome)).toEqual(["error", "error"]);
+    await send(3, refund({ amount: "200.00" }));
+    expect(lastReceipt().outcome).toBe("unknown");
+    expect(detailOf((await send(4, refund({ amount: "200.00" }))).result).why).toContain("400.00 USD today");
+  } finally {
+    g.kill();
+  }
+}, 30_000);
+
+test("G2-013: two sessions of one gateway at the same time share the sum", async () => {
+  dailyMandate();
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const url = `http://127.0.0.1:${port}/mcp`;
+  const http = Bun.spawn(["bun", CLI, "gateway", "--allow-self-declared", "--root", gw, "--listen", `http://127.0.0.1:${port}`, "--upstream-cmd", `bun ${FAKE}`, "--mandate", join(tmp, "mandate.json"), "--cert", selfCert(), "--key", join(tmp, "gateway.pem")], { env: { ...process.env, FAKE_UPSTREAM_LOG: upstreamLog, FAKE_SLOW_MS: "50", STET_RECEIPT_LOCK_TIMEOUT_MS: "100" }, stderr: "pipe" });
+  try {
+    for (let i = 0; i < 100 && !(await fetch(url).then(() => true, () => false)); i++) await Bun.sleep(100);
+    const two = [0, 1].map(() => new Client({ name: "t", version: "1" }));
+    for (const c of two) await c.connect(new StreamableHTTPClientTransport(new URL(url)));
+    clients.push(...two);
+    const all = await Promise.all(Array.from({ length: 10 }, (_, i) => pay(two[i % 2]!, "100.00", `O-${i}`)));
+    expect(all.filter((r) => !r.isError)).toHaveLength(3);
+    expect(paid()).toHaveLength(3);
+  } finally {
+    http.kill();
+  }
+}, 30_000);
+
+test("G2-014: a bad amount stops only actions with a daily limit, has a receipt, and a person can accept the line", async () => {
+  dailyMandate();
+  process.env.STET_STATE_DIR = join(tmp, "state");
+  try {
+    const c = await start();
+    await pay(c, "100.00", "A");
+    const last = readFileSync(logPath(), "utf8").trimEnd();
+    writeFileSync(logPath(), `${last}\n${JSON.stringify({ ...JSON.parse(last), amount: "-99.00", prev: sha(last) })}\n`);
+    const why = detailOf(await pay(c, "1.00", "B")).why;
+    expect(why).toContain('line 2 of the log has an amount that is not a plain decimal ("-99.00")');
+    expect(why).toContain("stet receipts accept-head");
+    expect(lastReceipt()).toMatchObject({ outcome: "blocked", decision: "deny", amount: "1.00" });
+    acceptLog(gw, "person:x", "looked at it");
+    expect((await pay(c, "200.00", "C")).isError).toBeFalsy();
+    expect((await pay(c, "1.00", "D")).isError).toBe(true);
+    expect(paid()).toEqual(["100.00", "200.00"]);
+  } finally {
+    delete process.env.STET_STATE_DIR;
+  }
+}, 30_000);

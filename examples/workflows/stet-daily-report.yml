@@ -10,32 +10,44 @@ permissions:
   issues: write
 env:
   FACTS_ROOT: brain # your fact folder
+  STET_VERSION: 0.24.0
 jobs:
   report:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Install Stet
+        # Outside the checkout: its .npmrc and node_modules are not used.
+        run: |
+          mkdir -p "$RUNNER_TEMP/stet" && cd "$RUNNER_TEMP/stet"
+          npm install --prefix . --ignore-scripts --no-audit --no-fund "@stetdev/stet@$STET_VERSION"
       - name: Build the report
         id: report
         run: |
           set +e
-          npx -y @stetdev/stet report --root "$FACTS_ROOT" --format markdown > report.md
-          echo "status=$?" >> "$GITHUB_OUTPUT"
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          node "$RUNNER_TEMP/stet/node_modules/@stetdev/stet/dist/cli.js" report --root "$FACTS_ROOT" --format markdown > "$RUNNER_TEMP/report.md"
+          status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          [ "$status" -le 1 ] # 0: all valid, 1: something needs action. Anything else: no report, so the job fails
       - name: Open or update the issue
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           STATUS: ${{ steps.report.outputs.status }}
         run: |
-          title="Stet: facts that need action"
-          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          export TITLE="Stet: facts that need action"
+          # Only an issue that a workflow of this repository opened (the github-actions app), with exactly this title: anybody can open one with the same title.
+          num=$(gh issue list --app github-actions --state open --limit 200 --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
           if [ "$STATUS" = "0" ]; then
             if [ -n "$num" ]; then gh issue close "$num" --comment "All facts are valid again."; fi
           elif [ -n "$num" ]; then
-            gh issue edit "$num" --body-file report.md
+            gh issue edit "$num" --body-file "$RUNNER_TEMP/report.md"
           else
-            gh issue create --title "$title" --body-file report.md
+            gh issue create --title "$TITLE" --body-file "$RUNNER_TEMP/report.md"
           fi

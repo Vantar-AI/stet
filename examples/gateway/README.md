@@ -19,6 +19,8 @@ stet agent init --id agent:acme.example/support-bot --operator "Acme Inc." --dom
 stet agent self-declare            # or send .stet/agent/request.json to Stet to get Verified
 ```
 
+A self-declared certificate needs `--allow-self-declared` at the gateway (since 0.24). Leave the flag out when you have a certificate from Stet: only that one can be revoked.
+
 For `ask` calls (refunds over 100.00 USD) add `approvers` to the mandate before `agent init`: `stet person keygen --out ~/.stet-person`, then `"approvers": [{ "id": "person:jane@acme.example", "key": "<contents of person.pub.pem>" }]`. Without approvers no approval can count, and every `ask` is blocked.
 
 ## Claude Desktop
@@ -36,6 +38,7 @@ For `ask` calls (refunds over 100.00 USD) add `approvers` to the mandate before 
         "--upstream-cmd", "bun /Users/you/stet/examples/gateway/fake-upstream.ts",
         "--mandate", "/Users/you/stet/examples/gateway/mandate.json",
         "--cert", "/tmp/demo-agent/.stet/agent/self-declared.json",
+        "--allow-self-declared",
         "--key", "/Users/you/.stet-gateway/gateway.pem"
       ]
     }
@@ -51,7 +54,7 @@ Use absolute paths: Claude Desktop does not start the server in your project fol
 claude mcp add shop -- stet gateway --root ~/stet-gateway \
   --upstream-cmd "bun $PWD/examples/gateway/fake-upstream.ts" \
   --mandate $PWD/examples/gateway/mandate.json \
-  --cert /tmp/demo-agent/.stet/agent/self-declared.json --key ~/.stet-gateway/gateway.pem
+  --cert /tmp/demo-agent/.stet/agent/self-declared.json --allow-self-declared --key ~/.stet-gateway/gateway.pem
 ```
 
 Or in `.mcp.json`, the same `command` and `args` as for Claude Desktop. Remove the old entry for the real server, else the agent can still call it directly.
@@ -62,6 +65,8 @@ Over HTTP (one gateway for several clients on this machine):
 stet gateway --listen http://127.0.0.1:8931 --upstream-cmd "…" --mandate … --cert … --key …
 claude mcp add --transport http shop http://127.0.0.1:8931/mcp
 ```
+
+Any program on this machine can use that listener as your agent. Since 0.24 a token closes it: `(umask 077; openssl rand -hex 32 > ~/.stet-listen-token)`, start the gateway with `--listen-token ~/.stet-listen-token`, and add the client with `--header "Authorization: Bearer $(cat ~/.stet-listen-token)"`.
 
 ## What you see
 

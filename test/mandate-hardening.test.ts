@@ -1,17 +1,20 @@
 // Mandate parse hardening (0.24, design review W1, W2, W3, W7, W8, W9, W10 and the audit report case).
 // Each test failed before the fix. Temporary keys only; the certificate vectors use the test root.
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApprovalNotCounted, checkAction, decide, loadMandate, recordAction, type MandateDoc } from "../src/act";
-import { buildRequest, certShapeProblems, checkReceipts, issueCert, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "../src/agentcert";
+import { buildRequest, certShapeProblems, checkReceipts, issueCert, selfDeclare, verifyCert, type AgentCert, type AgentRequest } from "./helpers/agentcert";
 import { verifyDocument } from "../src/agentverify";
 import { makeApproval } from "../src/approval";
 import { buildAuditReport } from "../src/audit";
 import { Gateway } from "../src/gateway";
 import { generateEd25519, privateKeyFromPem, sealWith, sha } from "../src/keys";
 import { certStatus } from "../src/killswitch";
+import { parseMandate } from "../src/mandate";
 import { mandateFileProblem, mandateSigStatus, signMandate } from "../src/mandatesig";
 import { ensureKeys, folderPrivateKey, readReceiptLines, readReceipts } from "../src/receipts";
 
@@ -66,7 +69,7 @@ const cli = (args: string[], cwd = root) => {
   } catch {}
   return { code: r.exitCode, json, text: r.stdout.toString() + r.stderr.toString() };
 };
-const gatewayOpen = (mandateFile: string, certFile = "agent:acme.com/bot") => Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true }, log: () => {} });
+const gatewayOpen = (mandateFile: string, certFile = "agent:acme.com/bot") => Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true, allowSelfDeclared: true }, log: () => {} });
 
 /** Every reader of a mandate refuses `file`, and the message matches `why`. */
 async function refusedEverywhere(file: string, why: RegExp) {
@@ -136,6 +139,13 @@ test("W1: every field is type-checked, and a rule for an action that actions doe
 });
 
 // ---------- W2 ----------
+
+test("an error in a field also says that a corrected mandate needs a new request and certificate", () => {
+  const LIM = { action: "issue_refund", max_per_action: "1.00", currency: "USD" };
+  const wrong = [{ notes: "x" }, { actions: ["issue_refund"], limits: [LIM, LIM] }, { human_approval_over: "much" }];
+  for (const x of wrong) expect(() => parseMandate(JSON.stringify(base(x)), "m.json")).toThrow(/^m\.json: .*A corrected mandate is another file: a certificate that names the old one needs a new request \(stet agent init\) and a new certificate$/);
+  expect(() => parseMandate("{", "m.json")).toThrow(/^(?!.*corrected mandate)/);
+});
 
 test("W2: a key that appears twice is refused by every reader (the last one no longer wins)", async () => {
   const text = JSON.stringify(base()).replace('"signed_by"', '"limits":[],"signed_by"');
@@ -258,7 +268,7 @@ test("W10: the gateway blocks a call and writes its receipt when the check throw
   const certFile = join(tmp, "cert.json");
   writeFileSync(certFile, JSON.stringify(selfDeclare(root, req)));
   const logs: string[] = [];
-  const g = await Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true }, log: (l) => logs.push(l) });
+  const g = await Gateway.open({ root, mandateFile, cert: certFile, status: { offline: true, allowSelfDeclared: true }, log: (l) => logs.push(l) });
   let forwarded = 0;
   const forward = async () => {
     forwarded++;

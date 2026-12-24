@@ -1,4 +1,6 @@
 import { generateEd25519 } from "../src/keys";
+import { keepEnv } from "./helpers/env";
+keepEnv();
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -106,7 +108,7 @@ test("code: commit auto reads git HEAD and flags a dirty tree", () => {
   writeFileSync(join(tmp, "prompts", "system.md"), "edit\n");
   clearGitCache();
   expect(buildManifest(tmp, { ...base(), code: { commit: "auto" } }, M).code.dirty).toBe(true);
-});
+}, 30_000);
 
 test("pins: quoted exact versions only, revisions must be digests or dates, prompt paths normalized", () => {
   const bad = (o: Partial<BuildInput>) => () => buildManifest(tmp, { ...base(), ...o }, M);

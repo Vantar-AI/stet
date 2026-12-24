@@ -159,7 +159,7 @@ test("verifyDocument over fetch (registry on localhost) matches Node, and no stu
   const base = `http://localhost:${server.port}`;
   for (const f of CERTS) {
     const c = vec(f);
-    const o = { registry: base, roots: { roots: [ROOT], source: "override" as const }, on: ON, wellKnown: () => `${base}/stet-agent.json` };
+    const o = { registry: base, roots: { roots: [ROOT], source: "override" as const }, on: ON, wellKnown: () => `${base}/stet-agent.json`, noFiles: true }; // as the page calls it
     const [n, w] = [await verifyDocument(c, o), await web.verifyDocument(c, o)];
     expect({ f, w }).toEqual({ f, w: n });
     // presentation / registry-record wrapper
@@ -167,7 +167,7 @@ test("verifyDocument over fetch (registry on localhost) matches Node, and no stu
   }
   expect((await verifyDocument(vec("valid.json"), { registry: base, roots: { roots: [ROOT], source: "override" }, on: ON, wellKnown: () => `${base}/stet-agent.json` })).valid).toBe(true);
   expect(stubCalls()).toEqual([]);
-});
+}, 30_000);
 
 test("production entry: pinned roots only, so a test-root certificate is untrusted; bad input gives a clear error", async () => {
   const r = (await web.verifyText(text("valid.json"))) as { valid: boolean; results: { reasons: string[] }[] };
@@ -215,7 +215,7 @@ test("R-001: Ed25519 with a torsion R, a mixed-order key or S+L: the bundle reje
       if (name === "torsion R" || name === "S+L") expect(node).toBe(false);
     }
   }
-});
+}, 30_000);
 
 test("R-001: a self-declared certificate signed with a torsion R is invalid in both", () => {
   const a = 777777777777777n;

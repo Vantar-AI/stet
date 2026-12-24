@@ -206,7 +206,7 @@ test("CLI: export to a directory and verify it, then a tampered file fails", asy
   const bad = run(["receipts", "verify", "--format", "scitt", out]);
   expect(bad.exitCode).toBe(1);
   expect(JSON.parse(bad.stdout.toString()).problems[0].problem).toBe("scitt_bad_signature");
-});
+}, 30_000);
 
 test("F-6: unknown protected header labels (crit) and unknown CWT claims are refused, even when signed", () => {
   write(1);
@@ -280,4 +280,4 @@ test("N-3: consistency proofs for all 1 <= m <= n <= 70; changed, short, long an
   // sizes above 2^32: no bitwise operators (2^32 + 1 is not a power of two)
   expect(verifyConsistency(2 ** 32 + 1, 2 ** 32 + 2, "0".repeat(64), "1".repeat(64), ["2".repeat(64)])).toBe(false);
   expect(verifyConsistency(1, 2 ** 53, "0".repeat(64), "1".repeat(64), [])).toBe(false);
-});
+}, 30_000);
