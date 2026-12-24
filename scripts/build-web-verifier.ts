@@ -1,6 +1,7 @@
 // Build the web verifier bundle: dist/web/stet-verify-<version>.js (+ .sri, the integrity value for the <script> tag).
 // The bundle is the CLI's own verify code. Only Node built-ins are swapped:
 // - node:crypto -> src/browser/crypto-shim.ts (Ed25519 / P-256 verify, sha256; no signing)
+// - node:url -> src/browser/url-shim.ts (domainToASCII, for the url_host and email_domain rules of a mandate)
 // - every other node:* module -> a stub that records the call and throws. The certificate checks do not call
 //   them (test/web-verifier.test.ts). The evidence fetch calls node:dns lookup; its catch turns the throw into
 //   "statement missing", which fails closed for evidence that counts (review R-004).
@@ -37,6 +38,8 @@ const nodeShims: BunPlugin = {
   name: "stet-node-shims",
   setup(build) {
     build.onResolve({ filter: /^node:crypto$/ }, () => ({ path: join(root, "src/browser/crypto-shim.ts") }));
+    // Another import from node:url stops the build: the shim does not export it.
+    build.onResolve({ filter: /^node:url$/ }, () => ({ path: join(root, "src/browser/url-shim.ts") }));
     // A module-scoped Buffer in every src file that uses the Node global, never a page global.
     const bufferFile = join(root, "src/browser/buffer.ts");
     build.onLoad({ filter: /\/src\/.*\.ts$/ }, async (a) => {
