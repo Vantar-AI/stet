@@ -14,19 +14,22 @@ const plain = (v: string): string =>
   [...v.normalize("NFKD").replace(/[\p{M}\p{Cf}]/gu, "")]
     .map((x) => OURS.get(x) ?? x)
     .join("")
-    .replace(/(?<=\p{L})[013457|]|[013457|](?=\p{L})/gu, (d) => DIGIT[d]!);
-/** The ways to read a text: as it is, "VerifiedAgent" as two words, and "V e r i f i e d" as one. */
-const readings = (v: string): string[] => {
-  const t = plain(v);
-  return [t, t.replace(/(?<=\p{Ll})(?=\p{Lu})/gu, " "), t.replace(/(?<![\p{L}\p{N}])\p{L}(?:[\s._*-]+\p{L}(?![\p{L}\p{N}])){3,}/gu, (x) => x.replace(/[\s._*-]+/g, ""))];
-};
+    .replace(/(?<=\p{L})[013457|]|[013457|](?=\p{L})/gu, (d) => DIGIT[d]!)
+    .replaceAll("l", "i"); // "Verlfied". No word that we look for has an l
+/** The ways to read a text: as it is, "VerifiedAgent" as two words, "V e r i f i e d" as one, and "Ver-ified" as one. */
+const readings = (t: string): string[] => [t, t.replace(/(?<=\p{Ll})(?=\p{Lu})/gu, " "), t.replace(/(?<![\p{L}\p{N}])\p{L}(?:[\s._*-]+\p{L}(?![\p{L}\p{N}])){3,}/gu, (x) => x.replace(/[\s._*-]+/g, "")), t.replace(/(?<=\p{L})\p{Pd}(?=\p{L})/gu, "")];
 
-/** The first of these words in the text. The words are in small letters of our alphabet. */
-export function saysWord(v: string, words: readonly string[]): string | undefined {
+const find = (texts: string[], words: readonly string[]): string | undefined => {
   const re = new RegExp(`(?<![\\p{L}\\p{N}])(?:${words.join("|")})(?![\\p{L}\\p{N}])`, "iu");
-  for (const r of readings(v)) {
-    const m = re.exec(r);
+  for (const t of texts) {
+    const m = re.exec(t);
     if (m) return m[0].toLowerCase();
   }
   return undefined;
-}
+};
+const WAITS = /(?<![\p{L}\p{N}])v\u00e4ntar(?![\p{L}\p{N}])/giu; // "waits" in Swedish, no imitation of our name
+
+/** The first of these words in the text, also in letters that only look like it. The words are in small letters of our alphabet. */
+export const saysWord = (v: string, words: readonly string[]): string | undefined => find(readings(plain(v.normalize("NFC").replace(WAITS, " "))), words);
+/** The same, only as it is written: a name that has the word itself can be an honest one, a name that imitates it is not. */
+export const saysPlainly = (v: string, words: readonly string[]): string | undefined => find(readings(v.normalize("NFC").replace(WAITS, "Vantar")), words);

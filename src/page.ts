@@ -10,7 +10,7 @@ import { AGENT_ID_RE, certCheckFacts, certSha, certShapeProblems, LEVEL_LABEL, o
 import { applyDisclosures } from "./disclose";
 import { addEvidence, emptyResolved, EVIDENCE_DOMAIN_RE, MAX_EVIDENCE_ENTRIES, issuerDomain, keysDocProblems, operatorControlled, registrableDomain, statementSha, type EvidenceKeys, type Resolved } from "./evidence";
 import { STALE_GRACE_MS, testerAccredited, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
-import { saysWord } from "./lookalike";
+import { saysPlainly, saysWord } from "./lookalike";
 import { DEFAULT_REGISTRY } from "./trust";
 import { directoryHasKey } from "./wba";
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sha, sealWith, verifySealed, type SigningKey } from "./keys";
@@ -61,6 +61,13 @@ const ID_RE = /^[A-Za-z0-9_-]{22}$/;
 const B64U = /^[A-Za-z0-9_-]+$/;
 const day = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
 const ISO_MS = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+/** An ISO time in UTC of a day that exists. Date.parse alone also reads "25 Dec 2026 (some words)", and a page shows the text. */
+const utc = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?Z$/.test(v) && day(v.slice(0, 10));
+/** Only for pages: `stet agent verify` reads a certificate with another form of time as before. */
+const timeProblems = (cert: AgentCert): string[] => {
+  const s = cert.mandate.signature;
+  return [...(utc(cert.issued) ? [] : ["issued must be an ISO time in UTC"]), ...(s === undefined || utc(s.signed_at) ? [] : ["mandate.signature.signed_at must be an ISO time in UTC"])];
+};
 const extra = (x: Record<string, unknown>, keys: string[], at: string) => Object.keys(x).filter((k) => !keys.includes(k)).map((k) => `unknown field ${at}${k}`);
 
 /** The address of a page server: an https origin, nothing after it. A local server for tests may use http. */
@@ -79,7 +86,10 @@ export function siteProblem(v: unknown): string | undefined {
 
 const OURS = ["stet", "vantar"] as const;
 const LEVELS = ["verified", "audited", "certified"] as const;
+/** Together with our name, these say that we checked something, or that the company is ours. */
+const CLAIM = [...LEVELS, "by", "from", "checked", "approved", "tested", "trusted", "official", "partner", "accredited", "group"] as const;
 const MAX_LIST = 200; // entries of each list in a mandate
+const isOurs = (domain: unknown) => registrableDomain(String(domain)) === registrableDomain(new URL(DEFAULT_REGISTRY).hostname);
 /**
  * The texts that a company writes itself are short, one line, and do not look like a word of Stet (lookalike.ts). A Stet
  * certificate may carry such a word in the legal name: there Stet checked it. And Stet may name itself on its own domain.
@@ -92,13 +102,14 @@ export function textProblems(cert: AgentCert): string[] {
     if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(v)) p.push(`${field} must be one line`);
     if (v.length <= max && not.length && saysWord(v, not)) p.push(`${field} must not say ${not.includes("verified") ? "Stet, Vantar, Verified, Audited or Certified" : "Stet or Vantar"}: the page says that itself when it holds`);
   };
-  const ours = registrableDomain(String(cert.operator.domain)) === registrableDomain(new URL(DEFAULT_REGISTRY).hostname) ? [] : OURS;
+  const ours = isOurs(cert.operator.domain) ? [] : OURS;
   const self = cert.level === "self_declared" ? ours : [];
   text("agent.name", cert.agent.name, 80, [...ours, ...LEVELS]);
   text("agent.purpose", cert.agent.purpose, 500, self);
   text("agent.runtime.model", cert.agent.runtime?.model, 200, self);
   text("agent.runtime.host", cert.agent.runtime?.host, 200, self);
-  text("operator.legal_name", cert.operator.legal_name, 200, self);
+  const legal = cert.operator.legal_name;
+  text("operator.legal_name", legal, 200, saysPlainly(legal, self) && !saysWord(legal, CLAIM) ? [] : self); // "Stet Oy" stays, with a warning
   for (const k of ["jurisdiction", "registration_id"] as const) text(`operator.${k}`, cert.operator[k], 200, self);
   const contact = cert.operator.contact;
   text("operator.contact", contact, 200, /\s/.test(String(contact)) ? self : []); // an address may have our name in it
@@ -121,9 +132,12 @@ export function textProblems(cert: AgentCert): string[] {
 }
 
 /** Many honest companies have such a word in their name, so it is not refused. The page says what it does not mean. */
-function nameWarning(name: string): string | undefined {
+function nameWarning(name: string, domain: string): string | undefined {
+  const big = (w: string) => `${w[0]!.toUpperCase()}${w.slice(1)}`;
   const w = saysWord(name, LEVELS);
-  return w && `The word ${w[0]!.toUpperCase()}${w.slice(1)} is a part of this name. It does not say that somebody checked the company`;
+  if (w) return `The word ${big(w)} is a part of this name. It does not say that somebody checked the company`;
+  const our = isOurs(domain) ? undefined : saysPlainly(name, OURS);
+  return our && `This name says ${big(our)}, or looks like it. The company is not Vantar Group LLC, which runs Stet`;
 }
 
 export function pageRequestProblems(v: unknown): string[] {
@@ -147,7 +161,7 @@ export function pageRequestProblems(v: unknown): string[] {
       const cert = b.certificate as AgentCert;
       if (cert.agent.id !== v.agent) p.push("the certificate is for another agent");
       if (cert.operator.domain !== domainOf(String(v.agent))) p.push("the certificate names another domain");
-      p.push(...textProblems(cert).map((x) => `certificate: ${x}`));
+      p.push(...[...timeProblems(cert), ...textProblems(cert)].map((x) => `certificate: ${x}`));
       if (cert.level === "self_declared" && !/^self_[0-9a-f]{16}$/.test(cert.serial)) p.push("certificate: bad serial");
     }
     if (!Array.isArray(b.answers) || b.answers.length > MAX_ANSWER_DOCS) p.push(`answers must be a list of at most ${MAX_ANSWER_DOCS} signed files`);
@@ -538,7 +552,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean; sh
   // The answers of ANSWERS.md are about a certificate that holds. "Names no person" would be wrong about one that ended.
   const over = state !== "current" && state !== "replaced";
   const why = state === "unknown" ? "the certificate cannot be checked at this time, so it answers nothing now" : "the certificate does not hold now, so it answers nothing";
-  const warning = !self && holds ? undefined : nameWarning(cert.operator.legal_name);
+  const warning = !self && holds ? undefined : nameWarning(cert.operator.legal_name, cert.operator.domain);
   out.details = {
     ...(cert.agent.name ? { name: cert.agent.name } : {}),
     ...(view.agent.purpose ? { purpose: view.agent.purpose.replace(/^declared: /, "") } : {}),
@@ -691,11 +705,11 @@ export function sharedProblems(v: unknown): string[] {
   if (v.v !== 1 || v.type !== "stet-page-share") p.push("not a stet-page-share v1");
   if (typeof v.for !== "string" || !v.for.trim() || v.for.length > 200) p.push("for must be 1 to 200 characters");
   if (!day(v.until)) p.push("until must be YYYY-MM-DD");
-  if (typeof v.made !== "string" || Number.isNaN(Date.parse(v.made))) p.push("made must be a time");
+  if (!utc(v.made)) p.push("made must be an ISO time in UTC");
   const c = certShapeProblems(v.certificate);
   p.push(...c.slice(0, 5));
   if (!c.length && (v.certificate as AgentCert).agent.id !== v.agent) p.push("the certificate is for another agent");
-  if (!c.length) p.push(...textProblems(v.certificate as AgentCert));
+  if (!c.length) p.push(...timeProblems(v.certificate as AgentCert), ...textProblems(v.certificate as AgentCert));
   if (!Array.isArray(v.disclosures) || v.disclosures.length > 50 || !v.disclosures.every((d) => typeof d === "string" && B64U.test(d))) p.push("disclosures must be a list");
   if (!Array.isArray(v.answers) || v.answers.length > MAX_ANSWER_DOCS) p.push("answers must be a list");
   else v.answers.forEach((a) => p.push(...answersProblems(a).slice(0, 2)));

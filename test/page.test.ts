@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pageWorld, type PageAgent, type PageWorld } from "./helpers/page-world";
 import { at, day } from "./helpers/registry-world";
 import * as P from "../src/page";
-import { signWith } from "../src/keys";
+import { sealWith, signWith } from "../src/keys";
 import { bundle } from "../scripts/build-web-verifier";
 
 const SITE = "https://pages.example";
@@ -185,7 +185,20 @@ test("the bundle for a browser and a server gives the same pages, and calls no f
   const r = send(bot);
   expect(B.checkPageRequest(r, { site: SITE, now: new Date() }).ok).toBe(true);
   expect(B.checkPageRequest({ ...r, sig: r.sig.replace(/^./, (x) => (x === "A" ? "B" : "A")) }, { site: SITE, now: new Date() })).toMatchObject({ code: "bad_signature" });
+  // The rules of a mandate about hosts and mail domains: the bundle must be able to read them.
+  const { sig: _s, ...b } = JSON.parse(JSON.stringify(bot.cert));
+  for (const rule of [{ url_host: ["acme.example", "*.b\u00fccher.example", "acme.example:8443"] }, { email_domain: ["acme.example", "*.acme.example"] }]) {
+    const cert = sealWith(bot.key, { ...b, mandate: { sha256: b.mandate.sha256, summary: { ...b.mandate.summary, arg_rules: { answer: { to: rule } } } } }) as never;
+    const q = P.signPageRequest(bot.key, { site: SITE, agent: bot.id, do: "publish", body: { certificate: cert, answers: [], show: [] } });
+    expect(B.checkPageRequest(q, { site: SITE, now: new Date() })).toEqual(P.checkPageRequest(q, { site: SITE, now: new Date() }));
+    expect(B.checkPageRequest(q, { site: SITE, now: new Date() }).ok).toBe(true);
+    expect(B.agentPage({ certificate: cert, answers: [], show: [] }, c).state).toBe("current");
+  }
   expect((globalThis as { __stetStubCalls?: string[] }).__stetStubCalls ?? []).toEqual([]);
+  // Functions of Node that are missing in the bundle: only the ones that sign with a hardware key (hwkeys.ts). A new
+  // name here can change a verdict on a page: look at it before you add it.
+  const stubs = [...new Set([...(await Bun.file(f).text()).matchAll(/__stetStubCalls \?\?= \[\]\)\.push\("([^"]+)"/g)].map((m) => m[1]!))].sort();
+  expect(stubs).toEqual(["node:child_process spawnSync", "node:fs constants", "node:fs existsSync", "node:fs lstatSync", "node:fs mkdirSync", "node:fs mkdtempSync", "node:fs readFileSync", "node:fs realpathSync", "node:fs renameSync", "node:fs rmSync", "node:fs statSync", "node:fs writeFileSync", "node:os homedir", "node:os platform", "node:os tmpdir", "node:path dirname", "node:path join", "node:path resolve"]);
 });
 
 test("a name of the company is short text, and it cannot say what only Stet says", () => {
