@@ -6,11 +6,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { answerSheet, type AnswerInput, type Finding } from "../src/answers";
+import { answerSheet, ruleNeeds, type AnswerInput, type Finding } from "../src/answers";
 import { answersProblems, checkAnswers, draftAnswers, signAnswers, type AnswersDoc, type SignedAnswer } from "../src/answersdoc";
 import { checkDraft, draftPrompt, DRAFT_QUESTIONS, readDocs } from "../src/answersdraft";
 import type { CertCheck } from "../src/agentcert";
-import { verifyTarget } from "../src/agentverify";
+import { applyStrict, verifyTarget } from "../src/agentverify";
 import { applyRule, ruleProblems, RULES, type BuyerRule } from "../src/buyrule";
 import { addKey } from "../src/evidence";
 import { delegate, refreshRevocations, revokeKey, statePaths } from "../src/issuer";
@@ -307,6 +307,15 @@ test("an approval over an amount that no call can reach is a no", async () => {
     writeFileSync(f, JSON.stringify(own({ ...MANDATE(), human_approval_over: over })));
     expect([over, row(answerSheet({ on: ON, cert: await verify(f) }), "person_approves").answer]).toEqual([over, answer]);
   }
+  // A test action that can wait, or a rule for another action, says nothing about the payments.
+  const lim = MANDATE().limits;
+  const noop = (o: object) => ({ ...MANDATE(), actions: ["payment.send", "test.noop"], human_approval_over: "999999 EUR", limits: [...lim, { action: "test.noop", max_per_action: "9999999", max_per_day: "9999999", ...o }] });
+  const ask = { arg_rules: { "note.read": { topic: { one_of: ["a"], on_fail: "ask" } } }, actions: ["payment.send", "note.read"] };
+  for (const [m, answer] of [[noop({ currency: "EUR" }), "not_checked"], [noop({ currency: "USD" }), "not_checked"], [{ ...MANDATE(), ...ask, human_approval_over: "999999 EUR" }, "no"]] as const) {
+    writeFileSync(f, JSON.stringify(own(m)));
+    const s = answerSheet({ on: ON, cert: await verify(f) });
+    expect([JSON.stringify(m), row(s, "person_approves").answer]).toEqual([JSON.stringify(m), answer]);
+  }
 });
 
 test("a company that the reader did not name takes no question off the list, and its address is not asked", async () => {
@@ -322,6 +331,17 @@ test("a company that the reader did not name takes no question off the list, and
   expect(asked).toEqual([]);
   await net(["wp.example"]);
   expect(asked).toEqual(["wp.example"]);
+});
+
+test("with a rule, an old revocation list is no list: 24 hours after its next update nothing fits", async () => {
+  const list = JSON.parse(await Bun.file(p().revoked).text());
+  // A check "on" a day is made at the end of that day.
+  const at = (days: number) => verify(file, { on: new Date(Date.parse(list.next_update) + days * 86_400_000).toISOString().slice(0, 10) });
+  expect(ruleNeeds(await at(0))).toEqual([]);
+  expect(ruleNeeds(await at(2)).join()).toContain("24 hours");
+  const c = await at(2);
+  expect(applyStrict({ target: "", valid: true, results: [c] }, ruleNeeds).valid).toBe(false);
+  expect(answerSheet({ on: ON, cert: c }).counts.yes).toBe(0);
 });
 
 test("without a revocation list the answers say so", async () => {

@@ -1,6 +1,6 @@
 // The commands around the 16 questions, as a company, a buyer and an auditor run them (ANSWERS.md, AUDITORS.md).
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RULES } from "../src/buyrule";
@@ -158,6 +158,38 @@ test("review of 0.26: the log of another agent gives no yes, and its draft is no
   writeFileSync(mine, JSON.stringify({ ...JSON.parse(readFileSync(mine, "utf8")), cert_sha256: "0".repeat(64) }));
   const s = run("answers", "sign", mine, "--root", op, "--by", "org:firm.example", "--cert", cert(), "--key", join(tmp, "ben", "person.pem"), "--out", join(tmp, "wrong.json"));
   expect([s.code, s.text.includes("another certificate"), existsSync(join(tmp, "wrong.json"))]).toEqual([2, true, false]);
+});
+
+test("review of 0.26: a company that renews with a new mandate keeps its log, and the log still answers for the new period", () => {
+  const co = join(tmp, "renew");
+  mkdirSync(co);
+  const who = "agent:renew.example/pay";
+  const by = "person:jane@renew.example";
+  const m = join(co, "mandate.json");
+  const step = (max: string) => {
+    rmSync(m, { force: true });
+    ok("mandate", "new", m, "--root", co, "--agent", who, "--by", by, "--action", "payment.send", "--amount-actions", "payment.send", "--max-per-action", max, "--max-per-day", "2000", "--currency", "EUR");
+    ok("agent", "init", "--root", co, "--id", who, "--operator", "Renew GmbH", "--domain", "renew.example", "--mandate", m, "--responsible", by);
+    ok("agent", "self-declare", "--root", co);
+  };
+  const { STET_TODAY: _t, ...clean } = process.env as Record<string, string>;
+  const old = new Date(Date.now() - 5 * 86_400_000).toISOString();
+  ok("init", "--root", co);
+  step("500");
+  // A receipt of five days ago under the first mandate, written as Stet writes it.
+  const w = Bun.spawnSync([process.execPath, "-e", `Date.now = () => ${Date.parse(old)}; const D = Date; globalThis.Date = class extends D { constructor(...a) { super(...(a.length ? a : [${Date.parse(old)}])); } static now() { return ${Date.parse(old)}; } }; const { writeReceipt } = await import(${JSON.stringify(join(import.meta.dir, "..", "src", "receipts.ts"))}); const { createHash } = await import("node:crypto"); const { readFileSync } = await import("node:fs"); writeReceipt(${JSON.stringify(co)}, { kind: "act", agent: ${JSON.stringify(who)}, action: "payment.send", amount: "50.00", currency: "EUR", decision: "allow", outcome: "ok", mandate_sha256: createHash("sha256").update(readFileSync(${JSON.stringify(m)})).digest("hex") });`], { env: { ...clean, HOME: join(tmp, "home"), STET_STATE_DIR: join(tmp, "state"), STET_TEST: "1" } });
+  expect(w.stderr.toString()).toBe("");
+  step("600");
+  ok("act", "record", "--root", co, "--agent", who, "--mandate", m, "--action", "payment.send", "--amount", "100.00", "--currency", "EUR", "--decision", "allow", "--outcome", "ok");
+  const lines = readFileSync(join(co, ".stet", "receipts", readdirSync(join(co, ".stet", "receipts")).filter((f) => f.endsWith(".jsonl"))[0]!), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(lines[0].mandate_sha256).not.toBe(lines[1]?.mandate_sha256);
+  const c = join(co, ".stet", "agent", "self-declared.json");
+  const rep = (from: string, ...x: string[]) => run("report", "--audit", "--root", co, "--from", from, "--to", DAY, "--cert", c, "--offline", "--questions", ...x);
+  const now = rep(DAY, "--answers-draft", join(tmp, "renew.json"));
+  expect([now.code, answer(now.json.answers, "inside_limits").answer]).toEqual([0, "yes"]);
+  // The days of both mandates in one report: this certificate does not speak for the first ones.
+  const both = rep(old.slice(0, 10), "--answers-draft", join(tmp, "both.json"));
+  expect([both.code, both.text.includes("another mandate")]).toEqual([2, true]);
 });
 
 test("review of 0.26: a rule counts under both names, and a flag that is not looked at is an error", () => {

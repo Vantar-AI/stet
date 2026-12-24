@@ -42,29 +42,25 @@ export interface LedgerResult {
   matched: { payment: Payment; receipt: ReceiptRef; by: "amount_and_day" | "reference" }[];
   no_receipt: Payment[];
   no_payment: ReceiptRef[];
-  not_clear: { payments: Payment[]; receipts: ReceiptRef[]; why: string }[];
+  not_clear: { payments: Payment[]; receipts: ReceiptRef[]; why: { en: string; de: string } }[];
 }
 
 export interface LeftOut {
   other_direction: number; // only=negative or only=positive
   zero: number;
-  line_breaks: number; // compared like the others, but a cell in quotes goes over several lines
+  line_breaks: number[]; // lines that were compared, but a cell in quotes goes over several lines: a quote can swallow a payment, so a person looks
 }
 export const MAX_LEDGER_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_LEDGER_DAYS = 3;
 const MAX_ROWS = 200_000;
 
-const separator = (s: string) => {
-  const head = /^[^\r\n]*/.exec(s.replace(/^\uFEFF/, ""))![0].replace(/"[^"]*"/g, "");
-  const count = (c: string) => head.split(c).length - 1;
-  return [";", "\t", ","].sort((a, b) => count(b) - count(a))[0]!;
-};
-
 /** CSV as spreadsheets write it: quotes, line breaks inside quotes, "," or ";" or a tab between the cells. */
 export function parseCsv(text: string): { row: number; cells: string[] }[] {
   // A single CR ends a line too: other programs read it so, and a payment behind it must not disappear.
   const s = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
-  const sep = separator(s);
+  const head = /^[^\n]*/.exec(s)![0].replace(/"[^"]*"/g, "");
+  const count = (c: string) => head.split(c).length - 1;
+  const sep = [";", "\t", ","].sort((a, b) => count(b) - count(a))[0]!;
   const out: { row: number; cells: string[] }[] = [];
   let [cells, cell, inQuotes, line, start] = [[] as string[], "", false, 1, 1];
   const endRow = () => {
@@ -152,16 +148,9 @@ export function readDate(v: string): string {
   return day!;
 }
 
-const reads = (f: () => unknown) => {
-  try {
-    f();
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 export const readPayments = (text: string, m: LedgerMap): Payment[] => readLedger(text, m).payments;
+const BREAK = /[\n\v\f\u0085\u2028\u2029]/; // what a program can show as a new line
+
 export function readLedger(text: string, m: LedgerMap): { payments: Payment[]; left_out: LeftOut } {
   const rows = parseCsv(text);
   if (!rows.length) throw new Error("the file is empty");
@@ -181,15 +170,11 @@ export function readLedger(text: string, m: LedgerMap): { payments: Payment[]; l
   if (c < 0 && !/^[A-Z]{3}$/.test(m.currency)) need(m.currency);
   const r = m.ref ? need(m.ref) : -1;
   const out: (Payment & { negative: boolean })[] = [];
-  const sep = separator(text);
-  let line_breaks = 0;
+  const line_breaks = rows[0]!.cells.some((x) => BREAK.test(x)) ? [1] : [];
   for (const { row, cells } of rows.slice(1)) {
     try {
-      if (cells.slice(head.length).some((x) => x.trim() !== "")) throw new Error(`it has ${cells.length} cells, the first line has ${head.length}: a payment could hide there`);
-      const more = cells.flatMap((x) => x.split("\n").slice(1));
-      if (more.length) line_breaks++;
-      // A quote that swallows the next line hides a payment, and it is still a correct CSV file.
-      if (more.some((x) => { const v = x.split(sep); return v.some((d) => reads(() => readDate(d))) && v.some((a) => /\d/.test(a) && !reads(() => readDate(a)) && reads(() => readAmount(a, m.decimal ?? "."))); })) throw new Error("a cell in quotes goes over several lines, and one of them looks like a payment. Correct the quotes in the file");
+      if (cells.some((x, at) => !head[at] && x.trim() !== "")) throw new Error("it has a cell that belongs to no column of the first line: a payment could hide there");
+      if (cells.some((x) => BREAK.test(x))) line_breaks.push(row);
       const { amount, negative } = readAmount(cells[a] ?? "", m.decimal);
       const currency = c < 0 ? m.currency : (cells[c] ?? "").trim().toUpperCase();
       if (!/^[A-Z]{3}$/.test(currency)) throw new Error(`"${currency}" is not a currency code`);
@@ -285,7 +270,7 @@ export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string;
     .map((x) => ({ id: x.id, line: x.index, date: x.ts.slice(0, 10), amount: trimmed(x.amount!), currency: x.currency!, action: x.action, ...(x.outcome === "error" ? { failed: true as const } : {}) }));
   const moves = (r: ReceiptRef) => !o.money || o.money.has(r.action);
   const receipts = all_receipts.filter(moves);
-  const res: LedgerResult = { file_sha256: o.fileSha256, days: window, payments: counted.length, outside_period: all.length - counted.length, left_out: o.leftOut ?? { other_direction: 0, zero: 0, line_breaks: 0 }, other_actions: all_receipts.filter((r) => !moves(r) && inPeriod(r.date)), unreadable_receipts: ran.filter((x) => !readable.includes(x) && inPeriod(x.ts.slice(0, 10))).length, receipts: receipts.filter((r) => !r.failed && inPeriod(r.date)).length, matched: [], no_receipt: [], no_payment: [], not_clear: [] };
+  const res: LedgerResult = { file_sha256: o.fileSha256, days: window, payments: counted.length, outside_period: all.length - counted.length, left_out: o.leftOut ?? { other_direction: 0, zero: 0, line_breaks: [] }, other_actions: all_receipts.filter((r) => !moves(r) && inPeriod(r.date)), unreadable_receipts: ran.filter((x) => !readable.includes(x) && inPeriod(x.ts.slice(0, 10))).length, receipts: receipts.filter((r) => !r.failed && inPeriod(r.date)).length, matched: [], no_receipt: [], no_payment: [], not_clear: [] };
   const usedP = new Set<Payment>();
   const usedR = new Set<ReceiptRef>();
   const near = (p: Payment, r: ReceiptRef) => days(r.date, p.date) >= -1 && days(r.date, p.date) <= window;
@@ -296,7 +281,7 @@ export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string;
   for (const r of receipts) group(key(r)).r.push(r);
 
   const pair = (payment: Payment, receipt: ReceiptRef, by: "amount_and_day" | "reference") => {
-    if (receipt.failed) res.not_clear.push({ payments: [payment], receipts: [receipt], why: "the receipt says that the call failed, but there is a payment" });
+    if (receipt.failed) res.not_clear.push({ payments: [payment], receipts: [receipt], why: { en: "the receipt says that the call failed, but there is a payment", de: "laut Beleg schlug der Aufruf fehl, aber es gibt eine Zahlung" } });
     else res.matched.push({ payment, receipt, by });
   };
 
@@ -330,7 +315,10 @@ export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string;
       else {
         const pairs = mostPairs(lp.map((p) => lr.flatMap((r, i) => (near(p, r) ? [i] : []))), lr.length);
         const over = lp.length - pairs;
-        res.not_clear.push({ payments: lp, receipts: lr, why: over ? `${lp.length} equal payments and ${lr.length} receipts: at least ${over} payment${over === 1 ? " has" : "s have"} no receipt` : `${lp.length} payments and ${lr.length} receipts with the same amount in these days` });
+        res.not_clear.push({ payments: lp, receipts: lr, why: {
+          en: over ? `${lp.length} equal payments and ${lr.length} receipts: at least ${over} payment${over === 1 ? " has" : "s have"} no receipt` : `${lp.length} payments and ${lr.length} receipts with the same amount in these days`,
+          de: over ? `${lp.length} gleiche Zahlungen und ${lr.length} Belege: mindestens ${over} ohne Beleg` : `${lp.length} Zahlungen und ${lr.length} Belege mit demselben Betrag in diesen Tagen`,
+        } });
         // For sure too few receipts. Which payment it is, nobody can say from the amounts: name the last ones.
         if (over) res.no_receipt.push(...lp.slice(-over));
       }
@@ -338,9 +326,18 @@ export function compareLedger(all: Payment[], acts: ActRow[], o: { from: string;
   }
   for (const r of receipts) {
     if (usedR.has(r) || r.failed) continue;
-    if (days(r.date, o.to) < window) res.not_clear.push({ payments: [], receipts: [r], why: "no payment in the period: it can stand after the last day" });
+    if (days(r.date, o.to) < window) res.not_clear.push({ payments: [], receipts: [r], why: { en: "no payment in the period: it can stand after the last day", de: "keine Zahlung im Zeitraum: sie kann nach dem letzten Tag stehen" } });
     else res.no_payment.push(r);
   }
+  // A receipt with this amount is there, but by the mandate its action moves no money. It covers nothing, and it would
+  // be wrong to say that the log is silent: a person looks. Each such receipt speaks for one payment only.
+  const others = all_receipts.filter((r) => !moves(r));
+  res.no_receipt = res.no_receipt.filter((p) => {
+    const at = others.findIndex((r) => key(r) === key(p) && near(p, r));
+    if (at < 0) return true;
+    res.not_clear.push({ payments: [p], receipts: others.splice(at, 1), why: { en: "the only receipt with this amount is of an action that moves no money by the mandate (limits, amount_actions)", de: "der einzige Beleg mit diesem Betrag gehört zu einer Handlung, die laut Mandat kein Geld bewegt (limits, amount_actions)" } });
+    return false;
+  });
   // Only what touches the period.
   const touches = (ps: Payment[], rs: ReceiptRef[]) => ps.some((p) => inPeriod(p.date)) || rs.some((r) => inPeriod(r.date));
   res.no_receipt = res.no_receipt.filter((p) => inPeriod(p.date));

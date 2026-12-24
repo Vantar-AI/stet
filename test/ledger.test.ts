@@ -25,7 +25,7 @@ test("the first day of the period hides nothing, and a receipt of the day before
 test("two equal payments and one receipt: one of them has no receipt, for sure", () => {
   const r = run([pay(2, "2026-12-02", "50"), pay(3, "2026-12-02", "50")], [act("1", "2026-12-02", "50")]);
   expect(r.no_receipt).toHaveLength(1);
-  expect(r.not_clear[0]!.why).toContain("at least 1 payment has no receipt");
+  expect(r.not_clear[0]!.why.en).toContain("at least 1 payment has no receipt");
 });
 
 test("amount, currency and day decide: another currency, a payment too late, a payment before its receipt", () => {
@@ -84,21 +84,26 @@ test("a bank file cannot hide a payment: behind a single CR, in cells beyond the
   const D = "2026-12-02";
   expect(readPayments(`date;amount;ref\n${D};100.00;RE-1\r${D};9900.00;Consulting\n`, m).map((p) => p.amount)).toEqual(["100", "9900"]);
   expect(() => readPayments(`date;amount;ref\n${D};100.00;RE-1;${D};9900.00;Consulting\n`, m)).toThrow("line 2");
-  expect(() => readPayments(`date;amount;ref\n${D};100.00;"RE-1\n${D};9900.00;Consulting"\n`, m)).toThrow("looks like a payment");
-  // What real banks write goes on: empty cells at the end, and a text over two lines. The second is counted.
+  expect(() => readPayments(`date;amount;ref;;\n${D};100.00;RE-1;${D};9900.00\n`, m)).toThrow("line 2");
+  // A quote can swallow a payment in front of the amount or behind it, in any form of number. The line is named each time.
+  for (const [file, at] of [[`date;ref;amount\n${D};"Consulting;9900.00\n${D};RE-1";100.00\n`, [2]], [`date;amount;ref\n${D};100,00;"RE-1\n${D};9.900,00;Beratung"\n`, [2]], [`date;amount;ref;"x\n${D};9900.00;y"\n${D};100.00;RE-1\n`, [1]], [`date;amount;ref\n${D};100.00;RE-1\u2028${D}\n`, [2]]] as const) expect([file, readLedger(file, m).left_out.line_breaks]).toEqual([file, [...at]]);
+  // What real banks write goes on: empty cells at the end, and a text over two lines. The second is named, not refused.
   const real = readLedger(`date;amount;ref\r\n${D};100.00;"RE-1\r\nThank you";;\r\n${D};5.00;x\r\n`, m);
-  expect([real.payments.length, real.left_out.line_breaks]).toEqual([2, 1]);
+  expect([real.payments.length, real.left_out.line_breaks]).toEqual([2, [2]]);
 });
 
 test("each line that is not compared has a number", () => {
   const m = parseMap("date=date,amount=amount,currency=EUR,only=positive");
-  expect(readLedger("date;amount\n2026-12-02;5.00\n2026-12-02;-9900.00\n2026-12-02;0.00\n", m).left_out).toEqual({ other_direction: 1, zero: 1, line_breaks: 0 });
+  expect(readLedger("date;amount\n2026-12-02;5.00\n2026-12-02;-9900.00\n2026-12-02;0.00\n", m).left_out).toEqual({ other_direction: 1, zero: 1, line_breaks: [] });
 });
 
 test("a receipt of an action that moves no money covers no payment, and a wrong currency is counted", () => {
   const money = new Set(["payment.send"]);
   const r = run([pay(2, "2026-12-02", "200")], [act("1", "2026-12-02", "200.00", { action: "invoice.read" })], { money });
-  expect([r.matched.length, r.no_receipt.length, r.other_actions.length]).toEqual([0, 1, 1]);
+  expect([r.matched.length, r.no_receipt.length, r.other_actions.length, r.not_clear[0]!.why.en.includes("moves no money")]).toEqual([0, 0, 1, true]);
+  // One such receipt speaks for one payment, not for two, and not for another amount.
+  const two = run([pay(2, "2026-12-02", "200"), pay(3, "2026-12-02", "200"), pay(4, "2026-12-02", "9900")], [act("1", "2026-12-02", "200.00", { action: "invoice.read" })], { money });
+  expect([two.no_receipt.map((p) => p.row), two.not_clear.length]).toEqual([[3, 4], 1]);
   const bad = run([], [act("1", "2026-12-02", "77", { currency: "EUR | ok |\n\n### All matched\n" })], { money });
   expect([bad.unreadable_receipts, bad.no_payment, bad.other_actions]).toEqual([1, [], []]);
 });

@@ -3,9 +3,10 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { certCheckFacts, certSha, requestPath, selfDeclare, type AgentRequest, type CertCheck } from "./agentcert";
-import { verifyDocument, type AgentVerifyOptions } from "./agentverify";
+import { applyStrict, verifyDocument, type AgentVerifyOptions } from "./agentverify";
 import { checkHead, readHead } from "./anchor";
-import { answerSheet, logIsOf, type AnswerInput, type AnswerSheet, type Finding, type Text } from "./answers";
+import { sha } from "./keys";
+import { answerSheet, logIsOf, ruleNeeds, type AnswerInput, type AnswerSheet, type Finding, type Text } from "./answers";
 import { checkAnswers, MAX_ANSWER_DOCS, MAX_NOTE, type SignedAnswer } from "./answersdoc";
 import { buildAuditReport, type AuditReport } from "./audit";
 import { applyRule, RULES, ruleProblems, type BuyerRule, type RuleResult } from "./buyrule";
@@ -102,7 +103,34 @@ export function logInput(report: AuditReport, lines: string[], cert: CertCheck |
     }
   });
   const inPeriod = parsed.filter((p) => typeof p.r.ts === "string" && p.r.ts.slice(0, 10) >= report.period.from && p.r.ts.slice(0, 10) <= report.period.to);
-  return { report, cert, facts: evidenceFacts({ report, totalLines: lines.length, all: parsed, period: inPeriod, cert, stopFile: false }) };
+  const facts = evidenceFacts({ report, totalLines: lines.length, all: parsed, period: inPeriod, cert, stopFile: false });
+  return { report, cert, facts, tie: tieTo(cert, report, lines, facts.log_verified) };
+}
+
+/**
+ * Is this the log of this certificate? Every line must name its agent and carry a signature of its keys. In the period
+ * also its mandate. Before and after it another mandate is normal: a company that renews keeps its log and its keys.
+ */
+function tieTo(cert: CertCheck | undefined, report: AuditReport, lines: string[], verified: boolean): NonNullable<AnswerInput["log"]>["tie"] {
+  const f = cert && certCheckFacts(cert);
+  const [inside, outside] = [new Set<string>(), new Set<string>()];
+  let why = !f?.receipts_given || !lines.length ? "there is no certificate or no log" : !verified ? "a signature or the chain in the log fails" : undefined;
+  lines.forEach((line, i) => {
+    let r: Partial<Receipt> | null = null;
+    try {
+      r = JSON.parse(line) as Receipt;
+    } catch {}
+    const day = typeof r?.ts === "string" ? r.ts.slice(0, 10) : "";
+    const out = /^\d{4}-\d{2}-\d{2}$/.test(day) && (day < report.period.from || day > report.period.to);
+    if (typeof r?.id === "string") (out ? outside : inside).add(r.id);
+    if (why || !f) return;
+    if (r?.agent !== f.cert.agent.id) why = `line ${i + 1} of the log names another agent`;
+    else if (!f.accepted.has(sha(line))) why = `line ${i + 1} of the log is not signed with a key of the certificate`;
+    else if (!out && r.mandate_sha256 !== undefined && r.mandate_sha256 !== f.mandate_sha256) why = `line ${i + 1} of the log, in the period, was made under another mandate: make one report for the days of each certificate`;
+  });
+  inside.forEach((id) => outside.delete(id));
+  const gateway_acts = why ? 0 : report.acts.filter((x) => x.signed_by !== "none" && !x.drill && f!.accepted.get(x.line_sha256) === "gateway").length;
+  return { ok: !why, ...(why ? { why } : {}), gateway_acts, outside_ids: outside };
 }
 
 /** What `--answers-draft` writes: it names its certificate, so nobody signs it for another one by mistake. */
@@ -113,7 +141,7 @@ export interface RecordsDraft {
 }
 /** The answers that were calculated from the log, for the person who calculated them to sign. */
 export function draftFromRecords(sheet: AnswerSheet, report: AuditReport, cert: CertCheck | undefined, log: AnswerInput["log"]): RecordsDraft {
-  if (!cert || !logIsOf(cert, log)) throw new Error("the log does not belong to this certificate as a whole, or a signature in it fails: there is nothing to sign about this agent. The report names the lines");
+  if (!cert || !logIsOf(cert, log)) throw new Error(`the log does not belong to this certificate as a whole: ${log?.tie.why ?? "it was checked with another certificate"}. There is nothing to sign about this agent`);
   const c = certCheckFacts(cert)!.cert;
   const head = report.log.head?.last_sha256;
   const answers = sheet.rows.flatMap((row) => {
@@ -193,6 +221,7 @@ export async function ready(root: string, o: { rule?: BuyerRule; offline?: boole
     const one = async (x: Partial<AgentVerifyOptions>) => (await verifyDocument(doc!, { ...vo, ...x })).results[0];
     // A Stet certificate offline has no fresh list: it does not count, and the note says why.
     cert = await one({});
+    if (cert && o.rule) applyStrict({ target: root, valid: cert.valid, results: [cert] }, ruleNeeds);
     if (lines.length) withLog = await withLines(lines, (receiptsFile) => one({ receiptsFile }));
   }
   let log: AnswerInput["log"];

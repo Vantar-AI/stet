@@ -8,6 +8,7 @@ import { certCheckFacts, type CertCheck, type CertCheckFacts } from "./agentcert
 import type { AuditReport } from "./audit";
 import { compareDecimal } from "./deal";
 import type { EvidenceFacts } from "./frameworkmap";
+import { STALE_GRACE_MS } from "./issuer";
 import { keyFingerprint } from "./keys";
 import type { LedgerResult } from "./ledger";
 import { parseApproval } from "./mandate";
@@ -74,7 +75,8 @@ export interface AnswerSheet {
 export interface AnswerInput {
   on: string;
   cert?: CertCheck; // the certificate alone, checked WITHOUT receipts
-  log?: { report: AuditReport; facts: EvidenceFacts; cert?: CertCheck }; // the audit report, and the check of the certificate with the whole log
+  /** The audit report, the check of the certificate with the whole log, and if it is the log of that certificate (sheet.ts, tieTo). */
+  log?: { report: AuditReport; facts: EvidenceFacts; cert?: CertCheck; tie: { ok: boolean; why?: string; gateway_acts: number; outside_ids: ReadonlySet<string> } };
   ledger?: LedgerResult; // payments against receipts
   signed?: { id: string; finding: Finding }[]; // answers that somebody signed (answersdoc.ts), already verified
   notes?: Text[];
@@ -129,23 +131,27 @@ const NO_MANDATE = (hidden: number) =>
     : t("the certificate has no mandate in a form that Stet can read", "das Zertifikat enthält kein Mandat in einer für Stet lesbaren Form");
 
 /**
- * The mandate asks a person over an amount that no call can reach: then nobody is ever asked. An amount in another
- * currency than the limit always waits for a person (act.ts), so only the same currency can be out of reach.
+ * For each action that moves money: can a call of it ever wait for a person? By a rule for its own arguments, or by an
+ * amount over human_approval_over that its limits still allow. An amount in another currency always waits (act.ts).
+ * One action that waits says nothing about the others: a test action with a high limit must not cover the payments.
  */
-export function neverAsks(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string }[]; amount_actions?: string[] }): boolean {
+export function waits(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string }[]; amount_actions?: string[]; arg_rules?: unknown }): { yes: string[]; never: string[] } {
   const h = m.human_approval_over === undefined ? undefined : parseApproval(m.human_approval_over);
-  const acts = [...new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])])];
-  if (!h || !acts.length) return false;
-  return acts.every((a) => {
+  const rules = (m.arg_rules ?? {}) as Record<string, unknown>;
+  const can = (a: string) => {
+    if (Object.hasOwn(rules, a) && asks(rules[a])) return true;
     const ls = (m.limits ?? []).filter((l) => l.action === a);
-    return ls.length > 0 && ls.every((l) => l.currency === h.currency && [l.max_per_action, l.max_per_day].some((x) => x !== undefined && compareDecimal(x, h.amount) <= 0));
-  });
+    return !!h && (!ls.length || ls.some((l) => l.currency !== h.currency || [l.max_per_action, l.max_per_day].every((x) => x === undefined || compareDecimal(x, h.amount) > 0)));
+  };
+  const acts = [...new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])])];
+  return { yes: acts.filter(can), never: acts.filter((a) => !can(a)) };
 }
+const asks = (r: unknown) => !!r && typeof r === "object" && Object.values(r).some((x) => (x as { on_fail?: unknown } | null)?.on_fail === "ask");
 
 /** Actions that move money, as far as the mandate says so. */
 const amountActions = (m: NonNullable<CertCheck["mandate"]>) => new Set([...(m.limits ?? []).map((l) => l.action), ...(m.amount_actions ?? [])]);
 /** Rules that make a call wait for a person because of its arguments. */
-const askRules = (m: NonNullable<CertCheck["mandate"]>) => Object.values(m.arg_rules ?? {}).filter((r) => !!r && typeof r === "object" && Object.values(r).some((x) => (x as { on_fail?: unknown } | null)?.on_fail === "ask")).length;
+const askRules = (m: NonNullable<CertCheck["mandate"]>) => Object.values(m.arg_rules ?? {}).filter(asks).length;
 const NO_MONEY = t(
   "the mandate names no amount. When the agent moves no money, Stet or an auditor can say that this question does not apply",
   "das Mandat nennt keinen Betrag. Bewegt der Agent kein Geld, können Stet oder ein Prüfer bestätigen, dass diese Frage nicht zutrifft",
@@ -196,7 +202,10 @@ const RULES: Record<string, Rule> = {
     if (!m.human_approval_over && !rules) return amountActions(m).size ? no(cert.by, t("no action waits for a person", "keine Handlung wartet auf einen Menschen")) : open(NO_MONEY);
     const en = [m.human_approval_over ? `over ${m.human_approval_over}` : "", rules ? `by a rule for the arguments of ${many(rules, "action")}` : ""].filter(Boolean).join(", and ");
     const de = [m.human_approval_over ? `über ${m.human_approval_over}` : "", rules ? `durch eine Regel für die Argumente von ${many(rules, "Handlung", "Handlungen")}` : ""].filter(Boolean).join(" und ");
-    if (!rules && neverAsks(m)) return no(cert.by, t(`a person must approve ${en}, but the limits allow no amount over that: nobody is ever asked`, `ein Mensch muss freigeben (${de}), aber die Grenzen lassen keinen höheren Betrag zu: niemand wird je gefragt`));
+    const w = waits(m);
+    if (!w.yes.length && !w.never.length && !rules) return open(t("the mandate does not say which actions move money (limits or amount_actions)", "das Mandat sagt nicht, welche Handlungen Geld bewegen (limits oder amount_actions)"));
+    if (w.never.length && !w.yes.length) return no(cert.by, t(`the limits let no call of ${w.never.join(", ")} wait for a person: nobody is ever asked`, `die Grenzen lassen keinen Aufruf von ${w.never.join(", ")} auf einen Menschen warten: niemand wird je gefragt`));
+    if (w.never.length) return open(t(`${w.never.join(", ")} never waits for a person, ${w.yes.join(", ")} can: Stet or an auditor must say if that is enough`, `${w.never.join(", ")} wartet nie auf einen Menschen, ${w.yes.join(", ")} schon: Stet oder ein Prüfer muss sagen, ob das reicht`));
     if (!m.approvers?.length) return no(cert.by, t(`a person must approve ${en}, but the mandate names no key of an approver: a typed name is enough`, `ein Mensch muss freigeben (${de}), aber das Mandat nennt keinen Schlüssel dafür: ein getippter Name genügt`));
     const who = m.approvers.map((a) => a.id);
     return yes(cert.by, t(`${en}: signed by ${who.join(" or ")}`, `${de}: unterschrieben von ${who.join(" oder ")}`));
@@ -226,7 +235,7 @@ const RULES: Record<string, Rule> = {
     if (!tied) return open(NOT_TIED);
     const x = log.facts;
     if (!x.acts) return open(NO_ACTION);
-    const [g, n] = [x.ctx_cert_gateway_acts, x.acts];
+    const [g, n] = [log.tie.gateway_acts, x.acts];
     const why = t(`the gateway signed ${g} of ${many(n, "action")}`, `das Gateway hat ${g} von ${many(n, "Handlung", "Handlungen")} unterschrieben`);
     return g === n && x.ctx_gateway_claims === x.ctx_gateway_accepted ? yes("records", why) : no("records", why);
   },
@@ -242,8 +251,8 @@ const RULES: Record<string, Rule> = {
     const x = log.facts;
     if (!x.acts) return open(NO_ACTION);
     if (x.denied_ran) return no("records", t(`${many(x.denied_ran, "action")} ran although the check said no`, `${many(x.denied_ran, "Handlung", "Handlungen")} trotz Ablehnung ausgeführt`));
-    if (!m || !c?.ok || c.mandate_checked === false || !log.report.ok) return open(t("the log was not compared with the whole mandate", "das Protokoll wurde nicht mit dem ganzen Mandat verglichen"));
-    const self = x.acts - x.ctx_cert_gateway_acts;
+    if (!m || !c || c.problems.some((p) => !log.tie.outside_ids.has(p.id)) || c.mandate_checked === false || !log.report.ok) return open(t("the log was not compared with the whole mandate", "das Protokoll wurde nicht mit dem ganzen Mandat verglichen"));
+    const self = x.acts - log.tie.gateway_acts;
     return yes("records", t(`${many(x.acts, "action")} compared with the mandate${self ? `. The agent itself signed ${self} of them` : ""}`, `${many(x.acts, "Handlung", "Handlungen")} mit dem Mandat verglichen${self ? `. ${self} davon hat der Agent selbst unterschrieben` : ""}`));
   },
   log_unchanged: ({ log, foreign }) => {
@@ -265,6 +274,8 @@ const RULES: Record<string, Rule> = {
     if (!m) return open(NO_MANDATE(hidden));
     if (!amountActions(m).size) return open(t("the mandate does not say which actions move money (limits or amount_actions)", "das Mandat sagt nicht, welche Handlungen Geld bewegen (limits oder amount_actions)"));
     if (l.unreadable_receipts) return open(t(`${many(l.unreadable_receipts, "receipt")} with an amount that cannot be read: a person must look`, `${many(l.unreadable_receipts, "Beleg", "Belege")} mit einem Betrag, der nicht lesbar ist: ein Mensch muss prüfen`));
+    const breaks = l.left_out.line_breaks;
+    if (breaks.length) return open(t(`${many(breaks.length, "line")} of the file ${breaks.length === 1 ? "has" : "have"} a line break inside a cell, and a payment can hide there: a person must look (line ${breaks.slice(0, 5).join(", ")})`, `${many(breaks.length, "Zeile", "Zeilen")} der Datei mit einem Umbruch in einer Zelle, dort kann eine Zahlung stehen: ein Mensch muss prüfen (Zeile ${breaks.slice(0, 5).join(", ")})`));
     if (!l.payments) return open(t("the file holds no payment in the period", "die Datei enthält keine Zahlung im Zeitraum"));
     if (l.not_clear.length || l.no_payment.length)
       return open(
@@ -365,12 +376,18 @@ const UNCHECKED: [RegExp, Text][] = [
   [/^(?:rollback not checked|status_rollback)/, t("an older copy of the registry cannot be excluded", "eine ältere Kopie des Registers ist nicht ausgeschlossen")],
 ];
 /** What a rule needs besides the answers: without it, a revoked certificate would fit. */
-export const RULE_NEEDS = /^(?:revocation|log|rollback) not checked|^status_rollback/;
+export function ruleNeeds(c: CertCheck): string[] {
+  const out = c.warnings.filter((w) => /^(?:revocation|log|rollback) not checked|^status_rollback/.test(w));
+  const f = certCheckFacts(c);
+  // The same 24 hours that Stet gives a registry online: files of the reader have no other end.
+  if (f && !f.self_declared && f.revocation.given && !(f.check_ms - Date.parse(f.revocation.next_update ?? f.revocation.updated ?? "") <= STALE_GRACE_MS)) out.push("the revocation list is more than 24 hours older than its next update: a newer revocation can be missing");
+  return out;
+}
 
 /** The log belongs to this certificate as a whole: checked with exactly it, every line, every signature. */
 export function logIsOf(cert: CertCheck | undefined, log: AnswerInput["log"]): boolean {
   const [c, w] = [usable(cert), log?.cert ? certCheckFacts(log.cert) : undefined];
-  return !!c && !!w && w.cert.serial === c.f.cert.serial && w.cert.sig === c.f.cert.sig && log!.facts.log_verified && log!.facts.cert_tied;
+  return !!c && !!w && w.cert.serial === c.f.cert.serial && w.cert.sig === c.f.cert.sig && log!.tie.ok;
 }
 /** The actions that move money by the mandate of this certificate, or undefined when it does not say. */
 export function moneyActions(cert: CertCheck | undefined): Set<string> | undefined {

@@ -254,8 +254,8 @@ function lockStale(lock: string, text: string): boolean {
   } catch {
     return false;
   }
-  // Also a time in the future: no lock of a running Stet has one.
-  if (Math.abs(age) > LOCK_STALE_MS) return true;
+  // More than a day in the future is no clock of a share that runs ahead: no running Stet made that lock.
+  if (age > LOCK_STALE_MS || age < -86_400_000) return true;
   const pid = Number(text.split(" ")[0]);
   if (!text || !Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -292,7 +292,8 @@ function tryLock(lock: string): string | null {
     bfd = openSync(brk, "wx");
   } catch {
     try {
-      if (Math.abs(Date.now() - statSync(brk).mtimeMs) > BREAK_STALE_MS) rmSync(brk, { force: true });
+      const age = Date.now() - statSync(brk).mtimeMs;
+      if (age > BREAK_STALE_MS || age < -86_400_000) rmSync(brk, { force: true });
     } catch {
       // gone already
     }

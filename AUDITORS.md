@@ -82,11 +82,11 @@ stet report --audit --from 2026-10-01 --to 2026-12-31 --receipts receipts.jsonl 
 | `matched` | One payment, one receipt. By amount and day, or by the reference |
 | `no_receipt` | A payment without a receipt. The agent paid outside the log, or somebody else paid. The command exits 1 |
 | `no_payment` | A receipt without a payment |
-| `other_actions` | A receipt with an amount for an action that moves no money by the mandate (`limits`, `amount_actions`). It covers no payment |
+| `other_actions` | A receipt with an amount for an action that moves no money by the mandate (`limits`, `amount_actions`). It covers no payment. When it has the amount of a payment, that payment is `not_clear`: the mandate should say if this action moves money |
 | `left_out`, `outside_period` | How many lines of the file were not compared: the other direction, the amount 0, days outside the period |
 | `not_clear` | Several with the same amount in these days, a failed call with a payment, or the end of the period. A person looks |
 
-A file is refused when a line has more cells than the first line, or when a cell in quotes holds a line that looks like a payment. Other lines with a line break inside a cell are counted (`left_out.line_breaks`): look at them.
+A file is refused when a line has a cell that belongs to no column of the first line. A line break inside a cell is correct CSV, but a wrong quote can swallow a payment there. So Stet names these lines (`left_out.line_breaks`), and question 10 stays "not checked" until a person has looked at them.
 
 Question 10 is "yes" only with `--cert`, when the whole log belongs to that certificate and its mandate says which actions move money.
 
@@ -103,7 +103,7 @@ stet report --audit … --answers-draft from-the-log.json
 stet answers sign from-the-log.json --by org:audit-firm.example --cert certificate.json --key firm.pem
 ```
 
-The draft names its certificate, so it cannot be signed for another one, and it needs a log that belongs to the certificate as a whole.
+The draft names its certificate, so it cannot be signed for another one, and it needs the log of this certificate: its agent and its keys in every line, and its mandate in the period. After a renewal with a new mandate, make one report for the days of each certificate.
 
 Your public key stands in `https://audit-firm.example/.well-known/stet-evidence-keys.json`. The buyer names your domain in the rule. Check with your own professional rules whether you may sign such a statement.
 

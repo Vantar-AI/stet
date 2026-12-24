@@ -1819,7 +1819,7 @@ async function newMandate(file: string, flags: Flags) {
   }
   const warnings = [
     ...(approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : []),
-    ...((await import("./answers")).neverAsks(doc) ? [`the limits allow no amount over ${over}: nobody is ever asked to approve. Take a smaller amount for --approval-over`] : []),
+    ...(over !== undefined && (await import("./answers")).waits(doc).never.length ? [`the limits allow no amount over ${over}: nobody is ever asked to approve. Take a smaller amount for --approval-over`] : []),
   ];
   return out({ ok: true, file: resolve(file), mandate_sha256: sha(Buffer.from(text)), ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${file}\n${block(text)}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  Next: ${by} reads it and runs:\n    ${command(`stet mandate sign ${shellWord(file, "mandate.json", [file])} --by ${shellWord(by!, "person:<email>", [file])} --key <private.pem>`)}`, flags);
 }
@@ -2004,7 +2004,7 @@ async function auditReportCommand(root: string, flags: Flags) {
       const rep = await verifyTarget(certRef, { ...how, receiptsFile: tmpFile });
       if ((withSheet || flags.ledger !== undefined) && rep.results.length === 1) {
         const alone = await verifyTarget(certRef, how);
-        if (rule) applyStrict(alone, (await import("./answers")).RULE_NEEDS);
+        if (rule) applyStrict(alone, (await import("./answers")).ruleNeeds);
         if (alone.results.length === 1) certAlone = alone.results[0];
       }
       if (rep.results.length !== 1) certError = `${certRef} gave ${rep.results.length} certificates: pass one certificate file or serial`;
@@ -2105,7 +2105,8 @@ async function auditReportCommand(root: string, flags: Flags) {
       raw(A.renderAuditText(r)),
       ledger ? say`\nPayments: ${ledger.payments} in the period, ${ledger.matched.length} matched, ${ledger.no_receipt.length} without a receipt, ${ledger.no_payment.length} receipts without a payment, ${ledger.not_clear.length} not clear` : undefined,
       ledger ? say`  Not compared: ${ledger.outside_period} outside the period, ${ledger.left_out.other_direction} in the other direction, ${ledger.left_out.zero} with the amount 0, ${ledger.other_actions.length} receipts of actions that move no money by the mandate, ${ledger.unreadable_receipts} receipts with an amount that cannot be read` : undefined,
-      ledger?.left_out.line_breaks ? say`  ! ${ledger.left_out.line_breaks} lines of the file have a line break inside a cell: look at them` : undefined,
+      ledger?.left_out.line_breaks.length ? say`  ! a line break inside a cell, a payment can hide there. Look at line ${ledger.left_out.line_breaks.slice(0, 20).join(", ")}${ledger.left_out.line_breaks.length > 20 ? ", …" : ""}` : undefined,
+      ...(ledger?.not_clear ?? []).slice(0, 20).map((n) => say`  ? ${n.payments.length ? `line ${n.payments.slice(0, 5).map((p) => p.row).join(", ")}` : "no payment"}, ${n.receipts.length ? `log line ${n.receipts.slice(0, 5).map((p) => p.line).join(", ")}` : "no receipt"}: ${n.why[lang]}`),
       ...(ledger?.no_receipt ?? []).slice(0, 20).map((p) => say`  ✗ line ${p.row}: ${p.date} ${p.amount} ${p.currency}${p.ref ? say` ${show(p.ref, 100)}` : ""}: no receipt`),
       answers ? say`\n${P!.sheetText(answers.sheet, lang, answers.rule)}` : undefined,
       csv ? say`\nWrote ${resolve(csv)}` : undefined,
@@ -3062,7 +3063,7 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         const lang = langOf(flags);
         reportOnly(flags);
         const rule = ruleOf(flags, S);
-        if (rule) applyStrict(report, (await import("./answers")).RULE_NEEDS);
+        if (rule) applyStrict(report, (await import("./answers")).ruleNeeds);
         if (report.results.length !== 1) return fail("BAD_ARGS", `${target} gives ${report.results.length} certificates: name one of them for --require`, flags);
         if (flags.receipts !== undefined) fail("BAD_ARGS", "--require and --questions look at the certificate. With the log, use: stet report --audit --questions --receipts <file> --key <public.pem>", flags);
         let a: import("./sheet").SheetResult;

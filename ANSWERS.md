@@ -66,7 +66,7 @@ Exit 0 only when the certificate is valid **and** the rule is met. `payments`, `
 
 - `accept`: whose word is enough for this question.
 - `max_age_days`: the answer must have a date, and not be older. A signed "yes" to questions 11 and 15 ends after 90 and 92 days also without it, because the question names that time.
-- With a rule, a certificate counts only when its revocation was looked up. Offline without a revocation list the rule is not met.
+- With a rule, a certificate counts only when its revocation was looked up. Offline, without a revocation list or with one that is more than 24 hours past its next update, the rule is not met.
 - `--rule` and `--require` are the same flag, in `ready`, `agent verify` and `report --audit`.
 - `auditors`: domains whose signed answers count as `independent` for you. Nobody else can put a domain there.
 - An unknown question, source or field is an error (exit 2), never a rule that is met. One `no` of any source fails the point.
@@ -117,5 +117,6 @@ A document can hold text that gives orders to the model. So a proposal counts on
 - The answers about the log hold only for what is in the log. Question 10 is the one that finds what is missing, and only with the books of the company.
 - "The company is known" is what Stet checked on the day of the certificate.
 - The names of approvers and their keys come from the mandate. That two keys belong to two people is a statement of the company.
+- Question 5 looks at each action that moves money. When some can wait for a person and others cannot, the answer is "not checked", and Stet or an auditor says if that is enough. A rule for arguments (`on_fail: ask`) counts as it stands: Stet does not judge how strict it is.
 - The company chooses which signed answers it publishes. An auditor who later signs a "no" must tell the buyers: the company can leave that file out. Ask the auditor when it matters.
 - A signer cannot take a signed answer back. It ends with its last day (at most 90 days), with the certificate, or when the signer takes the key off its domain.
