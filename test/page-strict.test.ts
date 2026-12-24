@@ -1,7 +1,7 @@
 // A trust page never says more than `stet agent verify --strict` with the same files (PAGES.md, "The state").
 import { keepEnv } from "./helpers/env";
 keepEnv();
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -123,6 +123,33 @@ test("one reading of the registry is judged once, and nobody can change it after
   // Other roots, or another list for the same log, are another question.
   expect(P.agentPage(p, { ...c, roots: [] }).state).toBe("invalid");
   expect(P.agentPage(p, { ...c, registry: { ...docs, log: docs.log.slice(0, 2) } }).state).not.toBe("current");
+});
+
+test("the verdict of a reading stays while the clock cannot change it: a line dated later than now is looked at again", () => {
+  const count = (docs: P.RegistryDocs, minutes: number) => {
+    const c = { ...W.ctx([desk.entry()]), registry: docs };
+    const p = { certificate: desk.cert, answers: [], show: [] };
+    P.agentPage(p, c);
+    const parse = JSON.parse;
+    let lines = 0;
+    JSON.parse = ((t: string, r?: never) => (docs.log.includes(t) && lines++, parse(t, r))) as typeof JSON.parse;
+    try {
+      setSystemTime(new Date(Date.now() + minutes * 60_000));
+      P.agentPage(p, c);
+    } finally {
+      JSON.parse = parse;
+      setSystemTime();
+    }
+    return lines;
+  };
+  const d = W.docs();
+  const copy = () => JSON.parse(JSON.stringify(d)) as P.RegistryDocs;
+  expect(count(P.oneReading(copy()), 600)).toBe(0);
+  const later = copy();
+  const last = JSON.parse(later.log.at(-1)!) as Record<string, unknown>;
+  later.log[later.log.length - 1] = JSON.stringify({ ...last, ts: at(1) }); // its time is part of the verdict
+  expect(count(P.oneReading(later), 0.5)).toBe(0);
+  expect(count(P.oneReading(later), 2)).toBeGreaterThan(0);
 });
 
 test("a private link: the revealed person is in the answer, and stet agent verify --questions says the same", async () => {

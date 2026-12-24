@@ -231,32 +231,34 @@ export interface RegistryReading {
   revoked: RevocationList;
   log: string[];
 }
-const JUDGED_MS = 60_000; // the clock is part of a verdict (a line dated later than now), so none is kept for long
-const READINGS = new WeakMap<string[], { issuer: IssuerDoc; revoked: RevocationList; kept: Map<string, { at: number; v: unknown }> }>();
+const JUDGED_MS = 60_000; // for a verdict that the clock can still change
+const READINGS = new WeakMap<string[], { issuer: IssuerDoc; revoked: RevocationList; kept: Map<string, { at: number; until: number; v: unknown }> }>();
 const freeze = <T>(v: T): T => {
   if (v && typeof v === "object" && !Object.isFrozen(v)) Object.values(Object.freeze(v)).forEach(freeze);
   return v;
 };
 /**
- * Since 0.27, for a server that checks many certificates against the same reading: the log is judged once a minute and
- * not once per certificate. Only for these three objects together, which nobody can change any more. Everything else
- * is judged each time, as before.
+ * Since 0.27, for a server that checks many certificates against the same reading: the log is judged once and not
+ * once per certificate. The clock is in a verdict only while a line or the list is dated later than now: such a verdict
+ * holds for a minute. Only for these three objects together, which nobody can change any more. Everything else is
+ * judged each time, as before.
  */
 export function oneReading<T extends RegistryReading>(d: T): T {
   freeze(d.issuer), freeze(d.revoked), Object.freeze(d.log);
   if (!READINGS.has(d.log)) READINGS.set(d.log, { issuer: d.issuer, revoked: d.revoked, kept: new Map() });
   return d;
 }
+const datedLater = (lines: string[], list: RevocationList | undefined, now: number): boolean => Date.parse(String(list?.updated)) > now || lines.some((l) => Date.parse(String(parsed(l)?.ts)) > now);
 function judgedOnce<T>(what: string, of: { lines?: string[]; issuer?: IssuerDoc; list?: RevocationList; plain: boolean }, roots: string[], judge: () => T): T {
   const r = of.plain && Array.isArray(of.lines) ? READINGS.get(of.lines) : undefined;
   if (!r || r.issuer !== of.issuer || (of.list && of.list !== r.revoked)) return judge();
   const key = JSON.stringify([what, roots]);
   const now = Date.now();
   const old = r.kept.get(key);
-  if (old && now >= old.at && now - old.at < JUDGED_MS) return old.v as T;
+  if (old && now >= old.at && now < old.until) return old.v as T;
   const v = judge();
   if (r.kept.size > 20) r.kept.clear();
-  r.kept.set(key, { at: now, v });
+  r.kept.set(key, { at: now, until: datedLater(of.lines!, r.revoked, now) ? now + JUDGED_MS : Infinity, v });
   return v;
 }
 

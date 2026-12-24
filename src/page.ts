@@ -160,7 +160,7 @@ export function signPageRequest(key: SigningKey, r: { site: string; agent: strin
   return doc;
 }
 
-export type PageRefusal = "bad_request" | "bad_signature" | "wrong_site" | "wrong_time" | "not_authorized" | "older_request" | "older_certificate" | "bad_certificate" | "cannot_check" | "not_found" | "too_many";
+export type PageRefusal = "bad_request" | "bad_signature" | "wrong_site" | "wrong_time" | "not_authorized" | "older_request" | "older_certificate" | "bad_certificate" | "cannot_check" | "not_found" | "too_many" | "hidden";
 
 /** Shape, signature, server and time. Needs no network: a server calls this before it reads the domain. */
 export function checkPageRequest(v: unknown, o: { site: string; now: Date }): { ok: true; request: PageRequest } | { ok: false; code: PageRefusal; why: string } {

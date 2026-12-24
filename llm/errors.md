@@ -309,6 +309,7 @@ The server refused, and nothing changed there. `PAGE_REFUSED` has the code of th
 | `cannot_check` | The server could not read the registry, a website, or a file of the tester. `message` says which | Look if your website serves the files of the certificate. Else try again later | You |
 | `too_many` | A limit of the server | Wait a minute, or end links that nobody needs | You |
 | `not_found` | There is no page or no open link. For a private link: it ended, or the company took it back | Ask the company for a new link | You |
+| `hidden` | The server hides this page now, for example after a report | Tell the person. The address of the server is on `<server>/report` | Person |
 | `bad_request` | The server does not take the request. `message` names the field, for example a name of the agent that is too long or says "Verified" | Change the field and make a new certificate, or install the newest Stet | You |
 | `not_reached` `not_a_page_server` | `--to` leads to no page server | Correct `--to` | You |
 
