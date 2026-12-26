@@ -449,6 +449,14 @@ test("CLI: a registry that never answers does not hold the receipt of a call tha
   }
 }, 30_000);
 
+test("CLI: act record between the question and the approval changes no cert_since", () => {
+  const call = ["--root", buyerDir, "--agent", BUYER, "--action", "delete_customer", "--mandate", mandateFile(ASK), "--registry", reg, "--status-max-age", "0", "--args", JSON.stringify({ id: LOOKALIKE })];
+  const since = cli(["act", "check", ...call]).json.cert_since;
+  expect(typeof since).toBe("string");
+  expect(cli(["act", "record", ...call, "--offline", "--decision", "ask", "--outcome", "error"]).code).toBe(0);
+  expect(cli(["act", "check", ...call]).json.cert_since).toBe(since as never);
+});
+
 test("CLI: a mandate without the rule reads no registry and takes no notice of its flags", () => {
   const mf = mandateFile({ delete_customer: { id: { any: true } } });
   expect(cli(["act", "check", "--root", buyerDir, "--agent", BUYER, "--action", "delete_customer", "--mandate", mf, "--registry", join(tmp, "nowhere"), "--status-max-age", "soon", "--args", JSON.stringify({ id: LOOKALIKE })])).toMatchObject({ code: 0, json: { decision: "allow" } });
