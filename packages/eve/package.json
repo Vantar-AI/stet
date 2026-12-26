@@ -1,0 +1,81 @@
+{
+  "name": "@stetdev/eve",
+  "version": "0.1.0",
+  "description": "Limits, approvals and signed receipts for eve agents: Stet checks each tool call before it runs, with one daily limit for all copies of the agent",
+  "keywords": [
+    "eve",
+    "eve-extension",
+    "ai-agents",
+    "agent-approval",
+    "audit-log",
+    "stet"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Vantar-AI/stet.git",
+    "directory": "packages/eve"
+  },
+  "homepage": "https://vantar.xyz/stet",
+  "bugs": {
+    "url": "https://github.com/Vantar-AI/stet/issues"
+  },
+  "eve": {
+    "extension": {
+      "source": "./extension",
+      "dist": "./dist/extension",
+      "externalDependencies": [
+        "pg"
+      ]
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.mjs"
+    },
+    "./policy": {
+      "types": "./dist/extension/lib/policy.d.ts",
+      "default": "./dist/policy.mjs"
+    },
+    "./package.json": "./package.json",
+    "./tools": {
+      "types": "./dist/tools/index.d.ts",
+      "default": "./dist/tools/index.mjs"
+    }
+  },
+  "scripts": {
+    "build:engine": "bun build engine/index.ts --target node --format esm --outfile vendor/engine.mjs",
+    "build": "bun run build:engine && eve extension build && bun build extension/lib/policy.ts --target node --format esm --external pg --external eve --outfile dist/policy.mjs && bun build engine/cli.ts --target node --format esm --external pg --outfile dist/cli.mjs",
+    "test": "bun test ./test/engine.eve.ts ./test/policy.eve.ts ./test/hook.eve.ts ./test/postgres.eve.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "pg": "^8.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/pg": "^8",
+    "eve": "1.28.0",
+    "typescript": "^5",
+    "zod": "^4"
+  },
+  "peerDependencies": {
+    "eve": ">=1.28.0"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "bin": {
+    "stet-eve": "dist/cli.mjs"
+  }
+}

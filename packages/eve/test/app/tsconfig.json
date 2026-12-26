@@ -1,0 +1,1 @@
+{ "compilerOptions": { "target": "ES2023", "module": "esnext", "moduleResolution": "bundler", "strict": true, "noEmit": true, "skipLibCheck": true, "resolveJsonModule": true, "types": ["node"] }, "include": ["agent", "evals"] }
