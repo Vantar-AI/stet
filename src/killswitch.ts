@@ -696,7 +696,7 @@ const unwrap = (v: unknown) => unwrapCertificate(v, { entryFields: false });
 export const certArg = (ref: string): string => (!isLookup(ref) && existsSync(ref) ? resolve(ref) : ref);
 
 /** Reasons that stop the agent. bad_receipts (a past call broke the mandate) is a warning here: verify reports it. */
-const WARN_ONLY: Reason[] = ["bad_receipts", "self_declared", "domain_mismatch"];
+const WARN_ONLY: Reason[] = ["bad_receipts", "receipts_unchecked", "self_declared", "domain_mismatch"];
 
 /** These say that nobody could tell the status now, not that it is bad. */
 export const UNKNOWN_STATUS = ["status_unchecked", "status_stale"];
@@ -827,6 +827,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
     const r = verifyCert(cert!, { seen: mem.seen, roots: roots.roots, rootsSource: roots.source, issuer: docs.issuer, revoked: docs.revoked, log: docs.log, receipts, on: o.on ?? today(), now });
     warnings.push(...r.warnings.filter((w) => w !== "domain not checked"));
     const stop: string[] = r.reasons.filter((x) => !WARN_ONLY.includes(x));
+    if (r.reasons.includes("receipts_unchecked")) warnings.push("receipts_unchecked: calls for another agent were not checked, because its certificate is missing; run stet agent verify --receipts --for-cert <its certificate>");
     if (r.reasons.includes("bad_receipts")) warnings.push("bad_receipts: earlier calls broke the mandate; run stet agent verify --receipts");
     // Self-declared: signature, dates and key only (no registry). Others fail closed without a list and a log.
     if (cert!.level !== "self_declared" && (!docs.revoked || !docs.log)) stop.push("status_unchecked");

@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:acme.example/payments",
+  "actions": [
+    "payout"
+  ],
+  "limits": [
+    {
+      "action": "payout",
+      "currency": "EUR",
+      "max_per_action": "5000.00",
+      "max_per_day": "20000.00",
+      "approval_over": "1000.00",
+      "approval_sum_by": [
+        "iban"
+      ]
+    }
+  ],
+  "signed_by": "person:jane@acme.example"
+}

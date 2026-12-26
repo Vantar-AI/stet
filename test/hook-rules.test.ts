@@ -55,7 +55,7 @@ print("done")
   expect(python(script, TABLE, ...HOOKS)).toBe("done\n");
 });
 
-type Run = { common: { amounts: unknown[]; text: unknown[]; loop_args: boolean; loop_result: unknown[]; warnings: string[]; failed: unknown[][]; ok: string }; approvals: Record<string, [boolean, unknown]>; kill_switch: Record<string, unknown>; answers: Record<string, unknown>; servers: Record<string, unknown>; refused: { before: number; after: number; receipts: unknown[]; warnings: string[] }; timeout: { text: string; receipts: unknown[] } };
+type Run = { common: { amounts: unknown[]; text: unknown[]; loop_args: boolean; loop_result: unknown[]; warnings: string[]; failed: unknown[][]; ok: string }; approvals: Record<string, [boolean, unknown]>; kill_switch: Record<string, unknown>; answers: Record<string, unknown>; servers: Record<string, unknown>; refused: { before: number; after: number; receipts: unknown[]; warnings: string[] }; timeout: { text: string; receipts: unknown[] }; together: { calls: [boolean, string][]; sums: boolean[]; left: string[] } };
 const runs = new Map<string, Run>();
 /** One run of test/hook-stubs/drive.py per hook: the hook, the real CLI, a stand-in for the SDK. */
 const drive = (kind: string): Run => {
@@ -74,6 +74,13 @@ for (const kind of ["claude", "openai", "praisonai"]) {
     const c = drive(kind).common;
     expect(c.failed.map((r) => r.slice(2))).toEqual([["50.00", "allow", "unknown"], ["50.00", "allow", "error"]]);
     expect(c.ok).toContain("failed_outcome");
+  }, 120_000);
+  test.skipIf(!hasPython)(`${kind}: the same payment again and a payment in parts wait for a person (0.28)`, () => {
+    const t = drive(kind).together;
+    expect(t.calls.map(([runs]) => runs)).toEqual([true, false, true, false]);
+    expect(t.calls[1]![1]).toContain("the same call was made already");
+    expect(t.calls[3]![1]).toContain('with the same "account"');
+    expect([t.sums, t.left]).toEqual([[true, true], []]);
   }, 120_000);
   test.skipIf(!hasPython)(`${kind}: the kill switch is checked again after the person's answer (F153, F154)`, () => {
     for (const [k, v] of Object.entries(drive(kind).approvals)) expect([k, v[0]]).toEqual([k, k.startsWith("nothing/")]);

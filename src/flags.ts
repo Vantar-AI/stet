@@ -14,6 +14,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "approval",
   "approvals-dir",
   "approved-by",
+  "asked-at", // act check (since 0.28)
   "args",
   "args-file",
   "args-sha256",
@@ -217,6 +218,8 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "require", // agent verify: the rule of a buyer (since 0.26)
   "rule", // ready, report --audit (since 0.26)
   "approval-over", // mandate new (since 0.26)
+  "approval-sum-by", // mandate new (since 0.28)
+  "once-by", // mandate new (since 0.28)
   "approver",
   "max-per-action",
   "max-per-day",

@@ -14,6 +14,7 @@
 // `in_folder` (per report) says if THIS log and certificate hold such evidence. A requirement never shows as backed
 // because the feature exists. Review this table when a source changes.
 import { certCheckFacts, type CertCheck } from "./agentcert";
+import { approvalAmounts } from "./answers";
 import type { AuditReport } from "./audit";
 import { sha } from "./keys";
 import type { Receipt } from "./receipts";
@@ -187,7 +188,7 @@ export interface EvidenceInput {
 }
 
 /** Receipt problems that are about what the agent did, not about whose log or certificate this is. */
-const BEHAVIOUR_PROBLEMS = new Set(["action_outside_mandate", "approval_bad", "approval_reused", "args_rules_mismatch", "args_unchecked", "bad_act", "on_behalf_denied", "over_limit", "requester_not_allowed", "requester_status_unknown", "requester_unsigned", "ts_backwards", "unapproved", "not_via_gateway"]);
+const BEHAVIOUR_PROBLEMS = new Set(["action_outside_mandate", "approval_bad", "approval_reused", "args_rules_mismatch", "args_unchecked", "bad_act", "on_behalf_denied", "over_limit", "requester_cert_missing", "requester_not_allowed", "requester_status_unknown", "requester_unsigned", "ts_backwards", "unapproved", "not_via_gateway"]);
 const SKEW_MS = 5 * 60_000;
 const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
@@ -301,7 +302,7 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const revoked_by_log = cf?.log.verified === true && cf.log.revoke_entry === true;
   // A reason this map can back with a fact of its own. Any other reason, also one a later version adds, is not backed.
   const backed = (x: string, forRevocation: boolean) =>
-    (x === "bad_receipts" && problems.length > 0 && problems.every((p) => BEHAVIOUR_PROBLEMS.has(p) || p === "mandate_hidden")) ||
+    ((x === "bad_receipts" || x === "receipts_unchecked") && problems.length > 0 && problems.every((p) => BEHAVIOUR_PROBLEMS.has(p) || p === "mandate_hidden")) ||
     (x === "superseded" && renewalCovers) ||
     (self && x === "self_declared") ||
     (forRevocation && x === "expired" && !!c && typeof c.expires === "string" && day > c.expires) ||
@@ -323,7 +324,8 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
   const asksPerson = (a: unknown) => !!a && typeof a === "object" && Object.values(a).some((rule) => !!rule && typeof rule === "object" && (rule as { on_fail?: unknown }).on_fail === "ask");
   const askRules = rules.filter(asksPerson).length;
   const signedOnly = Object.values(m?.on_behalf_actions ?? {}).filter((x) => x === "signed_only").length;
-  const gates = m ? (m.human_approval_over ? 1 : 0) + askRules + signedOnly : 0;
+  const overs = m ? approvalAmounts(m) : [];
+  const gates = m ? (overs.length ? 1 : 0) + askRules + signedOnly : 0;
   const valid_approvals = stet_cert && r.approvals_checked === true ? signedRows.filter((x) => x.decision === "ask" && x.approval === "valid").length : 0;
 
   // ----- revocation -----
@@ -415,7 +417,7 @@ export function evidenceFacts(i: EvidenceInput): EvidenceFacts {
     ctx_reasons: reasons,
     ctx_receipt_problems: problems,
     ctx_status,
-    ctx_gate_amount: m?.human_approval_over,
+    ctx_gate_amount: overs.length ? overs.join(" or ") : undefined,
     ctx_gate_ask_rules: askRules,
     ctx_gate_signed_only: signedOnly,
     ctx_approval_objects: r.acts.filter((x) => x.approval !== undefined).length - valid_approvals,
@@ -555,7 +557,7 @@ export function frameworkSection(id: string, i: EvidenceInput): FrameworkSection
         ...(st.future ? [`${n(st.future, "act receipt")} ${st.future === 1 ? "names" : "name"} a list dated after the decision: not used for the age`] : []),
       ];
   const revUnused = because(true);
-  const failedNote = F.ctx_reasons.filter((x) => x !== "revoked" && x !== "bad_receipts").length ? `; the certificate itself failed: ${F.ctx_reasons.filter((x) => x !== "revoked" && x !== "bad_receipts").join(", ")}` : "";
+  const failedNote = F.ctx_reasons.filter((x) => x !== "revoked" && x !== "bad_receipts" && x !== "receipts_unchecked").length ? `; the certificate itself failed: ${F.ctx_reasons.filter((x) => x !== "revoked" && x !== "bad_receipts" && x !== "receipts_unchecked").join(", ")}` : "";
   const revocationLine = !cert
     ? `${noCert}: revocation not checked`
     : self

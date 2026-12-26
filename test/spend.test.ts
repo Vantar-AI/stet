@@ -45,8 +45,9 @@ beforeEach(() => void (sent = 0));
 const open = (observe = false) => Gateway.open({ root: tmp, status: { allowSelfDeclared: true }, mandateFile: join(tmp, "m.json"), cert: join(tmp, "cert.json"), observe, log: () => {} });
 type G = Awaited<ReturnType<typeof open>>;
 const text = (r: unknown) => ((r as { result?: { content?: { text: string }[] } }).result?.content?.[0]?.text ?? JSON.stringify(r)) as string;
+let order = 0; // each call is another one: the same one again waits for a person (since 0.28, payments-together.test.ts)
 const pay = async (g: G, a: string, wait?: Promise<unknown>, result: object = { content: [{ type: "text", text: "done" }] }) =>
-  text(await g.call(1, { name: "rf", arguments: { a, c: "USD" } }, async () => {
+  text(await g.call(1, { name: "rf", arguments: { a, c: "USD", order: String(order++) } }, async () => {
     sent++;
     await wait;
     return { jsonrpc: "2.0", id: 1, result: result as Record<string, unknown> };
@@ -74,7 +75,7 @@ test("G8-006: a denial names the calls with outcome unknown that count, the end 
   const m = loadMandateBytes(join(tmp, "m.json")).doc;
   const ids = ["60", "60", "60"].map((amount) => recordAction(tmp, { agent: AGENT, tool: "rf", action: "refund", amount, currency: "USD", decision: "allow", outcome: "unknown" }).id);
   recordAction(tmp, { agent: AGENT, tool: "rf", action: "refund", amount: "1", currency: "USD", decision: "allow", outcome: "ok" });
-  const why = reserveSpend(tmp, [{ m }], { agent: AGENT, action: "refund", amount: "30", currency: "USD", by: "act check", started_at: new Date().toISOString() }).why!;
+  const why = reserveSpend(tmp, [{ m }], { agent: AGENT, action: "refund", amount: "30", currency: "USD", decision: "allow", by: "act check", started_at: new Date().toISOString() }).why!;
   expect(why).toContain("211 USD today would be over the daily limit of 200");
   expect(why).toContain("The sum has 180 USD of 3 calls with outcome unknown");
   for (const id of ids) expect(why).toContain(id);
@@ -86,7 +87,7 @@ test("G8-006: a denial names the calls with outcome unknown that count, the end 
 test("the hint about the Python hooks stands only in a denial with receipts that the gateway did not write", async () => {
   const m = loadMandateBytes(join(tmp, "m.json")).doc;
   const record = (checkedBy?: "gateway") => recordAction(tmp, { agent: AGENT, tool: "rf", action: "refund", amount: "90", currency: "USD", decision: "allow", outcome: "unknown", checkedBy });
-  const why = () => reserveSpend(tmp, [{ m }], { agent: AGENT, action: "refund", amount: "150", currency: "USD", by: "gateway", started_at: new Date().toISOString() }).why!;
+  const why = () => reserveSpend(tmp, [{ m }], { agent: AGENT, action: "refund", amount: "150", currency: "USD", decision: "allow", by: "gateway", started_at: new Date().toISOString() }).why!;
   record("gateway");
   expect(why()).toContain("1 call with outcome unknown");
   expect(why()).toContain("look what it did before the call is made again");
@@ -285,7 +286,7 @@ test("no daily limit, amount zero, or observe mode: no file is made", async () =
   writeFileSync(join(tmp, "m2.json"), JSON.stringify(mandate({ limits: [{ action: "refund", max_per_action: "200", currency: "USD" }] })));
   expect(existsSync(dir())).toBe(false);
   const m = loadMandateBytes(join(tmp, "m2.json"));
-  expect(reserveSpend(tmp, [{ m: m.doc }], { agent: AGENT, action: "refund", amount: "5", currency: "USD", started_at: new Date().toISOString(), by: "gateway" })).toEqual({});
+  expect(reserveSpend(tmp, [{ m: m.doc }], { agent: AGENT, action: "refund", amount: "5", currency: "USD", decision: "allow", started_at: new Date().toISOString(), by: "gateway" })).toEqual({});
   await pay(g, "0", (async () => expect(files()).toHaveLength(0))());
 });
 

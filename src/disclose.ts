@@ -73,6 +73,8 @@ export function newlyShown(chain: object[], next: object): { fields: string[]; c
 const limitsOf = (body: object, path: string): string[] => (get(body as Obj, ["mandate", "summary", "limits"]) as MandateLimit[]).filter((l) => l?.action === LIMIT_PATH.exec(path)![1]).map((l) => canonical(l));
 const get = (o: Obj, path: string[]): unknown => path.reduce<unknown>((x, k) => (x && typeof x === "object" ? (x as Obj)[k] : undefined), o);
 
+const disclosureOf = (path: string, value: unknown): string => b64u(JSON.stringify([randomBytes(16).toString("base64url"), path, value]));
+
 /**
  * Take the fields at `paths` out of an unsigned certificate body and return the body with `_sd`
  * (sorted digests) and the disclosures the agent keeps. Call before signing.
@@ -86,11 +88,13 @@ export function hideFields<T extends Obj>(body: T, paths: string[]): { body: T &
     let value: unknown;
     if (lim) {
       const sum = get(out, ["mandate", "summary"]) as { limits?: MandateLimit[] } | undefined;
-      const i = sum?.limits?.findIndex((l) => l.action === lim[1]) ?? -1;
-      if (i < 0) throw new Error(`${path}: the mandate has no limit for ${lim[1]}`);
-      value = sum!.limits![i];
-      sum!.limits!.splice(i, 1);
-      if (!sum!.limits!.length) delete sum!.limits;
+      const mine = sum?.limits?.filter((l) => l.action === lim[1]) ?? [];
+      if (!mine.length) throw new Error(`${path}: the mandate has no limit for ${lim[1]}`);
+      sum!.limits = sum!.limits!.filter((l) => l.action !== lim[1]);
+      if (!sum!.limits.length) delete sum!.limits;
+      // Since 0.28 an action can have a limit per currency: all of them are hidden, each with its own disclosure.
+      for (const l of mine.slice(0, -1)) disclosures.push(disclosureOf(path, l));
+      value = mine.at(-1);
     } else {
       const keys = path.split(".");
       const parent = get(out, keys.slice(0, -1)) as Obj | undefined;
@@ -98,7 +102,7 @@ export function hideFields<T extends Obj>(body: T, paths: string[]): { body: T &
       if (value === undefined) throw new Error(`${path}: the certificate has no such field`);
       delete parent![keys.at(-1)!];
     }
-    disclosures.push(b64u(JSON.stringify([randomBytes(16).toString("base64url"), path, value])));
+    disclosures.push(disclosureOf(path, value));
   }
   return { body: { ...(out as T), _sd: disclosures.map(disclosureDigest).sort(), sd_alg: "sha-256" }, disclosures };
 }
@@ -139,6 +143,8 @@ export function unwrapCertificate(v: unknown, o: { entryFields?: boolean } = {})
   return entry ? c : (v as AgentCert);
 }
 
+const once = (path: string, value: unknown): string => (LIMIT_PATH.test(path) ? JSON.stringify([path, (value as MandateLimit | null)?.currency]) : path);
+
 /**
  * Check disclosures against the certificate's `_sd` and return a view of the certificate with the
  * revealed fields put back. The signature is checked on the certificate as issued, not on this view.
@@ -168,9 +174,10 @@ export function applyDisclosures(cert: AgentCert, disclosures: string[]): { view
     }
     if (!sd.includes(disclosureDigest(d))) problems.push(`${path}: not in the certificate's _sd (changed or from another certificate)`);
     else if (!hideable(path)) problems.push(`${path}: cannot be a hidden field`);
-    else if (seen.has(path)) problems.push(`${path}: disclosed twice`);
+    // A limit is one for an action and a currency (since 0.28), so the same path can come once for each currency.
+    else if (seen.has(once(path, value))) problems.push(`${path}: disclosed twice`);
     else {
-      seen.add(path);
+      seen.add(once(path, value));
       const lim = LIMIT_PATH.exec(path);
       if (lim) {
         const l = value as MandateLimit;
@@ -180,7 +187,7 @@ export function applyDisclosures(cert: AgentCert, disclosures: string[]): { view
         }
         const m = view.mandate as Obj;
         const sum = (m.summary ??= { actions: [] }) as { limits?: MandateLimit[] };
-        if (sum.limits?.some((x) => x.action === l.action)) {
+        if (sum.limits?.some((x) => x.action === l.action && x.currency === l.currency)) {
           problems.push(`${path}: the certificate already shows this limit`);
           continue;
         }

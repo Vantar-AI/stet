@@ -54,6 +54,8 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>
               [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
               [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   Write a mandate to read and sign
+              [--approval-sum-by iban]   Payments of one day with the same value of this argument count together for --approval-over
+              [--once-by iban,invoice]   A second payment with the same values of all these arguments waits for a person (--approver)
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -126,6 +128,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--allow-self-declared]   with --cert: a self-declared certificate counts (or STET_ALLOW_SELF_DECLARED=1); else it denies
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]] [--reserve --agent agent:<id>]
+             [--approved-by person:<email> [--asked-at <ISO time>]]
              [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
                                the call is made for another agent: the mandate's on_behalf decides (deny,
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
@@ -136,7 +139,8 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                this call; the decision stays ask.
                                --reserve: hold the amount against the daily limit and print its reservation id, until
                                act record --reservation <id> of the same call (else up to 24 hours). For an ask that a person allowed
-                               by name, add --approved-by person:<email> (the exit code stays 4).
+                               by name, add --approved-by person:<email> (the exit code stays 4), and --asked-at with the
+                               asked_at of the answer that the person saw.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
                                is revoked, expired, not trusted or its status is unknown. These denies also apply with --observe.
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
@@ -211,7 +215,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   answers sign <answers.json> --by person:<email>|stet|org:<domain> (--key <pem>|- | --sign-cmd <cmd> --pub <pem>) [--cert <cert.json>]
              [--expires YYYY-MM-DD] [--key-id <id>] [--out f]   Sign what no record can show (at most 90 days)
   agent verify <target> --require <rule|file> [--answers f] [--auditors <domain,…>] [--lang de]   A buyer's rule: exit 0 only when it is met
-  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
+  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>][,account=<col>]
              [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
                                against receipts, and the answers from the log as a file for stet answers sign
 ```

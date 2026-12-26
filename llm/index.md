@@ -22,6 +22,7 @@ Read this page, then only the file for your task. The same files are in the npm 
 - [Verify](https://www.vantar.xyz/stet/llm/verify.md): check the certificate, the receipts or the deal of another agent before you rely on them.
 - [Errors](https://www.vantar.xyz/stet/llm/errors.md): each code and message, what it means, the next command, and who may run it. Read it after a denial.
 - [Commands](https://www.vantar.xyz/stet/llm/commands.md): all commands and flags.
+- [Upgrade to 0.28](https://www.vantar.xyz/stet/llm/upgrade-0.28.md): payments that belong together, and the same payment again. Read it when your agent pays.
 - [Upgrade to 0.27](https://www.vantar.xyz/stet/llm/upgrade-0.27.md): pages for agents. Read it when you hide fields in a self-declared certificate.
 - [Upgrade to 0.26](https://www.vantar.xyz/stet/llm/upgrade-0.26.md): the questions, the rules and the answers. Nothing to change.
 - [Upgrade to 0.25](https://www.vantar.xyz/stet/llm/upgrade-0.25.md): what changes for a user of 0.24, and what each person does once.

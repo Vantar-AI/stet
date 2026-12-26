@@ -73,7 +73,7 @@ mandate:
     );
   }
   const gi = join(dir, ".gitignore");
-  if (!existsSync(gi)) writeInside(root, gi, "keys/private.pem\nkeys/hmac.key\nkeys/*.replaced-*\nagent/disclosures.json\nagent/request.json\nagent/mandate.json\nagent.STOP*\n.stet-tmp-*\nspend/\n");
+  if (!existsSync(gi)) writeInside(root, gi, "keys/private.pem\nkeys/hmac.key\nkeys/sum.key\nkeys/*.replaced-*\nagent/disclosures.json\nagent/request.json\nagent/mandate.json\nagent.STOP*\n.stet-tmp-*\nspend/\n");
   return p;
 }
 
@@ -87,4 +87,4 @@ export function ignoreLines(root: string, lines: string[]): void {
 }
 
 /** Never commit the private key, the HMAC secret of a hardware folder or a key that was moved aside. */
-export const ignoreKeys = (root: string): void => ignoreLines(root, ["keys/private.pem", "keys/hmac.key", "keys/*.replaced-*"]);
+export const ignoreKeys = (root: string): void => ignoreLines(root, ["keys/private.pem", "keys/hmac.key", "keys/sum.key", "keys/*.replaced-*"]);

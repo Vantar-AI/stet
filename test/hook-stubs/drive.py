@@ -106,6 +106,7 @@ async def common(kind):
         args = {"amount": "50.00", "currency": "USD"}
         await h.before("issue_refund", args); await h.after("issue_refund", args, result=None, error="timeout")
         h = Hook(kind, f, failed_outcome="error")
+        args = {**args, "order": "A-2"}  # another call: the same one would wait for a person (since 0.28)
         await h.before("issue_refund", args); await h.after("issue_refund", args, result=None, error="timeout")
         out["failed"] = f.short()
         try:
@@ -190,13 +191,13 @@ async def refused(kind):
         return {}
     f = Folder()
     hooks = C.stet_hooks(A, "m.json", stet=CLI, cwd=f.d, matcher="mcp__shop__.*")
-    args = {"amount": "50.00", "currency": "USD"}
+    args = {i: {"amount": "50.00", "currency": "USD", "order": i} for i in ("ran", "refused", "never seen")}
     spend = lambda: [n for n in os.listdir(os.path.join(f.d, ".stet", "spend")) if n.endswith(".json")]
     for i in ("ran", "refused"):
-        await hooks["PreToolUse"][0].hooks[0]({"tool_name": "mcp__shop__issue_refund", "tool_input": args, "tool_use_id": i}, i, None)
-    await hooks["PostToolUse"][0].hooks[0]({"tool_name": "mcp__shop__issue_refund", "tool_input": args, "tool_use_id": "ran", "tool_response": "x"}, "ran", None)
+        await hooks["PreToolUse"][0].hooks[0]({"tool_name": "mcp__shop__issue_refund", "tool_input": args[i], "tool_use_id": i}, i, None)
+    await hooks["PostToolUse"][0].hooks[0]({"tool_name": "mcp__shop__issue_refund", "tool_input": args["ran"], "tool_use_id": "ran", "tool_response": "x"}, "ran", None)
     out = {"before": len(spend())}
-    batch = [{"tool_name": "mcp__shop__issue_refund", "tool_input": args, "tool_use_id": i, "tool_response": "x"} for i in ("ran", "refused", "never seen")]
+    batch = [{"tool_name": "mcp__shop__issue_refund", "tool_input": args[i], "tool_use_id": i, "tool_response": "x"} for i in ("ran", "refused", "never seen")]
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         for m in hooks.get("PostToolBatch", []):
@@ -204,6 +205,26 @@ async def refused(kind):
         out["warnings"] = [str(w.message) for w in seen]
     out["after"], out["receipts"] = len(spend()), [r[2:] for r in f.short()]
     return out
+
+
+async def together(kind):
+    """Since 0.28: the hook gives the arguments to the check, so the same payment again and a payment in parts wait."""
+    f = Folder()
+    with open(os.path.join(f.d, "m.json")) as g:
+        m = json.load(g)
+    m["limits"][0].update({"approval_over": "80.00", "approval_sum_by": ["account"]})
+    f.write("m2.json", m)
+    h = Hook(kind, f, mandate="m2.json")
+    out = []
+    for args, error in (({"account": "K1", "order": "\u00fc-1"}, "timeout"), ({"account": "K1", "order": "\u00fc-1"}, None),
+                        ({"account": "K2", "order": "1"}, None), ({"account": "K2", "order": "2"}, None)):
+        args = {"amount": "50.00", "currency": "USD", **args}
+        runs, why = await h.before("issue_refund", args)
+        if runs:
+            await h.after("issue_refund", args, result=None if error else "x", error=error)
+        out.append([runs, why])
+    return {"calls": out, "sums": ["account" in r.get("sum_keys", {}) for r in f.receipts() if r["outcome"] != "blocked"],
+            "left": [n for n in os.listdir(os.path.join(f.d, ".stet", "spend")) if n.endswith(".json")]}
 
 
 async def timeout(kind):
@@ -269,7 +290,7 @@ async def signing_error(kind):
 
 async def main():
     kinds = sys.argv[3].split(",")
-    print(json.dumps({k: {"common": await common(k), "signing_error": await signing_error(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k)} for k in kinds}))
+    print(json.dumps({k: {"common": await common(k), "signing_error": await signing_error(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k), "together": await together(k)} for k in kinds}))
 
 
 asyncio.run(main())

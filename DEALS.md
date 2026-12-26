@@ -151,7 +151,7 @@ Both agree when the other party accepts this very cancel (`cancel_sha256`), or s
 | `certificate_dates` | v1: a certificate was good when its party signed, but not on the day of the offer or not on the day when the deal was complete |
 | `unsigned_field` | v1: the file has a field that nobody signed |
 
-`stet deal offer` and `stet deal accept` have the same list for what they could not check before the signature. There it also has `own_certificate_status`, `mandate_end`, `offer` (no certificate of the first party) and `limit_hidden`: this agent's certificate hides fields, so others see that the deal is inside its mandate only when it shows them (`stet agent present --reveal`).
+`stet deal offer` and `stet deal accept` have the same list for what they could not check before the signature. There it also has `own_certificate_status`, `mandate_end`, `daily_sum` (since 0.28: the mandate adds up calls with `approval_sum_by` or allows a call once with `once_by`, and a deal file does not show the other calls), `offer` (no certificate of the first party) and `limit_hidden`: this agent's certificate hides fields, so others see that the deal is inside its mandate only when it shows them (`stet agent present --reveal`).
 
 `--strict` (MCP: `strict: true`) fails for each of them: use it when a program decides. A deal file never shows a daily total, the real time, or a cancel that nobody gave you. A file with a key twice is refused.
 

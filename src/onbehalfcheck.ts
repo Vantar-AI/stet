@@ -1,7 +1,7 @@
 // The on-behalf check (RECEIPTS.md, "On behalf of another agent", since 0.15), shared by stet act check and
 // stet gateway. Runs after the caller's own mandate decision and can only make it stricter.
 // SECURITY CODE: fail closed. Every unknown state (no policy, no certificate, bad signature, used nonce) denies.
-import { decide, todaySpend, withNote, type DaySums, type Decision, type MandateDoc, summaryAsMandate } from "./act";
+import { decide, todaySpend, withNote, type DaySums, type Decision, type MandateDoc, summaryAsMandate, sumKeys } from "./act";
 import { AGENT_ID_RE, type AgentCert } from "./agentcert";
 import { stetDir } from "./config";
 import { certStatus, type CertStatusOptions } from "./killswitch";
@@ -41,6 +41,8 @@ export interface OnBehalfResult {
   requester_cert?: { serial?: string; level?: string; why: string };
   /** Since 0.24, mode both: the requester's mandate, for reserveSpend. Not for output. */
   requester_mandate?: MandateDoc;
+  /** Since 0.28, mode both: for the arguments that the requester's mandate adds up (approval_sum_by) or allows once (once_by). For the receipt. */
+  sum_keys?: Record<string, string>;
   /** Since 0.24: how to recover a status cache, for the person who runs the folder. For the log, never for the agent. */
   operator_hint?: string;
 }
@@ -108,6 +110,7 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
   }
   code = "requester_not_allowed";
   let peer: MandateDoc | undefined;
+  let peerKeys: Record<string, string> | undefined;
   if (both) {
     const sum = cert!.mandate?.summary;
     if (!sum || !Array.isArray(sum.actions)) return deny("the requester's certificate has no stet-mandate summary: its mandate cannot be checked", { mode, requester_cert: certInfo });
@@ -119,9 +122,11 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     } catch (e) {
       return deny(`the requester's mandate cannot be read: ${(e as Error).message}`, { mode, requester_cert: certInfo });
     }
-    const { spent, cut, note } = todaySpend(root, doc, i, i.requester, i.sums);
+    const sum_keys = sumKeys(root, [doc], i);
+    const { spent, sums, once, cut, note } = todaySpend(root, doc, { action: i.action, amount: i.amount, currency: i.currency, sum_keys, args_sha256: i.args_sha256 }, i.requester, i.sums);
+    peerKeys = sum_keys;
     // The requester's argument rules apply to the same arguments (no arguments: an action with rules denies).
-    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs }, today(), spent, true), note);
+    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs, sums, once }, today(), spent, true), note);
     peer = doc;
     // The requester's threshold and limits need an amount. This agent's tool_map says nothing to the requester, so a
     // money-like argument that nobody read as the amount is a deny here, also for a mapped tool.
@@ -134,5 +139,5 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     if (d.decision === "ask") return deny(`the requester's mandate needs a person's approval (${d.why}): the requester must get it and make the call itself`, { mode, requester_cert: certInfo });
   }
   const why = both ? `allowed by this agent's mandate and by the mandate of ${i.requester}` : `on behalf of ${i.requester}, checked against this agent's own mandate`;
-  return { ok: true, why: `${why}${signed ? " (signed request)" : " (the requester is only claimed: no signed request)"}`, mode, signed, ...(nonce ? { nonce } : {}), ...(certInfo ? { requester_cert: certInfo } : {}), ...(peer ? { requester_mandate: peer } : {}) };
+  return { ok: true, why: `${why}${signed ? " (signed request)" : " (the requester is only claimed: no signed request)"}`, mode, signed, ...(nonce ? { nonce } : {}), ...(certInfo ? { requester_cert: certInfo } : {}), ...(peer ? { requester_mandate: peer } : {}), ...(peerKeys ? { sum_keys: peerKeys } : {}) };
 }

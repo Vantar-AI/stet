@@ -243,7 +243,7 @@ type Refusal = Extract<SubsetResult, { path: string }>;
 
 interface NormGrant {
   actions: string[];
-  limits: Map<string, MandateLimit>;
+  limits: Map<string, MandateLimit[]>; // one per currency
   approval?: { amount: string; currency: string };
   rules: ArgRules;
 }
@@ -251,7 +251,7 @@ interface NormGrant {
 /**
  * Read one side for the comparison. The child is read with the strict grant rules. The parent may be a root mandate
  * summary of a certificate issued before 0.24, so its limits are read with the looser summary rules (a currency that
- * is any string, a limit without a maximum); a parent with two limits for one action, a bad amount, a bad rule or
+ * is any string, a limit without a maximum); a parent with two limits for one action and currency, a bad amount, a bad rule or
  * an unknown field is not decided.
  */
 function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
@@ -276,8 +276,8 @@ function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
   } catch (e) {
     return (e as Error).message;
   }
-  const limits = new Map<string, MandateLimit>();
-  for (const l of g.limits ?? []) limits.set(l.action, l);
+  const limits = new Map<string, MandateLimit[]>();
+  for (const l of g.limits ?? []) limits.set(l.action, [...(limits.get(l.action) ?? []), l]);
   return { actions: g.actions, limits, approval: g.human_approval_over !== undefined ? parseApproval(g.human_approval_over) : undefined, rules: rules ?? new Map() };
 }
 
@@ -354,18 +354,27 @@ function subsetInner(c: NormGrant, p: NormGrant): Refusal | undefined {
   const widened = (path: string, why: string): Refusal => ({ result: "widened", path, why });
   for (const a of c.actions) if (!p.actions.includes(a)) return widened("actions", `${JSON.stringify(a)} is not in the parent's actions`);
   for (const a of c.actions) {
-    const pl = p.limits.get(a);
-    if (!pl) continue;
-    const cl = c.limits.get(a);
+    const pls = p.limits.get(a);
+    const cls = c.limits.get(a) ?? [];
     const at = `limits[${a}]`;
-    if (!cl) return widened(at, "the parent has a limit for this action, the child has none (no limit means no ceiling)");
-    if (cl.currency !== pl.currency) return widened(`${at}.currency`, `${cl.currency} is not the parent's ${pl.currency}`);
-    for (const k of ["max_per_action", "max_per_day"] as const) {
-      const pv = pl[k];
-      if (pv === undefined) continue;
-      const cv = cl[k];
-      if (cv === undefined) return widened(`${at}.${k}`, "the parent sets it, the child does not");
-      if (compareDecimal(cv, pv) > 0) return widened(`${at}.${k}`, `${cv} is over the parent's ${pv}`);
+    if (pls && !cls.length) return widened(at, "the parent has a limit for this action, the child has none (no limit means no ceiling)");
+    // Each currency of the child must be one of the parent. A currency that only the parent has is one that the child denies.
+    for (const cl of cls) {
+      const pl = pls?.find((x) => x.currency === cl.currency);
+      if (pls && !pl) return widened(`${at}.currency`, `${cl.currency} is not the parent's ${pls.map((x) => x.currency).join(" or ")}`);
+      // approval_over gives a currency its own amount: without it, an amount in another currency than human_approval_over always asks.
+      if (cl.approval_over !== undefined && pl?.approval_over === undefined && p.approval && p.approval.currency !== cl.currency) return widened(`${at}.approval_over`, `the parent asks a person for every amount in ${cl.currency}`);
+      if (!pl) continue;
+      for (const k of ["max_per_action", "max_per_day", "approval_over"] as const) {
+        const pv = pl[k];
+        if (pv === undefined) continue;
+        const cv = cl[k];
+        if (cv === undefined) return widened(`${at}.${k}`, "the parent sets it, the child does not");
+        if (compareDecimal(cv, pv) > 0) return widened(`${at}.${k}`, `${cv} is over the parent's ${pv}`);
+      }
+      for (const name of pl.approval_sum_by ?? []) if (!cl.approval_sum_by?.includes(name)) return widened(`${at}.approval_sum_by`, `the parent adds up by ${JSON.stringify(name)}, the child does not`);
+      // The same names. One more makes more calls new ones, and with one less a call that does not have it is no longer denied.
+      if (pl.once_by && JSON.stringify([...pl.once_by].sort()) !== JSON.stringify([...(cl.once_by ?? [])].sort())) return widened(`${at}.once_by`, `the parent allows the same ${pl.once_by.join(" and ")} once, the child ${cl.once_by ? `compares ${cl.once_by.join(" and ")}` : "does not"}`);
     }
   }
   if (p.approval) {
@@ -483,11 +492,14 @@ export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput,
     for (let i = 1; i < all.length; i++) if (RANK[all[i]!.decision] > RANK[all[worst]!.decision]) worst = i;
     const w = all[worst]!;
     const layer = worst === 0 ? ("root" as const) : worst;
-    const { code: _code, ...rootResult } = rootDecided;
+    const { code: _code, signed_after: _after, ...rootResult } = rootDecided;
+    // An approval must know of the last earlier call that any layer found (once_by).
+    const known = all.filter((d) => d.signed_after !== undefined).sort((x, y) => Date.parse(y.signed_after!) - Date.parse(x.signed_after!))[0];
     return {
       ...rootResult, // args_checked and args_rules_sha256 are the root mandate's, as on every act receipt
       decision: w.decision,
-      why: worst === 0 ? w.why : `link ${worst}: ${w.why}`,
+      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}`,
+      ...(known ? { signed_after: known.signed_after } : {}),
       layer,
       decisions,
       ...(all.some((d) => d.code === "internal_error") ? { code: "internal_error" as const } : w.decision === "deny" ? { code: worst === 0 ? ("mandate_deny" as const) : ("delegation_denied" as const) } : {}),

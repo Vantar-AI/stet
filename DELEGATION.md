@@ -192,8 +192,11 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 |---|---|---|
 | `actions` | every child action is in the parent's list (exact string) | an action the parent lacks |
 | `limits`, entry | the parent has a limit for an action the child takes: the child has one too | no child limit (no limit means no ceiling) |
-| `limits[].currency` | equal to the parent's | another currency |
+| `limits[].currency` | the parent has a limit for the action in this currency (since 0.28 there can be several; a currency that only the parent has is one that the child denies) | a currency the parent does not have |
 | `limits[].max_per_action`, `max_per_day` | the parent has it: the child has it, and it is not higher (exact decimal compare) | missing or higher |
+| `limits[].approval_over` (0.28) | the parent has it: the child has it, and it is not higher. The parent has none, but a `human_approval_over` in another currency (then every amount in this currency asks): the child has none | missing, higher, or new in a currency where the parent always asks |
+| `limits[].approval_sum_by` (0.28) | every name of the parent is in the child's list | a name that is left out |
+| `limits[].once_by` (0.28) | the parent has it: the child has it with the same names | missing, or other names |
 | `human_approval_over` | the parent has it: the child has it, same currency, not higher | missing, higher, another currency |
 | `arg_rules`, action | the parent has rules for the action: the child has rules | no child rules |
 | `arg_rules`, argument names | the child's rules name exactly the parent's arguments: no new one, and none left out, also not an `optional` one | a new argument; an argument left out. Reason for the optional case: an enforcement point may let an argument without a rule pass (`tool_map` `allowed_args`, amount arguments), and then a child without the rule does not check a value the parent checks |
@@ -208,7 +211,7 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | two kinds that do not match | not decided | `undecidable` (for example a `url_host` child under an `email_domain` parent) |
 | a rule kind the code does not know | not decided | `undecidable` |
 
-Both sides are read by the same parsers and normalisers that enforce a mandate (`parseArgRules`, `limitsProblems`, `compareDecimal`). The parent of link 1 is the root's mandate summary; a summary that this check cannot read (two limits for one action, a bad amount, an unknown field) is `undecidable`.
+Both sides are read by the same parsers and normalisers that enforce a mandate (`parseArgRules`, `limitsProblems`, `compareDecimal`). The parent of link 1 is the root's mandate summary; a summary that this check cannot read (two limits for one action and currency, a bad amount, an unknown field) is `undecidable`.
 
 The time window and `expires` are not part of the grant: the window rules above cover them.
 

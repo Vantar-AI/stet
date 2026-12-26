@@ -60,6 +60,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. Exception (0.24): a receipt with `drill` is written by `stet agent drill` with the gateway key in its own process; no gateway process checked it. |
 | `args_checked` | no | (0.15) The names of the mandate's argument rules for this action that passed, sorted. Only when the mandate has `arg_rules` for the action. See [Argument rules](#argument-rules-since-015). |
 | `args_rules_sha256` | with `args_checked` | (0.15) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
+| `sum_keys` | no | (0.28) For each argument that `approval_sum_by` names for this action: `hmac-sha256:<64 hex>` of its value. For `once_by` one more, with all names as a JSON list as its name. See [Sums for approvals](#sums-for-approvals-since-028) and [Pay once](#pay-once-since-028). |
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 | `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
@@ -71,11 +72,11 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 
 1. The mandate has expired (`expires` before today): `deny`.
 2. The action is not in `actions`: `deny`.
-3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`. A mandate has one limit per action (since 0.24 a second one is refused at load; before, the first one counted).
+3. A limit for the action exists and the currency differs, or the amount is over `max_per_action`: `deny`. A mandate has one limit per action and currency (since 0.28; from 0.24 to 0.27 one per action, and a second one is refused at load; before, the first one counted). The amount is compared with the limit of its currency. An amount in a currency that no limit of the action names is denied.
 4. Today's `act` receipts for the action with outcome `ok` or `unknown`, plus this amount, are over `max_per_day`: `deny`. `unknown` (since 0.13) counts because the call may have run. `error` and `blocked` do not count, as before 0.13.
 5. (0.15) The mandate has `arg_rules` for the action: the call's arguments are checked ([Argument rules](#argument-rules-since-015)). No arguments, or a failed rule with `on_fail: "deny"`: `deny`. A failed rule with `on_fail: "ask"`: `ask`.
-6. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. A value that does not parse is refused when the mandate is loaded (since 0.24; before, every call got `deny`).
-7. Else `allow`.
+6. `human_approval_over` (`"<amount> <currency>"`): an amount over it, in another currency, or without a currency gives `ask`. (0.28) `approval_over` in the limit is the same for the currency of that limit: when both name a currency the smaller amount counts, and an amount in the currency of a limit with `approval_over` does not ask only because `human_approval_over` has another currency. With `approval_sum_by`, see [Sums for approvals](#sums-for-approvals-since-028). A value that does not parse is refused when the mandate is loaded (since 0.24; before, every call got `deny`).
+7. Else `allow`. (0.28) An `allow` for an amount over 0 becomes `ask` when the same call is still open: see [The same call again](#the-same-call-again-since-028).
 
 Since 0.24 `stet act check` also denies, as `stet gateway` does: a mandate whose `agent` is not `--agent`, and with `--cert` (or `STET_CERT`) a mandate that is not the one of the certificate (`mandate.sha256`). After a change of the mandate file, get the certificate issued (or self-declare) again.
 
@@ -87,7 +88,7 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 |---|---|
 | `bad_act` | No `action`, an unknown `outcome` or `decision`, or an amount that is not a decimal with a currency |
 | `action_outside_mandate` | The action is not in `actions` |
-| `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency; `allow` when `human_approval_over` cannot be read (0.24). When the mandate lists `approvers` (0.13): `ask` without a valid `approval` |
+| `unapproved` | `decision: deny`; `ask` without `approved_by`; `allow` for an amount over `human_approval_over` or in another currency; `allow` when `human_approval_over` cannot be read (0.24); (0.28) `allow` over the `approval_over` of the limit, or when the day's `allow` calls with the same `sum_keys` value are together over it, or for a second call with the same `once_by` values. When the mandate lists `approvers` (0.13): `ask` without a valid `approval` |
 | `approval_bad` | (0.13) The `approval` does not verify: see [Signed approvals](#signed-approvals-since-013) |
 | `approval_reused` | (0.13) An earlier receipt carries an approval with the same `nonce` |
 | `bad_ts` | (0.24) `ts` is not an ISO time in UTC (every kind of receipt). `stet receipts verify` checks signatures and chain, so it only warns about such a receipt (exit 1 with `--strict`). An approved call right after such a receipt is `bad_act`: its order cannot be checked, and `stet act record` does not count the approval |
@@ -96,21 +97,101 @@ An action that moves money under a limit needs `--amount` and `--currency`; with
 | `bad_act` (0.13) | also: `started_at` is not an ISO time in UTC, is after `ts`, or is more than 24 hours before `ts` (a call may run at most 24 hours; since 0.24 `stet act record` and the gateway leave such a start time out, with a warning, because the clock was changed during the call: the receipt is not lost). For a receipt with an `approval`: `started_at` is before the `ts` of the previous receipt in the chain ("approved call started before the previous receipt"), so an approval cannot be used after its expiry by back-dating the start. `stet act record` still writes that receipt, does not count the approval, and exits 1 (`written: true`). Record approved calls in start order, or run approved calls one at a time. Receipts without an approval have no order rule: parallel calls may overlap. |
 | `mandate_hidden` | (0.13) The certificate hides fields that were not disclosed: the receipts cannot be checked against the full mandate ([AGENT-CERT.md](AGENT-CERT.md#hidden-fields-since-011)) |
 | `over_limit` | An action in `amount_actions` (0.24) without an amount. Under a limit: no amount, another currency, over `max_per_action`, or the day's `ok` and `unknown` amounts over `max_per_day` (`error` does not count) |
-| `args_unchecked` | (0.15) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or a rule name is missing from `args_checked` and the decision is `allow` or the rule is `on_fail: "deny"` |
+| `args_unchecked` | (0.15) The certificate's mandate has `arg_rules` for the action, and the receipt has no `args_checked`; or a rule name is missing from `args_checked` and the decision is `allow` or the rule is `on_fail: "deny"`; (0.28) an `allow` under a limit with `approval_sum_by` whose receipt has no `sum_keys` value for one of the names, and a call that ran under a limit with `once_by` whose receipt has none for it |
 | `args_rules_mismatch` | (0.15) `args_rules_sha256` is not the hash of the certificate's `arg_rules` for the action, or the receipt names rules for an action that has none |
 | `on_behalf_denied` | (0.15) The call ran for another agent (`on_behalf_of`), but the mandate summary has no `on_behalf`, or its mode for the action is `deny` |
-| `requester_not_allowed` | (0.15) Mode `both`: the requester's certificate (`stet agent verify --for-cert`) was not given or not usable, or its mandate summary does not allow the action and amount |
-| `requester_unsigned` | (0.15) `on_behalf_requires_signature` and no `on_behalf_request`; or the request does not verify with the receipt key of the requester's certificate (or that certificate was not given); or an earlier receipt carries a request with the same `nonce` |
+| `requester_not_allowed` | (0.15) Mode `both`: the requester's certificate (`stet agent verify --for-cert`) was given and is not usable, or its mandate summary does not allow the action and amount (before 0.28 also: the certificate was not given) |
+| `requester_cert_missing` | (0.28) The call needs the requester's certificate, and none was given for this agent. Nothing says that the call was wrong: nobody could check it. A signed request that is for another call, agent, amount or time is still `requester_unsigned`: that needs no certificate. When every problem of the log is this one, the reason of the certificate is `receipts_unchecked`, not `bad_receipts`. The result is still not valid, exit 1 |
+| `requester_unsigned` | (0.15) `on_behalf_requires_signature` and no `on_behalf_request`; or the request does not verify with the receipt key of the requester's certificate (since 0.28 a certificate that was not given is `requester_cert_missing`); or an earlier receipt carries a request with the same `nonce` |
 | `requester_status_unknown` | (0.15) The receipt carries a signed request, or (since 0.24) ran under both mandates, and no valid revocation list was available to check the requester's certificate. Since 0.24 a list that is more than 24 hours overdue, and a registry log that differs from the one seen before, are not valid here either, and the issuance log is needed too (`--log <file>` with `--offline`) |
 
-Each one is a receipt problem, so the result is `bad_receipts`. A "day" is a UTC day (`ts` date).
+Each one is a receipt problem, so the result is `bad_receipts` (or `receipts_unchecked`, see `requester_cert_missing`). A "day" is a UTC day (`ts` date).
+
+### Sums for approvals (since 0.28)
+
+`human_approval_over` looks at one call. An agent that pays one invoice of 4,000 in five parts of 800 stays under an amount of 1,000 each time. A limit can add such calls up:
+
+```json
+{ "action": "payout", "currency": "EUR", "max_per_action": "5000.00", "max_per_day": "20000.00",
+  "approval_over": "1000.00", "approval_sum_by": ["iban"] }
+```
+
+- `approval_over`: over this amount, in the currency of the limit, a person must approve. It works alone too.
+- `approval_sum_by`: 1 to 8 names of arguments at the top level of the call. For each name Stet adds up today's calls (UTC day) of this action and currency with decision `allow`, outcome `ok` or `unknown`, and the same value, plus the calls that hold a reserved amount now, plus this call. One sum over `approval_over`: `ask`.
+- **A call that a person approved does not count in the sum.** A person saw it. It counts for `max_per_day` as before. In mode `both` it does count in the sum of the requester: the person was not one of the requester's.
+- When `human_approval_over` has the same currency and is smaller, the sums are compared with that smaller amount.
+- **Values.** Upper and lower case, spaces and signs make no difference: `DE89 3704…` and `de893704…` are one account. The value must be a text or a number. A call that does not have the argument, or has a list, an object or an empty text there, is denied: Stet cannot add it up.
+- **In the log.** The receipt has `sum_keys`, for example `{"iban": "hmac-sha256:…"}`: a keyed hash (HMAC-SHA-256) with the secret `.stet/keys/sum.key` of the folder. A reader sees which calls belong together, not the account. When this file is lost, a new one is made, and the calls of that day before it no longer fit: do not delete it during a day. With it and the receipts somebody can guess account numbers and check the guess: keep it secret like `private.pem` (`.stet/.gitignore` names it).
+- **A receipt without the value** (written without `--args` and without `--reservation`, or by an older Stet) counts in every sum of its action and currency on that day.
+- `stet act check` and `stet act record` need the arguments (`--args`, `--args-file`). `stet agent verify --receipts` adds up the same way from `sum_keys`: over the amount is `unapproved`, a missing value is `args_unchecked`.
+- The sum is read again under the lock of the log when the call is reserved, so two processes on one folder cannot both take the last amount.
+
+Test vectors: `test/vectors/receipts/sums` (`split.jsonl` has the problem `unapproved`).
+
+What it does not find: parts that name another account, parts on two UTC days, parts in two folders (servers with a log each), and parts with another action. Choose arguments that the agent cannot change without a result: the account that gets the money, not a free text such as a reference. The name in the mandate is the name of the argument of the tool; when `tool_map` has `arg_names` for the tool, it is the name that `arg_rules` use (the left side). The text is compared as a whole: `IBAN DE89…` is another account than `DE89…`, so take an argument that holds only the account.
+
+Stet 0.27 and before refuse a mandate file with these fields (unknown field), so no older gateway runs without the sum. A certificate with them is read by 0.24 to 0.27 with a warning when it was issued before 2027-02-01, and as `bad_format` when it was issued later: update the verifiers first.
+
+### The same call again (since 0.28)
+
+A payment service pays, and dies before it answers. The receipt says `unknown`. An agent that tries again pays twice. So a call with an amount over 0 that would be allowed is `ask` when, in the last 24 hours (also over midnight UTC), a call with the same action and the same `args_sha256` went out
+
+- whose receipt has outcome `unknown`; or
+- that has a file in `.stet/spend/` and no receipt: it still runs, its process died, or its receipt could not be written.
+
+A person looks into the payment system and then approves the call, or does not. An approved call runs. An approval counts only when the person signed it after the first call went wrong: one from before was given by a person who could not know. An `ok` of a call that began after the open one closes the question. A second try that ends with `error` closes nothing: the first call may still have worked.
+
+- When the first call still runs, its result ends the wait by itself. Two equal payments at the same moment need a person for the second one.
+- The caller must give the arguments or their hash (`--args-file`, `--args`, `--args-sha256`). `stet act check --reserve` warns when it has neither. The gateway and the hooks in `examples/` give them; update your copy of the hook files.
+- The hash is of the text as given. The gateway and the hooks write the arguments in a fixed order first. A program of your own that calls `stet act check` must do the same (sorted keys, no spaces): `{"a":1,"b":2}` and `{"b":2,"a":1}` are two calls.
+- The files in `.stet/spend/` exist only for an action with `max_per_day`, `approval_sum_by` or `once_by`. Without them, a gateway that dies during a call leaves no trace, and the same call is not held. An upstream that dies leaves the receipt `unknown` in every case.
+- A call with other arguments is another call: a new reference or another amount is not found here (`approval_sum_by` adds those up, `once_by` compares the arguments that you name).
+- A call without an amount, for example a search, is not held.
+- An `ok` closes the question here, so an equal payment after it runs. [Pay once](#pay-once-since-028) stops that one.
+- A service that takes an idempotency key makes a second try safe. Stet cannot see that, and asks too.
+- Without `approvers` in the mandate nobody can approve in the gateway, so the call stays stopped for 24 hours. A person can make the payment outside the agent.
+- `stet agent verify` does not report such a call: the log shows both receipts, and the audit report lists every `unknown`.
+
+### Pay once (since 0.28)
+
+Two copies of an agent take the same invoice, or an agent forgets that it paid. The second payment has an `ok` before it, so nothing above stops it. A limit can say which arguments together name one payment:
+
+```json
+{ "action": "payout", "currency": "EUR", "max_per_action": "5000.00", "max_per_day": "20000.00",
+  "once_by": ["iban", "invoice"] }
+```
+
+- `once_by`: 1 to 8 names of arguments at the top level of the call. **All values together** name the payment: two suppliers can have an invoice number 17. (`approval_sum_by` is different: there each name has a sum of its own.)
+- A call is `ask` when a call of this action with the same values ran before (outcome `ok` or `unknown`), or still has no result. The amount, the currency and all other arguments make no difference. A currency without `once_by` in its limit is not compared.
+- It looks at the whole log of the folder, not at one day. Outcome `error` and `blocked` do not count: the payment can be made again.
+- An approval counts only when the person signed it after the earlier call (whole seconds). An approved second payment runs once, and the next one asks again. A name in `--approved-by` has no time: see [Approvals by name](#approvals-by-name-since-028). In mode `both` a second call for one requester is denied when the requester's mandate has the rule: its own person decides, and the requester makes the call itself.
+- The values are compared as for `approval_sum_by`: upper and lower case, spaces and signs make no difference, so `INV-12-3` and `INV-1-23` are the same, and a person is asked. A call without one of the values (or with a list, an object or an empty text) is denied.
+- The receipt has one keyed hash for all values: `sum_keys` with the name `["iban","invoice"]` (the names sorted, as JSON). An argument name in a mandate cannot start with `[`.
+- **A receipt that does not say its values.** `stet act record` takes them from the reservation (`--reservation`), or from `--args-file` with `--mandate` (that gives the values for this agent's own mandate; for the rule of a requester in mode `both` use `--reservation`). When it knows the mandate and has no values, it warns. In every case, for 24 hours each other call of this action (same currency) is `ask` (in mode `both`: denied, when the requester has the rule): it can be the same payment. A repair receipt (`--tool repair:<id>`) ends that when it says the values itself. So when you start with this rule, and the log has payments of the last 24 hours from before, each payment asks a person until then.
+- **A process that died.** The file of its call in `.stet/spend/` stays, also after 24 hours, and the same payment is `ask`. A person looks if it was paid. When it was not, the person deletes the file. A file there that Stet cannot read also stays, and each payment under such a rule asks until a person deletes it.
+- The log is read again under its lock before the call goes out. Many copies behind one gateway that send one invoice at the same moment make one payment.
+- `stet agent verify --receipts`: a second `allow` for the same values, or a second call with a signed approval from before the first one began, is `unapproved` (in the order in which the calls began: `started_at`, which is not earlier than the reservation when the call is recorded with `--reservation`; without `started_at`, the time of the receipt). So record the approved calls of one payment in the order in which they began: else verify can name the wrong one. A receipt without the values is `args_unchecked`.
+
+Test vectors: `test/vectors/receipts/once` (`twice.jsonl` has the problem `unapproved`).
+
+What it does not find:
+
+- another invoice number for the same invoice (`INV-1b`), and a payment in another folder;
+- a payment whose receipt is not in this folder any more. Do not move old receipt files away while the rule must know them. When `sum.key` is lost, or when the names in `once_by` change, only calls with exactly the same arguments are found among the older ones;
+- a payment whose receipt does not say its values (above), when it is older than 24 hours;
+- other digits for the same number: `7`, `07`, `7.0` and digits of another script are different values;
+- a monthly payment with the same reference is a second payment here. Choose arguments that are new for each payment.
+
+### Approvals by name (since 0.28)
+
+Without `approvers` in the mandate, a program can ask a person and then run `stet act check --reserve --approved-by person:<email>`. That name does not say what the person knew. Two programs can ask two people about one payment, and both say yes. So when the check finds an earlier call for the same thing ([The same call again](#the-same-call-again-since-028), [Pay once](#pay-once-since-028)), the name counts only with `--asked-at`: the `asked_at` of the answer (`"decision": "ask"`) that the person saw. Without it, or when the earlier call came after the question, the answer is `deny` and says to ask again. The time is a claim of the program, as the name is. A signed approval has its own time. The hooks in `examples/` give `--asked-at`: update your copy.
 
 ### Reserved amounts (since 0.24)
 
-A call under a daily limit (`max_per_day`) is written down before it goes out: one file `.stet/spend/<UTC date>.<uuid>.json` with agent, action, amount, currency, start time (and `on_behalf_of`). The sum is read, compared and reserved under the lock of the receipt log, so two processes on one folder cannot both take the last amount. When the call's receipt is in the log, the file is removed. `stet gateway` does this itself. A hook uses `stet act check --reserve --agent <id>` (the JSON has `reservation`) and `stet act record --reservation <id>`, also for a call that was blocked or failed. For an ask that a person allowed by name only, run the check again with `--reserve --approved-by person:<email>`.
+A call under a daily limit (`max_per_day`) is written down before it goes out: one file `.stet/spend/<UTC date>.<uuid>.json` with agent, action, amount, currency, start time (and `on_behalf_of`; since 0.28 also `args_sha256`, `sum_keys`, and `approved` when a person approved the call). The sum is read, compared and reserved under the lock of the receipt log, so two processes on one folder cannot both take the last amount. When the call's receipt is in the log, the file is removed. `stet gateway` does this itself. A hook uses `stet act check --reserve --agent <id>` (the JSON has `reservation`) and `stet act record --reservation <id>`, also for a call that was blocked or failed. For an ask that a person allowed by name only, run the check again with `--reserve --approved-by person:<email>`.
 
-- A file that stays (crash, a receipt that could not be written) counts like outcome `unknown`: all day, until midnight UTC. When the call may still run after midnight, its receipt gets the date of the new day, so the file counts on that day too, until 24 hours after the start of the call. A file of `stet gateway` names its process (`pid`, and `host`: the host name, on Linux with the boot id and the pid namespace, because two containers can share a host name and a folder): when that process is gone on the same computer, no receipt will come, and the file counts for its own day only. After that the file has no effect, and the next call removes it.
-- `stet act record --reservation <id>` removes the file only when agent, action, amount, currency and `--for` are those of the reservation. Else the receipt is written, the file stays, and the exit code is 1. For an id that has no file (recorded already, or wrong) there is a warning.
+- A file that stays (crash, a receipt that could not be written) counts like outcome `unknown`: all day, until midnight UTC. When the call may still run after midnight, its receipt gets the date of the new day, so the file counts on that day too, until 24 hours after the start of the call. A file of `stet gateway` names its process (`pid`, and `host`: the host name, on Linux with the boot id and the pid namespace, because two containers can share a host name and a folder): when that process is gone on the same computer, no receipt will come, and the file counts for its own day only. After that the file has no effect, and the next call removes it (since 0.28 not a file of a call under `once_by`: it stays until a person deletes it).
+- `stet act record --reservation <id>` removes the file only when agent, action, amount, currency and `--for` (since 0.28 also the hash of the arguments, when both have it) are those of the reservation. Else the receipt is written, the file stays, and the exit code is 1. For an id that has no file (recorded already, or wrong) there is a warning.
 - With a daily limit, a receipt of today with outcome `ok` or `unknown` that has no amount for the limited action, or has the action `unknown_action`, makes the sum of the day unusable: every call with a daily limit is denied until midnight UTC. The denial names the receipt and prints the command. A person looks what that call did and runs `stet act record` for it again with its action, its amount (0 when no money moved), the same `--for`, and `--tool repair:<id of the odd receipt>`: then the sum counts again. One such receipt repairs one odd receipt. The odd receipt stays in the log; only the tool name links the two: `stet agent verify` counts both as calls and does not say that one repairs the other. When a value of the odd receipt is not safe to paste, the denial prints no command. No mandate can list an action with the name `unknown_action`. A receipt with decision `deny` does not block: that call ran in observe mode, and an operator can go from observe to enforce on the same day. The amounts of such calls count, a call without an amount does not: start to enforce after midnight UTC when that matters.
 - A denial that such a file causes names the file. A person who knows that the call did not happen can delete it. An agent must not.
 - The files are not signed. Who can write the folder can add one: that only blocks, and a file that is not a reservation of Stet blocks each call with a daily limit, with its name in the denial. Who can delete one can lower the sum of open calls, as with the log itself.

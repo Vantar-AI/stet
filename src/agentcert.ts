@@ -73,6 +73,9 @@ export interface MandateLimit {
   max_per_action?: string;
   max_per_day?: string;
   currency: string;
+  approval_over?: string; // since 0.28: over this amount (in `currency`) a person must approve a call of this action
+  approval_sum_by?: string[]; // since 0.28: argument names; today's calls with the same value count together for approval_over
+  once_by?: string[]; // since 0.28: argument names; a second call with the same values of all of them waits for a person
 }
 
 export interface MandateSummary {
@@ -1136,6 +1139,7 @@ export type Reason =
   | "not_in_log"
   | "domain_mismatch"
   | "bad_receipts"
+  | "receipts_unchecked" // since 0.28: no receipt breaks a rule, but the certificate of an agent that asked for a call was not given
   | "cert_mismatch" // since 0.24: a lookup by serial, agent id, URL or domain list gave another certificate
   | "status_unchecked"
   | "status_rollback" // since 0.24: the registry log differs from the one this machine saw before
@@ -1608,7 +1612,9 @@ export function verifyCert(cert: AgentCert, o: VerifyOptions): CertCheck {
       }
       facts.accepted.set(sha(line), signer);
     }
-    if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
+    const noPeer = receipts.problems.filter((x) => x.problem === "requester_cert_missing").length;
+    if (noPeer && noPeer === receipts.problems.length) add("receipts_unchecked", `${noPeer} receipt${noPeer === 1 ? "" : "s"} for another agent not checked: give its certificate (--for-cert)`);
+    else if (!receipts.ok) add("bad_receipts", `${receipts.problems.length} receipt problems`);
     warnings.push(...(receipts.warnings ?? []));
     // The gateway does not know the agent's build: its receipts without build fields are left out of the build check.
     const forBuild = o.receipts.filter((line) => {

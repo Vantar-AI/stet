@@ -8,7 +8,7 @@ import type { AgentVerifyOptions } from "./agentverify";
 import { approvalProblems, type Approval } from "./approval";
 import { AMOUNT_RE } from "./bounds";
 import type { DealPass } from "./dealgate";
-import { applyDisclosures, isPresentation, type Presentation } from "./disclose";
+import { applyDisclosures, isPresentation, unwrapCertificate, type Presentation } from "./disclose";
 import { KEY_STILL_GOOD, type IssuerDoc } from "./issuer";
 import { trustRoots } from "./trust";
 import { canonical, keyFingerprint, samePublicKey, sha, signWith, verifyWith } from "./keys";
@@ -84,7 +84,7 @@ export type DealReason =
   | "bad_time";
 
 /** What a deal file cannot show, or what nobody gave to the check (DEALS.md, Not checked). */
-export type NotChecked = "counterparty" | "certificate_status" | "approval" | "no_limit" | "counterparties_text" | "arg_rules" | "cancel_time" | "deal_time" | "certificate_dates" | "unsigned_field" | "offer" | "own_certificate_status" | "mandate_end" | "limit_hidden";
+export type NotChecked = "counterparty" | "certificate_status" | "approval" | "no_limit" | "counterparties_text" | "arg_rules" | "cancel_time" | "deal_time" | "certificate_dates" | "unsigned_field" | "offer" | "own_certificate_status" | "mandate_end" | "limit_hidden" | "daily_sum";
 export type OpenPoint = { code: NotChecked; detail: string };
 
 /** Always true, so no point of the list: no flag and no file changes it. */
@@ -241,7 +241,8 @@ const recordProblem = (r: unknown): string | undefined => {
   return undefined;
 };
 
-export const issuedOf = (c: AgentCert | Presentation): AgentCert => (isPresentation(c) ? c.certificate : c);
+/** The certificate as issued: also from a presentation, and (since 0.28) from the file that the registry serves for an agent. */
+export const issuedOf = (c: AgentCert | Presentation): AgentCert => unwrapCertificate(c);
 
 /** First party: the offer, not signed yet. `to`: the certificate of the agent it is for (v2). Without it: v1, for anyone. */
 export function draftOffer(cert: AgentCert, terms: DealTerms, to?: AgentCert | Presentation): Deal {
@@ -484,8 +485,11 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
     let m: MandateDoc;
     try {
       m = summaryAsMandate(sum);
-      // Without the limits and the money rules, which are compared above.
-      d = decide({ ...m, limits: undefined, amount_actions: undefined }, { action: t.action, amount: t.amount, currency: t.currency, ...dealArgs(t) }, p.ts.slice(0, 10));
+      // Without the maximums and the money rules, which are compared above. approval_over (since 0.28) stays.
+      const over = m.limits?.filter((l) => l.action === t.action && l.currency === t.currency && l.approval_over !== undefined).map(({ action, currency, approval_over }) => ({ action, currency, approval_over }));
+      if (m.limits?.some((l) => l.action === t.action && l.currency === t.currency && l.approval_sum_by)) open("daily_sum", `${p.agent}: its mandate adds up deals of one day (approval_sum_by). A deal file cannot show the others`);
+      if (m.limits?.some((l) => l.action === t.action && l.currency === t.currency && l.once_by)) open("daily_sum", `${p.agent}: its mandate allows one deal for the same ${m.limits.find((l) => l.action === t.action && l.currency === t.currency)!.once_by!.join(" and ")} (once_by). A deal file cannot show the others`);
+      d = decide({ ...m, limits: over?.length ? over : undefined, amount_actions: undefined }, { action: t.action, amount: t.amount, currency: t.currency, ...dealArgs(t) }, p.ts.slice(0, 10));
     } catch (e) {
       return add("bad_format", `${p.agent}: its mandate cannot be read: ${(e as Error).message}`);
     }
@@ -547,16 +551,18 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
       // Every limit for the action must hold (since 0.24; a certificate from before 0.24 may carry two, the first
       // one must not win). One deal over the limit of a whole day is over it whatever else happened that day.
       const lims = sum.limits?.filter((l) => l.action === t.action) ?? [];
-      const caps = lims.flatMap((l) => [[l.max_per_action, `per ${t.action}`, l.currency], [l.max_per_day, "per day", l.currency]] as const).filter(([max]) => max !== undefined);
-      if (caps.some(([, , c]) => c !== t.currency)) add("currency_mismatch", `${p.agent}: limit is in ${lims.map((l) => l.currency).find((c) => c !== t.currency)}, the deal in ${t.currency}`);
+      const caps = lims.filter((l) => l.currency === t.currency).flatMap((l) => [[l.max_per_action, `per ${t.action}`, l.currency], [l.max_per_day, "per day", l.currency]] as const).filter(([max]) => max !== undefined);
+      const other = lims.length && !lims.some((l) => l.currency === t.currency) ? lims.map((l) => l.currency).join(" and ") : undefined;
+      if (other && found.hidden > 0) add("limit_hidden", `${p.agent}: its visible limit is in ${other}, the deal in ${t.currency}, and ${found.hidden} field(s) are hidden; present every mandate.summary.limits.${t.action}`);
+      else if (other) add("currency_mismatch", `${p.agent}: limit is in ${other}, the deal in ${t.currency}`);
       for (const [max, per, currency] of caps) {
         if (typeof max !== "string" || !AMOUNT_RE.test(max)) add("bad_format", `${p.agent}: its limit for ${t.action} is not a decimal amount (${JSON.stringify(max)})`);
         else if (currency === t.currency && compareDecimal(t.amount, max) > 0) add("over_mandate", `${p.agent}: ${t.amount} ${t.currency} is over its limit of ${max} ${per}`);
       }
-      if (!caps.length && named && found.hidden > 0) {
+      if (!caps.length && !other && named && found.hidden > 0) {
         // The limit may be one of the hidden fields. Fail closed until it is shown.
         add("limit_hidden", `${p.agent}: no visible limit for ${t.action} and ${found.hidden} hidden field(s); present mandate.summary.limits.${t.action} (or every hidden field if there is no limit)`);
-      } else if (!caps.length && named) open("no_limit", `${p.agent}: no limit per action for ${t.action} in its mandate`);
+      } else if (!caps.length && !other && named) open("no_limit", `${p.agent}: no limit per action for ${t.action} in its mandate`);
       if (named) approvalOf(p, i, sum, found.hidden);
       if (sum.counterparties !== undefined && sum.counterparties !== "any") open("counterparties_text", `${p.agent}: its mandate says about other parties: ${JSON.stringify(sum.counterparties)}. That is text for a person, not checked here`);
     }

@@ -108,7 +108,7 @@ test("M-001: the four other cases: two limits tolerated before the cut-off (ever
   expect(w.join("\n")).toContain('limits[1].action: a second limit for "refund": every limit for the action must hold');
   act(root, { amount: "5000.00" });
   expect(checkReceipts(forge(two), readReceiptLines(root)).problems.map((p) => p.problem)).toEqual(["over_limit"]);
-  expect(certShapeProblems(forge(two, AFTER)).join("; ")).toContain('a second limit for "refund": one limit per action');
+  expect(certShapeProblems(forge(two, AFTER)).join("; ")).toContain('a second limit for "refund" in "USD": one limit per action and currency');
   // 0.23.0 threw on every call for these two (no call ran), and denied every call for the third: strict at any date.
   expect(certShapeProblems(forge((c) => (c.mandate.summary.limits[0].max_per_action = 250))).join("; ")).toContain("limits[0].max_per_action must be a decimal string");
   expect(certShapeProblems(forge((c) => (c.mandate.summary.limits[0].max_per_action = "250.000000001"))).join("; ")).toContain("at most 8 decimals");

@@ -36,7 +36,7 @@ cat check.json
 # shows "reservation"
 ```
 
-`--reserve` holds the amount against the daily limit, so two calls at the same moment cannot both take the last amount. Without a daily limit for the action there is no `reservation` in the answer: leave the flag out in the next step.
+`--reserve` holds the amount against the daily limit, so two calls at the same moment cannot both take the last amount. When the mandate has none of `max_per_day`, `approval_sum_by` and `once_by` for the action, there is no `reservation` in the answer: leave the flag out in the next step.
 
 Now run the tool. Then record it with the same action, amount, currency and arguments:
 

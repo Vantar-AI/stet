@@ -188,6 +188,11 @@
       "pattern": "^[0-9a-f]{64}$",
       "description": "Since 0.15, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
     },
+    "sum_keys": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$" },
+      "description": "Since 0.28, kind act: for each argument that the mandate's limit names in approval_sum_by, a keyed hash of its value; for once_by one hash of all its values, under the sorted names as a JSON list. Equal values give equal hashes in one folder; the value is not shown."
+    },
     "status": {
       "type": "object",
       "additionalProperties": false,
