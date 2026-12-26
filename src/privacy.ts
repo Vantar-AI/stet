@@ -4,12 +4,12 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { stetDir } from "./config";
+import { ignoreKeys, stetDir } from "./config";
 import { sha } from "./keys";
 import { folderPrivateKey } from "./receipts";
 import { isSigner } from "./keys";
 import { hardwarePath } from "./hwkeys";
-import { readKey, writeInside } from "./safefs";
+import { readKey, writeOnce } from "./safefs";
 
 const cache = new Map<string, Buffer>();
 
@@ -25,10 +25,26 @@ function secret(root: string, label: string): Buffer {
   return s;
 }
 
-function hmacFile(root: string): Buffer {
-  const f = join(stetDir(root), "keys", "hmac.key");
-  if (!existsSync(f)) writeInside(root, f, randomBytes(32).toString("base64") + "\n", { mode: 0o600, exclusive: true });
-  const b = Buffer.from(readKey(f).trim(), "base64");
+function hmacFile(root: string, name = "hmac.key"): Buffer {
+  const f = join(stetDir(root), "keys", name);
+  if (!existsSync(f)) {
+    try {
+      ignoreKeys(root); // a folder from before 0.28 does not have the line for this file
+      writeOnce(root, f, randomBytes(32).toString("base64") + "\n");
+    } catch (e) {
+      if (!["EEXIST", "ENOENT"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e; // another process makes it just now; a folder that is gone fails below
+    }
+  }
+  let text: string | undefined;
+  for (let i = 0; text === undefined; i++) {
+    try {
+      text = readKey(f);
+    } catch (e) {
+      if (i === 40 || (e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // many processes start at once, and one links the file just now
+    }
+  }
+  const b = Buffer.from(text.trim(), "base64");
   if (b.length !== 32) throw new Error(`${f} must hold 32 random bytes, base64`);
   return b;
 }
@@ -38,6 +54,17 @@ export const hasFolderKey = (root: string) => existsSync(join(stetDir(root), "ke
 /** `hmac-sha256:<hex>` of a search text. Same text, same folder key → same value. */
 export function queryHmac(root: string, text: string): string {
   return `hmac-sha256:${createHmac("sha256", secret(root, "query")).update(text.normalize("NFC")).digest("hex")}`;
+}
+
+/**
+ * Since 0.28, receipts `sum_keys`: which calls have the same value of an argument (approval_sum_by), without the value.
+ * Spaces, signs and letter case do not make another value: "DE12 3456" is "de123456". The secret is a file of its own, so
+ * a gateway key and the folder key of one folder give the same result.
+ */
+export function sumKey(root: string, name: string, value: string): string {
+  const text = value.normalize("NFKC").toLowerCase();
+  const plain = text.replace(/[^\p{L}\p{N}]/gu, "") || text;
+  return `hmac-sha256:${createHmac("sha256", hmacFile(root, "sum.key")).update(JSON.stringify([name, plain])).digest("hex")}`;
 }
 
 /** A stable pseudonym for a person id: `person:anon-<16 hex>`. Agents keep their id. */

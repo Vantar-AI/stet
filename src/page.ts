@@ -123,7 +123,8 @@ export function textProblems(cert: AgentCert): string[] {
   list("amount_actions", m?.amount_actions, (a) => text("mandate.summary.amount_actions", a, 100));
   list("limits", m?.limits, (l) => {
     text("mandate.summary.limits.action", l.action, 100);
-    for (const k of ["max_per_action", "max_per_day", "currency"] as const) text(`mandate.summary.limits.${k}`, l[k], 40);
+    for (const k of ["max_per_action", "max_per_day", "currency", "approval_over"] as const) text(`mandate.summary.limits.${k}`, l[k], 40);
+    for (const k of l.approval_sum_by ?? []) text("mandate.summary.limits.approval_sum_by", k, 100);
   });
   list("approvers", m?.approvers, (a) => text("mandate.summary.approvers.id", a.id, 300));
   list("arg_rules", Object.keys(m?.arg_rules ?? {}), (k) => text("mandate.summary.arg_rules", k, 100));
@@ -517,7 +518,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean; sh
   const docs = (o.short ? [] : p.answers).map((a) => ({ a, r: checkAnswers(a, { cert: check, on: onDay(c), now: new Date(c.now), keys }) }));
   const sheet = o.short ? { rows: [], counts: { yes: 0, no: 0, not_checked: 0, does_not_apply: 0 }, notes: [] } : answerSheet({ on: onDay(c), cert: check, signed: docs.flatMap((x) => x.r.findings) });
   const own = new Set(docs.flatMap((x) => x.r.findings.map((f) => f.finding.why)));
-  const limits = m?.limits?.map((l) => ({ action: l.action, ...(l.max_per_action ? { per_action: l.max_per_action } : {}), ...(l.max_per_day ? { per_day: l.max_per_day } : {}), currency: l.currency }));
+  const limits = m?.limits?.map((l) => ({ action: l.action, ...(l.max_per_action ? { per_action: l.max_per_action } : {}), ...(l.max_per_day ? { per_day: l.max_per_day } : {}), ...(l.approval_over ? { approval_over: l.approval_over } : {}), ...(l.approval_sum_by ? { approval_sum_by: l.approval_sum_by } : {}), currency: l.currency }));
   const approvers = (m?.approvers ?? []).map((a) => a.id.replace(/^person:/, ""));
   const people = { ...(view.operator.responsible_person ? { responsible: view.operator.responsible_person.replace(/^person:/, "") } : {}), ...(view.mandate.signed_by ? { mandate_signed_by: view.mandate.signed_by.replace(/^person:/, "") } : {}), approvers };
   const held: Exclude<Show, "files">[] = [];

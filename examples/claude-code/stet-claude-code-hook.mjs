@@ -21,11 +21,13 @@ try {
   const [cli, agent, mandate, root] = ["stet", "agent", "mandate", "root"].map((n) => (rest.includes(`--${n}`) ? flag(n) : block(`the hook needs --${n}`)));
   const call = JSON.parse(readFileSync(0, "utf8"));
   if (typeof call.tool_name !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(call.tool_name)) block("this tool has no plain name");
+  // The same arguments in another order are the same call: a payment with an unknown result must not run again.
+  const sorted = (_key, v) => (v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v);
   const stet = (...args) => {
     // This Node and a fixed file: a program called stet or node in the PATH of the user has no part in it.
     // And only this environment: STET_TODAY or another state folder in the shell of the user would change the answer.
     const env = { HOME: homedir(), PATH: "/usr/bin:/bin", ...(process.env.STET_STOP ? { STET_STOP: process.env.STET_STOP } : {}) };
-    const r = spawnSync(process.execPath, [cli, "act", ...args, `--action=${call.tool_name}`, "--args-file=-", `--agent=${agent}`, `--mandate=${mandate}`, `--root=${root}`, "--json"], { input: JSON.stringify(call.tool_input ?? {}), encoding: "utf8", timeout: 20_000, env });
+    const r = spawnSync(process.execPath, [cli, "act", ...args, `--action=${call.tool_name}`, "--args-file=-", `--agent=${agent}`, `--mandate=${mandate}`, `--root=${root}`, "--json"], { input: JSON.stringify(call.tool_input ?? {}, sorted), encoding: "utf8", timeout: 20_000, env });
     let said = {};
     try {
       said = JSON.parse(r.stdout);

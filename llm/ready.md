@@ -106,6 +106,8 @@ stet report --audit --from "$(date -u +%F)" --to "$(date -u +%F)" --questions --
 # shows Consulting May
 ```
 
+When the file has the account of the receiver, add `account=<column>` to `--map`, and give the arguments of the calls with `--ledger-args <args.jsonl>`. Then a payment to another account than the call named is shown.
+
 Give only the payments of the agent: the file of its account, or of its user in the ERP. A payment that a person made has no receipt, and it is shown. Read each one.
 
 The working paper is a list of evidence. It is not an audit opinion.

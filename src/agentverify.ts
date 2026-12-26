@@ -53,7 +53,8 @@ export interface AgentVerifyOptions {
 /**
  * The requesters' certificates for the on-behalf receipt rules (since 0.15). Only a Stet certificate whose signature
  * and issuer are trusted counts; a self-declared one or one that hides fields is left out with a warning, so the
- * receipts that need it get requester_not_allowed or requester_unsigned (fail closed). Revocation: a certificate
+ * receipts that need it get requester_not_allowed or requester_unsigned (fail closed; requester_cert_missing when none
+ * was given, since 0.28). Revocation: a certificate
  * revoked for key_compromise (or for an unknown reason) makes every request signed at or after revoked_at not count;
  * for other reasons the signatures still count, with a warning. Its mandate counts for no call after a revocation or
  * a renewal (since 0.24; give the new certificate too). Expiry: a request after `expires` does not count (act.ts).
@@ -84,10 +85,13 @@ function requesterViews(o: AgentVerifyOptions, roots: TrustRoots, docs: { issuer
     const unknown = statusUnknown ?? late;
     const bad = v.reasons.filter((x) => ["bad_format", "bad_signature", "untrusted_issuer", "not_in_log", "mandate_bad_signature"].includes(x));
     const sd = (c as unknown as { _sd?: unknown })._sd;
-    if (bad.length) warnings.push(`--for-cert ${f}: not used (${bad.join(", ")})`);
-    else if (c.level === "self_declared") warnings.push(`--for-cert ${f}: not used (self-declared: anyone can make one)`);
-    else if (Array.isArray(sd) && sd.length) warnings.push(`--for-cert ${f}: not used (it hides fields, so its mandate cannot be checked)`);
-    else {
+    const refused = bad.length ? `not used (${bad.join(", ")})` : c.level === "self_declared" ? "not used (self-declared: anyone can make one)" : Array.isArray(sd) && sd.length ? "not used (it hides fields, so its mandate cannot be checked)" : undefined;
+    if (refused) {
+      warnings.push(`--for-cert ${f}: ${refused}`);
+      // Only when no other certificate of the agent counts: a wrong file must not take a good one away.
+      const id = (c as { agent?: { id?: unknown } } | null)?.agent?.id;
+      if (typeof id === "string" && !out.has(id)) out.set(id, { receipt_key: "", refused });
+    } else {
       const view: RequesterView = { summary: c.mandate?.summary, receipt_key: c.agent.receipt_key, expires: c.expires, from: c.issued, ...(unknown ? { status_unknown: unknown } : {}) };
       if (v.reasons.includes("revoked")) {
         const hit = listCheck.ok ? docs.revoked?.entries?.find((e) => e.serial === c.serial) : undefined;
@@ -104,7 +108,7 @@ function requesterViews(o: AgentVerifyOptions, roots: TrustRoots, docs: { issuer
       if (renewed && (!view.ended || (view.ended.at !== undefined && Date.parse(renewed.ts) < Date.parse(view.ended.at)))) view.ended = { at: renewed.ts, why: `renewed as ${renewed.serial}` };
       if (!logEntries?.ok) warnings.push(`--for-cert ${f}: the log is not available, so it is not known if the certificate was renewed: pass --log <file>`);
       const other = out.get(c.agent.id);
-      if (other) view.earlier = [other, ...(other.earlier ?? [])];
+      if (other && other.refused === undefined) view.earlier = [other, ...(other.earlier ?? [])];
       out.set(c.agent.id, view);
     }
   }

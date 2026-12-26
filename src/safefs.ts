@@ -4,7 +4,7 @@
 // Node and Bun have no openat(): a folder on the way can still be swapped between two system calls. So every open
 // file is compared with its path again before data is read or written (SECURITY.md names what remains).
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeSync, linkSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export class LinkRefused extends Error {}
@@ -156,6 +156,31 @@ export function writeNew(base: string, path: string, data: string | Uint8Array):
     writeInside(base, path, data);
   }
 }
+
+/**
+ * Since 0.28: make a secret that must stay the same for all processes. The first one wins (EEXIST for the others), and no
+ * crash leaves an empty file: it is written next to its place and linked there in one step.
+ */
+export function writeOnce(base: string, path: string, data: string | Uint8Array): void {
+  makeDir(base, dirname(path));
+  const tmp = tmpBeside(path);
+  try {
+    withFile(base, tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, (fd) => {
+      writeAll(fd, data);
+      fsyncSync(fd);
+    }, 0o600);
+    refuseLinks(base, path);
+    linkSync(tmp, path);
+  } catch (e) {
+    if (!NO_LINK.has((e as NodeJS.ErrnoException).code ?? "")) throw e;
+    writeInside(base, path, data, { mode: 0o600, exclusive: true }); // a file system without hard links
+  } finally {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+  }
+}
+const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK"]);
 
 /** writeInside for a file that only this user may read, also when an older version made it for everyone. */
 export function writeSecret(base: string, path: string, data: string | Uint8Array): void {

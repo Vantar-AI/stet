@@ -231,7 +231,7 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
     }
   }
   if (approval) approvalNonces(root); // throws when its place cannot be used: before anything is reserved
-  const held = reserveSpend(root, [{ m: m.doc }], { agent: me.agent, ...input, started_at, by: "deal" });
+  const held = reserveSpend(root, [{ m: m.doc }], { agent: me.agent, ...input, started_at, by: "deal", decision: d.decision, sum_keys: d.sum_keys });
   if (held.why !== undefined) return deny(held.why);
   const release = () => held.id !== undefined && releaseReservation(root, held.id);
   try {
@@ -261,7 +261,7 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
       open.push(...(v?.not_checked ?? []).filter((x) => x.detail.startsWith(`${me.agent}: `)));
       const before = readReceipts(root).length;
       try {
-        recordAction(root, { ...input, agent: me.agent, tool, argsSha256: draft_sha256, outcome: "ok", decision: d.decision, startedAt: started_at, approval, approvedBy, argsChecked: d.args_checked, argsRulesSha256: d.args_rules_sha256, mandateFile: m, reservation: held.id });
+        recordAction(root, { ...input, agent: me.agent, tool, argsSha256: draft_sha256, outcome: "ok", decision: d.decision, startedAt: started_at, approval, approvedBy, argsChecked: d.args_checked, argsRulesSha256: d.args_rules_sha256, sumKeys: d.sum_keys, mandateFile: m, reservation: held.id });
       } catch (e) {
         if (readReceipts(root).length === before) release();
         throw new Error(`nothing was signed: ${(e as Error).message}`);

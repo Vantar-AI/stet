@@ -162,6 +162,8 @@ export interface RequestExpect {
   at: string; // ISO time of the call (the check time; for a receipt: started_at, else ts)
 }
 
+export const NO_REQUESTER_KEY = "the requester's key is not known: give the requester's certificate";
+
 /**
  * All reasons why `a` is not a valid request for the call `exp`, signed by `requesterKey` (the requester's
  * certificate's receipt key). Empty means valid. Does not check nonce reuse (that needs the log). Never throws.
@@ -187,7 +189,7 @@ export function requestProblems(a: unknown, exp: RequestExpect, requesterKey: st
     if (at - issued > REQUEST_MAX_AGE_MS) p.push(`stale: the request was issued at ${x.issued_at}, more than ${REQUEST_MAX_AGE_MS / 60000} minutes before the call (${exp.at})`);
     if (issued - at > REQUEST_SKEW_MS) p.push(`the request (${x.issued_at}) is later than the call (${exp.at})`);
   }
-  if (requesterKey === undefined) p.push("the requester's key is not known: give the requester's certificate");
+  if (requesterKey === undefined) p.push(NO_REQUESTER_KEY);
   else {
     let fp: string | undefined;
     try {

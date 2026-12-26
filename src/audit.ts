@@ -593,7 +593,9 @@ export function buildAuditReport(i: AuditInput): AuditReport {
     // date belong to the new certificate (a note, the auditor compares the dates).
     // With a known renewal day the later calls are outside_certificate above; without one, superseded stays a problem.
     if (renewedOn) notes.push(`this certificate was renewed on ${renewedOn} (superseded): it covers the calls up to that day; run a report with the new certificate for the days after`);
-    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "self_declared" && !(x === "superseded" && renewedOn))) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
+    for (const reason of c.reasons.filter((x) => x !== "bad_receipts" && x !== "receipts_unchecked" && x !== "self_declared" && !(x === "superseded" && renewedOn))) add({ id: "certificate", problem: `certificate_${reason}`, detail: c.details.find((d) => d.startsWith(reason)) ?? reason }, false);
+    const noPeer = problems.filter((p) => p.problem === "requester_cert_missing").length;
+    if (noPeer) notes.push(`${noPeer} call${noPeer === 1 ? "" : "s"} for another agent ${noPeer === 1 ? "was" : "were"} not checked, because the certificate of that agent is missing. This says nothing bad about the calls: get the certificate and pass it with --for-cert <file>`);
     if (c.level === "self_declared") notes.push("self-declared certificate: the operator wrote the mandate and the approver keys itself; Stet did not check them");
     if (warnings.length) notes.push(`${warnings.length} certificate warning${warnings.length === 1 ? "" : "s"} (see Certificate): read them before you rely on the result`);
   } else {
@@ -738,10 +740,12 @@ const drillLine = (d: DrillSummary) =>
       ].join(" · ")
     : "none on record";
 const gatewayCount = (s: AuditReport["signed_by"]) => `${s.gateway}${s.gateway_drill ? ` (of which ${s.gateway_drill} drill record${s.gateway_drill === 1 ? "" : "s"}: written by stet agent drill, not checked by a running gateway)` : ""}`;
+/** The line for the certificate. Since 0.28 a missing certificate of another agent does not read as "invalid" (the JSON has `reasons`). */
+const certResult = (c: { label?: string | null; status?: string; reasons?: string[] }): string => c.label ?? (c.reasons?.length && c.reasons.includes("receipts_unchecked") && c.reasons.every((x) => x === "receipts_unchecked" || x === "self_declared") ? `${c.reasons.includes("self_declared") ? "self-declared, " : ""}not fully checked: the certificate of another agent is missing` : (c.status ?? "-"));
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
-    return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
+    return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : "", o.approval_over !== undefined ? `a person approves over ${clean(o.approval_over)}${Array.isArray(o.approval_sum_by) ? ` (one day, same ${o.approval_sum_by.map(clean).join(" or ")})` : ""}` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
   });
 
 const FRAMEWORK_LEGEND = "Two answers per requirement: how far Stet evidence can answer it at all (in full, in part, not at all), and whether this folder holds such evidence that verified. Neither one says the requirement is met.";
@@ -766,7 +770,7 @@ export function renderAuditText(r: AuditReport): string {
   o.push("", "Certificate");
   if (r.certificate && r.certificate.checked) {
     const c = r.certificate;
-    o.push(`  ${clean(c.label ?? c.status)}${c.serial ? ` · serial ${clean(c.serial)}` : ""}${c.agent ? ` · ${clean(c.agent)}` : ""}${c.operator ? ` · ${clean(c.operator)}` : ""}${c.not_before ? ` · from ${clean(c.not_before)}` : ""}${c.expires ? ` · expires ${clean(c.expires)}` : ""}${c.mandate_checked !== undefined ? ` · receipts compared with the mandate: ${c.mandate_checked ? "yes" : "NO (the certificate has no mandate summary)"}` : ""}`);
+    o.push(`  ${clean(certResult(c))}${c.serial ? ` · serial ${clean(c.serial)}` : ""}${c.agent ? ` · ${clean(c.agent)}` : ""}${c.operator ? ` · ${clean(c.operator)}` : ""}${c.not_before ? ` · from ${clean(c.not_before)}` : ""}${c.expires ? ` · expires ${clean(c.expires)}` : ""}${c.mandate_checked !== undefined ? ` · receipts compared with the mandate: ${c.mandate_checked ? "yes" : "NO (the certificate has no mandate summary)"}` : ""}`);
     if (c.reasons.length) o.push(`  reasons: ${c.reasons.map(clean).join(", ")}`);
     if (c.mandate) {
       o.push(`  mandate actions: ${c.mandate.actions.map(clean).join(", ")}`);
@@ -838,7 +842,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
   if (r.certificate && r.certificate.checked) {
     const c = r.certificate;
     table(["Item", "Value"], [
-      ["Result", c.label ?? c.status],
+      ["Result", certResult(c)],
       ...(c.mandate_checked !== undefined ? [["Receipts compared with the mandate", c.mandate_checked ? "yes" : "NO (the certificate has no mandate summary)"]] : []),
       ["Serial", c.serial ?? "-"],
       ["Agent", c.agent ?? "-"],

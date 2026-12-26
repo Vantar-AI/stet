@@ -85,12 +85,16 @@ def money(amount: Any, currency: Any) -> Optional[Tuple[str, str]]:
     return (a, c) if AMOUNT.fullmatch(a) and CURRENCY.fullmatch(c) else None
 
 
-def sha256_json(value: Any) -> str:
-    """sha256 of a text, or of any other value as compact JSON. Half a surrogate pair ("\\ud800", not valid UTF-8)
-    counts as U+FFFD, as JavaScript writes it, so the text of a tool result can never stop the receipt."""
+def json_text(value: Any) -> str:
+    """A text, or any other value as compact JSON. Half a surrogate pair ("\\ud800", not valid UTF-8) counts as
+    U+FFFD, as JavaScript writes it, so the text of a tool result can never stop the receipt."""
     text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def sha256_json(value: Any) -> str:
+    """The hash that the receipt has for the arguments or the result."""
+    return hashlib.sha256(json_text(value).encode("utf-8")).hexdigest()
 
 
 def hash_flag(name: str, value: Any) -> List[str]:
@@ -129,12 +133,17 @@ class StetGuard:
         self.held: Dict[str, List[str]] = {}  # started_at + args hash -> reservations of calls under a daily limit
         self.pending: Dict[str, Tuple[str, Optional[str], Optional[Dict[str, Any]], Optional[str]]] = {}  # tool_use_id -> (decision, approver, approval, started_at)
 
-    async def _run(self, args: List[str], who: Optional[str] = None) -> Tuple[int, str, str]:
-        # Every value goes as --flag=value: a value can never become a flag of its own.
+    async def _run(self, args: List[str], who: Optional[str] = None, call: Optional[Dict[str, Any]] = None) -> Tuple[int, str, str]:
+        # Every value goes as --flag=value: a value can never become a flag of its own. The arguments of the call go
+        # through stdin: other users of the computer can read a command line.
+        text = None if call is None else json_text(call).encode("utf-8")
+        if text is not None:
+            args = [*args, "--args-file=-"]
         p = await asyncio.create_subprocess_exec(*self.base, *args, "--json", cwd=self.cwd,
                                                  env={**os.environ, "STET_AGENT": who} if who else None,
+                                                 stdin=None if text is None else asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await asyncio.wait_for(p.communicate(), timeout=300 if who else 30)  # a person reads, then types a password
+        out, err = await asyncio.wait_for(p.communicate(text), timeout=300 if who else 30)  # a person reads, then types a password
         return p.returncode if p.returncode is not None else -1, out.decode(errors="replace"), err.decode(errors="replace")
 
     def _flags(self, action: str, tool_input: Dict[str, Any]) -> List[str]:
@@ -200,7 +209,8 @@ class StetGuard:
         except _Refused:
             f = [f"--action={action}" if ACTION.fullmatch(action) else "--action=invalid_tool_name"]
         args = ["act", "record", *f, f"--agent={self.agent}", f"--tool={self._tool(tool, f[0][9:])}", f"--decision={decision}",
-                f"--outcome={outcome}", *hash_flag("args-sha256", tool_input)]
+                f"--outcome={outcome}"]
+        call = tool_input if hash_flag("args-sha256", tool_input) else None  # no JSON form: a receipt without them
         if result is not None:
             args += hash_flag("result-sha256", result)
         args.append(f"--started-at={started_at or _now()}")
@@ -214,13 +224,13 @@ class StetGuard:
         if approval is not None:
             approval_file = self._approval_file(approval)
             args.append(f"--approval={approval_file}")
-            if self.mandate:
-                args.append(f"--mandate={self.mandate}")
         elif approver:
             args.append(f"--approved-by={approver}")
+        if self.mandate:  # for the approvers, and the argument rules that the receipt names
+            args.append(f"--mandate={self.mandate}")
         written = False
         try:
-            code, out, err = await self._run(args)
+            code, out, err = await self._run(args, call=call)
             ok, msg = code == 0, (err or out).strip()
             try:
                 written = code == 1 and json.loads(out).get("written") is True
@@ -257,7 +267,7 @@ class StetGuard:
         if self.cert:
             args.append(f"--cert={self.cert}")
         try:
-            code, out, err = await self._run(args)
+            code, out, err = await self._run(args, call=tool_input)
             data = json.loads(out)
         except (OSError, asyncio.TimeoutError, ValueError) as e:
             return f"stet check failed: {e}"
@@ -272,13 +282,13 @@ class StetGuard:
         path = self._approval_file(approval)
         try:
             args = ["act", "check", *self._flags(action, tool_input), f"--agent={self.agent}",
-                    f"--args-sha256={sha256_json(tool_input)}", f"--approval={path}", "--reserve",
+                    f"--approval={path}", "--reserve",
                     f"--tool={self._tool(tool, action)}"]
             if self.mandate:
                 args.append(f"--mandate={self.mandate}")
             if self.cert:  # the person may have needed an hour: the certificate counts now, not at the first check
                 args.append(f"--cert={self.cert}")
-            code, out, err = await self._run(args)
+            code, out, err = await self._run(args, call=tool_input)
         except (OSError, ValueError, asyncio.TimeoutError) as e:
             return f"stet check failed: {e}"
         finally:
@@ -303,7 +313,7 @@ class StetGuard:
                 check.append(f"--mandate={self.mandate}")
             if self.cert:
                 check.append(f"--cert={self.cert}")
-            code, out, err = await self._run(check)
+            code, out, err = await self._run(check, call=tool_input)
             try:
                 data = json.loads(out)
                 why, halted = data.get("why", "") or (data.get("error") or {}).get("message", ""), data.get("kill_switch") is True

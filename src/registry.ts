@@ -65,7 +65,7 @@ export function statusOf(cert: AgentCert, revoked: RevocationList | undefined, o
 export function verifyPage(cert: AgentCert, status: AgentStatus, registryUrl: string, buildChangedOn?: string): string {
   const ok = status === "active";
   const s = cert.mandate.summary;
-  const limits = (s?.limits ?? []).map((l) => `<li>${esc(l.action)}: ${l.max_per_action ? `max ${esc(l.max_per_action)} ${esc(l.currency)} per action` : ""}${l.max_per_action && l.max_per_day ? ", " : ""}${l.max_per_day ? `max ${esc(l.max_per_day)} ${esc(l.currency)} per day` : ""}</li>`).join("");
+  const limits = (s?.limits ?? []).map((l) => `<li>${esc(l.action)}: ${l.max_per_action ? `max ${esc(l.max_per_action)} ${esc(l.currency)} per action` : ""}${l.max_per_action && l.max_per_day ? ", " : ""}${l.max_per_day ? `max ${esc(l.max_per_day)} ${esc(l.currency)} per day` : ""}${l.approval_over ? `, a person approves over ${esc(l.approval_over)} ${esc(l.currency)}${l.approval_sum_by ? ` (calls of one day with the same ${esc(l.approval_sum_by.join(" or "))} count together)` : ""}` : ""}</li>`).join("");
   const row = (k: string, v: string) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

@@ -53,12 +53,16 @@ def money(amount: Any, currency: Any) -> Optional[Tuple[str, str]]:
     return (a, c) if AMOUNT.fullmatch(a) and CURRENCY.fullmatch(c) else None
 
 
-def sha256_json(value: Any) -> str:
-    """sha256 of a text, or of any other value as compact JSON. Half a surrogate pair ("\\ud800", not valid UTF-8)
-    counts as U+FFFD, as JavaScript writes it, so the text of a tool result can never stop the receipt."""
+def json_text(value: Any) -> str:
+    """A text, or any other value as compact JSON. Half a surrogate pair ("\\ud800", not valid UTF-8) counts as
+    U+FFFD, as JavaScript writes it, so the text of a tool result can never stop the receipt."""
     text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
+def sha256_json(value: Any) -> str:
+    """The hash that the receipt has for the arguments or the result."""
+    return hashlib.sha256(json_text(value).encode("utf-8")).hexdigest()
 
 
 def hash_flag(name: str, value: Any) -> List[str]:
@@ -101,9 +105,11 @@ def install(
     def key(tool: str, tool_input: Dict[str, Any]) -> Tuple[str, str]:
         return tool, "".join(hash_flag("args-sha256", tool_input))
 
-    def run(args: list[str]) -> subprocess.CompletedProcess:
-        # Every value goes as --flag=value: a value can never become a flag of its own.
-        return subprocess.run(base + args + ["--json"], cwd=cwd, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+    def run(args: list[str], call: Optional[Dict[str, Any]] = None) -> subprocess.CompletedProcess:
+        # Every value goes as --flag=value: a value can never become a flag of its own. The arguments of the call go
+        # through stdin: other users of the computer can read a command line.
+        text = None if call is None else json_text(call)
+        return subprocess.run(base + args + ([] if text is None else ["--args-file=-"]) + ["--json"], cwd=cwd, input=text, capture_output=True, encoding="utf-8", errors="replace", timeout=30)
 
     def flags(tool: str, tool_input: Dict[str, Any]) -> list[str]:
         if not ACTION.fullmatch(tool):
@@ -125,16 +131,19 @@ def install(
         except _Refused:
             f = [f"--action={tool}" if ACTION.fullmatch(tool) else "--action=invalid_tool_name"]
         args = ["act", "record", *f, f"--agent={agent}", f"--tool={f[0][9:]}", f"--decision={decision}",
-                f"--outcome={outcome}", *hash_flag("args-sha256", tool_input)]
+                f"--outcome={outcome}"]
+        call = tool_input if hash_flag("args-sha256", tool_input) else None  # no JSON form: a receipt without them
         if output is not None:
             args += hash_flag("result-sha256", output)
         if approver:
             args.append(f"--approved-by={approver}")
         if reservation:
             args.append(f"--reservation={reservation}")  # the receipt settles it
+        if mandate:  # for the argument rules that the receipt names
+            args.append(f"--mandate={mandate}")
         written = False
         try:
-            p = run(args)
+            p = run(args, call)
             ok, msg = p.returncode == 0, (p.stderr or p.stdout).strip()
             try:
                 written = p.returncode == 1 and json.loads(p.stdout).get("written") is True
@@ -163,7 +172,7 @@ def install(
                 args.append(f"--mandate={mandate}")
             if cert:
                 args.append(f"--cert={cert}")
-            p = run(args)
+            p = run(args, tool_input)
             try:
                 data = json.loads(p.stdout)
                 why, halted = data.get("why", "") or (data.get("error") or {}).get("message", ""), data.get("kill_switch") is True
@@ -190,7 +199,7 @@ def install(
                 return HookResult.deny(f"stet: a person must approve and nobody did ({why})")
             # The person said yes: check again (stopped, revoked, limits) and reserve the amount now.
             try:
-                p = run([*args, f"--approved-by={approver}"])
+                p = run([*args, f"--approved-by={approver}"], tool_input)
                 data = json.loads(p.stdout)
                 problem = None if p.returncode in (ASK, ALLOW) else data.get("why") or f"exit {p.returncode}"
                 reservation = data.get("reservation")

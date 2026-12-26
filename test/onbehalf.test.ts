@@ -308,7 +308,7 @@ test("verify: requester_not_allowed when the requester's mandate lacks the actio
   // Without the requester's certificate the requester's mandate cannot be checked: fail closed.
   rmSync(join(callerDir, ".stet", "receipts"), { recursive: true });
   const without = await verifyWith({ on_behalf: "both" }, [{ onBehalfOf: PEER }]);
-  expect(problems(without)).toEqual(["requester_not_allowed"]);
+  expect(problems(without)).toEqual(["requester_cert_missing"]);
   expect(without.problems[0]!.detail).toContain("--for-cert");
   // A self-declared requester certificate is not used.
   rmSync(join(callerDir, ".stet", "receipts"), { recursive: true });
@@ -666,7 +666,7 @@ test("F-1 signed_only: a plain call becomes ask; for a peer only a signed reques
   expect(await check(m, { requester: "agent:fresh.com/ok", action: "delete_customer", request: fq, forCert: join(tmp, "fresh.json") })).toMatchObject({ ok: true, signed: true });
   // Verify: a plain allow for a signed_only action is unapproved; a peer call without a request is requester_unsigned.
   const v = await verifyWith(m, [{ action: "delete_customer" }, { action: "delete_customer", onBehalfOf: PEER }]);
-  expect(problems(v).sort()).toEqual(["requester_not_allowed", "requester_unsigned", "unapproved"]);
+  expect(problems(v).sort()).toEqual(["requester_cert_missing", "requester_unsigned", "unapproved"]);
 });
 
 test("F-1 gateway: a plain call to a signed_only action needs a person's approval", async () => {

@@ -183,7 +183,7 @@ test("W2: the hash and the signature of existing signed mandates and vectors do 
 
 test("W3: two limits for one action are refused at load, by decide and in a certificate summary", async () => {
   const two = [{ action: "refund", max_per_action: "9999.00", currency: "USD" }, { action: "refund", max_per_action: "250.00", currency: "USD" }];
-  await refusedEverywhere(write(base({ limits: two })), /limits\[1\]\.action: a second limit for "refund": one limit per action/);
+  await refusedEverywhere(write(base({ limits: two })), /limits\[1\]\.action: a second limit for "refund" in "USD": one limit per action and currency/);
   // decide never lets the first one win, also for a mandate that did not come through the parser.
   const d = decide({ actions: ["refund"], limits: two }, big, "2026-12-01");
   expect(d.decision).toBe("deny");

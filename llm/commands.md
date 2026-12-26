@@ -54,6 +54,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>
               [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
               [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   Write a mandate to read and sign
+              [--approval-sum-by iban]   Payments of one day with the same value of this argument count together for --approval-over
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -211,7 +212,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   answers sign <answers.json> --by person:<email>|stet|org:<domain> (--key <pem>|- | --sign-cmd <cmd> --pub <pem>) [--cert <cert.json>]
              [--expires YYYY-MM-DD] [--key-id <id>] [--out f]   Sign what no record can show (at most 90 days)
   agent verify <target> --require <rule|file> [--answers f] [--auditors <domain,…>] [--lang de]   A buyer's rule: exit 0 only when it is met
-  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
+  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>][,account=<col>]
              [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
                                against receipts, and the answers from the log as a file for stet answers sign
 ```

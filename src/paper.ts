@@ -118,15 +118,19 @@ export function workingPaper(s: AnswerSheet, r: AuditReport, l: Lang, x: { rule?
       [de ? "Zeilen mit einem Umbruch in einer Zelle (bitte ansehen: dort kann eine Zahlung stehen)" : "Lines with a line break inside a cell (look at them: a payment can hide there)", lines(g.left_out.line_breaks)],
       [de ? "Zugeordnet" : "Matched", String(g.matched.length)],
       [de ? "Zahlung ohne Beleg" : "Payment without a receipt", String(g.no_receipt.length)],
+      [de ? "Zahlung auf ein anderes Konto als im Aufruf" : "Payment to another account than the call named", String(g.other_account.length)],
+      [de ? "Zugeordnet, aber das Konto wurde nicht verglichen" : "Matched, but the account was not compared", String(g.account_not_checked)],
+      [de ? "Zugeordnet, aber der Verwendungszweck nennt nichts aus dem Aufruf" : "Matched, but the reference names nothing of the call", String(g.reference_not_found)],
       [de ? "Beleg ohne Zahlung" : "Receipt without a payment", String(g.no_payment.length)],
       [de ? "Belege mit Betrag, deren Handlung laut Mandat kein Geld bewegt (nicht verglichen)" : "Receipts with an amount whose action moves no money by the mandate (not compared)", String(g.other_actions.length)],
       [de ? "Belege mit unlesbarem Betrag" : "Receipts with an amount that cannot be read", String(g.unreadable_receipts)],
       [de ? "Unklare Fälle" : "Cases that are not clear", String(g.not_clear.length)],
     ]));
     if (g.no_receipt.length) o.push(de ? "### Zahlungen ohne Beleg" : "### Payments without a receipt", "", ...table(de ? ["Zeile", "Datum", "Betrag", "Verwendungszweck"] : ["Line", "Day", "Amount", "Reference"], g.no_receipt.slice(0, 200).map((p) => [String(p.row), p.date, money(p), cell(p.ref ?? "-")])));
+    if (g.other_account.length) o.push(de ? "### Zahlungen auf ein anderes Konto" : "### Payments to another account", "", ...table(de ? ["Zeile", "Datum", "Betrag", "Konto laut Bank", "Protokollzeile"] : ["Line", "Day", "Amount", "Account in the bank file", "Log line"], g.other_account.slice(0, 200).map((x) => [String(x.payment.row), x.payment.date, money(x.payment), cell(x.payment.account ?? "-"), String(x.receipt.line)])));
     if (g.no_payment.length) o.push(de ? "### Belege ohne Zahlung" : "### Receipts without a payment", "", ...table(de ? ["Protokollzeile", "Datum", "Betrag", "Handlung"] : ["Log line", "Day", "Amount", "Action"], g.no_payment.slice(0, 200).map((p) => [String(p.line), p.date, money(p), cell(p.action)])));
     if (g.not_clear.length) o.push(de ? "### Unklare Fälle" : "### Cases that are not clear", "", ...table(de ? ["Zahlungen (Zeilen)", "Belege (Protokollzeilen)", "Betrag", "Handlung", "Grund"] : ["Payments (lines)", "Receipts (log lines)", "Amount", "Action", "Reason"], g.not_clear.slice(0, 200).map((n) => [lines(n.payments.map((p) => p.row)), lines(n.receipts.map((p) => p.line)), money((n.payments[0] ?? n.receipts[0])!), cell([...new Set(n.receipts.map((p) => p.action))].slice(0, 3).join(", ") || "-"), n.why[l]])));
-    if (Math.max(g.no_receipt.length, g.no_payment.length, g.not_clear.length) > 200) o.push(de ? "Jede Liste zeigt die ersten 200 Einträge. Alle stehen in der JSON-Ausgabe." : "Each list shows the first 200 entries. The JSON output has all of them.", "");
+    if (Math.max(g.no_receipt.length, g.other_account.length, g.no_payment.length, g.not_clear.length) > 200) o.push(de ? "Jede Liste zeigt die ersten 200 Einträge. Alle stehen in der JSON-Ausgabe." : "Each list shows the first 200 entries. The JSON output has all of them.", "");
   }
   if (r.sample) {
     o.push(de ? "## Stichprobe" : "## Sample", "", de ? `${r.sample.n} von ${r.sample.population} Handlungen, Startwert \`${cell(r.sample.seed)}\`. Mit demselben Protokoll und Startwert entsteht dieselbe Stichprobe.` : `${r.sample.n} of ${r.sample.population} actions, seed \`${cell(r.sample.seed)}\`. The same log and seed give the same sample.`, "");

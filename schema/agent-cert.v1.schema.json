@@ -252,8 +252,20 @@
                   },
                   "currency": {
                     "type": "string"
+                  },
+                  "approval_over": {
+                    "$ref": "#/$defs/decimal"
+                  },
+                  "approval_sum_by": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "uniqueItems": true,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "description": "Since 0.28: argument names. Calls of one day with the same value count together for approval_over (RECEIPTS.md, Sums for approvals)."
                   }
-                }
+                },
+                "dependentRequired": { "approval_sum_by": ["approval_over"] }
               }
             },
             "counterparties": {

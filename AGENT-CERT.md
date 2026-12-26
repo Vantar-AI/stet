@@ -84,7 +84,7 @@ Since 0.24 it also keeps the mandate itself in `.stet/agent/mandate.json`. Send 
 
 ## Mandate
 
-A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `approval_binds` and `amount_actions` (since 0.24), `tool_map` (since 0.13), `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature` (since 0.15), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency; since 0.28 one for each action and currency, with `approval_over` and `approval_sum_by`, [RECEIPTS.md](RECEIPTS.md#sums-for-approvals-since-028)), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `approval_binds` and `amount_actions` (since 0.24), `tool_map` (since 0.13), `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature` (since 0.15), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
 
 ### The summary is the mandate (since 0.24)
 
@@ -106,7 +106,8 @@ Every reader of a `stet-mandate` v1 uses one strict parser (`src/mandate.ts`): `
 - a key appears twice in one object, at any depth (before, the last one won);
 - a field is not in [schema/mandate.v1.schema.json](schema/mandate.v1.schema.json), at any level, for example `limit` for `limits` or `actoin` in a limit (before, it was ignored and the limit was gone);
 - a field has the wrong type; an amount (`max_per_action`, `max_per_day`, `human_approval_over`) is not a decimal with at most 18 digits before the point and 8 after it; a limit's `currency` is not three capital letters; `expires` is not a real day `YYYY-MM-DD` (`2027-02-31` and a timestamp are refused);
-- two `limits` entries name the same action (before, the first one won);
+- two `limits` entries name the same action and currency (before 0.24 the first one won; from 0.24 to 0.27 two entries for one action were refused, also in two currencies);
+- (0.28) `approval_over` is not a decimal, or `approval_sum_by` is not a list of 1 to 8 different names, or it stands without `approval_over`;
 - a limit, a `tool_map` entry, an `arg_rules` entry or an `on_behalf_actions` entry names an action that `actions` does not list (a rule that never applies);
 - a limit sets neither `max_per_action` nor `max_per_day` (0.23 read such a limit as "an amount in this currency is needed"; 0.24 asks for the amount limit); an action name is an empty string.
 
@@ -136,7 +137,7 @@ Run `stet mandate verify <file>` on each mandate before the upgrade: it names th
 | In `mandate.summary` of an issued certificate | `issued` before the cut-off | later |
 |---|---|---|
 | An unknown field inside a `limits[]` entry | valid, warning `limit entry has fields this verifier does not know: <names>` | `bad_format` |
-| Two limits for one action | valid, warning; `--receipts` and `stet deal verify` check a receipt against every limit for the action | `bad_format` |
+| Two limits for one action (since 0.28: and one currency; 0.24 to 0.27 read two currencies like this too) | valid, warning; `--receipts` and `stet deal verify` check a receipt against every limit for the action | `bad_format` |
 | `format: stet-mandate-v1` without a summary (0.23 made it with `--mandate-format stet-mandate-v1` on another file) | valid, warning; act receipts give the problem `mandate_not_checkable` | `bad_format` |
 | An amount as a JSON number | `bad_format` | `bad_format` |
 | An amount with more than 8 decimals | `bad_format` | `bad_format` |
@@ -481,7 +482,7 @@ An operator may not want every site to see the full mandate or the responsible p
 | `agent.purpose`, `agent.runtime` | `serial`, `level`, `issuer`, dates, `status_uri` |
 | `operator.responsible_person`, `operator.contact`, `operator.registration_id` | `operator.legal_name`, `operator.domain` |
 | `mandate.summary.actions`, `counterparties`, `human_approval_over` | `agent.id`, `agent.receipt_key`, `agent.web_bot_auth` |
-| one limit: `mandate.summary.limits.<action>` | `mandate.sha256`, `checks` |
+| the limits of one action, in every currency (one disclosure for each): `mandate.summary.limits.<action>` | `mandate.sha256`, `checks` |
 
 - A disclosure is base64url of the JSON array `[salt, path, value]` (16 random bytes of salt). The certificate carries `_sd`: the sorted sha-256 hex digests of the disclosure strings, and `sd_alg: "sha-256"`. The issuer's signature covers `_sd`.
 - `stet issuer issue … --hide f1,f2 --disclosures-out f` (or `stet agent self-declare --hide …`) writes the disclosures for the operator. They are never published. In a fact folder they go to `.stet/agent/disclosures.json` (gitignored, mode 600).

@@ -53,7 +53,10 @@ Four things stop a call. The sections below have all the others.
 | `would be over the daily limit of` | This call and the calls of today (UTC) are more than `max_per_day` | Wait for the next day in UTC, or tell the user | Person |
 | `has a limit: pass --amount and --currency` | A call with a limit needs the amount | Give both. In the gateway: `amount_arg` and `currency_arg` in `tool_map` | You |
 | `moves money` | The same, for an action in `amount_actions` | Give both | You |
-| `the limit for` | The limit is in another currency | Do not convert it. Tell the user | Person |
+| `the limit for`, `the limits for` | No limit is in the currency of the call | Do not convert it. Tell the user | Person |
+| `today with the same` | With `ask`: the payments of today with the same value (for example the same `iban`) are together more than `approval_over` | Do not split it, and do not change the account or the reference. A person approves the call | Person |
+| `approval_sum_by` | With `deny`: the call does not have the argument that the mandate adds up by, so nobody can add it up | Give the argument, with `--args-file` in `stet act check` | You |
+| `nobody knows if it worked` | With `ask`: the same call was sent in the last 24 hours and has no known result. A second one could pay twice | Do not change the call to get through. A person looks into the payment system, and then approves it or not | Person |
 | `the mandate expired on` | `expires` is over | A person decides on a new mandate. Then a new certificate | Person |
 | `has argument rules in the mandate` | The check needs the arguments | Give the arguments with `--args-file` | You |
 | `with outcome unknown` | The sum has calls that failed or timed out and may have worked | They count until midnight UTC. The message names the receipts. See section 3 | Person |
@@ -242,6 +245,7 @@ Tester statements in a certificate (`stet evidence verify`):
 | `receipts_failed` | Some receipts could not be written. They are in `.stet/receipts-failed/` | A person looks what those calls did | Person |
 | `receipt_lock_held` | Another process holds the log for a long time | Look which process hangs | Person |
 | `bad_receipts` | At least one receipt has a problem. `receipts.problems` names it | Read the codes below | You |
+| `receipts_unchecked` | No receipt breaks a rule, but the certificate of an agent that asked for a call is missing. The result is not valid until you give it | `--for-cert <file>` with the certificate of that agent | You |
 | `mandate_mismatch` | The receipt names another mandate than the certificate | A new certificate after each change of the mandate | Other side |
 | `mandate_hidden` `mandate_not_checkable` | The certificate does not show the mandate, so nobody can say if the calls were inside it | Ask for the hidden fields | Other side |
 | `agent_mismatch` `agent_name_differs` | The receipt names another agent than the certificate | The operator uses one agent id | Other side |
@@ -256,6 +260,7 @@ Tester statements in a certificate (`stet evidence verify`):
 | `approval_unsigned` | A warning: the approval is only a name | Put `approvers` into the mandate | Person |
 | `args_unchecked` `args_rules_mismatch` | The argument rules of the mandate were not checked for this call | Record with `--args-file` and `--mandate` | You |
 | `on_behalf_claimed` | A warning: the other agent is only named, it did not sign | Ask for a signed request | You |
+| `requester_cert_missing` | The call was made for another agent, and you did not give its certificate. Nobody checked this call. It does not say that the call was wrong | Get the certificate of that agent and give `--for-cert <file>` | You |
 | `requester_status_unknown` | The status of the other agent could not be read | Give `--for-cert` and the registry | You |
 
 A proof, two copies, or a witness:
@@ -344,6 +349,7 @@ A drill stops the agent for a moment. Run it only when a person asks for it.
 | `approval_missing` | A person had to approve and did not | The person of that side approves | Person |
 | `limit_hidden` | A certificate hides a limit, so nobody can compare. From `offer` or `accept` it is about your own | Theirs: ask for the field. Yours: show it with `stet agent present --reveal <field>` | Other side; yours: person |
 | `own_certificate_status` | In the answer of `offer` or `accept`: nobody could tell if your own certificate was revoked | Look at the network and `--registry`, and ask again before the payment | You |
+| `daily_sum` | The same: your mandate adds up the calls of a day by an argument (`approval_sum_by`), and a deal does not have this argument | A person compares with the payments of today | Person |
 | `mandate_end` | The same: the last day of your mandate was not checked | `--mandate <file>`, or `STET_MANDATE` | You |
 | `offer` | You accepted an old kind of offer without the certificate of the other side, so nothing about it was checked | `--certs <their certificate>` | You |
 | `deal_time` `certificate_dates` | In `not_checked` of an old deal (`"v": 1`): a time or a certificate day does not fit | Ask the other side for a new deal with `--to` | Other side |

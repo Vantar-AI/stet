@@ -60,15 +60,16 @@ stet act check --action refund --amount 40.00 --currency USD --mandate mandate.j
 | Field | Meaning |
 |---|---|
 | `actions` | The only actions that are allowed. Everything else is denied |
-| `limits` | One entry per action. `max_per_day` is the sum of a UTC day. Calls with outcome `unknown`, reserved calls (`stet act check --reserve`) and signed deals count too. Amounts are strings like `"50.00"` |
+| `limits` | One entry per action and currency. `max_per_day` is the sum of a UTC day. Calls with outcome `unknown`, reserved calls (`stet act check --reserve`) and signed deals count too. Amounts are strings like `"50.00"` |
 | `amount_actions` | Actions that move money. A call without an amount is denied |
 | `human_approval_over` | Over this amount a person must approve each call |
+| `approval_over`, `approval_sum_by` in a limit | `"approval_over": "1000.00", "approval_sum_by": ["iban"]`: payments of one day with the same `iban` count together, and over 1000.00 a person must approve. Name an argument that the agent cannot change without a result, such as the account. A call without this argument is denied |
 | `approvers` | Who may approve, with the public key. Without this list no approval counts in the gateway |
 | `tool_map` | The name of an MCP tool, its action, and the arguments that hold the amount and the currency. Map every tool that moves money |
 | `arg_rules` | Rules for the arguments, for example `{ "send_report": { "to": { "email_domain": ["example.com"] } } }`. Then each argument of that action needs a rule |
 | `expires` | The last day. After it everything is denied |
 
-The file is read strictly. An unknown field, a key twice, or two limits for one action make it invalid, and then nothing is allowed. Leave out `approvers` and `human_approval_over` when no person approves calls.
+The file is read strictly. An unknown field, a key twice, or two limits for one action and currency make it invalid, and then nothing is allowed. Leave out `approvers` and `human_approval_over` when no person approves calls.
 
 The person in `signed_by` can sign the mandate. This is optional for the gateway and needed for a certificate from Stet. The folder must know the key of the person first, else `stet mandate sign` ends with exit 2. Do this before section 3: the request takes the signature with it.
 

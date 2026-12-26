@@ -338,7 +338,7 @@ test("F168: the first key in a folder without stet init is ignored by git", () =
 test("F168: an existing .gitignore keeps its lines and gets the missing ones; after init it stays as it is", () => {
   writeFileSync(join(root, ".stet", ".gitignore"), "mine");
   ensureKeys(root);
-  expect(readFileSync(join(root, ".stet", ".gitignore"), "utf8")).toBe("mine\nkeys/private.pem\nkeys/hmac.key\nkeys/*.replaced-*\n");
+  expect(readFileSync(join(root, ".stet", ".gitignore"), "utf8")).toBe("mine\nkeys/private.pem\nkeys/hmac.key\nkeys/sum.key\nkeys/*.replaced-*\n");
   rmSync(join(root, ".stet"), { recursive: true });
   writeDefaultConfig(root);
   const gi = readFileSync(join(root, ".stet", ".gitignore"), "utf8");

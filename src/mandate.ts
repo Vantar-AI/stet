@@ -20,7 +20,9 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // certificate summary; the mandate hash and signature cover them like every other byte of the file.
 const NOTE_KEYS = ["$schema", "description", "comment"];
 const MANDATE_KEYS = [...NOTE_KEYS, "v", "type", "agent", "actions", "limits", "counterparties", "human_approval_over", "approvers", "tool_map", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "arg_rules", "approval_binds", "amount_actions", "expires", "signed_by"];
-const LIMIT_KEYS = ["action", "max_per_action", "max_per_day", "currency"];
+const LIMIT_KEYS = ["action", "max_per_action", "max_per_day", "currency", "approval_over", "approval_sum_by"];
+const MAX_SUM_BY = 8;
+const MAX_NAME = 128; // characters of a name in approval_sum_by: each receipt and each reserved amount holds them
 /** The fields of a certificate's `mandate` and `mandate.summary` (schema/agent-cert.v1.schema.json). */
 const PART_KEYS = ["summary", "uri", "sha256", "format", "signed_by", "signature"];
 const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
@@ -76,7 +78,7 @@ export interface LimitRules {
   needMax: boolean; // a limit must set max_per_action or max_per_day
   /**
    * Certificates issued before LEGACY_SUMMARY_BEFORE only: an unknown field in a limit entry and a second limit for
-   * one action are reported here (a warning) and are not problems. 0.23.0 enforced such summaries correctly.
+   * one action and currency are reported here (a warning) and are not problems. 0.23.0 enforced such summaries correctly.
    */
   tolerate?: (warning: string) => void;
 }
@@ -97,13 +99,18 @@ export function limitsProblems(v: unknown, at: string, o: LimitRules): string[] 
     if (extra.length && o.tolerate) o.tolerate(`${here}: limit entry has fields this verifier does not know: ${extra.join(", ")}`);
     else for (const k of extra) p.push(unknownField(k, LIMIT_KEYS, here));
     if (typeof l.action !== "string" || !l.action) p.push(`${here}.action must be an action name (a non-empty string)`);
-    else if (seen.has(l.action)) {
+    else if (seen.has(JSON.stringify([l.action, l.currency]))) {
       if (o.tolerate) o.tolerate(`${here}.action: a second limit for ${JSON.stringify(l.action)}: every limit for the action must hold`);
-      else p.push(`${here}.action: a second limit for ${JSON.stringify(l.action)}: one limit per action`);
-    } else seen.add(l.action);
+      else p.push(`${here}.action: a second limit for ${JSON.stringify(l.action)} in ${JSON.stringify(l.currency)}: one limit per action and currency`);
+    } else seen.add(JSON.stringify([l.action, l.currency]));
     if (typeof l.currency !== "string" || (o.isoCurrency ? !CURRENCY_RE.test(l.currency) : !l.currency)) p.push(`${here}.currency must be ${o.isoCurrency ? "an ISO 4217 code like USD (three capital letters)" : "a currency code (a non-empty string)"}`);
-    for (const k of ["max_per_action", "max_per_day"]) {
+    for (const k of ["max_per_action", "max_per_day", "approval_over"]) {
       if (l[k] !== undefined && (typeof l[k] !== "string" || !MANDATE_AMOUNT_RE.test(l[k] as string))) p.push(`${here}.${k} must be a decimal string with at most 8 decimals like "250.00", not ${JSON.stringify(l[k])}`);
+    }
+    if (l.approval_sum_by !== undefined) {
+      const by = l.approval_sum_by;
+      if (!Array.isArray(by) || !by.length || by.length > MAX_SUM_BY || new Set(by).size !== by.length || !by.every((x) => typeof x === "string" && x && x.length <= MAX_NAME)) p.push(`${here}.approval_sum_by must be a list of 1 to ${MAX_SUM_BY} argument names (at most ${MAX_NAME} characters), each once, like ["iban"]`);
+      else if (l.approval_over === undefined) p.push(`${here}.approval_sum_by needs approval_over: the amount from which a person must approve the sum`);
     }
     if (o.needMax && l.max_per_action === undefined && l.max_per_day === undefined) p.push(`${here} sets neither max_per_action nor max_per_day: add one of them (write the amount limit you mean)`);
   });
@@ -229,7 +236,7 @@ export function claimsStetMandate(bytes: Buffer, file: string): boolean {
 /**
  * Parse a stet-mandate v1 strictly (schema/mandate.v1.schema.json). Throws with the file, the path and the field:
  * a key that appears twice at any depth, an unknown field at any level, a value of the wrong type, an amount with
- * more than 8 decimals, two limits for one action, and a limit, argument rule or on_behalf entry for an action that
+ * more than 8 decimals, two limits for one action and currency, and a limit, argument rule or on_behalf entry for an action that
  * `actions` does not list (each is a typo that would silently remove a restriction).
  */
 export function parseMandate(text: string, where: string): ParsedMandate {

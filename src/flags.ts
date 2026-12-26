@@ -217,6 +217,7 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "require", // agent verify: the rule of a buyer (since 0.26)
   "rule", // ready, report --audit (since 0.26)
   "approval-over", // mandate new (since 0.26)
+  "approval-sum-by", // mandate new (since 0.28)
   "approver",
   "max-per-action",
   "max-per-day",

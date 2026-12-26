@@ -13,7 +13,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
 import { parseToolMap, type ToolMapEntry } from "./mandate";
-import { ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApproval, countsToday, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome } from "./act";
+import { askAgain, asksOverAmount, sumKeys, ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApproval, countsToday, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
 import { clean, failure, message, ours, relay, say, shellArg, warn } from "./show";
 import { pinWarning, policyProblem } from "./anchor";
@@ -305,7 +305,7 @@ export class Gateway {
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
     const noLog = logProblem(g.root);
     if (noLog) g.log(`warning: ${o.observe ? "calls will run without receipts" : "every call will be denied"} until a receipt can be written: ${noLog}`);
-    if (g.mandate.human_approval_over !== undefined && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
+    if (asksOverAmount(g.mandate) && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over (or approval_over) but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
     if (g.mandateWarning) g.log(`warning: ${g.mandateWarning}`);
     const shared = g.sharedActions();
     if (shared.length) g.log(`warning: an approval names the action, not the tool: ${shared.join("; ")}. One approval lets any of these tools run once with the same arguments. To bind it, add "approval_binds": ["tool"] to the mandate (RECEIPTS.md, Signed approvals)`);
@@ -318,7 +318,7 @@ export class Gateway {
     if (this.mandate.approval_binds?.includes("tool")) return [];
     const tools = new Map<string, string[]>();
     for (const [tool, e] of this.toolMap ?? []) tools.set(e.action, [...(tools.get(e.action) ?? []), tool]);
-    return [...tools].filter(([action, t]) => t.length > 1 && (this.mandate.human_approval_over !== undefined || mayAsk(this.mandate, action, false))).map(([action, t]) => `${shownName(action)} (${t.slice(0, 5).map(shownName).join(", ")}${t.length > 5 ? ", …" : ""})`);
+    return [...tools].filter(([action, t]) => t.length > 1 && (asksOverAmount(this.mandate) || mayAsk(this.mandate, action, false))).map(([action, t]) => `${shownName(action)} (${t.slice(0, 5).map(shownName).join(", ")}${t.length > 5 ? ", …" : ""})`);
   }
 
   /**
@@ -485,17 +485,18 @@ export class Gateway {
       }
       // 3. Decide, with the same code as stet act check.
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
-      const { spent, cut, note } = todaySpend(this.root, this.mandate, input, undefined, this.sums);
-      let callArgs: Record<string, unknown> | undefined;
+            let callArgs: Record<string, unknown> | undefined;
       let allowedArgs: string[] | undefined;
-      if (this.mandate.arg_rules?.has(input.action)) {
+      if (this.mandate.arg_rules?.has(input.action) || this.mandate.limits?.some((l) => l.action === input.action && l.approval_sum_by)) {
         const ra = ruleArgs(this.toolMap?.get(tool), args);
         if ("why" in ra) return this.o.observe ? this.run(id, { ...base, amount: input.amount, currency: input.currency }, "deny", forward) : block("deny", "bad_arguments", ra.why);
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
-      const d = withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs }, today(), spent, forAgent !== undefined), note);
-      const full: ReceiptBase = { ...base, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
+      let sum_keys = sumKeys(this.root, [this.mandate], { ...input, args: callArgs });
+      const { spent, sums, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys }, undefined, this.sums);
+      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
+      const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
       if (d.decision === "deny") {
@@ -515,6 +516,7 @@ export class Gateway {
         if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
         if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
+      if (obo?.sum_keys) full.sum_keys = sum_keys = { ...obo.sum_keys, ...sum_keys };
       // A signed request is good for one call: reserve its nonce only when the call runs.
       const reserveNonceOf = (): string | undefined => (obo?.nonce && !reserveRequest(this.root, obo.nonce, { agent: this.agent, requester: forAgent, action: input.action, by: "gateway" }) ? "the requester's signed request is reserved by another call already (same nonce): ask the requester again" : undefined);
       // A call under a daily limit is written down before it goes out (since 0.24, spend.ts), else a crash or a second
@@ -526,7 +528,7 @@ export class Gateway {
       };
       const reserve = (): string | undefined => {
         if (!this.o.observe) {
-          const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway" }, this.sums);
+          const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway", decision: d.decision, args_sha256, sum_keys }, this.sums);
           if (s.why !== undefined) return (over = s.why);
           full.reservation = s.id;
           known.reserved = full;
@@ -544,7 +546,7 @@ export class Gateway {
       // The request's nonce is reserved just before the approval's (review F-7): a request that cannot run never uses
       // up a person's approval.
       let requestUsedWhy: string | undefined;
-      const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at }, () => (requestUsedWhy = reserve()), release);
+      const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at, signed_after: d.signed_after }, () => (requestUsedWhy = reserve()), release);
       if (requestUsedWhy && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", requestUsedWhy);
       if (found.approval) return this.run(id, full, "ask", forward, found.approval);
       if (this.o.observe) {
@@ -646,7 +648,7 @@ export class Gateway {
     }
     // Counted before it runs. Taken off again only for an outcome that spentToday() does not count either.
     const day = today();
-    const count = (on: string, amount: string) => this.sums.add(on, r, r.on_behalf_of, amount);
+    const count = (on: string, amount: string) => this.sums.add(on, r, r.on_behalf_of, amount, r.sum_keys, decision !== "allow");
     if (r.amount !== undefined) count(day, r.amount);
     let res: Response;
     try {
@@ -699,6 +701,7 @@ export class Gateway {
         approval: r.approval,
         argsChecked: r.args_checked,
         argsRulesSha256: r.args_rules_sha256,
+        sumKeys: r.sum_keys,
         mandateFile: { doc: this.mandate, path: this.o.mandateFile },
         startedAt: r.started_at,
         signer: this.o.key,
@@ -729,6 +732,7 @@ interface ReceiptBase {
   started_at: string;
   args_checked?: string[]; // since 0.15: from decide
   args_rules_sha256?: string;
+  sum_keys?: Record<string, string>; // since 0.28: approval_sum_by
   status?: StatusAsOf; // since 0.21: the revocation list the decision used
   reservation?: string; // since 0.24: the file of this call in .stet/spend (never in the receipt)
 }

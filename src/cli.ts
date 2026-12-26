@@ -76,6 +76,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   mandate new <mandate.json> --agent agent:<domain>/<name> --by person:<email> --action <a,b>
               [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
               [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   (0.26) Write a mandate to read and sign
+              [--approval-sum-by iban]   (0.28) Payments of one day with the same value of this argument count together for --approval-over
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -218,7 +219,7 @@ Questions of buyers and auditors (see ANSWERS.md, since 0.26):
   answers sign <answers.json> --by person:<email>|stet|org:<domain> (--key <pem>|- | --sign-cmd <cmd> --pub <pem>) [--cert <cert.json>]
              [--expires YYYY-MM-DD] [--key-id <id>] [--out f]   Sign what no record can show (at most 90 days)
   agent verify <target> --require <rule|file> [--answers f] [--auditors <domain,…>] [--lang de]   A buyer's rule: exit 0 only when it is met
-  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>]
+  report --audit … --questions [--rule <r>] [--paper <new-file.md>] [--ledger <payments.csv> --map date=<col>,amount=<col>,currency=<col|EUR>[,ref=<col>][,account=<col>]
              [--ledger-days 3] [--ledger-args <args.jsonl>]] [--answers-draft <new-file.json>]   Answers, working paper, bank payments
                                against receipts, and the answers from the log as a file for stet answers sign
 
@@ -1818,9 +1819,13 @@ async function newMandate(file: string, flags: Flags) {
   });
   const over = str(flags, "approval-over");
   if ((over !== undefined) !== (approvers.length > 0)) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
+  // Since 0.28: many small calls with the same value of an argument (the account, the invoice) are one large one.
+  const sumBy = split("approval-sum-by");
+  const [, overAmount, overCurrency] = /^\s*(\S+)\s+([A-Z]{3})\s*$/.exec(over ?? "") ?? [];
+  if (flags["approval-sum-by"] !== undefined && (!sumBy.length || !money.length || overCurrency !== currency)) fail("BAD_ARGS", "--approval-sum-by iban needs --approval-over in the currency of --currency, and --amount-actions: today's calls with the same value of that argument then count together", flags);
   const doc = {
     v: 1, type: "stet-mandate", agent, actions,
-    ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily })), amount_actions: money } : {}),
+    ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily, ...(sumBy.length ? { approval_over: overAmount, approval_sum_by: sumBy } : {}) })), amount_actions: money } : {}),
     ...(over !== undefined ? { human_approval_over: over, approvers } : {}),
     ...(str(flags, "expires") ? { expires: str(flags, "expires") } : {}),
     signed_by: by,
@@ -2180,7 +2185,7 @@ async function auditReportCommand(root: string, flags: Flags) {
       } catch {
         throw new Error("the file is not UTF-8. Save it as CSV UTF-8, because another encoding can change names and amounts");
       }
-      const map = L.parseMap(str(flags, "map") ?? fail("BAD_ARGS", "--ledger needs --map date=<column>,amount=<column>,currency=<column or EUR>[,ref=<column>]", flags));
+      const map = L.parseMap(str(flags, "map") ?? fail("BAD_ARGS", "--ledger needs --map date=<column>,amount=<column>,currency=<column or EUR>[,ref=<column>][,account=<column>]", flags));
       const d = str(flags, "ledger-days");
       if (d !== undefined && !/^(?:[0-9]|[12][0-9]|30)$/.test(d)) throw new Error("--ledger-days must be 0 to 30");
       const hashes = new Map(lines.flatMap((l) => {
@@ -2195,6 +2200,7 @@ async function auditReportCommand(root: string, flags: Flags) {
       const wide = A.buildAuditReport({ lines, publicPem, gatewayPem, from: addDays(from!, -L.LEDGER_EDGE), to: addDays(to!, L.LEDGER_EDGE), source, folderProblem }).acts;
       const book = L.readLedger(text, map);
       ledger = L.compareLedger(book.payments, wide, { leftOut: book.left_out, money: (await import("./answers")).moneyActions(certAlone), from: from!, to: to!, days: d === undefined ? undefined : Number(d), fileSha256: sha(bytes), args: argsFile ? L.readArgs(readFileSync(resolve(argsFile), "utf8"), (id) => hashes.get(id)) : undefined });
+      r.notes.unshift(...L.ledgerNotes(ledger));
     } catch (e) {
       return fail("BAD_ARGS", `--ledger: ${(e as Error).message}`, flags);
     }
@@ -2245,11 +2251,12 @@ async function auditReportCommand(root: string, flags: Flags) {
     const P = answers || ledger ? await import("./paper") : undefined;
     out({ ...r, ...(ledger ? { ledger } : {}), ...(answers ? { answers: answers.sheet, ...(answers.rule ? { rule: answers.rule } : {}) } : {}) }, () => [
       raw(A.renderAuditText(r)),
-      ledger ? say`\nPayments: ${ledger.payments} in the period, ${ledger.matched.length} matched, ${ledger.no_receipt.length} without a receipt, ${ledger.no_payment.length} receipts without a payment, ${ledger.not_clear.length} not clear` : undefined,
+      ledger ? say`\nPayments: ${ledger.payments} in the period, ${ledger.matched.length} matched, ${ledger.no_receipt.length} without a receipt, ${ledger.other_account.length} to another account, ${ledger.no_payment.length} receipts without a payment, ${ledger.not_clear.length} not clear` : undefined,
       ledger ? say`  Not compared: ${ledger.outside_period} outside the period, ${ledger.left_out.other_direction} in the other direction, ${ledger.left_out.zero} with the amount 0, ${ledger.other_actions.length} receipts of actions that move no money by the mandate, ${ledger.unreadable_receipts} receipts with an amount that cannot be read` : undefined,
       ledger?.left_out.line_breaks.length ? say`  ! a line break inside a cell, a payment can hide there. Look at line ${ledger.left_out.line_breaks.slice(0, 20).join(", ")}${ledger.left_out.line_breaks.length > 20 ? ", …" : ""}` : undefined,
       ...(ledger?.not_clear ?? []).slice(0, 20).map((n) => say`  ? ${n.payments.length ? `line ${n.payments.slice(0, 5).map((p) => p.row).join(", ")}` : "no payment"}, ${n.receipts.length ? `log line ${n.receipts.slice(0, 5).map((p) => p.line).join(", ")}` : "no receipt"}: ${n.why[lang]}`),
       ...(ledger?.no_receipt ?? []).slice(0, 20).map((p) => say`  ✗ line ${p.row}: ${p.date} ${p.amount} ${p.currency}${p.ref ? say` ${show(p.ref, 100)}` : ""}: no receipt`),
+      ...(ledger?.other_account ?? []).slice(0, 20).map(({ payment: p, receipt: x }) => say`  ✗ line ${p.row}: ${p.date} ${p.amount} ${p.currency} went to ${show(p.account ?? "", 60)}, log line ${x.line} names another account`),
       answers ? say`\n${P!.sheetText(answers.sheet, lang, answers.rule)}` : undefined,
       csv ? say`\nWrote ${resolve(csv)}` : undefined,
       paper ? say`\nWrote ${resolve(paper)}` : undefined,
@@ -2257,7 +2264,7 @@ async function auditReportCommand(root: string, flags: Flags) {
     ], flags);
   }
   // A payment that went around the log, or a rule that is not met, is a problem of this report too.
-  process.exitCode = r.ok && !ledger?.no_receipt.length && answers?.rule?.fits !== false ? 0 : 1;
+  process.exitCode = r.ok && !ledger?.no_receipt.length && !ledger?.other_account.length && answers?.rule?.fits !== false ? 0 : 1;
 }
 
 async function actCommand(root: string, pos: string[], flags: Flags) {
@@ -2337,8 +2344,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       const reserve = flags.reserve === true;
       if (flags.reserve !== undefined && !reserve) fail("BAD_ARGS", "--reserve takes no value", flags);
       if (reserve && !str(flags, "agent")) fail("BAD_ARGS", "--reserve needs --agent agent:<id> (the agent that makes the call)", flags);
+      if (reserve && input.amount !== undefined && callArgs === undefined && str(flags, "args-sha256") === undefined) warn(say`stet: warning: without the arguments of the call (--args-file, or --args-sha256) nobody can tell if the same payment is still open`);
       const mandate = A.loadMandateBytes(str(flags, "mandate")); // one read: its signature is checked, and every check below uses it
-      const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs }, mandate, forAgent !== undefined);
+      const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256") }, mandate, forAgent !== undefined);
       // Since 0.24, as the gateway does: the mandate must be this agent's, and the certificate's.
       const { sha: sha256 } = await import("./keys");
       const foreign =
@@ -2395,7 +2403,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         // Check only here; the nonce is reserved below, after the requester's request (review F-7).
         const { publicKeyPem } = await import("./receipts");
         const executor = (doc as { executor_key_sha256?: unknown } | null)?.executor_key_sha256 !== undefined || mandate.doc.approval_binds ? keyFingerprint(publicKeyPem(root)) : undefined;
-        const p = A.checkApproval(root, doc, { agent: agent!, ...input, tool: str(flags, "tool") ?? action, executor_key_sha256: executor, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), on_behalf_of: forAgent, at: new Date().toISOString() }, mandate);
+        const p = A.checkApproval(root, doc, { agent: agent!, ...input, tool: str(flags, "tool") ?? action, executor_key_sha256: executor, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), on_behalf_of: forAgent, at: new Date().toISOString(), signed_after: r.signed_after }, mandate);
         approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver };
         if (!p.length) approvalDoc = doc as import("./approval").Approval;
       }
@@ -2407,7 +2415,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         reservation = undefined;
       };
       if (reserve && !observe && (r.decision === "allow" || (r.decision === "ask" && (approval?.approved_by || (!approvalFile && str(flags, "approved-by")))))) {
-        const s = A.reserveSpend(root, [{ m: mandate.doc }, ...(peer ? [{ m: peer, requester: forAgent }] : [])], { agent: str(flags, "agent")!, ...input, ...(forAgent !== undefined ? { on_behalf_of: forAgent } : {}), started_at: new Date().toISOString(), by: "act check" });
+        const s = A.reserveSpend(root, [{ m: mandate.doc }, ...(peer ? [{ m: peer, requester: forAgent }] : [])], { agent: str(flags, "agent")!, ...input, ...(forAgent !== undefined ? { on_behalf_of: forAgent } : {}), started_at: new Date().toISOString(), by: "act check", decision: r.decision, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256"), sum_keys: { ...obo?.sum_keys, ...r.sum_keys } });
         reservation = s.id;
         if (s.why !== undefined) {
           Object.assign(r, { decision: "deny", why: s.why });
