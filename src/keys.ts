@@ -58,8 +58,14 @@ function ed25519Raw(key: KeyObject): Buffer {
   return der.subarray(der.length - 32);
 }
 
+const keyAlgs = new WeakMap<KeyObject, KeyAlg | undefined>();
 /** The algorithm of a public or private key, or undefined for any other key type or curve, or a weak key. */
 export function keyAlgOf(key: KeyObject): KeyAlg | undefined {
+  // A KeyObject never changes, so its answer is kept as long as the object lives.
+  if (!keyAlgs.has(key)) keyAlgs.set(key, readKeyAlg(key));
+  return keyAlgs.get(key);
+}
+function readKeyAlg(key: KeyObject): KeyAlg | undefined {
   if (key.asymmetricKeyType === "ed25519") return isSmallOrderEd25519(ed25519Raw(key)) ? undefined : "ed25519";
   if (key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails?.namedCurve === "prime256v1") return "p256";
   return undefined;
@@ -222,6 +228,22 @@ export interface AlgOpts {
   allowP256?: boolean;
 }
 
+const MAX_PUBLIC_KEYS = 32;
+const publicKeys = new Map<string, KeyObject>();
+/**
+ * The key for a public PEM, read once per text. A log check asks for the same key at every line, and reading it took
+ * longer than the signature. The text itself is the map key, so another key can never be returned. Throws on a text that
+ * is no key (never kept). Keeps the last MAX_PUBLIC_KEYS texts.
+ */
+function readPublicKey(publicPem: string): KeyObject {
+  const known = publicKeys.get(publicPem);
+  if (known) return known;
+  const key = createPublicKey(publicPem);
+  if (publicKeys.size >= MAX_PUBLIC_KEYS) publicKeys.delete(publicKeys.keys().next().value!);
+  publicKeys.set(publicPem, key);
+  return key;
+}
+
 /**
  * Check a base64 signature over the canonical JSON of `body`. Never throws.
  * Ed25519 only, unless `allowP256` (receipt key, gateway key): then also ES256.
@@ -231,7 +253,7 @@ export function verifyWith(publicPem: string, body: object, sig: string | undefi
   if (typeof sig !== "string" || !/^[A-Za-z0-9+/]{86}==$/.test(sig)) return false;
   if (Buffer.from(sig, "base64").toString("base64") !== sig) return false;
   try {
-    const key = createPublicKey(publicPem);
+    const key = readPublicKey(publicPem);
     const alg = keyAlgOf(key);
     if (alg !== "ed25519" && !(alg === "p256" && opts.allowP256)) return false;
     return verifyBytes(key, Buffer.from(canonical(body)), Buffer.from(sig, "base64"));

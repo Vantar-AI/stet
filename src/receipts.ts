@@ -737,9 +737,10 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
     }
     if (typeof receipt.id !== "string" || !receipt.id || Number.isNaN(tsMs(receipt.ts))) odd.push(i + 1);
     const { sig, ...rest } = receipt;
+    // The gateway key first where it may sign: such a line is nearly always signed by it. Either key is enough.
     const byGateway = () => gatewayPem !== undefined && receipt.kind === "act" && receipt.checked_by === "gateway" && verifyCanonical(rest, sig, gatewayPem, { allowP256: true });
     // signatures: false (since 0.18) only for a caller that checks every signature itself (checkReceipts).
-    if (opts.signatures !== false && !verifyCanonical(rest, sig, publicPem, { allowP256: true }) && !byGateway()) problems.push({ id: receipt.id, problem: "bad_signature" });
+    if (opts.signatures !== false && !byGateway() && !verifyCanonical(rest, sig, publicPem, { allowP256: true })) problems.push({ id: receipt.id, problem: "bad_signature" });
     if (receipt.prev !== (prevLine ? sha(prevLine) : null)) problems.push({ id: receipt.id, problem: "broken_chain" });
     if (receipt.seq !== undefined) {
       if (receipt.seq !== i) problems.push({ id: receipt.id, problem: "bad_seq", detail: `seq ${JSON.stringify(receipt.seq)} on line ${i + 1} (expected ${i})` });
