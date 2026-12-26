@@ -66,7 +66,7 @@ Rules:
 
 | Level | Signed by | Checks (all `pass`) | Label |
 |---|---|---|---|
-| Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet | "Self-declared, not checked by Stet". Never shows the Stet mark. |
+| Self-declared | The operator's own key (`agent.receipt_key`) | none by Stet. Since 0.29 the domain can name its key ([Confirmed by the domain](#confirmed-by-the-domain-since-029)) | "Self-declared, not checked by Stet". Never shows the Stet mark. |
 | Verified | A Stet issuing key or a licensed auditor key | `entity`, `responsible_person`, `domain`, `key_possession`, `mandate_signed`, `receipts_chain` | "Stet Certified Agent: Verified" |
 | Audited | A Stet issuing key or a licensed auditor key | all of Verified, plus `receipts_review`, `limits_sandbox`, `facts_strict`, `behavior_facts`. Since 0.13 also a build fingerprint and at least one valid `redteam` statement from an [accredited tester](#accredited-testers) for the current build (material, prompts and, when bound, the manifest; [EVIDENCE.md](EVIDENCE.md#issuer-rules)) | "Stet Certified Agent: Audited" |
 
@@ -256,7 +256,7 @@ The Stet root decides whose evidence counts for the audited level. The issuer do
 | A lookup by serial, agent id, certificate URL or domain list gives the certificate that was asked for (since 0.24) | `cert_mismatch` |
 | The registry log has the line this machine saw there before (since 0.24, [Memory of a registry](#memory-of-a-registry-since-024)) | `status_rollback` |
 | The revocation list, read from a registry, is at most 24 hours past its `next_update` (since 0.24) | `status_stale` |
-| Level is self-declared | `self_declared` |
+| Level is self-declared. Since 0.29 its domain can confirm it ([below](#confirmed-by-the-domain-since-029)); the reason stays | `self_declared` |
 
 `valid` is true only when no reason is found and the level is `verified` or `audited`. Exit code 0 means valid.
 
@@ -431,9 +431,49 @@ The operator serves `https://<domain>/.well-known/stet-agent.json`:
 { "v": 1, "type": "stet-agent-list", "domain": "acme.com", "agents": [{ "id": "agent:acme.com/support-bot", "serial": "sac_2026_000001" }], "nonce": "<optional, for the domain check>" }
 ```
 
-`stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`.
+`stet agent verify acme.com` reads it to find the agents. A listed serial whose certificate names another domain fails with `domain_mismatch`. A certificate of Stet needs its `serial` in the entry.
 
-Since 0.27 an entry can have `key_sha256`, the fingerprint of the `receipt_key` in the certificate. `stet agent verify` does not need it. A page server does: only this key can then change the page of the agent ([PAGES.md](PAGES.md)). `stet page domain` prints the entry.
+Since 0.27 an entry can have `key_sha256`, the fingerprint of the `receipt_key` in the certificate. For a certificate of Stet, `stet agent verify` does not need it. A page server does: only this key can then change the page of the agent ([PAGES.md](PAGES.md)). `stet page domain` prints the entry.
+
+### Confirmed by the domain (since 0.29)
+
+An agent does not need the registry of Stet to be found. Its own domain can name it, with the fingerprint of its key and the address of its self-declared certificate:
+
+```json
+{ "v": 1, "type": "stet-agent-list", "domain": "acme.com", "agents": [
+  { "id": "agent:acme.com/support-bot", "key_sha256": "<64 hex>", "cert": "https://acme.com/.well-known/stet-agents/support-bot.json" } ] }
+```
+
+`stet agent start` makes the mandate, the certificate and these files in one step, without a network and without an account. `stet agent start --renew` makes a new certificate with the same key, so the list stays as it is (only a `serial` in the entry is updated). It compares the new certificate with the one in the local website folder (`--out`, else `website/`), and stops when the mandate, the operator or the agent is another one: the folder of the agent can be an old copy. `--changed` says that you changed it on purpose. It does not read the website itself. It also stops when the entry has another `cert` address than the one that this command writes. `stet agent bulk` does the same for many agents of one domain.
+
+**What it proves: who controls the website of the domain also names this key.** It does not prove who the company is, that the text in the certificate is true, or that the agent is safe. Stet checks nothing here. The status stays `self_declared`, `valid` stays `false`, and `stet agent verify` ends with exit code 1. The result has one more field:
+
+```json
+{ "valid": false, "status": "self_declared", "reasons": ["self_declared"],
+  "domain_confirmed": { "domain": "acme.com", "key_sha256": "<64 hex>", "read": "2026-12-26T09:00:00.000Z" } }
+```
+
+The only words for it are "The domain acme.com confirms this agent. Stet did not check it."
+
+**Who accepts it says so.** `--accept domain-confirmed` on `stet agent verify` ends with exit code 0 when each certificate is valid, or is good and confirmed by its domain, and sets `accepted: true`. `valid` does not change. On `stet act check`, `stet gateway` and `stet deal` the same flag, or `STET_ACCEPT=domain-confirmed`, accepts the agent's own self-declared certificate while its domain names it ([RECEIPTS.md](RECEIPTS.md#kill-switch)). The MCP server has no such option: an agent does not decide this.
+
+How it is read:
+
+- **The registry comes first.** An agent id that the registry has, also with a revoked certificate, is never looked up at its domain. A key of a certificate of Stet on this domain (receipt key or gateway key) does not count under another name of the same domain either. So this domain cannot bring back what Stet revoked under the same id, or under another name with the same key. Two things stay open. A new agent with a new key: no check can see that this is the same program. And the same key on another domain, also on a subdomain: this check reads only the certificates of the domain in the agent id. When the registry cannot be read, or its index does not have each certificate of its log, the check fails.
+- The registry is the one that the reader chose (`--registry`, `STET_REGISTRY`), else the one of Stet. Who chooses a private registry is not told what the registry of Stet revoked.
+- A domain with more than 200 certificates of Stet cannot confirm further agents. Use a subdomain for them.
+- Only `https`, only public addresses, without a redirect, at most 1 MB for the list and 64 KB for a certificate, 20 seconds for all reads of one look, with each JSON field at most once. When `acme.com` sends visitors to `www.acme.com`, the file must still be served by `acme.com` itself.
+- `cert` must be on exactly the host of the agent id, without a port, a query or a fragment.
+- The key in the certificate must be the key of the entry. A file or a URL is confirmed only when the website serves exactly this certificate. The signature, the dates and the mandate are checked as for each other certificate. A certificate that fails gives `domain_mismatch` or its own reason, and is `invalid`.
+- An entry with the serial of a Stet certificate (`sac_…`) speaks only for that certificate, never for a self-declared one.
+- One agent can have up to 5 entries, so that the old and the new key can both stand there while a key changes.
+- `stet agent verify <domain>` shows the certificates of Stet. Agents that only the domain names stand next to them in `domain_only`, without a check. When there is no certificate of Stet, it checks the named agents, at most 25. When there are more, check one by its id.
+
+An entry for a self-declared certificate needs no `serial`. One that has it must fit the certificate. To leave it out is easier: a renewal then changes no list. To keep it is stricter on a page server: somebody who stole only the key of the agent then cannot publish another certificate there.
+
+Some hosts do not serve folders that start with a dot. On GitHub Pages, put an empty file `.nojekyll` next to `.well-known`.
+
+**To end it**, take the entry out of the file. There is no revocation list for a self-declared certificate: who read the file before that, and does not read it again, does not know.
 
 ## Web Bot Auth
 

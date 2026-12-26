@@ -118,6 +118,53 @@ stet act check --action answer_questions --mandate mandate.json --cert .stet/age
 # shows "decision": "allow"
 ```
 
+### In one step, and confirmed by your domain
+
+This needs no account and no answer from Stet. It makes the mandate, the certificate and the files for the website:
+
+```sh
+mkdir ../quick && cd ../quick
+stet agent start --domain example.com --name support-bot --operator "Example Inc" --by person:owner@example.com --action answer_questions,refund --amount-actions refund --max-per-action 50.00 --max-per-day 100.00 --currency USD
+# exit 0
+# shows "agent": "agent:example.com/support-bot"
+find website -type f
+# exit 0
+# shows website/.well-known/stet-agent.json
+# shows website/.well-known/stet-agents/support-bot.json
+```
+
+1. The responsible person reads `mandate.json`: the actions and the limits are their decision.
+2. Put the folder `.well-known` from `website/` on the website. When there is a `stet-agent.json` already, add only the new entry. Never put `.stet/` online: it has the private key.
+3. Run `stet agent check`. Exit 0: anybody can now check this agent by its name, and the certificate that they see has the key of this folder. (When Stet issued a certificate for this agent, the answer is about that one, and the website is not asked.) Exit 1: it does not work, or nobody answers. The answer says what is wrong. Many hosts skip folders with a dot in front. On GitHub Pages an empty file `.nojekyll` helps.
+4. Renew before 90 days are over: `stet agent start --renew`. Only the certificate changes, the list stays as it is (a `serial` in it is updated). After a change of the mandate on purpose add `--changed`.
+
+```sh
+stet agent start --renew
+# exit 0
+# shows "level": "self_declared"
+```
+
+Now everybody can run `stet agent verify agent:example.com/support-bot`. They read "The domain example.com confirms this agent. Stet did not check it." and get exit 1. Do not say "verified" or "certified" about it.
+
+Your own check can use the domain in place of `--allow-self-declared`. Then the company stops the agent when it takes the entry out of the website: `stet act check … --cert .stet/agent/self-declared.json --accept domain-confirmed`.
+
+For many agents of one domain write `agents.json` and run one command. A second run renews all of them, adds the new ones and takes out those that are not in the file any more. Use one `--state` folder for each domain, new or empty at the first run:
+
+```sh
+cat > agents.json <<'EOF'
+{ "v": 1, "domain": "agents.example.com", "operator": "Example Inc", "by": "person:owner@example.com",
+  "agents": [
+    { "name": "north", "customer": "North Ltd", "actions": ["answer_questions"] },
+    { "name": "south", "customer": "South Ltd", "actions": ["answer_questions", "refund"], "amount_actions": ["refund"],
+      "limits": [{ "action": "refund", "max_per_action": "20.00", "max_per_day": "200.00", "currency": "USD" }] } ] }
+EOF
+stet agent bulk --from agents.json --state ../agent-keys --out ../agents-website
+# exit 0
+# shows "agents": 2
+```
+
+`--state` holds the private key of each agent. Never put it online or into git. `customer` is only what the operator says.
+
 ## 5. Name the build, and see when it changed
 
 Optional for Verified, needed for Audited. The build is the model, the prompts, the tools and the MCP servers, each with an exact version.

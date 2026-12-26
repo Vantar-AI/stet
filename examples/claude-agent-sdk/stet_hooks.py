@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -113,6 +114,18 @@ def _now() -> str:
 
 class _Refused(Exception):
     pass
+
+
+def _warn(text: str) -> None:
+    """A warning that never raises. With `python -W error` it would be an error in the hook: the reason of a
+    refusal would be lost."""
+    try:
+        warnings.warn(text, RuntimeWarning, stacklevel=2)
+    except Exception:  # noqa: BLE001
+        try:
+            print(text, file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class StetGuard:
@@ -195,7 +208,7 @@ class StetGuard:
         try:
             await self._record(action, tool_input, decision, outcome, approver, result, approval, started_at, tool)
         except Exception as e:  # noqa: BLE001
-            warnings.warn(f"stet: NO RECEIPT for {action}: {e!r}", RuntimeWarning)
+            _warn(f"stet: NO RECEIPT for {action}: {e!r}")
 
     @staticmethod
     def _tool(tool: Optional[str], action: str) -> str:
@@ -245,10 +258,10 @@ class StetGuard:
             # The receipt is there. The approval did not count (reused, expired, mismatch: verify flags the call), the
             # reserved amount stays, or a flag was ignored: the text says which.
             what = "the APPROVAL DOES NOT COUNT" if "approval_problems" in out else "with a problem"
-            warnings.warn(f"stet: receipt written for {action}, but {what}: {msg}", RuntimeWarning)
+            _warn(f"stet: receipt written for {action}, but {what}: {msg}")
         elif not ok:
             # The call already ran or was stopped: say so loudly, never hide a missing receipt.
-            warnings.warn(f"stet: NO RECEIPT for {action}: {msg}", RuntimeWarning)
+            _warn(f"stet: NO RECEIPT for {action}: {msg}")
 
     @staticmethod
     def _key(started: Optional[str], tool_input: Dict[str, Any]) -> str:
@@ -386,9 +399,9 @@ class StetGuard:
         if seen is None:
             return
         await self.record(action_name(tool_name, self.servers), tool_input, seen[0], "blocked", started_at=seen[3], tool=tool_name)
-        warnings.warn(f"stet: {tool_name[:MAX_SHOWN]} did not run. Stet had no objection, but the SDK's own permission check refused it: "
-                      "put the tool into allowed_tools, or pass answer_allow=True to stet_hooks (as up to Stet 0.23). "
-                      "See Upgrade from 0.23 in the README of these hooks", RuntimeWarning)
+        _warn(f"stet: {tool_name[:MAX_SHOWN]} did not run. Stet had no objection, but the SDK's own permission check refused it: "
+              "put the tool into allowed_tools, or pass answer_allow=True to stet_hooks (as up to Stet 0.23). "
+              "See Upgrade from 0.23 in the README of these hooks")
 
 
 def stet_hooks(agent: str, mandate: Optional[str] = None, matcher: Optional[str] = None,

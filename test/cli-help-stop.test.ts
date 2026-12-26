@@ -71,7 +71,7 @@ test("--help or --version between other arguments is exit 2 on every command, ne
 const NO_DECISION = [
   "init", "brief", "renew", "attest", "sign", "person keygen", "person add", "person lock", "person replace", "person leave", "person revoke", "person list", "mandate sign", "mandate new", "answers questions", "answers draft", "answers sign", "page domain", "page publish", "page withdraw", "page search", "page share", "page links", "page unshare", "pin", "get", "search", "receipts", "receipts query", "receipts checkpoint", "receipts prove", "receipts export", "receipts accept-head", "receipts anchor",
   "witness keygen", "keys", "keys new", "keys hardware", "publish", "mcp", "behave cases", "behave map", "behave card", "behave evidence", "act approve", "act request", "act stop", "act resume", "gateway", "gateway keygen",
-  "deal offer", "deal accept", "deal cancel", "deal accept-cancel", "deal bundle", "agent forget-registry", "agent init", "agent build", "agent attest", "agent attest-inference", "agent wba", "agent self-declare", "agent present", "evidence keygen", "evidence sign", "evidence add",
+  "deal offer", "deal accept", "deal cancel", "deal accept-cancel", "deal bundle", "agent forget-registry", "agent start", "agent bulk", "agent init", "agent build", "agent attest", "agent attest-inference", "agent wba", "agent self-declare", "agent present", "evidence keygen", "evidence sign", "evidence add",
   "issuer keygen", "issuer delegate", "issuer issue", "issuer attest-nonce", "issuer renew", "issuer revoke", "issuer refresh-status", "issuer tester", "issuer revoke-key",
 ];
 

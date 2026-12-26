@@ -14,6 +14,8 @@ import { chosenRegistry, keyOnlyRevoked, namedRegistry, normRegistry, parseJson,
 import { linkOnWay, LinkRefused, makeDir, openInside, readInside, readKey, writeInside } from "./safefs";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
+import { domainSays, keysOf, notNamed, readDomain, stetHas, stetSays, type DomainEntry } from "./domainagent";
+import type { Net } from "./net";
 
 export const DEFAULT_STATUS_MAX_AGE = 300; // seconds
 /** No revocation list lives longer than this (the issuer's largest next_update), so a longer cache age changes nothing. */
@@ -610,6 +612,14 @@ export interface CertStatusOptions {
    * whoever can write the file could swap a revoked Stet certificate for one of the agent's own making.
    */
   allowSelfDeclared?: boolean;
+  /**
+   * Since 0.29 (--accept domain-confirmed): a self-declared certificate counts only while its own domain names it with
+   * its key, and only when the registry does not know the agent (domainagent.ts): a revoked Stet certificate cannot be
+   * swapped for one of the agent's own making. Stronger than allowSelfDeclared, which it replaces: the company stops the
+   * agent when it takes the entry out. Kept only in memory: a file in the folder could be forged.
+   */
+  acceptDomain?: boolean;
+  net?: Net; // tests
   gatewayKey?: string; // stet gateway (GATEWAY.md): the certificate must name this key as agent.gateway_key
   // Since 0.15 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
   // agent id, Stet issued (never self-declared) and hide no fields; the receipt key is not compared with this folder's.
@@ -731,6 +741,32 @@ function endedBefore(root: string, cert: AgentCert, o: CertStatusOptions): { rea
   return r && { reason: "revoked", why: r.why };
 }
 
+interface DomainNow {
+  entries: DomainEntry[];
+  known?: string; // Stet has a certificate for this agent or this key: the text that says so
+  at: number; // performance.now() and Date.now() at the start of the reading: one of them can stand still while a machine sleeps
+  clock: number;
+}
+/** What this process read about an agent at the registry and at its domain. For the gateway, which asks at each call: a removed entry counts after maxAge at the latest. */
+const domains = new Map<string, DomainNow>();
+const newest = new Map<string, number>(); // the last reading that started: a slow older one must not bring back what it saw
+let readings = 0;
+const ageOf = (x: DomainNow) => Math.max(performance.now() - x.at, Math.abs(Date.now() - x.clock)) / 1000;
+async function domainNow(agent: string, keys: string[], domain: string, registry: string, maxAge: number, left: () => number, net?: Net): Promise<DomainNow> {
+  const key = `${normRegistry(registry)} ${agent} ${keys.join(" ")}`;
+  const had = domains.get(key);
+  if (had && maxAge > 0 && ageOf(had) <= maxAge) return had;
+  domains.delete(key); // a reading that fails now must not leave the old one for the next call
+  const mine = ++readings;
+  newest.set(key, mine);
+  const start = { at: performance.now(), clock: Date.now() };
+  const ms = () => Math.max(1, Math.min(left(), 8000));
+  const known = stetSays(await stetHas(domain, (rel) => readRegistryFile(registry, rel, ms())), agent, keys);
+  const got: DomainNow = { ...start, ...(known ? { known, entries: [] } : { entries: await readDomain(domain, { net, timeoutMs: ms() }) }) };
+  if (newest.get(key) === mine) domains.set(key, got);
+  return got;
+}
+
 /** A failure inside the status check is a deny, never an allow (fail closed). */
 
 /**
@@ -841,7 +877,23 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
     return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, ...at, warnings, ...(o.peer !== undefined ? { cert } : {}) };
   };
 
-  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", { ...base(), reasons: ["cert_mismatch"] }) : o.allowSelfDeclared ? decide({}, "self_declared") : deny("the certificate is self-declared: the agent signed it itself, and nobody can revoke it", { ...base(), reasons: ["self_declared"], source: "self_declared", operator_hint: `if this agent has no Stet certificate and must run with a self-declared one, add --allow-self-declared, or set STET_ALLOW_SELF_DECLARED=1 (needed since 0.24)` });
+  // First the certificate itself (key, signature, dates), then the domain: a file that does not hold asks no website.
+  const domainDecides = async (own: CertStatus): Promise<CertStatus> => {
+    if (!own.ok) return own;
+    const domain = cert!.operator.domain;
+    if (o.offline) return deny(`offline: nobody can ask ${domain} if it still names this agent`, { ...base(), reasons: ["status_unchecked"], source: "self_declared" });
+    let got: DomainNow;
+    try {
+      got = await domainNow(cert!.agent.id, keysOf(cert!.agent), domain, registry, maxAge, () => until - performance.now(), o.net);
+    } catch (e) {
+      return deny(`status unknown: the registry or the domain could not be asked: ${(e as Error).message}`, { ...base(), reasons: ["status_unchecked"], source: "self_declared" });
+    }
+    if (got.known) return deny(got.known, { ...base(), reasons: ["self_declared"], source: "self_declared" });
+    const why = notNamed(got.entries, cert!);
+    if (why) return deny(why, { ...base(), reasons: ["domain_mismatch"], source: "self_declared" });
+    return { ...own, why: domainSays(domain), age_s: Math.round(ageOf(got)) };
+  };
+  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", { ...base(), reasons: ["cert_mismatch"] }) : o.acceptDomain ? domainDecides(decide({}, "self_declared")) : o.allowSelfDeclared ? decide({}, "self_declared") : deny("the certificate is self-declared: the agent signed it itself, and nobody can revoke it", { ...base(), reasons: ["self_declared"], source: "self_declared", operator_hint: `if this agent has no Stet certificate and must run with a self-declared one, add --allow-self-declared, or set STET_ALLOW_SELF_DECLARED=1 (needed since 0.24)` });
 
   // The cache. status.json belongs to the first registry this folder used; any other registry has its own file.
   // A file that is there but cannot be used is a deny, never "no cache" (loadCache).

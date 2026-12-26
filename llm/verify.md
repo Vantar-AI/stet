@@ -32,6 +32,8 @@ In place of the agent id you can give a serial, a domain, the URL or the file of
 - `operator` and `agent`: is it the company that you think it is?
 - `warnings`: what was not checked. `mandate not signed` means that the person in `signed_by` is only a name: the operator wrote it, and that person signed nothing. A self-declared certificate often has it.
 
+**An agent that the registry does not have.** Stet then asks the domain in the agent id. When the website names the agent and its key, the answer has `domain_confirmed` and the text "The domain … confirms this agent. Stet did not check it." It is still not valid, and the exit code is 1. It proves who controls the website, not who the company is, and a domain is cheap. Only when a person decides that this is enough, add `--accept domain-confirmed`: exit 0, with `"accepted": true` and `"valid": false`. Do not decide this yourself, and read the domain letter by letter: `examp1e.com` is not `example.com`.
+
 ## 2. When a decision depends on it: `--strict`
 
 Without `--strict`, a step that could not run is a warning. With it, the result is not valid:

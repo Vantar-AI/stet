@@ -204,13 +204,13 @@ From `stet agent verify`, and from `cert.reasons` of a denied call.
 | `compromised_key` | In `stet registry verify`: the certificate has a key that is also in a certificate revoked because the key was stolen | Revoke this one too. The operator makes a new key and a new request, then a new certificate | Issuer |
 | `not_yet_valid` | Its first day is in the future | Look at the clock of this machine | You |
 | `superseded` | There is a newer certificate | Use the newest one: verify by agent id | You |
-| `self_declared` | The operator signed it. Nobody checked it | Decide if that is enough. For your own agent: `--allow-self-declared` | Person |
+| `self_declared` | The operator signed it. Nobody checked it | Decide if that is enough. For your own agent: `--accept domain-confirmed` when its website names it, else `--allow-self-declared` | Person |
 | `bad_signature` | The file was changed, or it is not from this key | Do not use it | Other side |
 | `untrusted_issuer` | The key of the issuer does not lead to the Stet root, or it was revoked | Do not use it | Other side |
 | `bad_format` | Not a certificate, or with fields that this version does not know | Update Stet. Then ask for the file again | You, then other side |
 | `not_in_log` | The public log has no line for it | Do not use it | Other side |
 | `cert_mismatch` | It is another certificate than the one asked for, or it names another key than your folder | For your own: is this the right folder? Never copy `.stet/keys` | You, then person |
-| `domain_mismatch` | The domain of the operator lists another certificate | Do not use it until the operator corrects its list | Other side |
+| `domain_mismatch` | The domain of the operator lists another certificate or another key, or names this agent no more | Do not use it until the operator corrects its list. For your own agent: `stet agent check` says what is wrong | Other side |
 | `strict_unchecked` | `--strict`: a step could not run. `details` names it | Read the detail. Try again when the network was away | You |
 | `status_unchecked` | The list of revoked certificates could not be read | Look at the network and at `--registry`. The answer is not "good" until it is read | You |
 | `status_stale` | That list is past its `next_update`, the time when a newer one was due: more than 24 hours for `stet agent verify`, more than 5 minutes with `--strict`, for `stet act check` and for the gateway. Or this clock is wrong | Look at the clock. Else the registry must publish a new list | You, then issuer |
@@ -309,7 +309,7 @@ The server refused, and nothing changed there. `PAGE_REFUSED` has the code of th
 |---|---|---|---|
 | `PAGE_REFUSED` | The page server said no, or did not answer | Look at `reason` in this table | You |
 | `PAGE_NOT_SENT` | Stet sent nothing: the certificate is not good, or it has the key of another folder | Read the message. Run it in the folder of the agent | You |
-| `not_authorized` | The file on the domain does not name this agent with this key and serial | `stet page domain` prints the entry. A person puts it on the website. Wait one minute, then try again | Person |
+| `not_authorized` | The file on the domain does not name this agent with this key (and, for a certificate of Stet, with this serial) | `stet page domain` prints the entry. A person puts it on the website. Wait one minute, then try again | Person |
 | `bad_certificate` | The certificate is expired, revoked, changed or dated in the future | Renew it, then publish again. For a date in the future: correct the clock first | Person |
 | `older_certificate` | A newer certificate of the same key was on the page before | Send the newest one | You |
 | `older_request` | The server has seen this request, or a newer one | Run the command again | You |

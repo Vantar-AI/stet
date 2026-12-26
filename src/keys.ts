@@ -187,9 +187,20 @@ export function publicPem(text: string): string {
   return createPublicKey(text).export({ type: "spki", format: "pem" }).toString();
 }
 
-/** Stable id of a public key: sha256 (hex) of its SPKI DER bytes. Throws on a bad PEM. */
+const P256_SPKI = Buffer.from("3059301306072a8648ce3d020106082a8648ce3d030107034200", "hex");
+
+/**
+ * Stable id of a public key: sha256 (hex) of its SPKI DER bytes. Throws on a bad PEM.
+ * SECURITY CODE: one key has one id. Node reads a P-256 key also with a compressed or a hybrid point or with the curve
+ * written out, and gives back what it read: the same key, other bytes. So the normal form is made from the point (since 0.29).
+ */
 export function keyFingerprint(publicPem: string): string {
-  return sha(createPublicKey(publicPem).export({ type: "spki", format: "der" }));
+  const key = createPublicKey(publicPem);
+  const der = key.export({ type: "spki", format: "der" }) as Buffer;
+  // In the browser (web/) only the normal form can be read, and there is no other export.
+  if (keyAlgOf(key) !== "p256" || (der.length === 91 && der[26] === 4)) return sha(der);
+  const { x, y } = key.export({ format: "jwk" });
+  return sha(Buffer.concat([P256_SPKI, Buffer.from([4]), Buffer.from(x!, "base64url"), Buffer.from(y!, "base64url")]));
 }
 
 /** True when two PEM strings hold the same public key (whitespace and line breaks do not matter). */

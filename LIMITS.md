@@ -16,6 +16,10 @@ If you find a limit that is not on this page, report it ([SECURITY.md](SECURITY.
 - Which build really runs, at `proof: declared`. The operator reports the build ([Limits of `declared`](AGENT-CERT.md#limits-of-declared)).
 - Anything after the issuing key leaked. The root then revokes the key, and the log shows when.
 - **Self-declared** certificates are signed by the operator. Stet did not check them, and they never show the Stet mark.
+- **Confirmed by the domain** (since 0.29) shows that who controls the website names the key of the agent. It does not show who that is. A domain costs a few dollars, and a name can look like the name of another company: read the domain letter by letter. Who takes over the website, or its DNS, can name another key. A company whose agent Stet revoked can name a new agent with a new key: nobody can see from outside that it is the same program.
+- Nobody can revoke a self-declared certificate. The domain can take its name back, and only a new reading of the file shows that.
+- A key of a certificate that Stet revoked does not count again under another name of the same domain. On another domain, also on a subdomain, nobody notices that it is the same key: the check reads only the certificates of the domain in the agent id. When you know a key that must not count, compare `key_sha256` in the result yourself.
+- The website can show the agent list to one visitor and another list to the next one. There is no public log for it, as there is for certificates of Stet.
 
 ## Receipts and actions
 

@@ -39,6 +39,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -103,6 +104,18 @@ def _now() -> str:
 
 class _Refused(Exception):
     pass
+
+
+def _warn(text: str) -> None:
+    """A warning that never raises. With `python -W error` it would be an error in the hook: the SDK would then
+    end the run, also after a payment that went through."""
+    try:
+        warnings.warn(text, RuntimeWarning, stacklevel=2)
+    except Exception:  # noqa: BLE001
+        try:
+            print(text, file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class StetGuard:
@@ -219,7 +232,7 @@ class StetGuard:
         try:
             await self._record(action, tool_args, decision, outcome, approver, result, approval, started_at)
         except Exception as e:  # noqa: BLE001
-            warnings.warn(f"stet: NO RECEIPT for {action}: {e!r}", RuntimeWarning)
+            _warn(f"stet: NO RECEIPT for {action}: {e!r}")
 
     async def _record(self, action: str, tool_args: Dict[str, Any], decision: str, outcome: str, approver: Optional[str],
                       result: Any, approval: Optional[Dict[str, Any]], started_at: Optional[str]) -> None:
@@ -264,10 +277,10 @@ class StetGuard:
             # The receipt is there. The approval did not count (reused, expired, mismatch: verify flags the call), the
             # reserved amount stays, or a flag was ignored: the text says which.
             what = "the APPROVAL DOES NOT COUNT" if "approval_problems" in out else "with a problem"
-            warnings.warn(f"stet: receipt written for {action}, but {what}: {msg}", RuntimeWarning)
+            _warn(f"stet: receipt written for {action}, but {what}: {msg}")
         elif not ok:
             # The call already ran or was stopped: say so loudly, never hide a missing receipt.
-            warnings.warn(f"stet: NO RECEIPT for {action}: {msg}", RuntimeWarning)
+            _warn(f"stet: NO RECEIPT for {action}: {msg}")
 
     @staticmethod
     def _key(started: Optional[str], tool_args: Dict[str, Any]) -> str:

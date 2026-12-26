@@ -37,7 +37,9 @@ const stet = async (args: string[], env: Record<string, string> = {}, cwd = bot.
 };
 
 test("the entry for the domain, and the server: --to, then STET_PAGE_SITE, then the one of Stet", async () => {
-  expect((await stet(["domain"])).json.entry).toEqual(bot.entry());
+  // Since 0.29 without the serial: the key is enough for a self-declared certificate, and a renewal changes nothing here.
+  const { serial: _, ...entry } = bot.entry();
+  expect((await stet(["domain"])).json.entry).toEqual(entry);
   // Without --yes nothing is sent, so these ask no server at all.
   const at = async (args: string[], env?: Record<string, string>) => (await stet(["publish", ...args], env)).json.terms;
   expect(await at([])).toBe("https://trust.vantar.xyz/terms");

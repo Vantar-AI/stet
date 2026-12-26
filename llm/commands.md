@@ -127,6 +127,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe] [--args-file f|-]
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--allow-self-declared]   with --cert: a self-declared certificate counts (or STET_ALLOW_SELF_DECLARED=1); else it denies
+             [--accept domain-confirmed]   with --cert: a self-declared certificate counts only while its domain names it (or STET_ACCEPT)
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]] [--reserve --agent agent:<id>]
              [--approved-by person:<email> [--asked-at <ISO time>]]
              [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
@@ -172,7 +173,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
 ```text
   gateway (--upstream-cmd "<cmd args>" | --upstream-url <http(s) MCP endpoint>) --mandate <file> --cert <file|serial|agent id>
           [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
-          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30] [--allow-self-declared]
+          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30] [--allow-self-declared] [--accept domain-confirmed]
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
           [--listen-token <file>]        (http) clients must send Authorization: Bearer <the text in the file>
           [--peer-certs a.json,b.json]   requesters' certificates for calls made on behalf of another agent
@@ -238,6 +239,14 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
 ## Certified agents (see AGENT-CERT.md)
 
 ```text
+  agent start --domain <d> --name <n> --operator "<legal name>" --by person:<email> (--action <a,b> | --mandate <file>) [--out website]
+             [--amount-actions <a> --max-per-action 50.00 --max-per-day 500.00 --currency EUR] [--purpose ..] [--contact ..] [--days 90]
+                               One step (free): mandate, self-declared certificate and the files for your website, then your domain
+                               confirms the agent. At a terminal it asks for what is missing. No network
+  agent start --renew [--days 90] [--out website] [--changed]   A new certificate with the same key. The list on the website stays as it is, but a serial in it is updated. --changed: you changed the mandate, the operator or the purpose on purpose
+  agent check [--registry r]   Does the website confirm the agent of this folder now? exit 0 yes, 1 no or no answer
+  agent bulk --from <agents.json> --state <dir> [--out website] [--days 90]   One key and one certificate for each agent of a platform,
+                               one list for its domain. --state gets the private keys. An agent that left the file leaves the list
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
@@ -263,6 +272,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   agent verify <serial|agent-id|wba:<keyid>|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl [--act <receipt-id|all>]] [--offline] [--strict]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
              [--for-cert a.json,b.json]   certificates of requesters named in on_behalf_of (RECEIPTS.md)
+             [--accept domain-confirmed]   exit 0 also for a self-declared certificate that its own domain names. valid stays false
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
                                wba:<keyid>: the Web Bot Auth keyid of a signed request; the certificate must name that key
   agent show <target>          Same check, longer human summary

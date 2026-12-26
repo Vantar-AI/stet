@@ -1,0 +1,65 @@
+# On the first day of each month: a new self-declared certificate for your agent, on your website (AGENT-CERT.md, "Confirmed by the domain").
+# A certificate is valid for 90 days, so one failed run stops nothing. No AI, no account at Stet.
+#
+# The job needs the key of the agent. Who controls this repository can then sign as the agent. Better, when the agent has
+# a computer of its own: run `stet agent start --renew` there as a cron job, and copy only the website files from it.
+#
+# 1. In the folder of the agent, store the five files as one secret (they leave your computer only for GitHub):
+#      tar -czf - .stet/keys/private.pem .stet/keys/public.pem .stet/agent/request.json .stet/agent/mandate.json .stet/agent/self-declared.json | base64 | gh secret set STET_AGENT_FOLDER
+#    Set the secret again after each change of the mandate, the operator or the purpose: from an old copy the job stops.
+# 2. Copy this file to .github/workflows/ of the repository of your website, and set WEBSITE.
+# 3. The website must be online from this branch. A push by github.token starts no other workflow (GitHub's rule): when a
+#    workflow deploys your website, start it from here, or let it run on a schedule after this one.
+# The key does not change, so the list stet-agent.json stays as it is, and a page on trust.vantar.xyz needs no change to it.
+# Has the entry of the agent a "serial" in the list? Take it out first (the key is enough), else the list changes too and the job stops.
+name: stet renew certificate
+on:
+  schedule:
+    - cron: "0 6 1 * *" # the first of the month, 06:00 UTC
+  workflow_dispatch:
+permissions: {}
+concurrency: stet-renew-certificate
+env:
+  WEBSITE: public # the folder that your website serves. The whole repository: .
+  STET_VERSION: 0.29.0
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Install Stet
+        # Outside the checkout: its .npmrc and node_modules are not used.
+        run: |
+          mkdir -p "$RUNNER_TEMP/stet" && cd "$RUNNER_TEMP/stet"
+          npm install --prefix . --ignore-scripts --no-audit --no-fund "@stetdev/stet@$STET_VERSION"
+      - name: Renew
+        env:
+          STET_AGENT_FOLDER: ${{ secrets.STET_AGENT_FOLDER }}
+        run: |
+          stop() { echo "::error::$1"; exit 1; }
+          [ -n "$STET_AGENT_FOLDER" ] || stop "the secret STET_AGENT_FOLDER is missing (see step 1 in this file)."
+          [ -f "$WEBSITE/.well-known/stet-agent.json" ] || stop "WEBSITE is '$WEBSITE', and there is no .well-known/stet-agent.json in it."
+          # The key stays outside the checkout: nothing can commit it.
+          umask 077; mkdir -p "$RUNNER_TEMP/agent"
+          printf '%s' "$STET_AGENT_FOLDER" | base64 -d | tar -xzf - -C "$RUNNER_TEMP/agent"
+          trap 'rm -rf "$RUNNER_TEMP/agent"' EXIT
+          umask 022
+          node "$RUNNER_TEMP/stet/node_modules/@stetdev/stet/dist/cli.js" agent start --renew --root "$RUNNER_TEMP/agent" --out "$WEBSITE"
+      - name: Commit only the certificate
+        run: |
+          git add -A -- "$WEBSITE/.well-known"
+          # Exactly one file: a certificate that is there already. Anything else is for a person to look at.
+          changed=$(git -c core.quotePath=false diff --cached --raw --no-renames HEAD)
+          dir=$(git -C "$WEBSITE" rev-parse --show-prefix) # "public/", or nothing for the whole repository
+          printf '%s\n' "$changed" | awk -F'\t' -v dir="${dir}.well-known/stet-agents/" '
+            !($1 ~ /^:100644 100644 [0-9a-f]+ [0-9a-f]+ M$/ && NF == 2 && index($2, dir) == 1 && $2 ~ /\.json$/) { bad = 1 } END { exit bad || NR != 1 }' ||
+            { echo "::error::more or less than one certificate changed. Run stet agent start --renew by hand and look at the files."; printf '%s\n' "$changed"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Renew the certificate of the agent"
+          git push

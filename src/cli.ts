@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, whole, type Shown } from "./show";
-import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, attestRisk, factText, sign, StetError, wasHighRisk, type AttestResult } from "./attest";
 import { tellPerson } from "./terminal";
@@ -23,8 +23,9 @@ import { checkHead, folderId, folderKeySha, keepPin, pathPinned, pinWarning, pol
 import { WBA_DIRECTORY_PATH, wbaDirectory, wbaDirectoryUrl } from "./wba";
 import { getFact, searchFacts, type Mode } from "./serve";
 import { addDays, today } from "./spec";
-import { buildRequest, guessWarnings, issueIntoState, renewIntoState, serialOfRequest, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
+import { buildRequest, certCheckFacts, guessWarnings, issueIntoState, renewIntoState, serialOfRequest, type RenewReason, LEVEL_LABEL, parseChecks, requestPath, selfDeclare, verifyRequest, writeRequest, type AgentCert, type AgentRequest, type Autonomy, type CertCheck, type MandatePart } from "./agentcert";
 import { verifyDocument, verifyTarget, applyStrict } from "./agentverify";
+import { domainSays } from "./domainagent";
 import { BuildError, archivePath, buildManifest, buildPath, changeVerdict, diffManifests, dirtyWhy, loadBuildInput, mandateHash, manifestProblems, writeManifest, type BuildChange, type BuildManifest } from "./build";
 import { delegate, KEY_STILL_GOOD, keepHead, keygen, keyRevocationNotes, parseNextUpdate, refreshRevocations, revokeCert, revokeKey, UncoveredLines, type CertRevokeReason, type KeyRevocation, type KeyRole } from "./issuer";
 import { randomBytes, X509Certificate } from "node:crypto";
@@ -48,7 +49,7 @@ import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.28.0";
+const VERSION = "0.29.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -143,6 +144,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
   act check --action <name> [--amount 480.00 --currency USD] [--mandate f] [--observe] [--args-file f|-]
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--allow-self-declared]   (0.24) with --cert: a self-declared certificate counts (or STET_ALLOW_SELF_DECLARED=1); else it denies
+             [--accept domain-confirmed]   with --cert: a self-declared certificate counts only while its domain names it (or STET_ACCEPT)
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]] [--reserve --agent agent:<id>]
              [--approved-by person:<email> [--asked-at <ISO time>]]
              [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
@@ -185,7 +187,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
 Gateway (see GATEWAY.md): the mandate check outside the agent, as an MCP proxy in front of the real server
   gateway (--upstream-cmd "<cmd args>" | --upstream-url <http(s) MCP endpoint>) --mandate <file> --cert <file|serial|agent id>
           [--approvals-dir d] [--key gateway.pem] [--listen stdio|http://127.0.0.1:PORT] [--observe] [--hide-unmapped]
-          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30] [--allow-self-declared]
+          [--agent agent:<id>] [--registry r] [--offline] [--status-max-age s] [--cancel-grace 30] [--allow-self-declared] [--accept domain-confirmed]
           [--max-sessions 8] [--session-idle 1800]   (http: sessions at most, seconds without messages before one ends)
           [--listen-token <file>]        (0.24, http) clients must send Authorization: Bearer <the text in the file>
           [--peer-certs a.json,b.json]   (0.15) requesters' certificates for calls made on behalf of another agent
@@ -239,6 +241,14 @@ Trust pages (see PAGES.md). --to <https://…> or STET_PAGE_SITE names another p
   page open '<link>' [--registry r]   Open a private link and check it here, without a script of the server
 
 Certified agents (see AGENT-CERT.md):
+  agent start --domain <d> --name <n> --operator "<legal name>" --by person:<email> (--action <a,b> | --mandate <file>) [--out website]
+             [--amount-actions <a> --max-per-action 50.00 --max-per-day 500.00 --currency EUR] [--purpose ..] [--contact ..] [--days 90]
+                               One step (free): mandate, self-declared certificate and the files for your website, then your domain
+                               confirms the agent. At a terminal it asks for what is missing. No network
+  agent start --renew [--days 90] [--out website] [--changed]   A new certificate with the same key. The list on the website stays as it is, but a serial in it is updated. --changed: you changed the mandate, the operator or the purpose on purpose
+  agent check [--registry r]   Does the website confirm the agent of this folder now? exit 0 yes, 1 no or no answer
+  agent bulk --from <agents.json> --state <dir> [--out website] [--days 90]   One key and one certificate for each agent of a platform,
+                               one list for its domain. --state gets the private keys. An agent that left the file leaves the list
   agent init --id agent:<domain>/<name> --operator "<legal name>" --domain <d> --mandate <file> [--purpose ..] [--name ..]
              [--autonomy acts_alone|human_approves_over_limit|human_in_loop] [--responsible person:<email>] [--contact ..]
              [--jurisdiction ..] [--registration-id ..] [--mandate-uri ..] [--model ..] [--host ..] [--wba-key <public.pem>] [--build <build.json>]
@@ -264,6 +274,7 @@ Certified agents (see AGENT-CERT.md):
   agent verify <serial|agent-id|wba:<keyid>|domain|url|file> [--registry <url|dir>] [--receipts f.jsonl [--act <receipt-id|all>]] [--offline] [--strict]
              [--issuer f] [--revoked f] [--log f] [--evidence <dir>] [--evidence-keys a.json,b.json]
              [--for-cert a.json,b.json]   (0.15) certificates of requesters named in on_behalf_of (RECEIPTS.md)
+             [--accept domain-confirmed]   exit 0 also for a self-declared certificate that its own domain names. valid stays false
                                Check a certificate. Exit 0 only for a valid Stet Certified agent.
                                wba:<keyid> (0.22): the Web Bot Auth keyid of a signed request; the certificate must name that key
   agent show <target>          Same check, longer human summary
@@ -1507,6 +1518,7 @@ function verifyText(r: CertCheck, long: boolean): Shown {
     lines.push(say`  may: ${joined(r.mandate.actions)}${limits.length ? say` (${joined(limits, "; ")})` : ""}`);
   }
   if (r.mandate_signature) lines.push(say`  mandate signed on ${r.mandate_signature.signed_at.slice(0, 10)} with key ${r.mandate_signature.key_sha256.slice(0, 16)}…, ${r.mandate_signature.key_confirmed ? say`the issuer checked it is ${r.mandate_signature.signed_by}'s key` : r.status === "self_declared" ? say`the operator says it is ${r.mandate_signature.signed_by}'s key (not checked)` : say`the issuer did not confirm it is ${r.mandate_signature.signed_by}'s key`}`);
+  if (r.domain_confirmed && r.status === "self_declared") lines.push(say`  ${domainSays(r.domain_confirmed.domain)}`);
   if (long && r.issuer) lines.push(say`  issuer: ${r.issuer}`);
   if (!r.valid && r.status !== "self_declared") lines.push(...r.details.map((d) => say`  ${message(d, r)}`));
   if (r.hardware) lines.push(say`  hardware: receipt key in a ${r.hardware.platform} confidential VM, measurement ${r.hardware.measurement.slice(0, 16)}…, attestation checked by the issuer on ${r.hardware.verified_on}${r.attested ? "" : " (not counted: the certificate is not valid)"}`);
@@ -1739,7 +1751,7 @@ async function gatewayCommand(root: string, pos: string[], flags: Flags) {
       observe: flags.observe === true,
       hideUnmapped: flags["hide-unmapped"] === true,
       agent: str(flags, "agent"),
-      status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), allowSelfDeclared: allowSelfDeclared(flags) },
+      status: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), allowSelfDeclared: allowSelfDeclared(flags), acceptDomain: acceptDomain(flags) },
       cancelGraceMs: grace === undefined ? undefined : grace * 1000,
       peerCerts: list(flags, "peer-certs"),
     });
@@ -2311,6 +2323,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       const stop = await K.killSwitch(root);
       if (stop.halt !== undefined) return haltStopped(stop);
       const certRef = str(flags, "cert") ?? (process.env.STET_CERT?.trim() || undefined);
+      if (acceptDomain(flags) && !certRef) fail("BAD_ARGS", "--accept (or STET_ACCEPT) needs a certificate to look at: --cert <file>, or STET_CERT", flags);
       let cert: Awaited<ReturnType<typeof K.certStatus>> | undefined;
       if (certRef) {
         const maxAge = str(flags, "status-max-age");
@@ -2320,7 +2333,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         if (ageWarning) warn(say`stet: warning: ${ageWarning}`);
         let ks: Awaited<ReturnType<typeof K.killSwitch>>;
         try {
-          ks = await K.killSwitch(root, { ref: certRef, options: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts"), allowSelfDeclared: allowSelfDeclared(flags) } });
+          ks = await K.killSwitch(root, { ref: certRef, options: { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), receiptsFile: str(flags, "receipts"), allowSelfDeclared: allowSelfDeclared(flags), acceptDomain: acceptDomain(flags) } });
         } catch (e) {
           return halt(say`status check failed: ${message(e)}`); // fail closed, also in observe mode
         }
@@ -2716,7 +2729,7 @@ async function dealCommand(root: string, pos: string[], flags: Flags) {
   // What the gate (dealgate.ts) needs about this side.
   const ownSide = (): import("./dealgate").OwnSide => {
     for (const k of ["mandate", "approval", "approved-by", "cert", "registry"]) if (flags[k] !== undefined && !str(flags, k)) fail("BAD_ARGS", `--${k} needs a value`, flags);
-    return { root, ...own()!, mandateFile: str(flags, "mandate"), approval: str(flags, "approval") === undefined ? undefined : readJson<unknown>(str(flags, "approval"), "--approval"), approvedBy: str(flags, "approved-by"), status: { registry: str(flags, "registry"), allowSelfDeclared: allowSelfDeclared(flags) } };
+    return { root, ...own()!, mandateFile: str(flags, "mandate"), approval: str(flags, "approval") === undefined ? undefined : readJson<unknown>(str(flags, "approval"), "--approval"), approvedBy: str(flags, "approved-by"), status: { registry: str(flags, "registry"), allowSelfDeclared: allowSelfDeclared(flags), acceptDomain: acceptDomain(flags) } };
   };
   // Nothing was signed: exit 3 for deny, 4 when a person must approve first, as stet act check.
   const notSigned = (r: import("./dealgate").NotSigned, again?: string) => {
@@ -2841,6 +2854,16 @@ function allowSelfDeclared(flags: Flags): boolean {
   const v = flags["allow-self-declared"];
   if (v !== undefined && v !== true) fail("BAD_ARGS", "--allow-self-declared takes no value", flags);
   return v === true || process.env.STET_ALLOW_SELF_DECLARED?.trim() === "1";
+}
+
+/**
+ * --accept domain-confirmed, or STET_ACCEPT=domain-confirmed for hooks, since 0.29: the kill switch then accepts a
+ * self-declared certificate only while the domain of the agent names it (domainagent.ts). It replaces --allow-self-declared.
+ */
+function acceptDomain(flags: Flags, env = true): boolean {
+  const v = flags.accept ?? (env ? process.env.STET_ACCEPT?.trim() || undefined : undefined);
+  if (v !== undefined && v !== "domain-confirmed") fail("BAD_ARGS", `${flags.accept === undefined ? "STET_ACCEPT" : "--accept"} knows one value: domain-confirmed`, flags);
+  return v !== undefined;
 }
 
 // `stet agent drill` (GATEWAY.md, Kill-switch drill). Exit 0 pass, 3 fail, 2 usage error.
@@ -3180,6 +3203,39 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
       writeInside(root, path, JSON.stringify(cert, null, 2) + "\n");
       return out({ ok: true, certificate: path, serial: cert.serial, expires: cert.expires, label: LEVEL_LABEL.self_declared }, () => say`Wrote ${path} (${LEVEL_LABEL.self_declared}), expires ${cert.expires}`, flags);
     }
+    case "start":
+      return agentStart(root, pos.slice(1), flags);
+    case "bulk":
+      return agentBulk(root, pos.slice(1), flags);
+    case "check": {
+      // Does the website confirm the agent of this folder now? The same reading that a stranger makes.
+      if (pos.length > 1) fail("BAD_ARGS", "usage: stet agent check [--registry <url|dir>] (it looks at the agent of this folder)", flags);
+      const f = join(stetDir(root), "agent", "self-declared.json");
+      if (!existsSync(f)) fail("NOT_FOUND", "this folder has no agent yet: run stet agent start first", flags);
+      const mine = JSON.parse(readFileSync(f, "utf8")) as AgentCert;
+      const put = "put the files of stet agent start on the website";
+      let report: Awaited<ReturnType<typeof verifyTarget>>;
+      try {
+        report = await verifyTarget(mine.agent.id, { registry: str(flags, "registry"), acceptDomain: true });
+      } catch (e) {
+        // For a job that looks each day: no answer is a no.
+        process.exitCode = 1;
+        return out({ ok: false, agent: mine.agent.id, why: (e as Error).message, next: put }, () => [say`${mine.agent.id}: not confirmed. ${message(e as Error)}`, say`  next: ${put}`], flags);
+      }
+      const r = report.results[0]!;
+      const key = keyFingerprint(mine.agent.receipt_key);
+      const theirs = certCheckFacts(r)?.receipt_key_sha256;
+      if (report.accepted && theirs !== key) {
+        process.exitCode = 1;
+        const why = `${r.domain_confirmed ? mine.operator.domain : `the certificate of Stet (${r.serial})`} names another key (${String(theirs).slice(0, 12)}…) for ${mine.agent.id} than this folder has (${key.slice(0, 12)}…)`;
+        return out({ ok: false, agent: mine.agent.id, why, next: "is there another folder for this agent? If not, somebody changed the website: a person must look now", result: r }, () => [say`${why}.`, say`  next: is there another folder for this agent? If not, somebody changed the website: a person must look now`], flags);
+      }
+      const old = report.accepted === true && !r.valid && r.serial !== mine.serial;
+      const next = r.valid ? undefined : !report.accepted ? put : old ? "the website serves another certificate than this folder has: put the new files on it" : daysLeft(r.expires!) < 30 ? "stet agent start --renew, then put the files on the website" : undefined;
+      out({ ok: report.accepted === true && !old, agent: mine.agent.id, ...(r.domain_confirmed ? { says: domainSays(r.domain_confirmed.domain) } : {}), expires: r.expires, days_left: daysLeft(r.expires ?? ""), ...(next ? { next } : {}), result: r }, () => [verifyText(r, false), next ? say`  next: ${next}` : undefined], flags);
+      process.exitCode = report.accepted && !old ? 0 : 1;
+      return;
+    }
     case "present": {
       // Show a site only the hidden fields it needs: stet agent present --reveal mandate.summary.limits.place_order
       const { present } = await import("./disclose");
@@ -3223,8 +3279,10 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
         evidenceKeysFiles: list(flags, "evidence-keys"),
         forCerts: list(flags, "for-cert"),
         act: str(flags, "act"),
+        acceptDomain: acceptDomain(flags, false),
       });
       if (flags.strict === true) applyStrict(report);
+      const good = () => report.valid || report.accepted === true;
       // Since 0.26: the rule of a buyer. The answers come from the certificate and from signed answers, not from a log.
       if (flags.require !== undefined || flags.rule !== undefined || flags.questions === true || flags.answers !== undefined) {
         for (const k of ["answers", "auditors", "lang"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
@@ -3243,15 +3301,144 @@ async function agentCommand(root: string, pos: string[], flags: Flags) {
           return fail("BAD_ARGS", e as Error, flags);
         }
         out({ ...report, answers: a.sheet, ...(a.rule ? { rule: a.rule } : {}), summary: P.summary(a.sheet, lang, a.rule) }, () => [verifyText(report.results[0]!, sub === "show"), say``, P.sheetText(a.sheet, lang, a.rule)], flags);
-        process.exitCode = report.valid && a.rule?.fits !== false ? 0 : 1;
+        process.exitCode = good() && a.rule?.fits !== false ? 0 : 1;
         return;
       }
-      out(report, () => joined(report.results.map((r) => verifyText(r, sub === "show")), "\n\n"), flags);
-      process.exitCode = report.valid ? 0 : 1;
+      out(report, () => [
+        joined(report.results.map((r) => verifyText(r, sub === "show")), "\n\n"),
+        report.accepted === undefined || report.valid ? undefined : report.accepted ? say`Accepted, because of --accept domain-confirmed.` : say`Not accepted: --accept domain-confirmed needs a good certificate that its domain names.`,
+        report.domain_only ? say`The domain names ${report.domain_only_total ?? report.domain_only.length} more without Stet: ${joined(report.domain_only.slice(0, 20))}${report.domain_only.length > 20 ? ", …" : ""}. Check each by its id.` : undefined,
+      ], flags);
+      process.exitCode = good() ? 0 : 1;
       return;
     }
     default:
-      fail("BAD_ARGS", "agent commands: init, self-declare, verify, show, forget-registry. Run stet help.", flags);
+      fail("BAD_ARGS", "agent commands: start, check, bulk, init, self-declare, verify, show, forget-registry. Run stet help.", flags);
+  }
+}
+
+const daysLeft = (day: string) => Math.round((Date.parse(day) - Date.parse(today())) / 86_400_000);
+/** The website folder must never hold a private key: not the folder of the agent, and nothing above it. */
+const websiteFolder = (flags: Flags, keys: string): string => {
+  const dir = resolve(str(flags, "out") ?? "website");
+  const real = realPath(dir);
+  if (isInside(keys, dir) || isInside(keys.toLowerCase(), dir.toLowerCase()) || real.toLowerCase().split(sep).includes(".stet") || existsSync(join(real, ".stet"))) fail("BAD_ARGS", `--out ${dir} holds private keys of an agent (a folder .stet): name the folder of your website, or a new one`, flags);
+  return dir;
+};
+const PUT_ONLINE = "Put the folder .well-known from there on the website. Is there a file stet-agent.json on the website already? Then add only the new entries to it";
+
+/** The missing answers of a person at a terminal. Without a terminal every missing flag is named at once. */
+async function askFor(flags: Flags, asks: { flag: string; text: string; needed: boolean }[]): Promise<void> {
+  const open = asks.filter((a) => flags[a.flag] === undefined);
+  if (!process.stdin.isTTY || !process.stdout.isTTY || flags.json === true) {
+    const missing = open.filter((a) => a.needed);
+    if (missing.length) fail("BAD_ARGS", `missing: ${missing.map((a) => `--${a.flag} (${a.text})`).join(", ")}`, flags);
+    return;
+  }
+  if (!open.some((a) => a.needed)) return;
+  const rl = (await import("node:readline")).createInterface({ input: process.stdin });
+  const lines = rl[Symbol.asyncIterator]();
+  try {
+    for (const a of open) {
+      warn(say`${a.text}${a.needed ? "" : " (or empty)"}:`);
+      const v = String((await lines.next()).value ?? "").trim();
+      if (v) flags[a.flag] = v;
+      else if (a.needed) fail("BAD_ARGS", `--${a.flag} is needed: ${a.text}`, flags);
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+/** `stet agent start` (since 0.29): from an empty folder to the files for the website. No network. */
+async function agentStart(root: string, pos: string[], flags: Flags) {
+  if (pos.length) fail("BAD_ARGS", "stet agent start takes flags only. Run stet help.", flags);
+  const S = await import("./agentstart");
+  const site = websiteFolder(flags, root);
+  const warnings: string[] = [];
+  let cert: AgentCert;
+  try {
+    if (flags.renew === true) {
+      const other = ["domain", "name", "operator", "by", "action", "mandate", "purpose", "contact", "limits", "amount-actions", "max-per-action", "max-per-day", "currency"].filter((k) => flags[k] !== undefined);
+      if (other.length) fail("BAD_ARGS", `--renew keeps what the agent is and may do: leave out --${other.join(", --")}`, flags);
+      cert = S.renewAgent(root, num(flags, "days"), (c) => {
+        S.readSite(site, c.operator.domain, new Map([[c.agent.id, keyFingerprint(c.agent.receipt_key)]]));
+        const other = flags.changed === true ? [] : S.changedOnSite(site, c);
+        if (other.length) throw new Error(`the certificate in ${site} says something else (${other.join(", ")}) than this folder. Is this folder an old copy? Then use the new one. Did you change it here on purpose? Then add --changed`);
+      });
+    } else {
+      if (flags.changed !== undefined) fail("BAD_ARGS", "--changed goes with --renew: it says that you changed the mandate on purpose", flags);
+      const has = ["request.json", "certificate.json"].find((x) => existsSync(join(stetDir(root), "agent", x)));
+      if (has && !existsSync(join(stetDir(root), "agent", "self-declared.json"))) fail("BAD_ARGS", `this folder has an agent already (.stet/agent/${has}): stet agent start would replace its request. Use a new folder, or ${has === "request.json" ? "" : "stet agent init and "}stet agent self-declare for this one and then stet agent start --renew`, flags);
+      if (existsSync(join(stetDir(root), "agent", "self-declared.json"))) fail("BAD_ARGS", "this folder has an agent already: stet agent start --renew for a new certificate. To change what it may do: stet agent init and stet agent self-declare with the new mandate, then stet agent start --renew --changed", flags);
+      const own = flags.mandate === undefined;
+      await askFor(flags, [
+        { flag: "domain", text: "your domain, for example acme.com", needed: true },
+        { flag: "name", text: "a short name of the agent, for example support-bot", needed: true },
+        { flag: "operator", text: "the legal name of your company", needed: true },
+        { flag: "by", text: "the responsible person, person:<email>", needed: true },
+        ...(own ? [{ flag: "action", text: "what the agent may do, for example answer_questions,refund", needed: true }, { flag: "amount-actions", text: "which of these actions move money", needed: false }] : []),
+      ]);
+      const money = str(flags, "amount-actions")?.split(",").map((x) => x.trim()).filter(Boolean) ?? [];
+      if (own && money.length) {
+        await askFor(flags, [
+          { flag: "max-per-action", text: "the largest amount of one call, for example 50.00", needed: true },
+          { flag: "max-per-day", text: "the largest sum of one day, for example 500.00", needed: true },
+          { flag: "currency", text: "the currency, for example EUR", needed: true },
+        ]);
+      } else if (own && ["max-per-action", "max-per-day", "currency"].some((k) => flags[k] !== undefined)) fail("BAD_ARGS", "--max-per-action, --max-per-day and --currency need --amount-actions: which of the actions move money", flags);
+      const [domain, name, by] = [str(flags, "domain")!.toLowerCase(), str(flags, "name")!, str(flags, "by")!];
+      if (!S.NAME_RE.test(name)) fail("BAD_ARGS", '--name must be small letters, digits, ".", "_" or "-", at most 64', flags);
+      const pub = join(stetDir(root), "keys", "public.pem");
+      S.readSite(site, domain, new Map([[`agent:${domain}/${name}`, existsSync(pub) ? keyFingerprint(readFileSync(pub, "utf8")) : "no key yet"]])); // before anything is written
+      let file = str(flags, "mandate") ? resolve(str(flags, "mandate")!) : join(root, "mandate.json");
+      if (own) {
+        if (existsSync(file)) fail("BAD_ARGS", `${file} exists: not overwriting a mandate. Use it with --mandate ${file}`, flags);
+        const limits = money.map((action) => ({ action, currency: str(flags, "currency")!, max_per_action: str(flags, "max-per-action"), max_per_day: str(flags, "max-per-day") }));
+        writeFileSync(file, S.mandateText(`agent:${domain}/${name}`, by, { actions: str(flags, "action")!.split(",").map((x) => x.trim()).filter(Boolean), limits, amount_actions: money }, file), { flag: "wx" });
+      }
+      try {
+        cert = S.declareAgent(root, file, { domain, name, operator: str(flags, "operator")!, by, purpose: str(flags, "purpose"), contact: str(flags, "contact"), days: num(flags, "days"), warnings });
+      } catch (e) {
+        if (own && !existsSync(join(stetDir(root), "agent", "request.json"))) rmSync(file, { force: true }); // this command wrote it a moment ago, and the next try writes it again
+        throw e;
+      }
+    }
+    const w = S.writeSite(site, [cert]);
+    const agent = cert.agent.id;
+    out({ ok: true, agent, level: cert.level, label: LEVEL_LABEL.self_declared, expires: cert.expires, website: site, list: w.list, certificate: w.certs[0], next: `${PUT_ONLINE}. Then: stet agent check`, ...(warnings.length ? { warnings } : {}) }, () => [
+      say`${agent}: ${LEVEL_LABEL.self_declared}, valid until ${cert.expires}`,
+      say`  for the website: ${site}`,
+      say`  ${PUT_ONLINE}.`,
+      say`  Then: ${paste("stet agent check")}`,
+      say`  Anybody can check it: ${paste(`stet agent verify ${shellWord(agent, "agent")}`)}`,
+      ...warnings.map((x) => say`  warning: ${x}`),
+    ], flags);
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+}
+
+/** `stet agent bulk` (since 0.29): one key and one certificate for each agent of a platform, one list for its domain. */
+async function agentBulk(root: string, pos: string[], flags: Flags) {
+  if (pos.length) fail("BAD_ARGS", "stet agent bulk takes flags only. Run stet help.", flags);
+  const from = str(flags, "from") ?? fail("BAD_ARGS", "--from <agents.json> is required", flags);
+  const state = resolve(str(flags, "state") ?? fail("BAD_ARGS", "--state <dir> is required: a private folder, it gets the key of each agent", flags));
+  const site = websiteFolder(flags, state);
+  if (isInside(site, state) || isInside(realPath(site).toLowerCase(), realPath(state).toLowerCase())) fail("BAD_ARGS", "--out must be outside --state: --state holds the private keys", flags);
+  const S = await import("./agentstart");
+  try {
+    const file = S.parseBulk(readFileSync(resolve(from!), "utf8"));
+    const r = S.bulk(file, state, site, { days: num(flags, "days") });
+    out({ ok: true, domain: file.domain, agents: file.agents.length, made: r.made, renewed: r.renewed, removed: r.removed, website: site, list: r.list, list_bytes: r.bytes, state, next: PUT_ONLINE, ...(r.warnings.length ? { warnings: r.warnings } : {}) }, () => [
+      say`${file.agents.length} agents of ${file.domain}: ${r.made} new, ${r.renewed} renewed${r.removed.length ? say`, ${r.removed.length} taken out of the list: ${joined(r.removed)}` : ""}`,
+      say`  for the website: ${site}`,
+      say`  ${PUT_ONLINE}.`,
+      say`  private keys: ${state}. Never put this folder online or into git.`,
+      ...r.warnings.map((x) => say`  warning: ${x}`),
+    ], flags);
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
   }
 }
 

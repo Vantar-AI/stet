@@ -1,7 +1,7 @@
 {
   "name": "@stetdev/stet",
   "mcpName": "xyz.vantar/stet",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Certificates for the facts your AI agents use, and certified agents. Agents renew low-risk facts, people sign high-risk ones, agents only read valid facts, every read leaves a signed receipt.",
   "license": "MIT",
   "type": "module",
@@ -21,6 +21,7 @@
     "LIMITS.md",
     "DEALS.md",
     "ANSWERS.md",
+    "INSURERS.md",
     "PAGES.md",
     "EVIDENCE.md",
     "INFERENCE.md",

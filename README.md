@@ -212,6 +212,7 @@ stet act check --action delete_customer --agent agent:acme.com/helper --args-fil
 ```
 
 - PraisonAI hooks: [examples/praisonai](examples/praisonai/)
+- CrewAI hooks: [examples/crewai](examples/crewai/)
 - Claude Agent SDK hooks (`PreToolUse`, `PostToolUse`): [examples/claude-agent-sdk](examples/claude-agent-sdk/)
 - OpenAI Agents SDK tool guardrails: [examples/openai-agents-sdk](examples/openai-agents-sdk/)
 - Claude Code on the computers of a company, with settings that a user cannot change: [examples/claude-code](examples/claude-code/)
@@ -239,6 +240,8 @@ Cloudflare and the IETF webbotauth group let agents sign HTTP requests with an E
 stet agent init --id agent:acme.com/support-bot --operator "Acme Inc." --domain acme.com --mandate mandate.json
 stet agent self-declare            # free: signed with your own key, shows "Self-declared, not checked by Stet"
 ```
+
+Or in one step, free and without an account (since 0.29): `stet agent start` makes the mandate, the certificate and two files for your website. Then your own domain confirms the agent, and anybody can check it with `stet agent verify agent:acme.com/support-bot`. It proves who controls the domain, not who the company is, so the exit code stays 1 unless the reader accepts it with `--accept domain-confirmed`. A platform with many agents uses `stet agent bulk`. [AGENT-CERT.md](AGENT-CERT.md#confirmed-by-the-domain-since-029) has the rules, [`stet-renew-certificate.yml`](examples/workflows/stet-renew-certificate.yml) renews it each month.
 
 Pin what the agent runs on (model snapshot, prompts, tools, MCP servers, code) in `agent.build` in `.stet/config.yml`, then run `stet agent build` before `stet agent init`. The certificate then carries the build hash, and `stet agent diff` tells you if a change needs a new certificate before you deploy. See [AGENT-CERT.md](AGENT-CERT.md#build-fingerprint-since-012).
 
@@ -350,4 +353,4 @@ Next, in this order:
 
 ## Status
 
-v0.28 (npm `@stetdev/stet` 0.28.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.
+v0.29 (npm `@stetdev/stet` 0.29.0). Security model and known limits: [SECURITY.md](SECURITY.md). Code: MIT. Stet Standard and marks: Vantar Group LLC (see [TRADEMARKS.md](TRADEMARKS.md)). Feedback and issues welcome.

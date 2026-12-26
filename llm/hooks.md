@@ -104,7 +104,7 @@ stet receipts verify
 # shows "count": 3
 ```
 
-## 5. Ready hooks for three SDKs
+## 5. Ready hooks for four SDKs
 
 Each one is a Python file that runs the steps above. Copy it from the repository into your project. It needs the `stet` command and a folder with `stet init`.
 
@@ -113,6 +113,7 @@ Each one is a Python file that runs the steps above. Copy it from the repository
 | Claude Agent SDK | `examples/claude-agent-sdk/stet_hooks.py` | `hooks=stet_hooks(agent=…, mandate=…, matcher="mcp__shop__.*")` |
 | OpenAI Agents SDK | `examples/openai-agents-sdk/stet_guardrails.py` | `guard = StetGuard(agent=…, mandate=…)`, then `@function_tool(**guard.tool_options())` |
 | PraisonAI | `examples/praisonai/stet_hooks.py` | `install(agent=…, mandate=…)` |
+| CrewAI | `examples/crewai/stet_hooks.py` | `install(agent=…, mandate=…)`, and `tools=[no_retry(refund)]` for each tool that pays, sends or deletes |
 
 ```sh
 # NOT RUN IN THE TEST: it needs the network

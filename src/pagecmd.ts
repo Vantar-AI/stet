@@ -55,7 +55,7 @@ export function kept(root: string, o: { cert?: string; answers?: string[]; discl
 }
 
 /** The entry for /.well-known/stet-agent.json that lets this folder's key speak for the agent on a page server. */
-export const domainEntry = (cert: AgentCert): P.NamedAgent => ({ id: cert.agent.id, serial: cert.serial, key_sha256: keyFingerprint(cert.agent.receipt_key) });
+export const domainEntry = (cert: AgentCert): P.NamedAgent => ({ id: cert.agent.id, ...(cert.level === "self_declared" ? {} : { serial: cert.serial }), key_sha256: keyFingerprint(cert.agent.receipt_key) });
 
 export async function registryDocs(registry?: string): Promise<P.RegistryDocs | undefined> {
   const at = chosenRegistry(registry);
