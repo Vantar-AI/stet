@@ -43,7 +43,7 @@ export interface ActInput {
   // Since 0.28, for a limit with once_by: the earlier call with the same values (todaySpend), {} when there is none. Left
   // out: nobody looked, or the call does not have the arguments, and decide says deny.
   once?: Before;
-  // Since 0.30, for a certified_agent rule: what checkPeers (peercheck.ts) found. Left out: nobody looked, and decide says deny.
+  // Since 0.30, for a certified_agent rule: what checkPeers (peercheck.ts) found. Left out: nobody looked, and the rule does not pass.
   peers?: Peers;
 }
 

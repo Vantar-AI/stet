@@ -108,6 +108,9 @@ test("0.30: an action whose mandate needs a certified agent signs no deal, also 
     const a = agent(`c${i}`, { ...RULES, arg_rules: { place_order: rules } });
     const r = refused(await makeOffer(a.side, { terms: T() }));
     expect([r.decision, r.why.includes("certified_agent")]).toEqual(["deny", true]);
+    const b = agent(`d${i}`);
+    const no = refused(await acceptOffer(a.side, { offer: signed(await makeOffer(b.side, { terms: T() })), certs: [b.cert] }));
+    expect([no.decision, no.why.includes("certified_agent")]).toEqual(["deny", true]);
     expect([nothing(a), held(a)]).toEqual([0, 0]);
   }
 });

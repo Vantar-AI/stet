@@ -279,9 +279,9 @@ An agent that buys from another agent can be told to check the seller first. It 
 - **Your choice.** Nobody has to use the rule. Who writes the mandate decides it per action and argument. When it is in the mandate, the agent cannot skip it, and the certificate shows it to others.
 - `stet gateway`, `stet act check` and `stet act record` look the agent id up in the registry (`--registry`, `--offline` and `--status-max-age` count here too). Signature, dates, revocation and the public log are checked as for the agent's own certificate.
 - It fails for an agent that is not in the registry, for a revoked, expired or self-declared certificate, for a lower level, and when the registry does not answer and no cached status is fresh enough. A certificate that the other side hands over is never used.
-- `"on_fail": "ask"` lets a person approve an agent without a good certificate, for this one call. The approval counts only when the person signed it after this folder saw the certificate as it is now (`cert_since` in the answer, kept in `.stet/cache/agent-<id>.json`). A seller that is revoked after the approval needs a new one. With `--approved-by`, give `--asked-at` too.
+- `"on_fail": "ask"` lets a person approve an agent without a good certificate, for this one call. The approval counts only when the person signed it after this folder saw the certificate as it is now (`cert_since` in the answer of `stet act check`, kept in `.stet/cache/agent-<hash>.json`). When the answer changes after the approval, for example because the seller is revoked or the registry does not answer, a new approval is needed. With `--approved-by`, give `--asked-at` too.
 - At most 10 different agents in one call. With more, none passes. All lookups of one call share 12 seconds, so a slow registry may not answer for a long list: then those agents do not pass.
-- A cached certificate that is revoked, expired or replaced is looked up once more, because the agent can have a new one.
+- A cached certificate that is revoked, expired or replaced is asked for again at each call, because the agent can have a new one.
 - The terms of a deal ([DEALS.md](DEALS.md)) name no such agent: an action with this rule cannot be used for a deal.
 - With `one_of` in the same rule the agent must be on your list and have a good certificate.
 - In a call for another agent (mode `both`), the rule of the requester's mandate counts too. A delegated grant keeps the rule: with a lower level or without it, the link is refused.
@@ -290,7 +290,7 @@ What it does not do:
 - It says that the named agent is certified, not that the money goes to it. The tool must use this argument to choose who is paid. A free argument such as `iban` next to it stays free.
 - It does not compare what the seller's own mandate allows.
 - A certificate that was revoked a short time ago can still pass: until the registry has published it, and then for at most `--status-max-age` (300 s by default).
-- The receipt says that the rule passed (`args_checked`), not which certificate was seen. `stet act record` checks again after the call: when the certificate was revoked while the tool ran, or the registry does not answer in 3 seconds, the receipt does not name the rule, and verify reports `args_unchecked`. `stet gateway` checks once, before the call.
+- The receipt says that the rule passed (`args_checked`), not which certificate was seen. `stet act record` checks again after the call: when the certificate was revoked while the tool ran, or the registry does not answer in 3 seconds, the receipt does not name the rule, and verify reports `args_unchecked` (not for an `ask` that a person approved, when the rule has `"on_fail": "ask"`). `stet gateway` checks once, before the call.
 - Minimum version: 0.30 on both sides. Older versions refuse the mandate, and refuse a certificate with this rule (`bad_format`).
 
 ## Signed approvals (since 0.13)

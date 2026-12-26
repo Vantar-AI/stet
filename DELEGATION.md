@@ -212,7 +212,7 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | two kinds that do not match | not decided | `undecidable` (for example a `url_host` child under an `email_domain` parent) |
 | a rule kind the code does not know | not decided | `undecidable` |
 
-`decideChain` reads no registry. For a `certified_agent` rule in the root or in a link, the caller looks the agents up (`checkPeers`, src/peercheck.ts) and passes the result as `peers`. Without it the call is denied.
+`decideChain` reads no registry. For a `certified_agent` rule in the root or in a link, the caller looks the agents up (`checkPeers`, src/peercheck.ts) and passes the result as `peers`. Without it no agent passes: the call is denied, or a person is asked when the rule has `"on_fail": "ask"`.
 
 Both sides are read by the same parsers and normalisers that enforce a mandate (`parseArgRules`, `limitsProblems`, `compareDecimal`). The parent of link 1 is the root's mandate summary; a summary that this check cannot read (two limits for one action and currency, a bad amount, an unknown field) is `undecidable`.
 

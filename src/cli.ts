@@ -2311,11 +2311,11 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
     return str(flags, k);
   };
   /** Since 0.30: the certificates that a certified_agent rule of the mandate needs for this call (peercheck.ts). */
-  const peersOf = async (doc: import("./act").MandateDoc, args: Record<string, unknown> | undefined, until?: number) => {
+  const peersOf = async (doc: import("./act").MandateDoc, args: Record<string, unknown> | undefined, until?: number, keep = true) => {
     if (![...(doc.arg_rules?.get(action!)?.values() ?? [])].some((r) => r.certified_agent)) return undefined;
     const age = str(flags, "status-max-age");
     if (age !== undefined && !/^\d{1,9}$/.test(age)) throw new Error("--status-max-age must be a number of seconds"); // never fail(): act record must still write its receipt
-    return (await import("./peercheck")).checkPeers(root, doc, { action: action!, args }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: age === undefined ? undefined : Number(age), until }, (hint) => warn(say`stet: ${hint}`));
+    return (await import("./peercheck")).checkPeers(root, doc, { action: action!, args }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: age === undefined ? undefined : Number(age), until }, (hint) => warn(say`stet: ${hint}`), keep);
   };
   try {
     if (pos[0] === "check") {
@@ -2646,7 +2646,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (ranArgs !== undefined && str(flags, "outcome") !== "blocked") {
         try {
           const v = (await import("./strict-json")).parseStrictJson(ranArgs.toString("utf8"));
-          if (v && typeof v === "object" && !Array.isArray(v)) peers = await peersOf(A.loadMandate(str(flags, "mandate")).doc, v as Record<string, unknown>, performance.now() + 3000); // short: a hook that waits for this may be stopped, and then there is no receipt
+          if (v && typeof v === "object" && !Array.isArray(v)) peers = await peersOf(A.loadMandate(str(flags, "mandate")).doc, v as Record<string, unknown>, performance.now() + 3000, false); // short: a hook that waits for this may be stopped, and then there is no receipt
         } catch {
           peers = undefined;
         }

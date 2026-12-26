@@ -40,6 +40,7 @@ const KINDS = ["email_domain", "one_of", "url_host", "max_length", "certified_ag
 export const RULE_KEYS: readonly string[] = [...KINDS, "on_fail", "optional"];
 const MAX_LIST = 1000;
 const MAX_VALUES = 1000; // values in one array argument
+const MAX_TOLD = 20; // problems of one argument that the reason names
 const MAX_VALUE_CHARS = 64 * 1024;
 const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -332,22 +333,27 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
       fail(`more than ${MAX_VALUES} values`);
       continue;
     }
-    let bad: string | undefined;
-    for (let i = 0; i < values.length && !bad; i++) {
+    // The first bad value is enough, but a person who is asked about certificates must hear of each agent.
+    const problems = new Map<unknown, string>();
+    for (let i = 0; i < values.length && !(problems.size && !r.certified_agent) && problems.size < MAX_TOLD; i++) {
       const x = values[i];
+      if (problems.has(x)) continue;
       const at = Array.isArray(v) ? `[${i}] ` : "";
+      let bad: string | undefined;
       if (typeof x !== "string") bad = `${at}must be a string${Array.isArray(v) ? "" : " or a list of strings"}`;
       else {
         const p = valueProblem(x, r, peers);
         if (p) bad = `${at}${JSON.stringify(x.length > 200 ? `${x.slice(0, 200)}…` : x)}: ${p}`;
       }
+      if (bad) problems.set(x, bad);
     }
-    if (bad) fail(bad);
+    if (problems.size) fail([...problems.values(), ...(problems.size === MAX_TOLD ? ["there can be more, not named here"] : [])].join("; "));
     else out.checked.push(name);
     // An approval counts only from the time on when these certificates were as they are now. Nobody knows since when: now.
-    if (bad && r.certified_agent && r.on_fail === "ask")
+    // Only where the certificate is the reason: a value that another rule refuses was not looked up, and never changes.
+    if (problems.size && r.certified_agent && r.on_fail === "ask")
       for (const x of values) {
-        if (typeof x !== "string" || !AGENT_ID_RE.test(x) || agentProblem(x, r.certified_agent, peers) === undefined) continue;
+        if (typeof x !== "string" || !AGENT_ID_RE.test(x) || valueProblem(x, { ...r, certified_agent: undefined }) !== undefined || agentProblem(x, r.certified_agent, peers) === undefined) continue;
         const since = peers?.get(x)?.since ?? new Date().toISOString();
         if (out.cert_since === undefined || !(Date.parse(since) <= Date.parse(out.cert_since))) out.cert_since = since;
       }

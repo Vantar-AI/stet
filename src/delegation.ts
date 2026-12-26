@@ -502,11 +502,12 @@ export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput,
     const { code: _code, signed_after: _after, cert_since: _since, ...rootResult } = rootDecided;
     // An approval must know of the last earlier call that any layer found (once_by).
     const known = all.filter((d) => d.signed_after !== undefined).sort((x, y) => Date.parse(y.signed_after!) - Date.parse(x.signed_after!))[0];
+    const certAsks = all.filter((d) => d.cert_since !== undefined && d !== w && d !== known);
     const certSince = all.map((d) => d.cert_since).filter((x) => x !== undefined).sort((x, y) => Date.parse(y) - Date.parse(x))[0];
     return {
       ...rootResult, // args_checked and args_rules_sha256 are the root mandate's, as on every act receipt
       decision: w.decision,
-      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}`,
+      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}${w.decision === "ask" ? certAsks.map((d) => `. Also: ${d.why}`).join("") : ""}`,
       ...(known ? { signed_after: known.signed_after } : {}),
       ...(certSince !== undefined ? { cert_since: certSince } : {}),
       layer,

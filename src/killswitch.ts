@@ -787,7 +787,7 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
   if (s.ok || !at.cert || at.cert.level === "self_declared" || !s.reasons.length || !s.reasons.every((r) => UNKNOWN_STATUS.includes(r))) return s;
   try {
     const was = endedBefore(root, at.cert, o);
-    return was ? { ...s, why: `certificate ${at.cert.serial}: ${was.reason} (${was.why}). This was seen before and is final; now: ${s.why}`, reasons: [was.reason, ...s.reasons] } : s;
+    return was ? { ...s, serial: at.cert.serial, why: `certificate ${at.cert.serial}: ${was.reason} (${was.why}). This was seen before and is final; now: ${s.why}`, reasons: [was.reason, ...s.reasons] } : s;
   } catch {
     return s; // it is a deny already
   }
@@ -942,10 +942,11 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
     return undefined;
   };
 
-  if (SERIAL_RE.test(ref) && cached?.certs?.[ref] && !bound(cached.certs[ref])) at.cert = cached.certs[ref]; // for endedBefore
+  if ((SERIAL_RE.test(ref) || (o.peer !== undefined && AGENT_ID_RE.test(ref))) && cached?.certs?.[ref] && !bound(cached.certs[ref])) at.cert = cached.certs[ref]; // for endedBefore
 
   // What a fresh cache says of a certificate that its log does not have: it can be older than the certificate.
   let notYet: CertStatus | undefined;
+  let endedSerial: string | undefined; // since 0.30: only the index is read again, unless it names another certificate
   const fresh = cached ? (now.getTime() - Date.parse(cached.fetched_at)) / 1000 : NaN;
   const useCache = cached && fresh >= 0 && fresh <= maxAge;
   if (useCache) {
@@ -970,6 +971,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
         // question an agent with a renewed certificate could stay denied for ever.
         const ended = o.peer !== undefined && AGENT_ID_RE.test(ref) && r.reasons.some((x) => ["superseded", "revoked", "expired"].includes(x));
         if (o.offline || !(unseen || ended)) return r;
+        if (!unseen) endedSerial = cert.serial;
         notYet = { ...r, warnings: [...warnings] };
         warnings.length = said;
       }
@@ -1003,6 +1005,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
       if (AGENT_ID_RE.test(ref)) {
         const index = await json<RegistryIndex>(PATHS.index);
         const s = index?.agents?.[ref];
+        if (notYet && endedSerial !== undefined && (!s || s === endedSerial)) return notYet;
         if (!s || !SERIAL_RE.test(s)) return deny(`${ref} is not in the registry ${registry}`, { reasons: ["cert_not_found"] });
         serial = s;
       }
@@ -1012,6 +1015,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
       const wrong = bound(cert) ?? (AGENT_ID_RE.test(ref) && cert.serial !== serial ? `the registry index names ${serial} for ${ref}, the entry is ${String(cert.serial)}` : undefined);
       if (wrong) return deny(wrong, { reasons: ["cert_mismatch"] });
       certs[ref] = cert;
+      if (o.peer !== undefined) at.cert = cert; // for endedBefore: not the one of the cache any more
     }
     docs.issuer = await json<IssuerDoc>(PATHS.issuer);
     docs.revoked = await json<RevocationList>(PATHS.revoked);

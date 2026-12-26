@@ -8,7 +8,7 @@ import type { MandateDoc } from "./act";
 import { agentsToCheck, type Peer, type Peers } from "./argrules";
 import { stetDir } from "./config";
 import { sha } from "./keys";
-import { certStatus, STATUS_TOTAL_MS, statusMaxAge, type CertStatusOptions } from "./killswitch";
+import { certStatus, STATUS_TOTAL_MS, statusMaxAge, UNKNOWN_STATUS, type CertStatusOptions } from "./killswitch";
 import { chosenRegistry } from "./registry";
 import { writeInside } from "./safefs";
 
@@ -40,12 +40,13 @@ function seenSince(root: string, registry: string, id: string, state: string): s
 /**
  * The certificates that the mandate's certified_agent rules need for this call, or undefined when it has no such rule.
  * Always from the registry, by agent id: never a file that the other side hands over. All lookups share one time limit.
+ * `keep` false (act record): the look is not for a question to a person, so it changes no `since`.
  */
-export async function checkPeers(root: string, m: Pick<MandateDoc, "arg_rules">, a: { action: string; args?: Record<string, unknown> }, o: CertStatusOptions = {}, log?: (hint: string) => void): Promise<Peers | undefined> {
+export async function checkPeers(root: string, m: Pick<MandateDoc, "arg_rules">, a: { action: string; args?: Record<string, unknown> }, o: CertStatusOptions = {}, log?: (hint: string) => void, keep = true): Promise<Peers | undefined> {
   const rules = m.arg_rules?.get(a.action);
   const ids = agentsToCheck(rules, a.args);
   if (!ids.length) return undefined;
-  const asks = [...rules!.values()].some((r) => r.certified_agent && r.on_fail === "ask");
+  const asks = keep && [...rules!.values()].some((r) => r.certified_agent && r.on_fail === "ask");
   const out = new Map<string, Peer>();
   if (ids.length > MAX_AGENTS) {
     for (const id of ids) out.set(id, { ok: false, why: `the call names ${ids.length} agents, at most ${MAX_AGENTS} are looked up`, since: new Date(0).toISOString() }); // never changes
@@ -60,7 +61,9 @@ export async function checkPeers(root: string, m: Pick<MandateDoc, "arg_rules">,
     const s = await certStatus(root, id, { registry, offline, maxAge, roots, now, on, net, until, peer: id, counterpart: true });
     if (s.operator_hint) hints.add(s.operator_hint);
     const p: Peer = { ok: s.ok, level: s.level, why: s.why };
-    const state = s.ok ? `good ${s.level}` : [...s.reasons].sort().join(" ");
+    // What was seen before and is final (revoked) stays the same state when the registry does not answer now.
+    const final = s.reasons.filter((x) => !UNKNOWN_STATUS.includes(x));
+    const state = s.ok ? `good ${s.serial} ${s.level}` : `${[...final, ...(final.length ? [] : s.reasons)].sort().join(" ")} ${s.serial ?? ""}`;
     out.set(id, asks ? { ...p, since: seenSince(root, chosenRegistry(registry), id, state) } : p);
   }
   for (const h of hints) log?.(h);

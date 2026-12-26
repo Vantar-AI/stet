@@ -10,8 +10,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { actProblemsAll, decide, loadMandate } from "../src/act";
 import { buildRequest, certShapeProblems, issueIntoState, selfDeclare } from "./helpers/agentcert";
+import { at, cr, md } from "./helpers/delegation";
 import { agentsToCheck, parseArgRules } from "../src/argrules";
-import { grantSubset } from "../src/delegation";
+import { decideChain, grantSubset } from "../src/delegation";
 import { delegate, revokeCert } from "../src/issuer";
 import { certStatus } from "../src/killswitch";
 import { generateEd25519, privateKeyFromPem } from "../src/keys";
@@ -266,6 +267,105 @@ test("ask: since when the certificate is as it is now", async () => {
   const cache = join(buyerDir, ".stet", "cache");
   for (const f of readdirSync(cache).filter((x) => x.startsWith("agent-"))) writeFileSync(join(cache, f), "{");
   expect((await order(SHOP, rules)).cert_since! > gone).toBe(true);
+});
+
+/** The test registry over http: it can fail, and it counts what is read. */
+function served() {
+  const x = { down: false, reads: [] as string[], url: "", stop: () => {} };
+  const srv = Bun.serve({
+    port: 0,
+    fetch(q) {
+      const p = new URL(q.url).pathname;
+      x.reads.push(p);
+      if (x.down) return new Response("no", { status: 500 });
+      const f = join(reg, p);
+      return existsSync(f) ? new Response(readFileSync(f)) : new Response("no", { status: 404 });
+    },
+  });
+  x.url = `http://127.0.0.1:${srv.port}`;
+  x.stop = () => void srv.stop(true);
+  return x;
+}
+const ASK = { delete_customer: { id: { certified_agent: "verified", on_fail: "ask" } } };
+
+test("ask: a value that another rule refuses does not change with time, so a person can approve it", async () => {
+  for (const [id, more] of [[LOOKALIKE, { one_of: [SHOP] }], [SHOP, { max_length: 5 }], [[SHOP, LOOKALIKE], { one_of: [SHOP] }]] as const) {
+    const d = await order(id, { delete_customer: { id: { ...ASK.delete_customer.id, ...more } } });
+    expect([d.decision, d.cert_since]).toEqual(["ask", undefined]);
+  }
+  // Next to it a certificate that ended: that one counts, and the reason names both.
+  const both = await order([LOOKALIKE, GONE], { delete_customer: { id: { ...ASK.delete_customer.id, one_of: [SHOP, GONE] } } });
+  expect(both.cert_since).toBeDefined();
+  expect(both.why).toContain(LOOKALIKE);
+  expect(both.why).toContain("revoked");
+});
+
+test("ask: a revocation that this folder saw is in the question, also when the registry does not answer", async () => {
+  const r = served();
+  try {
+    revokeCert(state, priv, serial, "key_compromise");
+    publish();
+    const first = await order(SHOP, ASK, { registry: r.url });
+    expect(first.why).toContain("revoked");
+    r.down = true;
+    const later = await order(SHOP, ASK, { registry: r.url });
+    expect(later.why).toContain("revoked");
+    expect(later.cert_since).toBe(first.cert_since); // the same state: a yes for it still counts
+    // A good certificate, and then no answer: that is new for the person.
+    r.down = false;
+    expect((await order(HIDES, ASK, { registry: r.url })).decision).toBe("allow");
+    r.down = true;
+    const unknown = await order(HIDES, ASK, { registry: r.url });
+    expect(unknown.why).toContain("status unknown");
+    expect(unknown.cert_since).toBeDefined();
+  } finally {
+    r.stop();
+  }
+});
+
+test("ask: another certificate that was revoked too is another state", async () => {
+  revokeCert(state, priv, serial, "operator_request");
+  publish();
+  const a = (await order(SHOP, ASK)).cert_since!;
+  const next = issueIntoState(state, request(SHOP).req, { level: "verified", checks: CHECKS, priv, registry: "https://registry.test" });
+  revokeCert(state, priv, next.serial, "key_compromise");
+  publish();
+  await Bun.sleep(5);
+  expect((await order(SHOP, ASK)).cert_since! > a).toBe(true);
+});
+
+test("ask: a look that asks nobody (act record) changes nothing for the next approval", async () => {
+  const m = doc(ASK);
+  const a = { action: "delete_customer", args: { id: LOOKALIKE } };
+  const since = (await order(LOOKALIKE, ASK)).cert_since;
+  const other = await checkPeers(buyerDir, m, a, { registry: reg, offline: true }, undefined, false);
+  expect(other!.get(LOOKALIKE)).toEqual({ ok: false, level: undefined, why: expect.stringContaining("offline") });
+  await Bun.sleep(5);
+  expect((await order(LOOKALIKE, ASK)).cert_since).toBe(since);
+});
+
+test("a cached certificate that ended costs one read, of the index", async () => {
+  const r = served();
+  try {
+    const o = { registry: r.url, maxAge: 300 };
+    expect((await order(GONE, undefined, o)).why).toContain("revoked");
+    r.reads.length = 0;
+    expect((await order(GONE, undefined, o)).why).toContain("revoked");
+    expect(r.reads).toEqual(["/v1/index.json"]);
+  } finally {
+    r.stop();
+  }
+});
+
+test("decideChain: the reason names the certificate, not only the amount", async () => {
+  const m = doc({ delete_customer: { id: { any: true } } }, { human_approval_over: "100.00 USD", approvers: [{ id: "person:jane@acme.com", key: generateEd25519().publicPem }] });
+  const peers = await checkPeers(buyerDir, doc(ASK), { action: "delete_customer", args: { id: GONE } }, status());
+  const grant = { actions: ["delete_customer"], human_approval_over: "100.00 USD", arg_rules: ASK };
+  const d = decideChain(md(m), cr([grant]), { action: "delete_customer", amount: "500.00", currency: "USD", args: { id: GONE }, peers }, at(60), { root: "0", links: ["0"] });
+  expect(d.decision).toBe("ask");
+  expect(d.why).toContain("over 100.00 USD");
+  expect(d.why).toContain("revoked");
+  expect(d.cert_since).toBeDefined();
 });
 
 function cli(args: string[]) {
