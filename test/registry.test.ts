@@ -212,6 +212,11 @@ test("MCP smoke test: stet_agent_verify returns the same JSON as the CLI", async
   }
 }, 30_000);
 
+test("the index and the log are kept by no cache: an old index beside a new log refuses every domain (review 3, 7)", () => {
+  const src = readFileSync(join(import.meta.dir, "..", "src", "registry.ts"), "utf8");
+  for (const f of ["index.json", "log.jsonl", "revoked.json"]) expect(src).toMatch(new RegExp(`/v1/${f.replace(".", "\\.")}\\n(?:  Content-Type: \\S+\\n)?  ! Cache-Control\\n  Cache-Control: no-cache\\n`));
+});
+
 test("_headers sets Content-Type at most once for every registry path (Cloudflare joins matching rules)", () => {
   const src = readFileSync(join(import.meta.dir, "..", "src", "registry.ts"), "utf8");
   const block = src.slice(src.indexOf("const HEADERS = `") + 17, src.indexOf("`;", src.indexOf("const HEADERS = `")));

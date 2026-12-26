@@ -16,12 +16,13 @@ Read this page, then only the file for your task. The same files are in the npm 
 - [Gateway](https://www.vantar.xyz/stet/llm/gateway.md): stop an agent from doing what it may not do. Mandate, limits per call and per day, approvals, kill switch. The check runs outside the agent, in front of an MCP server.
 - [Hooks](https://www.vantar.xyz/stet/llm/hooks.md): the same check inside your own agent code: Claude Agent SDK, OpenAI Agents SDK, PraisonAI, or any program that can start a command.
 - [Keys of people](https://www.vantar.xyz/stet/llm/keys.md): where a person keeps the key that signs for them, keys from a password manager, a new computer, a stolen key, computers of a company.
-- [Certificate](https://www.vantar.xyz/stet/llm/certificate.md): make the two files to order a certificate for an agent, or sign one yourself. Renew it.
+- [Certificate](https://www.vantar.xyz/stet/llm/certificate.md): sign a certificate yourself and let your domain confirm it, in one step, or make the two files to order one. Renew it.
 - [Ready](https://www.vantar.xyz/stet/llm/ready.md): the 16 questions of buyers and auditors, answered from your folder. Set a rule for the agents of others. Compare bank payments with receipts.
 - [Page](https://www.vantar.xyz/stet/llm/page.md): a public page with the certificates and answers of a company, private links for a buyer, a badge for a trust center.
 - [Verify](https://www.vantar.xyz/stet/llm/verify.md): check the certificate, the receipts or the deal of another agent before you rely on them.
 - [Errors](https://www.vantar.xyz/stet/llm/errors.md): each code and message, what it means, the next command, and who may run it. Read it after a denial.
 - [Commands](https://www.vantar.xyz/stet/llm/commands.md): all commands and flags.
+- [Upgrade to 0.29](https://www.vantar.xyz/stet/llm/upgrade-0.29.md): a certificate that your own domain confirms, in one step. Nothing to change.
 - [Upgrade to 0.28](https://www.vantar.xyz/stet/llm/upgrade-0.28.md): payments that belong together, and the same payment again. Read it when your agent pays.
 - [Upgrade to 0.27](https://www.vantar.xyz/stet/llm/upgrade-0.27.md): pages for agents. Read it when you hide fields in a self-declared certificate.
 - [Upgrade to 0.26](https://www.vantar.xyz/stet/llm/upgrade-0.26.md): the questions, the rules and the answers. Nothing to change.

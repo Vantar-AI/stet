@@ -17,8 +17,10 @@ The file `https://<domain>/.well-known/stet-agent.json` ([AGENT-CERT.md](AGENT-C
 
 ```json
 { "v": 1, "type": "stet-agent-list", "domain": "acme.example", "agents": [
-  { "id": "agent:acme.example/support-bot", "serial": "self_0123456789abcdef", "key_sha256": "<64 hex>" } ] }
+  { "id": "agent:acme.example/support-bot", "key_sha256": "<64 hex>" } ] }
 ```
+
+A certificate of Stet also needs its `serial` in the entry. A self-declared one does not (since 0.29): the key signed it, so a renewal changes nothing in the file. An entry that has a `serial` still speaks only for that certificate. A server older than 0.29 needs it in each entry.
 
 Only the holder of this key can then change the page of this agent. Without `key_sha256` nobody can. A certificate alone is not enough: it is public, and a stranger could copy it.
 

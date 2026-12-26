@@ -12,6 +12,7 @@ import { DEFAULT_REGISTRY, trustRoots, type TrustRoots } from "./trust";
 import { directoryHasKey, KEYID_RE } from "./wba";
 import { addEvidence, resolveEvidence } from "./evidence";
 import { today } from "./spec";
+import { acceptedBy, certsAtDomain, confirm, domainEntries, oneLook, ownEntry, readDomain, sameCert, stetHas, stetSays, type DomainEntry, type StetHas } from "./domainagent";
 
 const DOMAIN_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i;
 
@@ -20,7 +21,7 @@ export interface AgentList {
   v: 1;
   type: "stet-agent-list";
   domain: string;
-  agents: { id: string; serial: string }[];
+  agents: { id: string; serial?: string; key_sha256?: string; cert?: string }[]; // without a serial since 0.29: domainagent.ts
   nonce?: string;
 }
 
@@ -47,6 +48,7 @@ export interface AgentVerifyOptions {
   forAgent?: boolean; // MCP: an agent chose the target. A host that is not the chosen registry is read only when it is public, and a failure has one text (net.ts)
   net?: Net; // tests
   reads?: Map<string, Promise<string | undefined>>; // the registry files of this run: each is read once
+  acceptDomain?: boolean; // since 0.29, --accept domain-confirmed: a self-declared file or URL asks its domain too, and `accepted` is set
   readFile?: (path: string) => string; // MCP: how a file is read (only inside the fact folder); throws for any other
 }
 
@@ -119,6 +121,11 @@ export interface AgentVerifyReport {
   target: string;
   valid: boolean; // every certificate found is Stet Certified and valid
   results: CertCheck[];
+  /** Since 0.29, only with acceptDomain: each certificate is valid, or good and confirmed by its own domain. */
+  accepted?: boolean;
+  /** Since 0.29: agents that the domain names itself, next to certificates of Stet. They are not checked here: verify each by its id. */
+  domain_only?: string[]; // at most 100
+  domain_only_total?: number; // how many there are, when that is more
 }
 
 const wellKnownUrl = (domain: string) => `https://${domain}/.well-known/stet-agent.json`;
@@ -175,7 +182,7 @@ async function domainSerials(domain: string, o: AgentVerifyOptions, warnings: st
   try {
     const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain), o);
     if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error("not a stet-agent-list");
-    return list.agents.map((a) => a?.serial);
+    return list.agents.flatMap((a) => (typeof a?.serial === "string" ? [a.serial] : []));
   } catch (e) {
     warnings.push(`domain not checked: ${(e as Error).message}`);
     return undefined;
@@ -453,12 +460,67 @@ export function applyStrict(report: AgentVerifyReport, what: (r: CertCheck) => s
     r.details.push(`strict: ${unchecked.join("; ")}`);
   }
   report.valid = report.results.length > 0 && report.results.every((r) => r.valid);
+  if (report.accepted !== undefined) report.accepted = acceptedBy(report.results);
   return report;
 }
 
+/** An agent that only its domain names. Throws when the domain cannot be read or does not name it (fail closed). */
+async function checkAtDomain(agent: string, entries: DomainEntry[], has: StetHas, o: AgentVerifyOptions, roots: TrustRoots): Promise<CertCheck> {
+  const read = new Date().toISOString();
+  let first: CertCheck | undefined;
+  // While a key changes, the domain can name the old and the new one: the entry whose certificate holds counts.
+  for (const { doc, entry } of await certsAtDomain(entries, agent, o)) {
+    const p = unwrapPresentation(doc);
+    const level = (p.cert as AgentCert | null)?.level;
+    if (level !== "self_declared") throw new Error(`the domain serves ${typeof level === "string" ? "a certificate of Stet that the registry does not have" : "no certificate"} for ${agent}`);
+    const r = expectCert(await checkOne(p.cert, o, roots, { disclosures: p.disclosures }), agent, p.cert, { agent });
+    const why = confirm(r, [entry], p.cert, read, has);
+    if (!why) return r;
+    if (r.status === "self_declared") {
+      r.reasons.push("domain_mismatch");
+      r.details.push(`domain_mismatch: ${why}`);
+      r.status = "invalid";
+      r.label = null;
+    }
+    first ??= r;
+  }
+  return first!;
+}
+
+/** With acceptDomain: the person asked for it, so the domain of a self-declared file is read, after the registry. */
+async function askDomain(r: CertCheck, doc: unknown, o: AgentVerifyOptions): Promise<void> {
+  if (!o.acceptDomain || r.status !== "self_declared") return;
+  const { cert } = unwrapPresentation(doc);
+  let why: string | undefined;
+  try {
+    if (o.offline || o.noFiles) throw new Error(o.offline ? "--offline does not ask the domain" : "a web page cannot read other websites");
+    const agent = cert.agent.id;
+    const has = await hasAt(needRegistry(o), cert.operator.domain, o);
+    const known = stetSays(has, agent);
+    if (known) throw new Error(known);
+    const at = oneLook(o);
+    const read = new Date().toISOString();
+    const served = await certsAtDomain(await readDomain(cert.operator.domain, at), agent, at);
+    const same = served.filter((x) => sameCert(unwrapPresentation(x.doc).cert, cert)).map((x) => x.entry);
+    why = same.length ? confirm(r, same, cert, read, has) : `${cert.operator.domain} serves another certificate for ${agent} than this one. Check the agent by its id`;
+  } catch (e) {
+    why = (e as Error).message;
+  }
+  if (why) r.warnings.push(`domain not confirmed: ${why}`);
+}
+
+const hasAt = (registry: string, domain: string, o: AgentVerifyOptions) => stetHas(domain, (rel) => registryText(o, registry, rel));
+
 const MAX_LISTED = 100; // certificates that one look at a domain checks
+const MAX_NAMED = 25; // agents that only the domain names: each costs a request to that website
+const MAX_ENTRIES = 50; // their entries: an agent can have more than one while its key changes
 
 export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}): Promise<AgentVerifyReport> {
+  const report = await lookUp(target, opts);
+  return opts.acceptDomain ? { ...report, accepted: acceptedBy(report.results) } : report;
+}
+
+async function lookUp(target: string, opts: AgentVerifyOptions): Promise<AgentVerifyReport> {
   const o = oneRun(opts);
   const roots = o.roots ?? trustRoots();
   const results: CertCheck[] = [];
@@ -466,7 +528,12 @@ export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}
 
   // Forms first: a file with the name of a serial, an agent id or a key id is never read (`./name` is a file). A
   // domain can be a file name too: the CLI reads the file, the MCP tool only a name that ends in .json.
-  const asFile = async () => ({ ...(await verifyDocument(readJsonFile(o, target), o)), target });
+  const asFile = async () => {
+    const doc = readJsonFile(o, target);
+    const report = await verifyDocument(doc, o);
+    await askDomain(report.results[0]!, doc, o);
+    return { ...report, target };
+  };
   const form = isLookup(target) || target.startsWith("wba:") || isUrl(target);
   if (!o.noFiles && !form && (o.readFile ? !DOMAIN_RE.test(target) || /\.json$/i.test(target) : existsSync(target))) return asFile();
   if (isUrl(target)) {
@@ -476,12 +543,14 @@ export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}
     const entry = /\/v1\/agents\/([^/?#]+)\.json$/.exec(target)?.[1];
     // An entry of the chosen registry is no other host: it may be private, as the operator set it.
     const own = entry && SERIAL_RE.test(entry) && normUrl(target) === normUrl(`${registry}/${PATHS.agent(entry)}`);
-    const p = unwrapPresentation(own ? await registryJson<unknown>(o, registry, PATHS.agent(entry)) : await getJson<unknown>(target, o));
+    const doc = own ? await registryJson<unknown>(o, registry, PATHS.agent(entry)) : await getJson<unknown>(target, o);
+    const p = unwrapPresentation(doc);
     const r = await checkOne(p.cert, o, roots, { disclosures: p.disclosures, registry });
     const named = /\/v1\/agents\/([^/?#]+)\.json(?:[?#]|$)/.exec(target)?.[1];
     if (named && SERIAL_RE.test(named)) expectCert(r, target, p.cert, { serial: named });
     const host = namedRegistry(target);
     if (host && normUrl(host) !== normUrl(registry) && r.level !== "self_declared") r.warnings.push(`the status was read from ${registry}, not from the host of the URL. If you trust that registry, choose it: --registry ${host} (or set STET_REGISTRY)`);
+    await askDomain(r, doc, o);
     results.push(r);
     return done();
   }
@@ -519,7 +588,23 @@ export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}
     const registry = needRegistry(o);
     const index = await registryJson<RegistryIndex>(o, registry, PATHS.index);
     const serial = index?.agents?.[target];
-    if (!serial || !SERIAL_RE.test(serial)) throw new Error(`${target} is not in the registry ${registry}`);
+    const absent = `${target} is not in the registry ${registry}`;
+    // Since 0.29. Only when the registry was read and does not know the agent (stetHas): a revoked certificate stays the
+    // answer. The web verifier cannot read other websites (noFiles), and --offline reads none.
+    if (serial === undefined && index && !o.noFiles && !o.offline) {
+      const domain = AGENT_ID_RE.exec(target)![1]!;
+      const has = await hasAt(registry, domain, o);
+      const known = has.agents.get(target);
+      if (known) throw new Error(`${target}: the index of the registry ${registry} does not name it, but the registry has ${known} for it: check that serial`);
+      try {
+        const at = oneLook(o);
+        results.push(await checkAtDomain(target, await readDomain(domain, at), has, at, roots));
+      } catch (e) {
+        throw new Error(`${absent}, and its domain does not confirm it: ${(e as Error).message}`);
+      }
+      return done();
+    }
+    if (!serial || !SERIAL_RE.test(serial)) throw new Error(absent);
     const doc = await registryJson<unknown>(o, registry, PATHS.agent(serial));
     if (!doc) throw new Error(`${serial} is listed but missing in the registry ${registry}`);
     const cert = unwrap(doc);
@@ -532,7 +617,7 @@ export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}
     const list = await getJson<AgentList>((o.wellKnown ?? wellKnownUrl)(domain), o);
     if (list?.type !== "stet-agent-list" || !Array.isArray(list.agents)) throw new Error(`${domain}: not a stet-agent-list`);
     const registry = needRegistry(o);
-    const serials = [...new Set(list.agents.map((a) => a?.serial))].filter((s) => typeof s === "string" && SERIAL_RE.test(s));
+    const serials = [...new Set(list.agents.map((a) => a?.serial))].filter((s): s is string => typeof s === "string" && SERIAL_RE.test(s));
     if (serials.length > MAX_LISTED) throw new Error(`${domain} lists ${serials.length} certificates, more than ${MAX_LISTED}: check one by its serial`);
     for (const serial of serials) {
       const doc = await registryJson<unknown>(o, registry, PATHS.agent(serial));
@@ -541,7 +626,28 @@ export async function verifyTarget(target: string, opts: AgentVerifyOptions = {}
       const r = await checkOne(cert, o, roots, { registry, domainSerials: cert.operator?.domain === domain ? serials : [] });
       results.push(expectCert(r, `${serial} (listed by ${domain})`, cert, { serial }));
     }
-    if (!results.length) throw new Error(`${domain} lists no certificate found in the registry ${registry}`);
+    // Since 0.29: agents that the domain names itself. They never join the certificates of Stet in one result.
+    const named = (all: () => DomainEntry[]) => {
+      try {
+        const own = all().filter((e) => ownEntry(e) && e.cert !== undefined);
+        return { own, ids: [...new Set(own.map((e) => e.id))] };
+      } catch {
+        return { own: [], ids: [] }; // not a file for this check: only the serials above count
+      }
+    };
+    let { own, ids } = named(() => domainEntries(list, domain));
+    if (results.length) return ids.length ? { ...done(), domain_only: ids.slice(0, MAX_LISTED), ...(ids.length > MAX_LISTED ? { domain_only_total: ids.length } : {}) } : done();
+    if (!ids.length || o.noFiles) throw new Error(`${domain} lists no certificate found in the registry ${registry}`);
+    const many = () => ids.length > MAX_NAMED || own.length > MAX_ENTRIES;
+    if (many()) throw new Error(`${domain} names ${ids.length} agents, more than one look checks (${MAX_NAMED}): check one by its id`);
+    // The reading above can follow a redirect. What the domain confirms must come from the domain itself.
+    const at = oneLook(o);
+    const strict = await readDomain(domain, at);
+    ({ own, ids } = named(() => strict));
+    if (!ids.length || many()) throw new Error(`${domain}: the file changed while it was read`);
+    const has = await hasAt(registry, domain, o);
+    // One that Stet knows is checked by its id, so that a revoked certificate stays revoked.
+    for (let i = 0; i < ids.length; i += 10) results.push(...(await Promise.all(ids.slice(i, i + 10).map(async (id) => (has.agents.has(id) ? (await lookUp(id, o)).results[0]! : checkAtDomain(id, own, has, at, roots))))));
     return done();
   }
   throw new Error("target must be a file, a URL, a serial (sac_YYYY_NNNNNN), an agent id (agent:<domain>/<name>) or a domain");

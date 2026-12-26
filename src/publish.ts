@@ -1,7 +1,6 @@
 // Public facts between companies (VISION.md level 3).
 // `stet publish` writes a signed `.well-known/stet.json` with the valid facts marked `public: true`.
 // `stet fetch` reads another domain's file and checks signature, content hashes and validity today.
-import { createPublicKey } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { stetDir } from "./config";
 import { join } from "node:path";
@@ -17,7 +16,7 @@ import { loadConfig } from "./config";
 import { pseudonym } from "./privacy";
 import { stateDir, writeRecord } from "./anchor";
 import { withStateLock } from "./issuer";
-import { publicKeyAlg } from "./keys";
+import { publicKeyAlg, samePublicKey } from "./keys";
 import { bounded, MAX_LINE, MAX_TEXT } from "./bounds";
 
 const hostOf = (s: unknown): string | undefined => {
@@ -211,13 +210,6 @@ export interface VerifyDocResult {
   facts: CheckedFact[];
 }
 
-const samePem = (a: string, b: string) => {
-  try {
-    return createPublicKey(a).export({ type: "spki", format: "der" }).equals(createPublicKey(b).export({ type: "spki", format: "der" }));
-  } catch {
-    return false;
-  }
-};
 
 export function verifyFactsDoc(doc: FactsDoc, opts: { key?: string; on?: string; origin?: string } = {}): VerifyDocResult {
   const problems: string[] = [];
@@ -234,7 +226,7 @@ export function verifyFactsDoc(doc: FactsDoc, opts: { key?: string; on?: string;
   if (bad >= 0) return { ok: false, problems: [`bad_fact: number ${bad + 1} is not a fact with a path of at most ${MAX_PATH} characters, a text and its hash`], facts: [] };
   const { sig, ...rest } = doc;
   if (!verifyCanonical(rest, sig, doc.key)) problems.push("bad_signature: the document was changed or not signed by its key");
-  if (opts.key && !samePem(opts.key, doc.key)) problems.push("key_mismatch: signed with a different key than the pinned one");
+  if (opts.key && !samePublicKey(opts.key, doc.key)) problems.push("key_mismatch: signed with a different key than the pinned one");
   if (opts.origin && doc.origin !== opts.origin) problems.push(`origin_mismatch: document says ${String(doc.origin).slice(0, 253)}, fetched from ${opts.origin}`);
   const on = opts.on ?? today();
   const facts: CheckedFact[] = doc.facts.map((f) => {

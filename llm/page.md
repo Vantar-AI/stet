@@ -33,7 +33,7 @@ stet page domain
 # shows "https://example.com/.well-known/stet-agent.json"
 ```
 
-The person puts the file on the website. When there is one already, add only the new entry. After each new certificate the entry gets the new `serial`.
+The person puts the file on the website. When there is one already, add only the new entry. For a self-declared certificate the entry has no `serial`: a renewal changes nothing in this file. A certificate of Stet needs the new `serial` after each renewal.
 
 The page is "Current" only while the website serves this file: a page server reads it each hour. When the file is gone, or does not name the agent, the page says so at once.
 

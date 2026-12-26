@@ -28,6 +28,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import warnings
 from collections import defaultdict, deque
@@ -76,6 +77,18 @@ def hash_flag(name: str, value: Any) -> List[str]:
 
 class _Refused(Exception):
     pass
+
+
+def _warn(text: str) -> None:
+    """A warning that never raises. With `python -W error` it would be an error in the hook: PraisonAI would
+    then tell the agent that a payment was blocked, also when it went through."""
+    try:
+        warnings.warn(text, RuntimeWarning, stacklevel=2)
+    except Exception:  # noqa: BLE001
+        try:
+            print(text, file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def install(
@@ -153,10 +166,10 @@ def install(
             ok, msg = False, str(e)
         if written:
             # The receipt is there, but the reserved amount stays or a flag was ignored: the text says which.
-            warnings.warn(f"stet: receipt written for {tool}, but with a problem: {msg}", RuntimeWarning)
+            _warn(f"stet: receipt written for {tool}, but with a problem: {msg}")
         elif not ok:
             # The call already ran or was stopped: say so loudly, never hide a missing receipt.
-            warnings.warn(f"stet: NO RECEIPT for {tool}: {msg}", RuntimeWarning)
+            _warn(f"stet: NO RECEIPT for {tool}: {msg}")
 
     def before_tool(data) -> HookResult:
         tool, tool_input = data.tool_name, dict(data.tool_input or {})

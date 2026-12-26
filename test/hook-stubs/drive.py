@@ -1,6 +1,6 @@
 """Runs the three hooks of examples/ against the real CLI, with the stand-ins of this folder for the SDK packages.
 argv: the repository, the command that starts stet. Prints one JSON object for test/hook-rules.test.ts."""
-import asyncio, json, os, shlex, subprocess, sys, tempfile, warnings
+import asyncio, contextlib, io, json, os, shlex, subprocess, sys, tempfile, warnings
 from types import SimpleNamespace
 
 REPO, CLI = sys.argv[1], sys.argv[2]
@@ -11,6 +11,9 @@ import stet_guardrails as O
 _spec = importlib.util.spec_from_file_location("praison_hooks", os.path.join(REPO, "examples", "praisonai", "stet_hooks.py"))
 P = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(P)
 from praisonaiagents.hooks import HOOKS
+_spec = importlib.util.spec_from_file_location("crewai_hooks", os.path.join(REPO, "examples", "crewai", "stet_hooks.py"))
+W = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(W)
+PLAIN = ("praisonai", "crewai")  # they call a plain function for the approval
 
 os.environ["STET_ALLOW_SELF_DECLARED"] = "1"  # the certificate of the folder is self-declared
 A = "agent:acme.com/bot"
@@ -61,6 +64,8 @@ class Hook:
         if kind == "praisonai":
             P.install(A, **kw)
             self.b, self.a = HOOKS["before_tool"], HOOKS["after_tool"]
+        elif kind == "crewai":
+            self.b, self.a = W.install(A, **kw)
         else:
             self.g = C.StetGuard(A, servers=["shop"], **kw) if kind == "claude" else O.StetGuard(A, **kw)
 
@@ -69,11 +74,19 @@ class Hook:
         if self.kind == "praisonai":
             r = self.b(SimpleNamespace(tool_name=tool, tool_input=args))
             return r.decision != "deny", r.reason
+        if self.kind == "crewai":  # it calls the after hook for a blocked call too, with a text of its own
+            ctx = SimpleNamespace(tool_name=tool, tool_input=args, agent=None, raw_tool_result=None)
+            if self.b(ctx) is not False:
+                return True, None
+            ctx.raw_tool_result = f"Tool execution blocked by hook. Tool: {tool}"
+            return False, self.a(ctx)
         return await self.g.before(("mcp__shop__" if self.kind == "claude" else "") + tool, args, str(self.n))
 
     async def after(self, tool, args, result="done", error=None):
         if self.kind == "praisonai":
             self.a(SimpleNamespace(tool_name=tool, tool_input=args, tool_output=result, tool_error=error))
+        elif self.kind == "crewai":
+            self.a(SimpleNamespace(tool_name=tool, tool_input=args, agent=None, raw_tool_result=f"Error executing tool: {error}" if error else result))
         elif self.kind == "claude":
             await self.g.after("mcp__shop__" + tool, args, str(self.n), result=result, error=error)
         else:
@@ -123,7 +136,7 @@ async def approvals(kind):
     args = {"amount": "150.00", "currency": "USD"}
     signer = lambda f: C.StetGuard(A, "m.json", stet=CLI, cwd=f.d)
     for how in ("nothing", "stop", "certificate"):
-        for form in ("name", "signed") if kind != "praisonai" else ("name",):
+        for form in ("name", "signed") if kind not in PLAIN else ("name",):
             f = Folder()
 
             async def answer(action, a, why):
@@ -141,7 +154,7 @@ async def approvals(kind):
                     f.write(".stet/agent/self-declared.json", {})
                 return JANE
 
-            h = Hook(kind, f, cert=f.cert, approve=answer_now if kind == "praisonai" else answer)
+            h = Hook(kind, f, cert=f.cert, approve=answer_now if kind in PLAIN else answer)
             runs, _ = await h.before("issue_refund", args)
             out[f"{how}/{form}"] = [runs, f.short()[-1][-2:] if f.short() else None]
     return out
@@ -207,6 +220,16 @@ async def refused(kind):
     return out
 
 
+async def strict(kind):
+    """`python -W error`: a warning of the hook must not become an error. CrewAI then runs the tool, the others lose an answer."""
+    f = Folder(); h = Hook(kind, f, stet="/no/such/stet")
+    with warnings.catch_warnings(), contextlib.redirect_stderr(io.StringIO()) as told:
+        warnings.simplefilter("error")
+        out = {"runs": (await h.before("search_kb", {"q": "x"}))[0]}
+        await h.after("search_kb", {"q": "x"})
+    return {**out, "told": told.getvalue().count("NO RECEIPT for search_kb")}
+
+
 async def together(kind):
     """Since 0.28: the hook gives the arguments to the check, so the same payment again and a payment in parts wait."""
     f = Folder()
@@ -225,6 +248,30 @@ async def together(kind):
         out.append([runs, why])
     return {"calls": out, "sums": ["account" in r.get("sum_keys", {}) for r in f.receipts() if r["outcome"] != "blocked"],
             "left": [n for n in os.listdir(os.path.join(f.d, ".stet", "spend")) if n.endswith(".json")]}
+
+
+async def again(kind):
+    """Since 0.28: the yes to a second payment counts only with --asked-at, and not when another payment came after the question."""
+    out = {}
+    for how in ("yes", "another payment meanwhile"):
+        f = Folder()
+        with open(os.path.join(f.d, "m.json")) as g:
+            m = json.load(g)
+        m["limits"][0]["once_by"] = ["invoice"]
+        del m["approvers"]  # a program asks the person, and the name goes to --approved-by
+        f.write("m2.json", m)
+        args = {"amount": "50.00", "currency": "USD", "invoice": "INV-7"}
+        pay = lambda: f.run("act", "record", "--action", "issue_refund", "--amount", "50.00", "--currency", "USD", "--mandate", "m2.json",
+                            "--agent", A, "--decision", "allow", "--args", json.dumps(args))
+        pay()
+
+        def person(*_):
+            if how != "yes":
+                pay()
+            return JANE
+        h = Hook(kind, f, mandate="m2.json", approve=person)
+        out[how] = await h.before("issue_refund", args)
+    return out
 
 
 async def timeout(kind):
@@ -290,7 +337,7 @@ async def signing_error(kind):
 
 async def main():
     kinds = sys.argv[3].split(",")
-    print(json.dumps({k: {"common": await common(k), "signing_error": await signing_error(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k), "together": await together(k)} for k in kinds}))
+    print(json.dumps({k: {"common": await common(k), "signing_error": await signing_error(k), "approvals": await approvals(k), "kill_switch": await kill_switch(k), "answers": await sdk_answers(k), "servers": await servers(k), "refused": await refused(k), "timeout": await timeout(k), "together": await together(k), "again": await again(k), "strict": await strict(k)} for k in kinds}))
 
 
 asyncio.run(main())

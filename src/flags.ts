@@ -1,6 +1,7 @@
 // Every flag the CLI reads. An unknown flag fails with exit 2, so a typo (--stirct) cannot turn a check off.
 // test/flags.test.ts fails when cli.ts reads a flag that is missing here.
 export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
+  "accept", // agent verify, act check, gateway (since 0.29)
   "accept-new-key",
   "action",
   "adapter",
@@ -141,6 +142,8 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "requester",
   "reservation", // act record (since 0.24)
   "reserve", // act check (since 0.24)
+  "renew", // agent start (since 0.29)
+  "changed", // agent start --renew (since 0.29)
   "require-presence",
   "responsible",
   "result",
@@ -249,6 +252,7 @@ export const DECISION_COMMANDS = [
   "act check",
   "act record",
   "agent verify",
+  "agent check",
   "agent show",
   "agent diff",
   "agent drill",
@@ -258,8 +262,8 @@ export const DECISION_COMMANDS = [
 
 /** Flags that are a switch: they take no value. The others need one. test/flag-values.test.ts compares this with cli.ts. */
 export const NO_VALUE_FLAGS: ReadonlySet<string> = new Set([
-  "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "expect-revoked", "headers", "help", "hide-unmapped",
-  "issuing", "json", "local-sources", "mandate-not-checked", "no-password", "no-receipt", "observe", "offline", "online", "password", "questions", "rebuild-from-log", "record-nonce", "replace",
+  "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "changed", "expect-revoked", "headers", "help", "hide-unmapped",
+  "issuing", "json", "local-sources", "mandate-not-checked", "no-password", "no-receipt", "observe", "offline", "online", "password", "questions", "rebuild-from-log", "record-nonce", "renew", "replace",
   "require-presence", "reserve", "revocation", "skip-uncertified", "sources", "stats", "status", "strict", "term-state",
   "no-contact", "trust-local-keys", "unkeyed", "version", "watch", "yes",
 ]);

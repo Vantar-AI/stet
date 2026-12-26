@@ -89,7 +89,8 @@ test("F34: a certificate that cannot be shown is named and left out, the rest is
   expect(r.out).toMatchObject({ ok: false, agents: 2, skipped: [{ serial: ca.serial }] });
   for (const p of [`v1/agents/${ca.serial}.json`, `a/${ca.serial}/index.html`, `badge/${ca.serial}.svg`, "a/a.example/bot/index.html"]) expect([p, existsSync(join(w.reg, p))]).toEqual([p, false]); // nor what an earlier build wrote
   expect(json(join(w.reg, "v1/revoked.json")).entries.map((e: any) => e.serial)).toEqual([cd.serial]);
-  expect(Object.keys(json(join(w.reg, "v1/index.json")).agents)).toEqual([b.id, d.id]);
+  // The index keeps the line of the agent (since 0.29): its own domain must not speak for it while its certificate is left out.
+  expect(json(join(w.reg, "v1/index.json")).agents).toEqual({ [a.id]: ca.serial, [b.id]: cb.serial, [d.id]: cd.serial });
   expect(json(join(w.reg, `v1/agents/${cb.serial}.json`)).status).toBe("active");
   expect((await verify(w)).problems.join()).toContain(`${ca.serial} is in the log but not in the index`);
   const said = await verifyRegistry(w.reg, { roots: w.roots.roots, leftOut: [ca.serial] });

@@ -171,6 +171,19 @@ In a browser: [vantar.xyz/stet/verify](https://vantar.xyz/stet/verify) runs the 
 
 ## 5. A certificate for your agent
 
+The short way (since 0.29), free and without an account:
+
+```bash
+stet agent start         # asks for your domain, a name, and what the agent may do
+# put the folder website/ on your website, then:
+stet agent check         # does your website confirm the agent? exit 0
+stet agent start --renew # each 90 days: a new certificate, the same key
+```
+
+Now anybody can run `stet agent verify agent:example.com/support-bot` and reads: "The domain example.com confirms this agent. Stet did not check it." The exit code stays 1, because Stet checked nothing. Who takes that as enough adds `--accept domain-confirmed`.
+
+The same in single steps, when you have a mandate already:
+
 ```bash
 stet agent init --id agent:example.com/support-bot --operator "Example Inc" \
   --domain example.com --mandate mandate.json      # writes .stet/agent/request.json and .stet/agent/mandate.json
@@ -192,6 +205,7 @@ A self-declared certificate shows what your agent is and may do, signed by you. 
 | [RECEIPTS.md](RECEIPTS.md) | verify receipts yourself, or need the mandate and `act` rules in full |
 | [GATEWAY.md](GATEWAY.md) | run the check outside the agent, as an MCP proxy |
 | [AGENT-CERT.md](AGENT-CERT.md) | issue, read or verify agent certificates; reason codes |
+| [INSURERS.md](INSURERS.md) | are an insurer or a broker with an application for AI cover |
 | [ANSWERS.md](ANSWERS.md) | are asked 16 questions by a buyer or an auditor, or ask them |
 | [EVIDENCE.md](EVIDENCE.md) | are a tester (red team, guardrails) who signs what you tested |
 | [INFERENCE.md](INFERENCE.md) | run the model at an inference provider with hardware attestation |

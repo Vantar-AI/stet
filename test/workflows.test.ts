@@ -407,3 +407,58 @@ test("F42: the pull request job takes only changes to facts that exist", () => {
   expect(git(origin, "diff", "--name-only", base, "refs/heads/stet/renew-7-1").trim()).toBe("brain/a.md");
   expect(git(origin, "rev-parse", "main").trim()).toBe(base);
 }, 120_000);
+
+test("stet-renew-certificate.yml: renews with the key outside the checkout, and commits one certificate and nothing else", () => {
+  const w = template("stet-renew-certificate.yml");
+  const { steps } = w.jobs.renew!;
+  const by = (name: string) => steps.find((s) => s.name === name)!;
+  const [install, renewStep, commit] = [by("Install Stet"), by("Renew"), by("Commit only the certificate")];
+  const git = (cwd: string, ...a: string[]) => {
+    const r = spawnSync("git", a, { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    if (r.status) throw new Error(r.stderr);
+    return r.stdout.trim();
+  };
+  const [agent, site, remote] = [join(tmp, "agent"), join(tmp, "site"), join(tmp, "remote.git")];
+  mkdirSync(agent);
+  const made = spawnSync("node", [join(built, "cli.js"), "agent", "start", "--domain", "acme.example", "--name", "bot", "--operator", "Acme", "--by", "person:o@acme.example", "--action", "answer", "--out", join(site, "public")], { cwd: agent, encoding: "utf8", env: { ...process.env, STET_TEST: "1", STET_TODAY: "2026-11-01" } });
+  expect([made.status, made.stderr]).toEqual([0, ""]);
+  git(tmp, "init", "-q", "--bare", remote);
+  git(site, "init", "-q", "-b", "main");
+  git(site, "-c", "user.name=a", "-c", "user.email=a@acme.example", "commit", "-q", "--allow-empty", "-m", "start");
+  git(site, "add", "-A");
+  git(site, "-c", "user.name=a", "-c", "user.email=a@acme.example", "commit", "-q", "-m", "site");
+  git(site, "remote", "add", "origin", remote);
+  git(site, "push", "-q", "-u", "origin", "main");
+  // The five files, as step 1 of the template names them.
+  const says = readFileSync(join(repo, "examples", "workflows", "stet-renew-certificate.yml"), "utf8");
+  const pack = /tar -czf - (.*?) \| base64/.exec(says)![1]!.split(" ");
+  const secret = spawnSync("bash", ["-c", `tar -czf - ${pack.join(" ")} | base64`], { cwd: agent, encoding: "utf8" }).stdout;
+  const env = { WEBSITE: "public", STET_AGENT_FOLDER: secret };
+  const list = readFileSync(join(site, "public", ".well-known", "stet-agent.json"), "utf8");
+  for (const s of [install, renewStep, commit]) expect([s.name, step(s, site, env).code]).toEqual([s.name, 0]);
+  expect(git(site, "diff", "--name-only", "HEAD~1", "HEAD")).toBe("public/.well-known/stet-agents/bot.json");
+  expect(readFileSync(join(site, "public", ".well-known", "stet-agent.json"), "utf8")).toBe(list);
+  expect(git(site, "status", "--porcelain")).toBe("");
+  expect(git(remote, "rev-parse", "main")).toBe(git(site, "rev-parse", "HEAD"));
+  expect(existsSync(join(tmp, "rt", "agent"))).toBe(false); // the key is gone after the step
+  // Nothing new, and something more than the certificate: no commit.
+  expect(step(commit, site, env).code).toBe(1);
+  expect(step(renewStep, site, env).code).toBe(0);
+  write(join(site, "public", ".well-known", "other.json"), "{}");
+  expect(step(commit, site, env).code).toBe(1);
+  expect(git(site, "rev-list", "--count", "HEAD")).toBe("3");
+  // A website at the top of the repository, in each way to write it.
+  git(site, "reset", "-q", "--hard");
+  git(site, "clean", "-qfd");
+  git(site, "mv", "public/.well-known", ".well-known");
+  git(site, "-c", "user.name=a", "-c", "user.email=a@acme.example", "commit", "-q", "-m", "move");
+  for (const WEBSITE of [".", "./"]) expect([WEBSITE, step(renewStep, site, { ...env, WEBSITE }).code, step(commit, site, { ...env, WEBSITE }).code]).toEqual([WEBSITE, 0, 0]);
+  expect(git(site, "diff", "--name-only", "HEAD~1", "HEAD")).toBe(".well-known/stet-agents/bot.json");
+  // The mandate is narrower on the website now: the old copy in the secret does not bring the wide one back.
+  writeFileSync(join(site, ".well-known/stet-agents/bot.json"), readFileSync(join(site, ".well-known/stet-agents/bot.json"), "utf8").replace('"answer"', '"read"'));
+  expect(step(renewStep, site, { ...env, WEBSITE: "." }).code).toBe(2);
+  expect(readFileSync(join(site, ".well-known/stet-agents/bot.json"), "utf8")).toContain('"read"');
+  // A wrong folder and a missing secret say so.
+  expect(step(renewStep, site, { ...env, WEBSITE: "docs" }).code).toBe(1);
+  expect(step(renewStep, site, { ...env, STET_AGENT_FOLDER: "" }).code).toBe(1);
+}, 60_000);

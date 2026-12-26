@@ -533,6 +533,7 @@ function requestKeyStorageCheck(req: AgentRequest): void {
 
 /** A self-declared certificate: signed by the operator's own key. Never shows the Stet mark. `mandate`: the file's bytes (mandateDocCheck). */
 export function selfDeclare(root: string, req: AgentRequest, opts: { mandate?: Buffer; days?: number; issued?: string; hide?: string[]; onDisclosures?: (d: string[]) => void; serial?: string } = {}): AgentCert {
+  if (opts.days !== undefined && !(Number.isInteger(opts.days) && opts.days >= 1)) throw new Error("--days must be a whole number, at least 1");
   if (!verifyRequest(req)) throw new Error("the request signature does not match agent.receipt_key");
   requestKeyStorageCheck(req);
   requestMandateShapeCheck(req);
@@ -1185,6 +1186,8 @@ export interface CertCheck {
   inference_attested?: string[]; // since 0.15: valid, and these providers' entries end in a pinned root (shown in the label)
   evidence?: EvidenceResult[]; // since 0.13: each tester statement the certificate lists, with its status
   acts?: ActCheck[]; // since 0.23: with VerifyOptions.act, two questions per past action; never changes valid
+  /** Since 0.29, only for a self-declared certificate: its domain names this agent with this key (domainagent.ts). Never changes valid. */
+  domain_confirmed?: { domain: string; key_sha256: string; read: string };
 }
 
 /**

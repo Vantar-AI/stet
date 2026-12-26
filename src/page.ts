@@ -229,7 +229,7 @@ export function checkPageRequest(v: unknown, o: { site: string; now: Date }): { 
 
 export interface NamedAgent {
   id: string;
-  serial: string;
+  serial?: string; // since 0.29 only needed for a certificate of Stet: a self-declared one is renewed without a change here
   key_sha256?: string; // since 0.27: the receipt key that may send requests to a page server for this agent
 }
 
@@ -239,8 +239,8 @@ export function agentsOfDomain(v: unknown, domain: string): NamedAgent[] {
   if (v.domain !== domain) throw new Error(`the file is for another domain than ${domain}`);
   return v.agents
     .slice(0, 1000)
-    .filter((a): a is Record<string, unknown> => obj(a) && typeof a.id === "string" && typeof a.serial === "string" && a.id.length < 400 && a.serial.length < 100 && domainOf(a.id) === domain)
-    .map((a) => ({ id: a.id as string, serial: a.serial as string, ...(typeof a.key_sha256 === "string" && /^[0-9a-f]{64}$/.test(a.key_sha256) ? { key_sha256: a.key_sha256 } : {}) }));
+    .filter((a): a is Record<string, unknown> => obj(a) && typeof a.id === "string" && a.id.length < 400 && (typeof a.serial === "string" ? a.serial.length < 100 : a.serial === undefined && typeof a.key_sha256 === "string") && domainOf(a.id) === domain)
+    .map((a) => ({ id: a.id as string, ...(typeof a.serial === "string" ? { serial: a.serial } : {}), ...(typeof a.key_sha256 === "string" && /^[0-9a-f]{64}$/.test(a.key_sha256) ? { key_sha256: a.key_sha256 } : {}) }));
 }
 
 /** May this key send requests for this agent? A serial alone is not enough: anybody can copy it from a page. */
@@ -253,7 +253,10 @@ export function domainAllows(agents: NamedAgent[], r: PageRequest): string | und
   if (r.do !== "publish") return undefined;
   const c = (r.body as PublishBody).certificate;
   if (!samePem(c.agent.receipt_key, r.key)) return "the certificate names another receipt key than the key of this request";
-  return byKey.some((a) => a.serial === c.serial) ? undefined : `${domainOf(r.agent)} names the serial ${byKey.map((a) => a.serial).join(", ")}, the certificate is ${c.serial}: change the file on the domain first`;
+  const free = c.level === "self_declared"; // its key signed it, so the key of the entry says enough. A certificate of Stet needs its serial there
+  if (byKey.some((a) => a.serial === c.serial || (free && a.serial === undefined))) return undefined;
+  const serials = byKey.flatMap((a) => a.serial ?? []);
+  return `${domainOf(r.agent)} names ${serials.length ? `the serial ${serials.join(", ")}` : "no serial"}, the certificate is ${c.serial}: change the file on the domain first`;
 }
 const samePem = (a: string, b: string) => {
   try {
@@ -412,7 +415,7 @@ export function checkForPage(p: Pick<Published, "certificate" | "disclosures">, 
     now: new Date(c.now),
     on: onDay(c),
     staleGraceMs: STALE_GRACE_MS,
-    ...(isNamed === "yes" ? { domainSerials: c.domain!.agents.map((a) => a.serial) } : {}),
+    ...(isNamed === "yes" ? { domainSerials: c.domain!.agents.flatMap((a) => a.serial ?? []) } : {}),
     mandate: { summary: d.view.mandate?.summary, hidden: d.problems.length ? (sd?.length ?? 0) : d.hidden },
   });
   if (!self && c.registry && !check.reasons.some((r) => r === "bad_format" || r === "bad_signature" || r === "untrusted_issuer")) {

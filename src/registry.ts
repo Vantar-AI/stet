@@ -107,13 +107,16 @@ export function badge(cert: AgentCert, status: AgentStatus): string {
 
 // Cloudflare joins the values of every rule that matches a path, so each header is set once per path:
 // /v1/* gives the cache rule, the file extension gives the Content-Type (.json, .txt), and the rules
-// below only add what differs. log.jsonl and revoked.json get no-cache (review R-005): a browser revalidates both on
+// below only add what differs. index.json, log.jsonl and revoked.json get no-cache (review R-005): a browser revalidates them on
 // every check, so it never holds a log older than the list's log_head (bad_revocation_list for up to 5 minutes).
 // "! Cache-Control" detaches the /v1/* value first (review P-005), so the header is only no-cache.
 const HEADERS = `/*
   Access-Control-Allow-Origin: *
 /v1/*
   Cache-Control: public, max-age=300
+/v1/index.json
+  ! Cache-Control
+  Cache-Control: no-cache
 /v1/log.jsonl
   Content-Type: application/jsonl
   ! Cache-Control
@@ -231,6 +234,9 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
     (index.domains[cert.operator.domain] ??= []).push(cert.serial);
     if (current.get(cert.agent.id) === cert.serial) index.agents[cert.agent.id] = cert.serial;
   }
+  // Since 0.29 an agent that is not in the index is looked up at its own domain. So one whose certificate is left out
+  // keeps its line: the look then ends with an error, never with what the agent says about itself.
+  for (const cert of all) if (!Object.hasOwn(index.agents, cert.agent.id) && AGENT_ID_RE.test(cert.agent.id)) index.agents[cert.agent.id] = current.get(cert.agent.id) ?? cert.serial;
   for (const cert of certs) {
     if (index.agents[cert.agent.id] !== cert.serial) continue;
     const [, domain, name] = AGENT_ID_RE.exec(cert.agent.id)!;
@@ -288,7 +294,7 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   // a certificate that is left out keep the page of an earlier build.
   for (const d of ["v1/wba/k", "v1/wba/cards"]) rmSync(join(out, d), { recursive: true, force: true });
   for (const { serial } of skipped) for (const p of [PATHS.agent(serial), `a/${serial}`, `badge/${serial}.svg`]) rmSync(join(out, p), { recursive: true, force: true });
-  for (const [id, serial] of current) if (index.agents[id] !== serial) rmSync(join(out, "a", ...id.slice("agent:".length).split("/")), { recursive: true, force: true });
+  for (const [id, serial] of current) if (!certs.some((c) => c.serial === serial)) rmSync(join(out, "a", ...id.slice("agent:".length).split("/")), { recursive: true, force: true });
   for (const [rel, content] of made) {
     const p = join(out, rel);
     mkdirSync(dirname(p), { recursive: true });
@@ -510,7 +516,7 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
     if (has === undefined) problems.push(`index: ${id} is missing, should point to ${serial}`);
     else if (has !== serial) problems.push(`index: ${id} points to ${String(has)}, should be ${serial}`);
   }
-  for (const [id, serial] of Object.entries(index?.agents ?? {})) if (!current.has(id)) problems.push(`index: ${id} points to ${String(serial)}, but no certificate is for it`);
+  for (const [id, serial] of Object.entries(index?.agents ?? {})) if (!current.has(id) && !opts.leftOut?.includes(String(serial))) problems.push(`index: ${id} points to ${String(serial)}, but no certificate is for it`);
   for (const [domain, list] of Object.entries(index?.domains ?? {}))
     for (const s of list) {
       const of = docs.get(s)?.certificate?.operator?.domain;
