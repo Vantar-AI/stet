@@ -21,7 +21,7 @@ permissions: {}
 concurrency: stet-renew-certificate
 env:
   WEBSITE: public # the folder that your website serves. The whole repository: .
-  STET_VERSION: 0.29.0
+  STET_VERSION: 0.30.0
 jobs:
   renew:
     runs-on: ubuntu-latest

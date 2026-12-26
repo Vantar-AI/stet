@@ -45,7 +45,7 @@ export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
   const wrong = policyProblem(root) ?? pinWarning(root);
   if (wrong) warn(say`stet mcp: warning: ${wrong}`);
-  const server = new McpServer({ name: "stet", version: "0.29.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.30.0" }, { instructions: INSTRUCTIONS });
   // An error is one line for the agent: a name of others in it (an offer, a certificate) cannot add lines of its own.
   const failed = (e: unknown) => ({ isError: true, content: [{ type: "text" as const, text: String(message((e as Error).message)) }] });
   const register = server.registerTool.bind(server) as (name: string, config: object, run: (...a: unknown[]) => unknown) => unknown;
