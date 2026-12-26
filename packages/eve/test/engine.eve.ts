@@ -302,14 +302,17 @@ test("N4: two checks before the start: no receipt of a first run", () => {
   expect(log(r).map((x) => x.outcome)).toEqual(["ok"]);
 });
 
-test("R3: the note does not count for a call with an amount or an approval", () => {
+test("R3, S1: the note does not count for a call with an amount. An approved program is checked twice and runs", () => {
   const r = folder(), m = mandate();
   checkCall(r, m, pay("a", "20.00"));
   expect(checkCall(r, m, { ...pay("a", "20.00"), notStarted: true }).free).toBe(false);
   expect(log(r).map((x) => [x.outcome, x.amount])).toEqual([["unknown", "20.00"]]);
   const read = { callKey: "b", tool: "read_order", args: {}, notStarted: true };
   checkCall(r, m, read); approveCall(r, "b", "person:anna@example.com"); checkCall(r, m, read);
-  expect(checkCall(r, m, read).decision).toBe("deny");
+  expect(checkCall(r, m, read)).toMatchObject({ free: true });
+  endCall(r, m.agent, "b", "ok");
+  expect(log(r).slice(1).map((x) => [x.outcome, x.approved_by])).toEqual([["ok", "person:anna@example.com"]]);
+  expect(checkCall(r, m, read).decision).toBe("deny"); // it ended
 });
 
 test("R1: a sign-in after a day, with other calls in between: the same approval, one receipt", () => {

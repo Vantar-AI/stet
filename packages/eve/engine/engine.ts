@@ -30,7 +30,7 @@ export function readMandate(value: unknown): Mandate {
   if (m.on_behalf !== undefined || m.on_behalf_actions !== undefined || m.on_behalf_requires_signature !== undefined) throw no('"on_behalf"');
   if (JSON.stringify(m.arg_rules_raw ?? {}).includes('"certified_agent"')) throw no('the rule "certified_agent"');
   const doc = mandateFromBytes(bytes, "mandate");
-  const asks = m.human_approval_over !== undefined || !!m.limits?.some((l) => l.approval_over !== undefined || l.once_by !== undefined);
+  const asks = m.human_approval_over !== undefined || !!m.limits?.some((l) => l.approval_over !== undefined || l.once_by !== undefined) || JSON.stringify(m.arg_rules_raw ?? {}).includes('"on_fail":"ask"');
   return { agent: m.agent, bytes, sha256: sha(bytes), doc, toolMap: m.tool_map, asks };
 }
 
@@ -144,7 +144,7 @@ export interface Call {
   callKey: string;
   tool: string;
   args: Record<string, unknown>;
-  /** This process knows that the call did not start after its last check. It counts only for a call without an amount and without an approval. */
+  /** This process knows that the call did not start after its last check. It counts only for a call without an amount, such as a code mode program: eve checks that twice, also after an approval. */
   notStarted?: boolean;
 }
 
@@ -163,7 +163,7 @@ export function checkCall(root: string, m: Mandate, c: Call): Answer {
   const last = readState(root, c.callKey);
   // The call was free to run, and eve asks again with no new answer of a person: after a crash eve can run a call twice.
   // The money of the first run may be gone, so it stays counted, and this is a new call.
-  const again = !!last?.cleared && !last.approved_now && !last.waits && !(c.notStarted && last.amount === undefined && !last.approver);
+  const again = !!last?.cleared && !last.approved_now && !last.waits && !(c.notStarted && last.amount === undefined);
   if (again) {
     writeReceipt(root, m.agent, last!, "unknown");
     rmSync(join(root, callFile(c.callKey)));

@@ -35,5 +35,13 @@
     }
   },
   "human_approval_over": "30.00 USD",
-  "expires": "2099-12-31"
+  "expires": "2099-12-31",
+  "arg_rules": {
+    "prog": {
+      "js": {
+        "max_length": 600,
+        "on_fail": "ask"
+      }
+    }
+  }
 }

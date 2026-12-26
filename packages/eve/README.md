@@ -70,7 +70,7 @@ npx @stetdev/eve export --to ./receipts
 npx @stetdev/stet receipts verify --root ./receipts
 ```
 
-A call that failed or was cut off after it was free to run is `unknown`: the money may be gone, so the amount counts for the day. After a crash eve can start a call a second time. Stet then asks a person, or stops it when a person had approved it already. A call that waits for a sign-in is not a crash: it goes on after the sign-in, with the same approval.
+A call that failed or was cut off after it was free to run is `unknown`: the money may be gone, so the amount counts for the day. After a crash eve can start a call a second time. Stet then asks a person, or stops it when a person had approved it already. A call that waits for a sign-in is not a crash: it goes on after the sign-in, with the same approval. Only when one turn makes the same call twice and one of them waits for a sign-in, Stet may ask again or stop the second one.
 
 ## What it does not do
 

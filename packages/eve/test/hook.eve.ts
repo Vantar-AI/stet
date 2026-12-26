@@ -122,6 +122,15 @@ run("R6: the program around the call that signs in gets no excuse", async () => 
   expect(t.state("b").waits).toBeUndefined();
 });
 
+run("S4: free, held back in a pause, then started with no new check: its failed end counts", async () => {
+  const t = await setup();
+  await t.ask("a", "20.00");
+  await t.send("turn.paused", paused, other("requested", "question"));
+  await t.send("call.started", { callId: "a" });
+  await t.send("call.settled", { callId: "a", outcome: "failed" });
+  expect(t.receipts()).toEqual(["unknown 20.00"]);
+});
+
 run("R1: eve starts a call that still waits: its failed end counts", async () => {
   const t = await setup();
   expect(await t.ask("a", "40.00")).toBe("user-approval");

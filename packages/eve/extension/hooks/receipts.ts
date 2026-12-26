@@ -48,6 +48,7 @@ export default defineHook({
       const own = openInteractions(view, { about: { turnId: event.data.turnId }, kind: "sign-in" }).some((i) => !ofCalls.has(i.interactionId));
       const signIn = own ? keys(open.filter((c) => c.state === "running" && c.taskId === undefined && !parents.has(c.callId))) : [];
       if (notStarted.length + signIn.length === 0) return;
+      for (const k of notStarted) takeNote(k); // a start without a new check must be noted in the log
       const problem = await tried(async (store) => {
         const mine = new Map<string, { notStarted: string[]; signIn: string[] }>();
         for (const [kind, list] of Object.entries({ notStarted, signIn }) as ["notStarted" | "signIn", string[]][]) {

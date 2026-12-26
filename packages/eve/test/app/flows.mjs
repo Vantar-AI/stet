@@ -40,6 +40,8 @@ await Promise.all([
   // code mode: eve checks the program twice before it starts
   (async () => { const u = `u7${n}`; await flow(u, inCode(`return await tools.refund_charge(${JSON.stringify(args("e", "11.07"))})`), 5000); })(),
   (async () => { const u = `u8${n}`, a = await flow(u, inCode(`return await tools.refund_charge(${JSON.stringify(args("f", "42.08"))})`), 5000); await yes(a, u, 5000); })(),
+  // a program that the mandate sends to a person
+  (async () => { const u = `w1${n}`, a = await flow(u, inCode(`/*${"x".repeat(600)}*/ return await tools.refund_charge(${JSON.stringify(args("l", "5.12"))})`), 5000); await yes(a, u, 5000); })(),
   (async () => { const u = `u9${n}`; await flow(u, call("payer", { message: call("refund_charge", args("g", "12.09")) }), 6000); })(),
   // a workflow tool that eve holds back until the sign-in of its neighbour, for longer than the note of a process lives
   (async () => { const u = `v1${n}`, a = await flow(u, `multi ${JSON.stringify([["refund_auth", args("h", "20.10")], ["slow", args("i", "21.10")]])}`, 7000); await signIn(u); await d.stream(a.id, 7000, u); })(),

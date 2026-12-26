@@ -73,6 +73,13 @@ run("F11: the prompt has the reason of its own call, and no markup from the argu
   expect(b.prompt!({ callId: "call_0", input: bad, toolName: "mail" } as never)).not.toMatch(/[\u202E<>*|]|:\/\//);
 });
 
+run("a mandate with a rule that asks needs approvers", async () => {
+  const { human_approval_over: _, ...rest } = mandate;
+  const make = await load();
+  expect(() => make({ mandate: { ...rest, arg_rules: { refund: { note: { max_length: 5, on_fail: "ask" } } } } })).toThrow("Say who may approve");
+  expect(() => make({ mandate: rest })).not.toThrow();
+});
+
 run("N5: the folder is for development only", async () => {
   const { stdout } = Bun.spawnSync(["bun", "-e", `const { getStore } = await import(${JSON.stringify(join(import.meta.dir, "../extension/lib/runtime.ts"))}); console.log(await getStore().then(() => "open", (e) => e.message))`], { env: { ...process.env, EVE_DEV: "", STET_DIR: tmpdir() } });
   expect(stdout.toString()).toContain("no database");
