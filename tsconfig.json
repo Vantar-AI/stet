@@ -26,7 +26,8 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
+  // packages/eve has its own dependencies and its own check (.github/workflows/eve.yml).
   // Upstream audit-record-contract vectors, kept unchanged: they do not pass noUncheckedIndexedAccess.
   // test/auditrecord.test.ts loads them at run time and bun runs them.
-  "exclude": ["node_modules", "test/vectors/audit-record-contract"]
+  "exclude": ["node_modules", "packages", "test/vectors/audit-record-contract"]
 }

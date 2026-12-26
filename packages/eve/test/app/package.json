@@ -1,0 +1,12 @@
+{
+  "name": "stet-eve-test-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "eve": "1.28.0",
+    "zod": "^4"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "v": 1,
+  "type": "stet-mandate",
+  "agent": "agent:example.com/test-app",
+  "signed_by": "person:owner@example.com",
+  "actions": [
+    "refund",
+    "read_order",
+    "payer",
+    "prog"
+  ],
+  "limits": [
+    {
+      "action": "refund",
+      "max_per_action": "50.00",
+      "max_per_day": "1000.00",
+      "currency": "USD"
+    }
+  ],
+  "tool_map": {
+    "refund_charge": {
+      "action": "refund",
+      "amount_arg": "amount",
+      "currency_arg": "currency"
+    },
+    "refund_auth": {
+      "action": "refund",
+      "amount_arg": "amount",
+      "currency_arg": "currency"
+    },
+    "slow": {
+      "action": "refund",
+      "amount_arg": "amount",
+      "currency_arg": "currency"
+    }
+  },
+  "human_approval_over": "30.00 USD",
+  "expires": "2099-12-31",
+  "arg_rules": {
+    "prog": {
+      "js": {
+        "max_length": 600,
+        "on_fail": "ask"
+      }
+    }
+  }
+}
