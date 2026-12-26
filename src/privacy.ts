@@ -58,13 +58,16 @@ export function queryHmac(root: string, text: string): string {
 
 /**
  * Since 0.28, receipts `sum_keys`: which calls have the same value of an argument (approval_sum_by), without the value.
- * Spaces, signs and letter case do not make another value: "DE12 3456" is "de123456". The secret is a file of its own, so
+ * once_by has several values under one name: a call is the same when all of them are. Spaces, signs and letter case do not make another value: "DE12 3456" is "de123456". The secret is a file of its own, so
  * a gateway key and the folder key of one folder give the same result.
  */
-export function sumKey(root: string, name: string, value: string): string {
-  const text = value.normalize("NFKC").toLowerCase();
-  const plain = text.replace(/[^\p{L}\p{N}]/gu, "") || text;
-  return `hmac-sha256:${createHmac("sha256", hmacFile(root, "sum.key")).update(JSON.stringify([name, plain])).digest("hex")}`;
+export function sumKey(root: string, name: string, ...values: string[]): string {
+  const plain = values.map((value) => {
+    // Letters that nobody sees (U+3164 and others) do not make another value.
+    const text = value.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toLowerCase();
+    return text.replace(/[^\p{L}\p{N}]/gu, "") || text;
+  });
+  return `hmac-sha256:${createHmac("sha256", hmacFile(root, "sum.key")).update(JSON.stringify([name, ...plain])).digest("hex")}`;
 }
 
 /** A stable pseudonym for a person id: `person:anon-<16 hex>`. Agents keep their id. */

@@ -488,6 +488,7 @@ export function verifyDeal(deal: Deal, o: VerifyDealOptions): DealCheck {
       // Without the maximums and the money rules, which are compared above. approval_over (since 0.28) stays.
       const over = m.limits?.filter((l) => l.action === t.action && l.currency === t.currency && l.approval_over !== undefined).map(({ action, currency, approval_over }) => ({ action, currency, approval_over }));
       if (m.limits?.some((l) => l.action === t.action && l.currency === t.currency && l.approval_sum_by)) open("daily_sum", `${p.agent}: its mandate adds up deals of one day (approval_sum_by). A deal file cannot show the others`);
+      if (m.limits?.some((l) => l.action === t.action && l.currency === t.currency && l.once_by)) open("daily_sum", `${p.agent}: its mandate allows one deal for the same ${m.limits.find((l) => l.action === t.action && l.currency === t.currency)!.once_by!.join(" and ")} (once_by). A deal file cannot show the others`);
       d = decide({ ...m, limits: over?.length ? over : undefined, amount_actions: undefined }, { action: t.action, amount: t.amount, currency: t.currency, ...dealArgs(t) }, p.ts.slice(0, 10));
     } catch (e) {
       return add("bad_format", `${p.agent}: its mandate cannot be read: ${(e as Error).message}`);

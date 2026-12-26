@@ -199,6 +199,9 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
   const input = { action: t.action, amount: t.amount, currency: t.currency };
   const call = { ...input, ...dealArgs(t) };
   const d = m.file ? checkAction(root, call, m.file) : decideToday(root, m.doc, call);
+  const terms = m.doc.limits?.find((l) => l.action === t.action && l.currency === t.currency);
+  const none = [...(terms?.approval_sum_by ?? []), ...(terms?.once_by ?? [])].find((n) => !Object.hasOwn(call.args, n));
+  if (none !== undefined) return deny(`the mandate compares ${t.action} by the argument ${JSON.stringify(none)} (approval_sum_by or once_by), and the terms of a deal have no such field: use another action for deals`);
   if (d.decision === "deny") return deny(message(d.why, d));
 
   const me = { role, agent: cert.agent.id, cert_sha256: sha(canonical(cert)) };
@@ -225,13 +228,13 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
       if (!/^person:.+/.test(o.approvedBy)) return deny("--approved-by must be person:<email>");
       approvedBy = o.approvedBy;
     } else {
-      const problems = o.approval === undefined ? [] : checkApproval(root, o.approval, { agent: me.agent, ...input, tool, executor_key_sha256: keyFingerprint(publicKeyPem(root)), args_sha256: draft_sha256, at: started_at, require_args: true }, m);
+      const problems = o.approval === undefined ? [] : checkApproval(root, o.approval, { agent: me.agent, ...input, tool, executor_key_sha256: keyFingerprint(publicKeyPem(root)), args_sha256: draft_sha256, at: started_at, require_args: true, signed_after: d.signed_after }, m);
       if (o.approval === undefined || problems.length) return ask(d.why, problems.length ? { approval_problems: problems } : {});
       approval = o.approval as Approval;
     }
   }
   if (approval) approvalNonces(root); // throws when its place cannot be used: before anything is reserved
-  const held = reserveSpend(root, [{ m: m.doc }], { agent: me.agent, ...input, started_at, by: "deal", decision: d.decision, sum_keys: d.sum_keys });
+  const held = reserveSpend(root, [{ m: m.doc }], { agent: me.agent, ...input, started_at, by: "deal", decision: d.decision, signed_after: d.signed_after, sum_keys: d.sum_keys });
   if (held.why !== undefined) return deny(held.why);
   const release = () => held.id !== undefined && releaseReservation(root, held.id);
   try {

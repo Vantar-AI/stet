@@ -259,9 +259,11 @@ class StetGuard:
         if isinstance(data, dict) and isinstance(data.get("reservation"), str):
             self.held.setdefault(self._key(started, tool_input), []).append(data["reservation"])
 
-    async def _check_named(self, action: str, tool_input: Dict[str, Any], by: str, started: str) -> Optional[str]:
+    async def _check_named(self, action: str, tool_input: Dict[str, Any], by: str, started: str,
+                           asked: str) -> Optional[str]:
         """A person said yes by name: reserve the amount. None when the daily limit still has room, else the reason."""
-        args = ["act", "check", *self._flags(action, tool_input), f"--agent={self.agent}", "--reserve", f"--approved-by={by}"]
+        args = ["act", "check", *self._flags(action, tool_input), f"--agent={self.agent}", "--reserve", f"--approved-by={by}",
+                f"--asked-at={asked}"]  # what the person knew: a payment after the question is asked about again
         if self.mandate:
             args.append(f"--mandate={self.mandate}")
         if self.cert:
@@ -305,6 +307,7 @@ class StetGuard:
     async def before(self, tool_name: str, tool_input: Dict[str, Any], tool_use_id: str) -> Tuple[bool, str]:
         """Returns (runs, reason). Writes a blocked receipt when the call does not run."""
         action, approver, started = action_name(tool_name, self.servers), None, _now()
+        asked = started  # when the check that the person sees was made
         try:
             if not hash_flag("args-sha256", tool_input):
                 raise _Refused("the arguments have no JSON form, so no receipt could name them")
@@ -318,6 +321,7 @@ class StetGuard:
                 data = json.loads(out)
                 why, halted = data.get("why", "") or (data.get("error") or {}).get("message", ""), data.get("kill_switch") is True
                 self._hold(tool_input, started, data)
+                asked = data.get("asked_at") or started
             except (ValueError, AttributeError):
                 why, halted = (err or out).strip(), False
             decision = {ALLOW: "allow", ASK: "ask", DENY: "deny"}.get(code, "deny")  # anything else fails closed
@@ -355,7 +359,7 @@ class StetGuard:
                 await self.record(action, tool_input, "ask", "blocked", started_at=started, tool=tool_name)
                 return False, f"stet: a person must approve and nobody did ({why})"
             if approval is None:
-                problem = await self._check_named(action, tool_input, approver, started)
+                problem = await self._check_named(action, tool_input, approver, started, asked)
                 if problem:
                     await self.record(action, tool_input, "ask", "blocked", started_at=started, tool=tool_name)
                     return False, f"stet: {problem}"

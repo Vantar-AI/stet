@@ -305,7 +305,7 @@ export class Gateway {
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
     const noLog = logProblem(g.root);
     if (noLog) g.log(`warning: ${o.observe ? "calls will run without receipts" : "every call will be denied"} until a receipt can be written: ${noLog}`);
-    if (asksOverAmount(g.mandate) && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over (or approval_over) but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
+    if (asksOverAmount(g.mandate) && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over (or approval_over, or once_by) but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
     if (g.mandateWarning) g.log(`warning: ${g.mandateWarning}`);
     const shared = g.sharedActions();
     if (shared.length) g.log(`warning: an approval names the action, not the tool: ${shared.join("; ")}. One approval lets any of these tools run once with the same arguments. To bind it, add "approval_binds": ["tool"] to the mandate (RECEIPTS.md, Signed approvals)`);
@@ -487,15 +487,15 @@ export class Gateway {
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
             let callArgs: Record<string, unknown> | undefined;
       let allowedArgs: string[] | undefined;
-      if (this.mandate.arg_rules?.has(input.action) || this.mandate.limits?.some((l) => l.action === input.action && l.approval_sum_by)) {
+      if (this.mandate.arg_rules?.has(input.action) || this.mandate.limits?.some((l) => l.action === input.action && (l.approval_sum_by || l.once_by))) {
         const ra = ruleArgs(this.toolMap?.get(tool), args);
         if ("why" in ra) return this.o.observe ? this.run(id, { ...base, amount: input.amount, currency: input.currency }, "deny", forward) : block("deny", "bad_arguments", ra.why);
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
       let sum_keys = sumKeys(this.root, [this.mandate], { ...input, args: callArgs });
-      const { spent, sums, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys }, undefined, this.sums);
-      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
+      const { spent, sums, once, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys, args_sha256 }, undefined, this.sums);
+      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
       const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
@@ -528,7 +528,7 @@ export class Gateway {
       };
       const reserve = (): string | undefined => {
         if (!this.o.observe) {
-          const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway", decision: d.decision, args_sha256, sum_keys }, this.sums);
+          const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway", decision: d.decision, signed_after: d.signed_after, args_sha256, sum_keys }, this.sums);
           if (s.why !== undefined) return (over = s.why);
           full.reservation = s.id;
           known.reserved = full;

@@ -41,7 +41,7 @@ export interface OnBehalfResult {
   requester_cert?: { serial?: string; level?: string; why: string };
   /** Since 0.24, mode both: the requester's mandate, for reserveSpend. Not for output. */
   requester_mandate?: MandateDoc;
-  /** Since 0.28, mode both: for the arguments that the requester's mandate adds up (approval_sum_by). For the receipt. */
+  /** Since 0.28, mode both: for the arguments that the requester's mandate adds up (approval_sum_by) or allows once (once_by). For the receipt. */
   sum_keys?: Record<string, string>;
   /** Since 0.24: how to recover a status cache, for the person who runs the folder. For the log, never for the agent. */
   operator_hint?: string;
@@ -123,10 +123,10 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
       return deny(`the requester's mandate cannot be read: ${(e as Error).message}`, { mode, requester_cert: certInfo });
     }
     const sum_keys = sumKeys(root, [doc], i);
-    const { spent, sums, cut, note } = todaySpend(root, doc, { action: i.action, amount: i.amount, currency: i.currency, sum_keys }, i.requester, i.sums);
+    const { spent, sums, once, cut, note } = todaySpend(root, doc, { action: i.action, amount: i.amount, currency: i.currency, sum_keys, args_sha256: i.args_sha256 }, i.requester, i.sums);
     peerKeys = sum_keys;
     // The requester's argument rules apply to the same arguments (no arguments: an action with rules denies).
-    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs, sums }, today(), spent, true), note);
+    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs, sums, once }, today(), spent, true), note);
     peer = doc;
     // The requester's threshold and limits need an amount. This agent's tool_map says nothing to the requester, so a
     // money-like argument that nobody read as the amount is a deny here, also for a mapped tool.

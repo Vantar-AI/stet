@@ -99,11 +99,14 @@ function gone(r: Reservation): boolean {
  * The reservations that count now: those of today, and those of yesterday whose call may still run (its receipt then
  * gets today's date): started less than 24 hours ago, and its process not known to be gone. `problem`: a file or the
  * folder cannot be read, so no sum that uses them can be trusted. Files with other names are not Stet's and are not read.
- * `ended` (since 0.28): also those of yesterday whose process is gone. They are in no sum, but nobody knows how their call ended.
+ * `ended` (since 0.28): for the question if a call went out already. Then also those whose process is gone, those with a
+ * later date (the clock was ahead), and, however old, those that name a payment (once_by): they are in no sum, but nobody
+ * knows how their call ended. `written`: when the file was written.
+ * `odd` (with `ended`): a file of another day that cannot be read.
  */
-export function openReservations(root: string, on = today(), now = Date.now(), ended = false): { open: { file: string; r: Reservation }[]; problem?: string } {
+export function openReservations(root: string, on = today(), now = Date.now(), ended = false): { open: { file: string; r: Reservation; written: number }[]; problem?: string; odd?: { why: string; written: number } } {
   const dir = spendDir(root);
-  const open: { file: string; r: Reservation }[] = [];
+  const open: { file: string; r: Reservation; written: number }[] = [];
   let names: string[];
   try {
     refuseLinks(root, dir);
@@ -113,20 +116,23 @@ export function openReservations(root: string, on = today(), now = Date.now(), e
     return { open, problem: `${dir} cannot be read (${(e as Error).message}). ${FOR_A_PERSON} look at who changed it, then remove it: Stet makes it again` };
   }
   const yesterday = addDays(on, -1);
-  names = names.filter((f) => f.startsWith(on) || f.startsWith(yesterday)).sort();
+  let odd: { why: string; written: number } | undefined;
+  names = names.filter((f) => ended || f.startsWith(on) || f.startsWith(yesterday)).sort();
   if (names.length > MAX_FILES) return { open, problem: `${dir} has more than ${MAX_FILES} files of calls with no receipt. ${FOR_A_PERSON} look at who made them, then delete them. They count only until midnight UTC` };
   for (const f of names) {
     const file = join(dir, f);
     const old = !f.startsWith(on);
+    const written = lstatSync(file, { throwIfNoEntry: false })?.mtimeMs ?? now;
     try {
       const r = read(root, file);
       const age = r ? now - Date.parse(r.started_at) : 0;
-      if (r && (!old || (age >= 0 && age < DAY_MS && (ended || !gone(r))))) open.push({ file, r });
+      if (r && (!old || (ended ? age < DAY_MS || namesPayment(r) : age >= 0 && age < DAY_MS && !gone(r)))) open.push({ file, r, written });
     } catch (e) {
-      if (!old) return { open, problem: `${file} cannot be read as a reserved amount (${(e as Error).message}). ${FOR_A_PERSON} look at who wrote it, then delete it. It counts only until midnight UTC` };
+      if (old) odd = { written: Math.max(written, odd?.written ?? 0), why: `${file} cannot be read as a reserved amount (${(e as Error).message}). ${FOR_A_PERSON} look at who wrote it, then delete it` };
+      else return { open, problem: `${file} cannot be read as a reserved amount (${(e as Error).message}). ${FOR_A_PERSON} look at who wrote it, then delete it. It counts only until midnight UTC` };
     }
   }
-  return { open };
+  return { open, ...(ended && odd !== undefined ? { odd } : {}) };
 }
 
 /** Why the open calls matter for a denial, and what a person can do. */
@@ -177,6 +183,9 @@ export function releaseReservation(root: string, id: string): void {
   }
 }
 
+/** Since 0.28: the call has a key for once_by. Its file stays until a person deletes it: the payment may have been made. */
+const namesPayment = (r: Reservation): boolean => Object.keys(r.sum_keys ?? {}).some((k) => k.startsWith("["));
+
 /** Files of days that no longer count: older than yesterday. Those of a later day stay (the clock may be wrong now). */
 function removeOld(root: string, on: string): void {
   const dir = spendDir(root);
@@ -185,6 +194,12 @@ function removeOld(root: string, on: string): void {
     const day = NAME.exec(f)?.[1];
     const left = f.startsWith(".tmp-") && Date.now() - (lstatSync(join(dir, f), { throwIfNoEntry: false })?.mtimeMs ?? Date.now()) > DAY_MS;
     if ((day !== undefined && day < yesterday) || left) {
+      try {
+        const r = left ? undefined : read(root, join(dir, f));
+        if (r && namesPayment(r)) continue;
+      } catch {
+        continue; // it can be the file of such a payment: a person looks and deletes it
+      }
       try {
         unlinkSync(join(dir, f));
       } catch {} // it does not count any more: a file that cannot be removed is no reason to deny

@@ -75,6 +75,7 @@ export interface MandateLimit {
   currency: string;
   approval_over?: string; // since 0.28: over this amount (in `currency`) a person must approve a call of this action
   approval_sum_by?: string[]; // since 0.28: argument names; today's calls with the same value count together for approval_over
+  once_by?: string[]; // since 0.28: argument names; a second call with the same values of all of them waits for a person
 }
 
 export interface MandateSummary {

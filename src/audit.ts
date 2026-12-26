@@ -745,7 +745,7 @@ const certResult = (c: { label?: string | null; status?: string; reasons?: strin
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
-    return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : "", o.approval_over !== undefined ? `a person approves over ${clean(o.approval_over)}${Array.isArray(o.approval_sum_by) ? ` (one day, same ${o.approval_sum_by.map(clean).join(" or ")})` : ""}` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
+    return `${clean(o.action)}: ${[o.max_per_action !== undefined ? `max ${clean(o.max_per_action)} per call` : "", o.max_per_day !== undefined ? `max ${clean(o.max_per_day)} per day` : "", o.approval_over !== undefined ? `a person approves over ${clean(o.approval_over)}${Array.isArray(o.approval_sum_by) ? ` (one day, same ${o.approval_sum_by.map(clean).join(" or ")})` : ""}` : "", Array.isArray(o.once_by) ? `a person approves a second one with the same ${o.once_by.map(clean).join(" and ")}` : ""].filter(Boolean).join(", ")} ${clean(o.currency)}`;
   });
 
 const FRAMEWORK_LEGEND = "Two answers per requirement: how far Stet evidence can answer it at all (in full, in part, not at all), and whether this folder holds such evidence that verified. Neither one says the requirement is met.";

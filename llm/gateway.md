@@ -64,6 +64,7 @@ stet act check --action refund --amount 40.00 --currency USD --mandate mandate.j
 | `amount_actions` | Actions that move money. A call without an amount is denied |
 | `human_approval_over` | Over this amount a person must approve each call |
 | `approval_over`, `approval_sum_by` in a limit | `"approval_over": "1000.00", "approval_sum_by": ["iban"]`: payments of one day with the same `iban` count together, and over 1000.00 a person must approve. Name an argument that the agent cannot change without a result, such as the account. A call without this argument is denied |
+| `once_by` in a limit | `"once_by": ["iban", "invoice"]`: a second payment with the same values of all these arguments waits for a person, on every later day too. Without it, two copies of an agent can pay one invoice twice. A call without one of these arguments is denied |
 | `approvers` | Who may approve, with the public key. Without this list no approval counts in the gateway |
 | `tool_map` | The name of an MCP tool, its action, and the arguments that hold the amount and the currency. Map every tool that moves money |
 | `arg_rules` | Rules for the arguments, for example `{ "send_report": { "to": { "email_domain": ["example.com"] } } }`. Then each argument of that action needs a rule |

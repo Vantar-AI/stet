@@ -196,6 +196,7 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | `limits[].max_per_action`, `max_per_day` | the parent has it: the child has it, and it is not higher (exact decimal compare) | missing or higher |
 | `limits[].approval_over` (0.28) | the parent has it: the child has it, and it is not higher. The parent has none, but a `human_approval_over` in another currency (then every amount in this currency asks): the child has none | missing, higher, or new in a currency where the parent always asks |
 | `limits[].approval_sum_by` (0.28) | every name of the parent is in the child's list | a name that is left out |
+| `limits[].once_by` (0.28) | the parent has it: the child has it with the same names | missing, or other names |
 | `human_approval_over` | the parent has it: the child has it, same currency, not higher | missing, higher, another currency |
 | `arg_rules`, action | the parent has rules for the action: the child has rules | no child rules |
 | `arg_rules`, argument names | the child's rules name exactly the parent's arguments: no new one, and none left out, also not an `optional` one | a new argument; an argument left out. Reason for the optional case: an enforcement point may let an argument without a rule pass (`tool_map` `allowed_args`, amount arguments), and then a child without the rule does not check a value the parent checks |

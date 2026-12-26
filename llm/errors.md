@@ -55,6 +55,10 @@ Four things stop a call. The sections below have all the others.
 | `moves money` | The same, for an action in `amount_actions` | Give both | You |
 | `the limit for`, `the limits for` | No limit is in the currency of the call | Do not convert it. Tell the user | Person |
 | `today with the same` | With `ask`: the payments of today with the same value (for example the same `iban`) are together more than `approval_over` | Do not split it, and do not change the account or the reference. A person approves the call | Person |
+| `was made already` | With `ask`: a payment with the same values (for example the same `iban` and `invoice`) ran before, or still has no result, and the mandate allows it once | Do not pay it again, and do not change a value to get through. Tell the user which receipt the message names. A person looks if it was paid | Person |
+| `does not say its` | With `ask`: a payment of the last 24 hours has a receipt that does not name what it paid, and this call can be the same one | Tell the user which receipt the message names. A person looks what it paid. Record each call with `--reservation`, or with `--args-file` and `--mandate` | Person |
+| `The yes of` | With `deny` and `--approved-by`: the person was asked before the earlier call, or nobody can tell | Ask the person again with the new reason, then give `--asked-at` with the `asked_at` of that answer. When the reason names a file that cannot be read, a person looks at that file first | Person |
+| `once_by` | With `deny`: the call does not have an argument that names the payment | Give the argument, with `--args-file` in `stet act check` | You |
 | `approval_sum_by` | With `deny`: the call does not have the argument that the mandate adds up by, so nobody can add it up | Give the argument, with `--args-file` in `stet act check` | You |
 | `nobody knows if it worked` | With `ask`: the same call was sent in the last 24 hours and has no known result. A second one could pay twice | Do not change the call to get through. A person looks into the payment system, and then approves it or not | Person |
 | `the mandate expired on` | `expires` is over | A person decides on a new mandate. Then a new certificate | Person |
@@ -349,7 +353,7 @@ A drill stops the agent for a moment. Run it only when a person asks for it.
 | `approval_missing` | A person had to approve and did not | The person of that side approves | Person |
 | `limit_hidden` | A certificate hides a limit, so nobody can compare. From `offer` or `accept` it is about your own | Theirs: ask for the field. Yours: show it with `stet agent present --reveal <field>` | Other side; yours: person |
 | `own_certificate_status` | In the answer of `offer` or `accept`: nobody could tell if your own certificate was revoked | Look at the network and `--registry`, and ask again before the payment | You |
-| `daily_sum` | The same: your mandate adds up the calls of a day by an argument (`approval_sum_by`), and a deal does not have this argument | A person compares with the payments of today | Person |
+| `daily_sum` | The same: your mandate adds up the calls of a day by an argument (`approval_sum_by`) or allows one with the same values (`once_by`), and one deal file does not show the others | A person compares with the payments of today | Person |
 | `mandate_end` | The same: the last day of your mandate was not checked | `--mandate <file>`, or `STET_MANDATE` | You |
 | `offer` | You accepted an old kind of offer without the certificate of the other side, so nothing about it was checked | `--certs <their certificate>` | You |
 | `deal_time` `certificate_dates` | In `not_checked` of an old deal (`"v": 1`): a time or a certificate day does not fit | Ask the other side for a new deal with `--to` | Other side |

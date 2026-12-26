@@ -162,6 +162,7 @@ def install(
         tool, tool_input = data.tool_name, dict(data.tool_input or {})
         approver: Optional[str] = None
         reservation: Optional[str] = None
+        asked = None
         halted = False
         try:
             if not hash_flag("args-sha256", tool_input):
@@ -176,7 +177,7 @@ def install(
             try:
                 data = json.loads(p.stdout)
                 why, halted = data.get("why", "") or (data.get("error") or {}).get("message", ""), data.get("kill_switch") is True
-                reservation = data.get("reservation")
+                reservation, asked = data.get("reservation"), data.get("asked_at")
             except (ValueError, AttributeError):
                 why = (p.stderr or p.stdout).strip()
             decision = {ALLOW: "allow", ASK: "ask", DENY: "deny"}.get(p.returncode, "deny")  # anything else fails closed
@@ -199,7 +200,8 @@ def install(
                 return HookResult.deny(f"stet: a person must approve and nobody did ({why})")
             # The person said yes: check again (stopped, revoked, limits) and reserve the amount now.
             try:
-                p = run([*args, f"--approved-by={approver}"], tool_input)
+                # --asked-at: what the person knew. A payment after the question is asked about again.
+                p = run([*args, f"--approved-by={approver}", *([f"--asked-at={asked}"] if asked else [])], tool_input)
                 data = json.loads(p.stdout)
                 problem = None if p.returncode in (ASK, ALLOW) else data.get("why") or f"exit {p.returncode}"
                 reservation = data.get("reservation")

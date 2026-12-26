@@ -77,6 +77,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
               [--amount-actions <a> --max-per-action 500 --max-per-day 2000 --currency EUR]
               [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   (0.26) Write a mandate to read and sign
               [--approval-sum-by iban]   (0.28) Payments of one day with the same value of this argument count together for --approval-over
+              [--once-by iban,invoice]   (0.28) A second payment with the same values of all these arguments waits for a person (--approver)
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -143,6 +144,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
              [--cert <file|serial|agent-id>] [--registry r] [--offline] [--status-max-age 300] [--receipts f.jsonl]
              [--allow-self-declared]   (0.24) with --cert: a self-declared certificate counts (or STET_ALLOW_SELF_DECLARED=1); else it denies
              [--approval <approval.json> --agent agent:<id> [--args-file f|--args-sha256 h]] [--reserve --agent agent:<id>]
+             [--approved-by person:<email> [--asked-at <ISO time>]]
              [--for agent:<id> --agent agent:<id> [--for-cert <file|serial|agent id>] [--for-request <request.json>] [--nonce-dir d]]
                                (0.15) the call is made for another agent: the mandate's on_behalf decides (deny,
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
@@ -153,7 +155,8 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
                                this call; the decision stays ask.
                                --reserve: hold the amount against the daily limit and print its reservation id, until
                                act record --reservation <id> of the same call (else up to 24 hours). For an ask that a person allowed
-                               by name, add --approved-by person:<email> (the exit code stays 4).
+                               by name, add --approved-by person:<email> (the exit code stays 4), and (0.28) --asked-at with the
+                               asked_at of the answer that the person saw.
                                Denies first when the agent is stopped, or with --cert (or STET_CERT) when the certificate
                                is revoked, expired, not trusted or its status is unknown. These denies also apply with --observe.
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
@@ -1818,15 +1821,19 @@ async function newMandate(file: string, flags: Flags) {
     return { id: id!, key: publicPem(readFileSync(resolve(f!), "utf8")) };
   });
   const over = str(flags, "approval-over");
-  if ((over !== undefined) !== (approvers.length > 0)) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
+  const onceBy = split("once-by");
+  if (over !== undefined && !approvers.length) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
+  if (approvers.length && over === undefined && !onceBy.length) fail("BAD_ARGS", '--approver needs --approval-over "1000.00 EUR" or --once-by iban,invoice: when a person approves', flags);
   // Since 0.28: many small calls with the same value of an argument (the account, the invoice) are one large one.
   const sumBy = split("approval-sum-by");
   const [, overAmount, overCurrency] = /^\s*(\S+)\s+([A-Z]{3})\s*$/.exec(over ?? "") ?? [];
   if (flags["approval-sum-by"] !== undefined && (!sumBy.length || !money.length || overCurrency !== currency)) fail("BAD_ARGS", "--approval-sum-by iban needs --approval-over in the currency of --currency, and --amount-actions: today's calls with the same value of that argument then count together", flags);
+  if (flags["once-by"] !== undefined && (!onceBy.length || !money.length)) fail("BAD_ARGS", "--once-by iban,invoice needs --amount-actions: a second call with the same values of all these arguments then waits for a person", flags);
   const doc = {
     v: 1, type: "stet-mandate", agent, actions,
-    ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily, ...(sumBy.length ? { approval_over: overAmount, approval_sum_by: sumBy } : {}) })), amount_actions: money } : {}),
-    ...(over !== undefined ? { human_approval_over: over, approvers } : {}),
+    ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily, ...(sumBy.length ? { approval_over: overAmount, approval_sum_by: sumBy } : {}), ...(onceBy.length ? { once_by: onceBy } : {}) })), amount_actions: money } : {}),
+    ...(over !== undefined ? { human_approval_over: over } : {}),
+    ...(approvers.length ? { approvers } : {}),
     ...(str(flags, "expires") ? { expires: str(flags, "expires") } : {}),
     signed_by: by,
   };
@@ -1839,7 +1846,8 @@ async function newMandate(file: string, flags: Flags) {
   }
   const warnings = [
     ...(approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : []),
-    ...(over !== undefined && (await import("./answers")).waits(doc).never.length ? [`the limits allow no amount over ${over}: nobody is ever asked to approve. Take a smaller amount for --approval-over`] : []),
+    ...(over !== undefined && (await import("./answers")).waits(doc).never.length ? [`the limits allow no amount over ${over}: nobody is ever asked to approve ${onceBy.length ? "an amount" : ""}`.trimEnd() + `. Take a smaller amount for --approval-over`] : []),
+    ...(onceBy.length && !approvers.length ? ["no --approver: in stet gateway nobody can approve a second payment (once_by), so it stays blocked"] : []),
   ];
   return out({ ok: true, file: resolve(file), mandate_sha256: sha(Buffer.from(text)), ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${file}\n${block(text)}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  Next: ${by} reads it and runs:\n    ${command(`stet mandate sign ${shellWord(file, "mandate.json", [file])} --by ${shellWord(by!, "person:<email>", [file])} --key <private.pem>`)}`, flags);
 }
@@ -2346,6 +2354,10 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (reserve && !str(flags, "agent")) fail("BAD_ARGS", "--reserve needs --agent agent:<id> (the agent that makes the call)", flags);
       if (reserve && input.amount !== undefined && callArgs === undefined && str(flags, "args-sha256") === undefined) warn(say`stet: warning: without the arguments of the call (--args-file, or --args-sha256) nobody can tell if the same payment is still open`);
       const mandate = A.loadMandateBytes(str(flags, "mandate")); // one read: its signature is checked, and every check below uses it
+      // Since 0.28: a name in --approved-by says nothing about what the person knew. --asked-at does: the time of the question.
+      const now = new Date().toISOString();
+      const asked = str(flags, "asked-at");
+      if (asked !== undefined && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(asked) || !(Date.parse(asked) <= Date.parse(now)))) fail("BAD_ARGS", "--asked-at must be the asked_at of the answer that the person was asked with (an ISO time in UTC, not in the future)", flags);
       const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256") }, mandate, forAgent !== undefined);
       // Since 0.24, as the gateway does: the mandate must be this agent's, and the certificate's.
       const { sha: sha256 } = await import("./keys");
@@ -2410,12 +2422,15 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       // --reserve (since 0.24): hold the amount against the daily limit until stet act record --reservation <id>, so
       // checks at the same moment cannot all take the last amount. --approved-by: a person said yes to this ask, by name.
       let reservation: string | undefined;
+      const by = approvalFile ? undefined : str(flags, "approved-by");
+      if (by && r.decision === "ask" && r.signed_after !== undefined && !(asked !== undefined && Date.parse(asked) >= Date.parse(r.signed_after)))
+        Object.assign(r, { decision: "deny", why: `${r.why}. The yes of ${by} does not count: ${asked === undefined ? "nobody can tell if the question named that call (no --asked-at)" : `the question (${asked}) is from before that call`}. Ask the person again with this reason, and give --asked-at with the asked_at of that answer` });
       const release = async () => {
         if (reservation !== undefined) (await import("./spend")).releaseReservation(root, reservation);
         reservation = undefined;
       };
-      if (reserve && !observe && (r.decision === "allow" || (r.decision === "ask" && (approval?.approved_by || (!approvalFile && str(flags, "approved-by")))))) {
-        const s = A.reserveSpend(root, [{ m: mandate.doc }, ...(peer ? [{ m: peer, requester: forAgent }] : [])], { agent: str(flags, "agent")!, ...input, ...(forAgent !== undefined ? { on_behalf_of: forAgent } : {}), started_at: new Date().toISOString(), by: "act check", decision: r.decision, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256"), sum_keys: { ...obo?.sum_keys, ...r.sum_keys } });
+      if (reserve && !observe && (r.decision === "allow" || (r.decision === "ask" && (approval?.approved_by || by)))) {
+        const s = A.reserveSpend(root, [{ m: mandate.doc }, ...(peer ? [{ m: peer, requester: forAgent }] : [])], { agent: str(flags, "agent")!, ...input, ...(forAgent !== undefined ? { on_behalf_of: forAgent } : {}), started_at: new Date().toISOString(), by: "act check", decision: r.decision, signed_after: by ? (asked ?? r.signed_after) : r.signed_after, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256"), sum_keys: { ...obo?.sum_keys, ...r.sum_keys } });
         reservation = s.id;
         if (s.why !== undefined) {
           Object.assign(r, { decision: "deny", why: s.why });
@@ -2464,7 +2479,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       // internal_error (since 0.24): the check itself failed. Never exit 0 for it, also in observe mode (as the gateway).
       process.exitCode = A.checkExitCode(r, !!approval?.approved_by, observe);
       const said = approval?.approved_by ? `, signed approval by ${approval.approved_by}` : approval?.problems ? `, approval not valid: ${approval.problems.join("; ")}` : "";
-      return out({ ...r, action, ...(approval ? { approval } : {}), ...(reservation !== undefined ? { reservation } : {}), ...(cert ? { cert } : {}), ...(observe ? { mode: "observe" } : {}) }, () => say`${ours(r.decision.toUpperCase())} ${action}: ${message(r.why, r)}${said}${reservation !== undefined ? say` (reserved: ${reservation})` : ""}${cert ? say` (${cert.why})` : ""}${observe ? " (observe mode: not blocked)" : ""}`, flags);
+      return out({ ...r, action, ...(r.decision === "ask" ? { asked_at: now } : {}), ...(approval ? { approval } : {}), ...(reservation !== undefined ? { reservation } : {}), ...(cert ? { cert } : {}), ...(observe ? { mode: "observe" } : {}) }, () => say`${ours(r.decision.toUpperCase())} ${action}: ${message(r.why, r)}${said}${reservation !== undefined ? say` (reserved: ${reservation})` : ""}${cert ? say` (${cert.why})` : ""}${observe ? " (observe mode: not blocked)" : ""}`, flags);
     }
     if (pos[0] === "approve") {
       const { makeApproval } = await import("./approval");
@@ -2595,6 +2610,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       // receipt must exist). A certificate check then reports agent_name_differs, or agent_mismatch with an approval.
       const ownAgent = (await import("./scitt")).defaultIssuer(root, undefined);
       if (ownAgent && str(flags, "agent") && str(flags, "agent") !== ownAgent) warn(say`warning: --agent ${str(flags, "agent")} is not this folder's agent id ${ownAgent} (.stet/agent/request.json): the receipt will not match the certificate's agent`);
+      // The reservation knows when the call began: verify puts the calls of one payment (once_by) in that order.
+      const given = str(flags, "started-at");
+      const startedAt = recordNotes?.length ? given : A.startOf(root, { ...input, agent: str(flags, "agent") ?? "", onBehalfOf: str(flags, "for"), reservation: str(flags, "reservation"), startedAt: given, decision: str(flags, "decision") as import("./act").Decision });
       let r: import("./receipts").Receipt;
       try {
         r = A.recordAction(root, {
@@ -2610,7 +2628,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           approvedBy: str(flags, "approved-by"),
           approval,
           mandateFile: str(flags, "mandate"),
-          startedAt: str(flags, "started-at"),
+          startedAt,
           onBehalfOf: str(flags, "for"),
           onBehalfRequest: forRequest,
           reservation: str(flags, "reservation"),

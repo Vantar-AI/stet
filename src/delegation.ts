@@ -373,6 +373,8 @@ function subsetInner(c: NormGrant, p: NormGrant): Refusal | undefined {
         if (compareDecimal(cv, pv) > 0) return widened(`${at}.${k}`, `${cv} is over the parent's ${pv}`);
       }
       for (const name of pl.approval_sum_by ?? []) if (!cl.approval_sum_by?.includes(name)) return widened(`${at}.approval_sum_by`, `the parent adds up by ${JSON.stringify(name)}, the child does not`);
+      // The same names. One more makes more calls new ones, and with one less a call that does not have it is no longer denied.
+      if (pl.once_by && JSON.stringify([...pl.once_by].sort()) !== JSON.stringify([...(cl.once_by ?? [])].sort())) return widened(`${at}.once_by`, `the parent allows the same ${pl.once_by.join(" and ")} once, the child ${cl.once_by ? `compares ${cl.once_by.join(" and ")}` : "does not"}`);
     }
   }
   if (p.approval) {
@@ -490,11 +492,14 @@ export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput,
     for (let i = 1; i < all.length; i++) if (RANK[all[i]!.decision] > RANK[all[worst]!.decision]) worst = i;
     const w = all[worst]!;
     const layer = worst === 0 ? ("root" as const) : worst;
-    const { code: _code, ...rootResult } = rootDecided;
+    const { code: _code, signed_after: _after, ...rootResult } = rootDecided;
+    // An approval must know of the last earlier call that any layer found (once_by).
+    const known = all.filter((d) => d.signed_after !== undefined).sort((x, y) => Date.parse(y.signed_after!) - Date.parse(x.signed_after!))[0];
     return {
       ...rootResult, // args_checked and args_rules_sha256 are the root mandate's, as on every act receipt
       decision: w.decision,
-      why: worst === 0 ? w.why : `link ${worst}: ${w.why}`,
+      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}`,
+      ...(known ? { signed_after: known.signed_after } : {}),
       layer,
       decisions,
       ...(all.some((d) => d.code === "internal_error") ? { code: "internal_error" as const } : w.decision === "deny" ? { code: worst === 0 ? ("mandate_deny" as const) : ("delegation_denied" as const) } : {}),

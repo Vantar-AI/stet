@@ -84,7 +84,7 @@ Since 0.24 it also keeps the mandate itself in `.stet/agent/mandate.json`. Send 
 
 ## Mandate
 
-A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency; since 0.28 one for each action and currency, with `approval_over` and `approval_sum_by`, [RECEIPTS.md](RECEIPTS.md#sums-for-approvals-since-028)), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `approval_binds` and `amount_actions` (since 0.24), `tool_map` (since 0.13), `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature` (since 0.15), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
+A Stet mandate (`stet-mandate` v1) is a small JSON file: `agent`, `actions`, `limits` (amounts as decimal strings plus an ISO 4217 currency; since 0.28 one for each action and currency, with `approval_over`, `approval_sum_by` ([RECEIPTS.md](RECEIPTS.md#sums-for-approvals-since-028)) and `once_by` ([RECEIPTS.md](RECEIPTS.md#pay-once-since-028))), `counterparties`, `human_approval_over`, `approvers` (since 0.13), `approval_binds` and `amount_actions` (since 0.24), `tool_map` (since 0.13), `arg_rules`, `on_behalf`, `on_behalf_actions`, `on_behalf_requires_signature` (since 0.15), `expires`, `signed_by`. The certificate stores its `sha256` and a summary. Other formats (`ap2-intent-mandate`, `other`) are stored by hash only. A new mandate hash needs a new certificate.
 
 ### The summary is the mandate (since 0.24)
 
@@ -107,7 +107,7 @@ Every reader of a `stet-mandate` v1 uses one strict parser (`src/mandate.ts`): `
 - a field is not in [schema/mandate.v1.schema.json](schema/mandate.v1.schema.json), at any level, for example `limit` for `limits` or `actoin` in a limit (before, it was ignored and the limit was gone);
 - a field has the wrong type; an amount (`max_per_action`, `max_per_day`, `human_approval_over`) is not a decimal with at most 18 digits before the point and 8 after it; a limit's `currency` is not three capital letters; `expires` is not a real day `YYYY-MM-DD` (`2027-02-31` and a timestamp are refused);
 - two `limits` entries name the same action and currency (before 0.24 the first one won; from 0.24 to 0.27 two entries for one action were refused, also in two currencies);
-- (0.28) `approval_over` is not a decimal, or `approval_sum_by` is not a list of 1 to 8 different names, or it stands without `approval_over`;
+- (0.28) `approval_over` is not a decimal, or `approval_sum_by` is not a list of 1 to 8 different names, or it stands without `approval_over`; `once_by` is not a list of 1 to 8 different names; a name in one of the two starts with `[`;
 - a limit, a `tool_map` entry, an `arg_rules` entry or an `on_behalf_actions` entry names an action that `actions` does not list (a rule that never applies);
 - a limit sets neither `max_per_action` nor `max_per_day` (0.23 read such a limit as "an amount in this currency is needed"; 0.24 asks for the amount limit); an action name is an empty string.
 
