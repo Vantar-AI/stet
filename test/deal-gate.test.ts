@@ -102,6 +102,19 @@ test("F55: a deal gets the decision of stet act check, with the certificate alon
   }
 }, 30_000);
 
+test("0.30: an action whose mandate needs a certified agent signs no deal, also when the argument is optional", async () => {
+  for (const [i, optional] of [undefined, true].entries()) {
+    const rules = { items: { any: true, optional: true }, seller: { certified_agent: "verified", ...(optional ? { optional } : {}) } };
+    const a = agent(`c${i}`, { ...RULES, arg_rules: { place_order: rules } });
+    const r = refused(await makeOffer(a.side, { terms: T() }));
+    expect([r.decision, r.why.includes("certified_agent")]).toEqual(["deny", true]);
+    const b = agent(`d${i}`);
+    const no = refused(await acceptOffer(a.side, { offer: signed(await makeOffer(b.side, { terms: T() })), certs: [b.cert] }));
+    expect([no.decision, no.why.includes("certified_agent")]).toEqual(["deny", true]);
+    expect([nothing(a), held(a)]).toEqual([0, 0]);
+  }
+});
+
 test("STOP, the certificate and the mandate file: each stops a deal, and to ask for a cancel stays possible", async () => {
   const [a, b] = [agent("a"), agent("b")];
   const deal = signed(await acceptOffer(b.side, { offer: signed(await makeOffer(a.side, { terms: T() })), certs: [a.cert] }));

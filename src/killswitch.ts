@@ -624,6 +624,9 @@ export interface CertStatusOptions {
   // Since 0.15 (on behalf of another agent): the certificate is a requester's, not this folder's. It must be for this
   // agent id, Stet issued (never self-declared) and hide no fields; the receipt key is not compared with this folder's.
   peer?: string;
+  // Since 0.30, with peer (peercheck.ts): the other agent is a counterpart, such as a seller. Nothing is asked of its
+  // mandate, so a certificate that hides fields counts too.
+  counterpart?: true;
 }
 
 /** What the kill switch said: `halt` is why the call is denied; `cert` is the certificate status when one was checked. */
@@ -784,7 +787,7 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
   if (s.ok || !at.cert || at.cert.level === "self_declared" || !s.reasons.length || !s.reasons.every((r) => UNKNOWN_STATUS.includes(r))) return s;
   try {
     const was = endedBefore(root, at.cert, o);
-    return was ? { ...s, why: `certificate ${at.cert.serial}: ${was.reason} (${was.why}). This was seen before and is final; now: ${s.why}`, reasons: [was.reason, ...s.reasons] } : s;
+    return was ? { ...s, serial: at.cert.serial, why: `certificate ${at.cert.serial}: ${was.reason} (${was.why}). This was seen before and is final; now: ${s.why}`, reasons: [was.reason, ...s.reasons] } : s;
   } catch {
     return s; // it is a deny already
   }
@@ -827,8 +830,10 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
   // The folder writes the receipts: the certificate must name its key, else it is someone else's certificate.
   const ownKey = () => {
     if (o.peer !== undefined) {
-      if (!cert || cert.agent?.id !== o.peer) return `the requester's certificate is for ${String(cert?.agent?.id)}, not ${o.peer}`;
-      if (cert.level === "self_declared") return "the requester's certificate is self-declared: anyone can make one, so it proves no mandate";
+      const its = o.counterpart ? "the certificate" : "the requester's certificate";
+      if (!cert || cert.agent?.id !== o.peer) return `${its} is for ${String(cert?.agent?.id)}, not ${o.peer}`;
+      if (cert.level === "self_declared") return `${its} is self-declared: anyone can make one, so it proves ${o.counterpart ? "nothing" : "no mandate"}`;
+      if (o.counterpart) return undefined;
       const sd = (cert as unknown as { _sd?: unknown })._sd;
       if (Array.isArray(sd) && sd.length) return "the requester's certificate hides fields: its mandate cannot be checked";
       if (typeof cert.agent?.receipt_key !== "string") return "the requester's certificate has no receipt key";
@@ -893,7 +898,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
     if (why) return deny(why, { ...base(), reasons: ["domain_mismatch"], source: "self_declared" });
     return { ...own, why: domainSays(domain), age_s: Math.round(ageOf(got)) };
   };
-  if (cert?.level === "self_declared") return o.peer !== undefined ? deny("the requester's certificate is self-declared: anyone can make one, so it proves no mandate", { ...base(), reasons: ["cert_mismatch"] }) : o.acceptDomain ? domainDecides(decide({}, "self_declared")) : o.allowSelfDeclared ? decide({}, "self_declared") : deny("the certificate is self-declared: the agent signed it itself, and nobody can revoke it", { ...base(), reasons: ["self_declared"], source: "self_declared", operator_hint: `if this agent has no Stet certificate and must run with a self-declared one, add --allow-self-declared, or set STET_ALLOW_SELF_DECLARED=1 (needed since 0.24)` });
+  if (cert?.level === "self_declared") return o.peer !== undefined ? deny(ownKey()!, { ...base(), reasons: ["cert_mismatch"] }) : o.acceptDomain ? domainDecides(decide({}, "self_declared")) : o.allowSelfDeclared ? decide({}, "self_declared") : deny("the certificate is self-declared: the agent signed it itself, and nobody can revoke it", { ...base(), reasons: ["self_declared"], source: "self_declared", operator_hint: `if this agent has no Stet certificate and must run with a self-declared one, add --allow-self-declared, or set STET_ALLOW_SELF_DECLARED=1 (needed since 0.24)` });
 
   // The cache. status.json belongs to the first registry this folder used; any other registry has its own file.
   // A file that is there but cannot be used is a deny, never "no cache" (loadCache).
@@ -937,10 +942,11 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
     return undefined;
   };
 
-  if (SERIAL_RE.test(ref) && cached?.certs?.[ref] && !bound(cached.certs[ref])) at.cert = cached.certs[ref]; // for endedBefore
+  if ((SERIAL_RE.test(ref) || (o.peer !== undefined && AGENT_ID_RE.test(ref))) && cached?.certs?.[ref] && !bound(cached.certs[ref])) at.cert = cached.certs[ref]; // for endedBefore
 
   // What a fresh cache says of a certificate that its log does not have: it can be older than the certificate.
   let notYet: CertStatus | undefined;
+  let endedSerial: string | undefined; // since 0.30: only the index is read again, unless it names another certificate
   const fresh = cached ? (now.getTime() - Date.parse(cached.fetched_at)) / 1000 : NaN;
   const useCache = cached && fresh >= 0 && fresh <= maxAge;
   if (useCache) {
@@ -960,7 +966,12 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
         // A new or renewed certificate, perhaps by a new key: ask the registry once instead of a deny until the cache is old (since 0.24).
         const unknownKey = r.reasons.includes("untrusted_issuer") ? ["untrusted_issuer", "bad_signature"] : []; // a wrong signature of a known key stays one
         const unseen = r.reasons.includes("not_in_log") && r.reasons.every((x) => ["not_in_log", ...unknownKey].includes(x)) && !all.docs.log.some((l) => l.includes(JSON.stringify(cert!.serial)));
-        if (o.offline || !unseen) return r;
+        // Since 0.30: the certificate that this cache has for another agent ended. The agent can have a new one, and only
+        // the registry's index names it. A refetch for one agent keeps the certificates of the others, so without this
+        // question an agent with a renewed certificate could stay denied for ever.
+        const ended = o.peer !== undefined && AGENT_ID_RE.test(ref) && r.reasons.some((x) => ["superseded", "revoked", "expired"].includes(x));
+        if (o.offline || !(unseen || ended)) return r;
+        if (!unseen) endedSerial = cert.serial;
         notYet = { ...r, warnings: [...warnings] };
         warnings.length = said;
       }
@@ -994,6 +1005,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
       if (AGENT_ID_RE.test(ref)) {
         const index = await json<RegistryIndex>(PATHS.index);
         const s = index?.agents?.[ref];
+        if (notYet && endedSerial !== undefined && (!s || s === endedSerial)) return notYet;
         if (!s || !SERIAL_RE.test(s)) return deny(`${ref} is not in the registry ${registry}`, { reasons: ["cert_not_found"] });
         serial = s;
       }
@@ -1003,6 +1015,7 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
       const wrong = bound(cert) ?? (AGENT_ID_RE.test(ref) && cert.serial !== serial ? `the registry index names ${serial} for ${ref}, the entry is ${String(cert.serial)}` : undefined);
       if (wrong) return deny(wrong, { reasons: ["cert_mismatch"] });
       certs[ref] = cert;
+      if (o.peer !== undefined) at.cert = cert; // for endedBefore: not the one of the cache any more
     }
     docs.issuer = await json<IssuerDoc>(PATHS.issuer);
     docs.revoked = await json<RevocationList>(PATHS.revoked);

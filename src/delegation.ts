@@ -9,7 +9,7 @@ import { createPublicKey, randomBytes } from "node:crypto";
 import { decide, mandateFromBytes, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
 import { certSha, verifyCert, type AgentCert, type MandateLimit, type MandateSummary } from "./agentcert";
 import { parseTtl } from "./approval";
-import { checkArgs, parseArgRules, type ArgRule, type ArgRules } from "./argrules";
+import { AGENT_LEVELS, checkArgs, parseArgRules, RULE_KEYS, type ArgRule, type ArgRules } from "./argrules";
 import { compareDecimal } from "./deal";
 import { deepFreeze, isMarkedChain, isMarkedRoot, markChain, markMandate, markRoot, markedMandate } from "./delegation-internal";
 import { logHeadProblem, logKeyStops, verifyLog, verifyRevocations, type IssuerDoc, type RevocationList } from "./issuer";
@@ -281,7 +281,6 @@ function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
   return { actions: g.actions, limits, approval: g.human_approval_over !== undefined ? parseApproval(g.human_approval_over) : undefined, rules: rules ?? new Map() };
 }
 
-const RULE_KEYS = ["email_domain", "one_of", "url_host", "max_length", "any", "on_fail", "optional"];
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 /** Does the rule let this one string value pass? The rule's own check (argrules.ts) decides, not a copy of it. */
@@ -327,6 +326,14 @@ function ruleSubset(c: ArgRule, p: ArgRule, at: string): Refusal | undefined {
   }
   if (c.optional && !p.optional) return widened("optional", "the child makes the argument optional, the parent requires it");
   if (c.on_fail === "ask" && p.on_fail !== "ask") return widened("on_fail", "the child asks a person where the parent denies");
+  // Since 0.30: the child asks for a certificate of the same or a higher level. Then the other rules are compared without
+  // it: the comparison below asks the rules about values, and there nobody looks up a certificate.
+  if (p.certified_agent) {
+    if (!c.certified_agent) return widened("certified_agent", "the parent needs a certificate of the agent, the child does not");
+    if (AGENT_LEVELS.indexOf(c.certified_agent) < AGENT_LEVELS.indexOf(p.certified_agent)) return widened("certified_agent", `the parent needs the level ${p.certified_agent}, the child ${c.certified_agent}`);
+  }
+  c = { ...c, certified_agent: undefined };
+  p = { ...p, certified_agent: undefined };
   if (p.any) return undefined;
   if (c.any) return widened("any", "the child lets any value pass, the parent has a rule");
   if (c.one_of) {
@@ -492,14 +499,17 @@ export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput,
     for (let i = 1; i < all.length; i++) if (RANK[all[i]!.decision] > RANK[all[worst]!.decision]) worst = i;
     const w = all[worst]!;
     const layer = worst === 0 ? ("root" as const) : worst;
-    const { code: _code, signed_after: _after, ...rootResult } = rootDecided;
+    const { code: _code, signed_after: _after, cert_since: _since, ...rootResult } = rootDecided;
     // An approval must know of the last earlier call that any layer found (once_by).
     const known = all.filter((d) => d.signed_after !== undefined).sort((x, y) => Date.parse(y.signed_after!) - Date.parse(x.signed_after!))[0];
+    const certAsks = all.filter((d) => d.cert_since !== undefined && d !== w && d !== known);
+    const certSince = all.map((d) => d.cert_since).filter((x) => x !== undefined).sort((x, y) => Date.parse(y) - Date.parse(x))[0];
     return {
       ...rootResult, // args_checked and args_rules_sha256 are the root mandate's, as on every act receipt
       decision: w.decision,
-      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}`,
+      why: `${worst === 0 ? w.why : `link ${worst}: ${w.why}`}${known && known !== w && w.decision === "ask" ? `. Also: ${known.why}` : ""}${w.decision === "ask" ? certAsks.map((d) => `. Also: ${d.why}`).join("") : ""}`,
       ...(known ? { signed_after: known.signed_after } : {}),
+      ...(certSince !== undefined ? { cert_since: certSince } : {}),
       layer,
       decisions,
       ...(all.some((d) => d.code === "internal_error") ? { code: "internal_error" as const } : w.decision === "deny" ? { code: worst === 0 ? ("mandate_deny" as const) : ("delegation_denied" as const) } : {}),

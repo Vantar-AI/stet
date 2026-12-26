@@ -20,9 +20,10 @@ import { pinWarning, policyProblem } from "./anchor";
 import { stetDir } from "./config";
 import { unwrapCertificate } from "./disclose";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
-import { certStatus, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
+import { certStatus, STATUS_TOTAL_MS, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
 import { ensureKeys, logProblem } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
+import { checkPeers } from "./peercheck";
 import { makeDir, readKey, writeInside } from "./safefs";
 import { today } from "./spec";
 import { AMOUNT_RE, CURRENCY_RE } from "./bounds";
@@ -239,6 +240,7 @@ export class Gateway {
   private readonly mandateWarning?: string;
   agent = "";
   private gatewayPub?: string;
+  private peerHints = new Set<string>(); // what the lookups of a certified_agent rule said to the operator
   private peerCerts = new Map<string, string>(); // requester agent id -> certificate file
   private lock = new RwLock();
   private sums = new DaySums(); // what ran today, also when a receipt is lost
@@ -493,9 +495,16 @@ export class Gateway {
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
+      // One time limit for this lookup and the ones for a requester below.
+      const status: CertStatusOptions = { ...this.o.status, until: performance.now() + STATUS_TOTAL_MS };
+      // Before the sums are read: a lookup takes time, and nothing may come between a sum and its decision.
+      const peers = await checkPeers(this.root, this.mandate, { action: input.action, args: callArgs }, status, (h) => {
+        if (this.peerHints.size < 100 && !this.peerHints.has(h)) this.log(`for the operator: ${h}`); // each once, not at every call
+        this.peerHints.add(h);
+      });
       let sum_keys = sumKeys(this.root, [this.mandate], { ...input, args: callArgs });
       const { spent, sums, once, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys, args_sha256 }, undefined, this.sums);
-      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
+      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once, peers }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
       const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
@@ -512,7 +521,7 @@ export class Gateway {
           const ra = ruleArgs(this.toolMap?.get(tool), args);
           return "why" in ra ? {} : { args: ra.args, allowed: [...ra.allowed] };
         })();
-        obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, money: input.amount === undefined ? moneyArg(args) : undefined, at: started_at, sums: this.sums }, this.o.status ?? {});
+        obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, money: input.amount === undefined ? moneyArg(args) : undefined, at: started_at, sums: this.sums }, status);
         if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
         if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
@@ -546,7 +555,7 @@ export class Gateway {
       // The request's nonce is reserved just before the approval's (review F-7): a request that cannot run never uses
       // up a person's approval.
       let requestUsedWhy: string | undefined;
-      const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at, signed_after: d.signed_after }, () => (requestUsedWhy = reserve()), release);
+      const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at, signed_after: d.signed_after, cert_since: d.cert_since }, () => (requestUsedWhy = reserve()), release);
       if (requestUsedWhy && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", requestUsedWhy);
       if (found.approval) return this.run(id, full, "ask", forward, found.approval);
       if (this.o.observe) {
