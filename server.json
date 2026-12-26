@@ -3,7 +3,7 @@
   "name": "xyz.vantar/stet",
   "title": "Stet",
   "description": "Agents read only checked facts, with signed receipts. Verify the certificate of another agent.",
-  "version": "0.29.0",
+  "version": "0.30.0",
   "websiteUrl": "https://www.vantar.xyz/stet",
   "repository": {
     "url": "https://github.com/Vantar-AI/stet",
@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "identifier": "@stetdev/stet",
-      "version": "0.29.0",
+      "version": "0.30.0",
       "transport": {
         "type": "stdio"
       },
