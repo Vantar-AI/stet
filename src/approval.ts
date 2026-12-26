@@ -55,6 +55,7 @@ export interface ApprovalExpect {
   tool?: string; // since 0.24: the tool of the call
   executor_key_sha256?: string; // since 0.24: the key that signs the call's receipt
   binds?: ApprovalBind[]; // since 0.24: the mandate's approval_binds
+  cert_since?: string; // since 0.30: the certificate of an agent that the call names is as it is now since this time (certified_agent), and the person must have seen that
   signed_after?: string; // since 0.28: the last call for the same thing (no known result, or once_by) was at this time, and the person must have seen that
   require_args?: boolean; // since 0.15: the action has argument rules, so the approval must name args_sha256
 }
@@ -208,6 +209,7 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
   else if (x.executor_key_sha256 === undefined && exp.binds?.includes("executor")) p.push("executor_key_sha256: the approval names no executor, and the mandate's approval_binds needs it (stet act approve --executor-key, stet 0.24 or newer)");
   // Whole seconds: an approval of the same second counts.
   if (exp.signed_after !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.signed_after) / 1000))) p.push(`the approval (${x.approved_at}) is from before the last call for the same thing (${exp.signed_after}): a person must look first what that one did, then approve again`);
+  if (exp.cert_since !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.cert_since) / 1000))) p.push(`the approval (${x.approved_at}) is from before the certificate of the other agent was as it is now (seen ${exp.cert_since}): show the person the new reason, then approve again`);
   const at = Date.parse(exp.at);
   if (Number.isNaN(at)) p.push("the call has no valid time");
   else {

@@ -208,8 +208,11 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | `max_length` | the parent has it: the child has it, not higher | missing or higher |
 | `email_domain` | the parent has it: the child has it and every entry is covered. `d` is covered by `d`, or by `*.x` when `d` ends with `.x`. `*.d` is covered only by `*.x` with `d` equal to `x` or ending with `.x` | `d` under `*.d` (a wildcard is subdomains only); `*.d` under `d`; an entry that is not covered |
 | `url_host` | the parent has it: the child has it and every entry is covered: the port is equal, and the host is covered like a domain. An IP address must be an equal entry | another port; another IP; a host that is not covered |
+| `certified_agent` (0.30) | the parent has it: the child has it with the same or a higher level (`audited` is higher than `verified`) | missing, or a lower level |
 | two kinds that do not match | not decided | `undecidable` (for example a `url_host` child under an `email_domain` parent) |
 | a rule kind the code does not know | not decided | `undecidable` |
+
+`decideChain` reads no registry. For a `certified_agent` rule in the root or in a link, the caller looks the agents up (`checkPeers`, src/peercheck.ts) and passes the result as `peers`. Without it the call is denied.
 
 Both sides are read by the same parsers and normalisers that enforce a mandate (`parseArgRules`, `limitsProblems`, `compareDecimal`). The parent of link 1 is the root's mandate summary; a summary that this check cannot read (two limits for one action and currency, a bad amount, an unknown field) is `undecidable`.
 

@@ -6,7 +6,7 @@ import { policyProblem } from "./anchor";
 import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
-import { argRulesHash, checkArgs, parseArgRules, type ArgRules } from "./argrules";
+import { argRulesHash, checkArgs, parseArgRules, type ArgRules, type Peers } from "./argrules";
 import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, requestProblems, NO_REQUESTER_KEY, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
 import { approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type Approver } from "./approval";
 import { parseApproval, parseMandate as parseMandateStrict, thresholdWarning, UNKNOWN_ACTION, type ToolMapEntry } from "./mandate";
@@ -43,6 +43,8 @@ export interface ActInput {
   // Since 0.28, for a limit with once_by: the earlier call with the same values (todaySpend), {} when there is none. Left
   // out: nobody looked, or the call does not have the arguments, and decide says deny.
   once?: Before;
+  // Since 0.30, for a certified_agent rule: what checkPeers (peercheck.ts) found. Left out: nobody looked, and decide says deny.
+  peers?: Peers;
 }
 
 /** An earlier call for the same thing (once_by): why a person must look, and when it was. */
@@ -120,7 +122,7 @@ export function addDecimal(a: string, b: string): string {
 export { parseApproval };
 
 /** What decide returns. `code` internal_error (since 0.24): the check itself failed, so the answer is deny. */
-export type Decided = { decision: Decision; why: string; code?: "internal_error"; signed_after?: string } & ArgsResult;
+export type Decided = { decision: Decision; why: string; code?: "internal_error"; signed_after?: string; cert_since?: string } & ArgsResult;
 
 /**
  * The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions.
@@ -174,14 +176,14 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
     }
   }
   // Argument rules (since 0.15): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
-  let res: ArgsResult & { signed_after?: string } = {};
+  let res: ArgsResult & { signed_after?: string; cert_since?: string } = {};
   let argAsk: string | undefined;
   const rules = m.arg_rules?.get(a.action);
   if (rules) {
     if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)` };
-    const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []));
+    const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []), a.peers);
     if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})` };
-    res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]) };
+    res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]), ...(c.cert_since !== undefined ? { cert_since: c.cert_since } : {}) };
     if (c.ask.length) argAsk = `${c.ask.join("; ")}: a person must approve`;
   }
   // Since 0.28, once_by: a second call for the same thing waits for a person, who must have known of the first one.
@@ -709,7 +711,7 @@ function recordArgsResult(i: RecordInput): ArgsResult {
   } catch {
     args = undefined;
   }
-  const checked = args && typeof args === "object" && !Array.isArray(args) ? checkArgs(rules, args as Record<string, unknown>).checked : [];
+  const checked = args && typeof args === "object" && !Array.isArray(args) ? checkArgs(rules, args as Record<string, unknown>, undefined, i.peers).checked : [];
   return { args_checked: checked, args_rules_sha256: argRulesHash(doc.arg_rules_raw?.[i.action]) };
 }
 

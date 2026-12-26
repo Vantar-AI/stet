@@ -152,7 +152,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
                                --args-file: the call's arguments (JSON object), checked against the mandate's
-                               arg_rules (recipient domains, URL hosts, allowed values). Rules but no arguments: deny.
+                               arg_rules (recipient domains, URL hosts, allowed values, certified agents). Rules but no arguments: deny.
                                An ask with a valid signed approval (--approval) exits 0 and reserves the approval for
                                this call; the decision stays ask.
                                --reserve: hold the amount against the daily limit and print its reservation id, until
@@ -164,7 +164,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
-             [--reservation <id from act check --reserve>]
+             [--reservation <id from act check --reserve>] [--mandate f] [--registry r] [--offline] [--status-max-age 300]
              [--for agent:<id> [--for-request <request.json>]]   (0.15) the call was made for another agent
                                Signed receipt for one tool call (hashes of arguments and result only).
                                --approval: a signed approval; it must match the call (at --started-at) and a key in the
@@ -2310,6 +2310,13 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
     if (f) return readFileSync(resolve(f));
     return str(flags, k);
   };
+  /** Since 0.30: the certificates that a certified_agent rule of the mandate needs for this call (peercheck.ts). */
+  const peersOf = async (doc: import("./act").MandateDoc, args: Record<string, unknown> | undefined, until?: number) => {
+    if (![...(doc.arg_rules?.get(action!)?.values() ?? [])].some((r) => r.certified_agent)) return undefined;
+    const age = str(flags, "status-max-age");
+    if (age !== undefined && !/^\d{1,9}$/.test(age)) throw new Error("--status-max-age must be a number of seconds"); // never fail(): act record must still write its receipt
+    return (await import("./peercheck")).checkPeers(root, doc, { action: action!, args }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: age === undefined ? undefined : Number(age), until }, (hint) => warn(say`stet: ${hint}`));
+  };
   try {
     if (pos[0] === "check") {
       const observe = flags.observe === true;
@@ -2367,11 +2374,13 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       if (reserve && !str(flags, "agent")) fail("BAD_ARGS", "--reserve needs --agent agent:<id> (the agent that makes the call)", flags);
       if (reserve && input.amount !== undefined && callArgs === undefined && str(flags, "args-sha256") === undefined) warn(say`stet: warning: without the arguments of the call (--args-file, or --args-sha256) nobody can tell if the same payment is still open`);
       const mandate = A.loadMandateBytes(str(flags, "mandate")); // one read: its signature is checked, and every check below uses it
+      const until = performance.now() + K.STATUS_TOTAL_MS; // one time limit for the certificates of a certified_agent rule and of a requester
+      const peers = await peersOf(mandate.doc, parsedArgs, until); // before `now`: the question to the person is from after this look
       // Since 0.28: a name in --approved-by says nothing about what the person knew. --asked-at does: the time of the question.
       const now = new Date().toISOString();
       const asked = str(flags, "asked-at");
       if (asked !== undefined && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(asked) || !(Date.parse(asked) <= Date.parse(now)))) fail("BAD_ARGS", "--asked-at must be the asked_at of the answer that the person was asked with (an ISO time in UTC, not in the future)", flags);
-      const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256") }, mandate, forAgent !== undefined);
+      const r: ReturnType<typeof A.checkAction> & { on_behalf?: object } = A.checkAction(root, { ...input, args: parsedArgs, peers, args_sha256: callArgs !== undefined ? sha(callArgs) : str(flags, "args-sha256") }, mandate, forAgent !== undefined);
       // Since 0.24, as the gateway does: the mandate must be this agent's, and the certificate's.
       const { sha: sha256 } = await import("./keys");
       const foreign =
@@ -2403,7 +2412,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         const maxAge = str(flags, "status-max-age");
         // The executor: this folder's key signs the receipt (stet act record), so a request names it.
         const executor = request !== undefined ? keyFingerprint(publicKeyPem(root)) : undefined;
-        obo = await OB.checkOnBehalf(root, mandate.doc, { agent: agent!, requester: forAgent, request, forCert: forCert && K.certArg(forCert), ...input, args: parsedArgs, money: input.amount === undefined && parsedArgs ? (await import("./gateway")).moneyArg(parsedArgs) : undefined, unread, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), executor_key_sha256: executor }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge) });
+        obo = await OB.checkOnBehalf(root, mandate.doc, { agent: agent!, requester: forAgent, request, forCert: forCert && K.certArg(forCert), ...input, args: parsedArgs, money: input.amount === undefined && parsedArgs ? (await import("./gateway")).moneyArg(parsedArgs) : undefined, unread, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), executor_key_sha256: executor }, { registry: str(flags, "registry"), offline: flags.offline === true, maxAge: maxAge === undefined ? undefined : Number(maxAge), until });
         if (obo.operator_hint) warn(say`stet: ${obo.operator_hint}`);
         delete obo.operator_hint;
         peer = obo.requester_mandate;
@@ -2428,7 +2437,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         // Check only here; the nonce is reserved below, after the requester's request (review F-7).
         const { publicKeyPem } = await import("./receipts");
         const executor = (doc as { executor_key_sha256?: unknown } | null)?.executor_key_sha256 !== undefined || mandate.doc.approval_binds ? keyFingerprint(publicKeyPem(root)) : undefined;
-        const p = A.checkApproval(root, doc, { agent: agent!, ...input, tool: str(flags, "tool") ?? action, executor_key_sha256: executor, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), on_behalf_of: forAgent, at: new Date().toISOString(), signed_after: r.signed_after }, mandate);
+        const p = A.checkApproval(root, doc, { agent: agent!, ...input, tool: str(flags, "tool") ?? action, executor_key_sha256: executor, args_sha256: args !== undefined ? sha(args) : str(flags, "args-sha256"), on_behalf_of: forAgent, at: new Date().toISOString(), signed_after: r.signed_after, cert_since: r.cert_since }, mandate);
         approval = p.length ? { problems: p } : { approved_by: (doc as { approver: string }).approver };
         if (!p.length) approvalDoc = doc as import("./approval").Approval;
       }
@@ -2438,6 +2447,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       const by = approvalFile ? undefined : str(flags, "approved-by");
       if (by && r.decision === "ask" && r.signed_after !== undefined && !(asked !== undefined && Date.parse(asked) >= Date.parse(r.signed_after)))
         Object.assign(r, { decision: "deny", why: `${r.why}. The yes of ${by} does not count: ${asked === undefined ? "nobody can tell if the question named that call (no --asked-at)" : `the question (${asked}) is from before that call`}. Ask the person again with this reason, and give --asked-at with the asked_at of that answer` });
+      // Since 0.30, the same for the certificate of another agent: the person must have been asked since it is as it is now.
+      if (by && r.decision === "ask" && r.cert_since !== undefined && !(asked !== undefined && Date.parse(asked) >= Date.parse(r.cert_since)))
+        Object.assign(r, { decision: "deny", why: `${r.why}. The yes of ${by} does not count: ${asked === undefined ? "nobody can tell if the question named the certificate (no --asked-at)" : `the question (${asked}) is from before the certificate was as it is now`}. Ask the person again with this reason, and give --asked-at with the asked_at of that answer` });
       const release = async () => {
         if (reservation !== undefined) (await import("./spend")).releaseReservation(root, reservation);
         reservation = undefined;
@@ -2627,12 +2639,25 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       const given = str(flags, "started-at");
       const startedAt = recordNotes?.length ? given : A.startOf(root, { ...input, agent: str(flags, "agent") ?? "", onBehalfOf: str(flags, "for"), reservation: str(flags, "reservation"), startedAt: given, decision: str(flags, "decision") as import("./act").Decision });
       let r: import("./receipts").Receipt;
+      const ranArgs = read("args");
+      // Since 0.30: a certified_agent rule is checked again for the receipt, as the other rules are. No answer: the receipt
+      // does not say that the rule passed, and verify reports it. The call ran, so nothing here may stop its receipt.
+      let peers: Awaited<ReturnType<typeof peersOf>>;
+      if (ranArgs !== undefined && str(flags, "outcome") !== "blocked") {
+        try {
+          const v = (await import("./strict-json")).parseStrictJson(ranArgs.toString("utf8"));
+          if (v && typeof v === "object" && !Array.isArray(v)) peers = await peersOf(A.loadMandate(str(flags, "mandate")).doc, v as Record<string, unknown>, performance.now() + 3000); // short: a hook that waits for this may be stopped, and then there is no receipt
+        } catch {
+          peers = undefined;
+        }
+      }
       try {
         r = A.recordAction(root, {
           ...input,
+          peers,
           agent: str(flags, "agent") ?? fail("BAD_ARGS", "--agent agent:<id> is required", flags),
           tool: str(flags, "tool"),
-          args: read("args"),
+          args: ranArgs,
           result: read("result"),
           argsSha256: str(flags, "args-sha256"),
           resultSha256: str(flags, "result-sha256"),

@@ -196,6 +196,8 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
   const m = mandateFor(o);
   if (typeof m === "string" || !("doc" in m)) return deny(m);
   if (!m.file) open.push({ code: "mandate_end", detail: "the certificate does not say when the mandate of this agent ends, so that was not checked: pass --mandate <file>, or set STET_MANDATE" });
+  // Since 0.30: a deal has two certificates of its own, and its terms name no other agent for such a rule.
+  if ([...(m.doc.arg_rules?.get(t.action)?.values() ?? [])].some((r) => r.certified_agent)) return deny(`the mandate needs a certified agent in an argument of ${t.action} (certified_agent), and the terms of a deal have no such field: use another action for deals`);
   const input = { action: t.action, amount: t.amount, currency: t.currency };
   const call = { ...input, ...dealArgs(t) };
   const d = m.file ? checkAction(root, call, m.file) : decideToday(root, m.doc, call);

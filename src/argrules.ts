@@ -4,8 +4,22 @@
 // SECURITY CODE: these checks decide whether a tool call may run.
 import { domainToASCII } from "./browser/url-shim"; // not node:url: Node 24 takes names that Node 20 refuses
 import { canonical, sha } from "./keys";
+import { AGENT_RE as AGENT_ID_RE } from "./onbehalf";
 
 export type OnFail = "deny" | "ask";
+
+/** Since 0.30: the levels that a certified_agent rule can ask for, the lower one first. */
+export const AGENT_LEVELS = ["verified", "audited"] as const;
+export type AgentLevel = (typeof AGENT_LEVELS)[number];
+
+/** Since 0.30: what the check of the certificates that a call needs found, per agent id (peercheck.ts). */
+export type Peers = ReadonlyMap<string, Peer>;
+export interface Peer {
+  ok: boolean;
+  level?: string;
+  why: string;
+  since?: string; // with on_fail ask: when this folder first saw the certificate as it is now. A person who approved before that did not know
+}
 
 /** One rule for one argument, after parsing. Allow-list entries are normalized. */
 export interface ArgRule {
@@ -13,6 +27,7 @@ export interface ArgRule {
   one_of?: string[];
   url_host?: string[]; // normalized like email_domain, optional ":port"; IP literals only when listed
   max_length?: number;
+  certified_agent?: AgentLevel; // since 0.30: the id of an agent whose certificate is good now, of this level or higher
   any?: true; // the argument is allowed, its value is not checked (still: present unless optional)
   on_fail: OnFail;
   optional: boolean;
@@ -21,8 +36,8 @@ export interface ArgRule {
 /** action -> argument name -> rule. */
 export type ArgRules = Map<string, Map<string, ArgRule>>;
 
-const KINDS = ["email_domain", "one_of", "url_host", "max_length", "any"] as const;
-const RULE_KEYS = [...KINDS, "on_fail", "optional"];
+const KINDS = ["email_domain", "one_of", "url_host", "max_length", "certified_agent", "any"] as const;
+export const RULE_KEYS: readonly string[] = [...KINDS, "on_fail", "optional"];
 const MAX_LIST = 1000;
 const MAX_VALUES = 1000; // values in one array argument
 const MAX_VALUE_CHARS = 64 * 1024;
@@ -176,6 +191,11 @@ export function parseArgRules(v: unknown, where = "mandate"): ArgRules | undefin
         if (typeof x.max_length !== "number" || !Number.isSafeInteger(x.max_length) || x.max_length < 1) throw new Error(`${at}.max_length must be a whole number of at least 1`);
         rule.max_length = x.max_length;
       }
+      if (x.certified_agent !== undefined) {
+        const level = AGENT_LEVELS.find((l) => l === x.certified_agent);
+        if (!level) throw new Error(`${at}.certified_agent must be ${AGENT_LEVELS.join(" or ")}`);
+        rule.certified_agent = level;
+      }
       m.set(name, rule);
     }
     out.set(action, m);
@@ -234,8 +254,33 @@ export function urlProblem(v: string, list: string[]): string | undefined {
   return ok ? undefined : `host ${d}${port} is not allowed`;
 }
 
+/**
+ * Since 0.30: why `v` is not the id of an agent with a good certificate of `level` or higher, or undefined when it
+ * passes. These rules read no registry: `peers` holds what peercheck.ts found. Nobody looked: it does not pass.
+ */
+function agentProblem(v: string, level: AgentLevel, peers?: Peers): string | undefined {
+  if (!AGENT_ID_RE.test(v)) return "not an agent id like agent:<domain>/<name>";
+  const p = peers?.get(v);
+  if (!p) return "nobody checked the certificate of this agent";
+  if (!p.ok) return `no good certificate: ${p.why}`;
+  const has = AGENT_LEVELS.findIndex((l) => l === p.level);
+  return has >= 0 && has >= AGENT_LEVELS.indexOf(level) ? undefined : `its certificate has the level ${String(p.level)}, the mandate needs ${level}`;
+}
+
+/** Since 0.30: the agent ids in the arguments of a call whose certificates a certified_agent rule needs, each once. */
+export function agentsToCheck(rules: Map<string, ArgRule> | undefined, args: Record<string, unknown> | undefined): string[] {
+  const out = new Set<string>();
+  for (const [name, r] of rules ?? []) {
+    if (!r.certified_agent || !args || !Object.prototype.hasOwnProperty.call(args, name)) continue;
+    const v = args[name];
+    // A value that another rule of this argument refuses is not looked up.
+    for (const x of (Array.isArray(v) ? v : [v]).slice(0, MAX_VALUES)) if (typeof x === "string" && AGENT_ID_RE.test(x) && valueProblem(x, { ...r, certified_agent: undefined }) === undefined) out.add(x);
+  }
+  return [...out];
+}
+
 /** Why one string value breaks the rule, or undefined. */
-function valueProblem(v: string, r: ArgRule): string | undefined {
+function valueProblem(v: string, r: ArgRule, peers?: Peers): string | undefined {
   if (v.length > MAX_VALUE_CHARS) return `longer than ${MAX_VALUE_CHARS} characters`;
   if (r.max_length !== undefined && [...v].length > r.max_length) return `longer than ${r.max_length} characters`;
   if (r.one_of && !r.one_of.includes(v)) return "not one of the allowed values";
@@ -247,6 +292,7 @@ function valueProblem(v: string, r: ArgRule): string | undefined {
     const p = urlProblem(v, r.url_host);
     if (p) return p;
   }
+  if (r.certified_agent) return agentProblem(v, r.certified_agent, peers);
   return undefined;
 }
 
@@ -254,6 +300,7 @@ export interface ArgCheck {
   checked: string[]; // argument names whose rule passed (sorted); empty when an argument without a rule was passed
   deny: string[]; // why, for failed rules with on_fail deny, and for arguments without a rule
   ask: string[]; // why, for failed rules with on_fail ask
+  cert_since?: string; // the newest `since` of the agents that failed a certified_agent rule with on_fail ask
 }
 
 /**
@@ -261,9 +308,9 @@ export interface ArgCheck {
  * (only own properties count). A value is a string, or an array of strings where every element must pass; an empty
  * array counts as missing. Every argument needs a rule (use { "any": true } for one whose value is free): an
  * argument without a rule (a bcc, a nested options object) denies. `allowed`: more argument names that may pass
- * without a rule (the gateway's tool_map allowed_args and amount arguments).
+ * without a rule (the gateway's tool_map allowed_args and amount arguments). `peers`: for certified_agent rules.
  */
-export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>, allowed: ReadonlySet<string> = new Set()): ArgCheck {
+export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>, allowed: ReadonlySet<string> = new Set(), peers?: Peers): ArgCheck {
   const out: ArgCheck = { checked: [], deny: [], ask: [] };
   const unknown = Object.keys(args).filter((k) => !rules.has(k) && !allowed.has(k));
   for (const k of unknown) out.deny.push(`argument ${JSON.stringify(k)} has no rule in the mandate's arg_rules (add one, or { "any": true })`);
@@ -291,12 +338,19 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
       const at = Array.isArray(v) ? `[${i}] ` : "";
       if (typeof x !== "string") bad = `${at}must be a string${Array.isArray(v) ? "" : " or a list of strings"}`;
       else {
-        const p = valueProblem(x, r);
+        const p = valueProblem(x, r, peers);
         if (p) bad = `${at}${JSON.stringify(x.length > 200 ? `${x.slice(0, 200)}…` : x)}: ${p}`;
       }
     }
     if (bad) fail(bad);
     else out.checked.push(name);
+    // An approval counts only from the time on when these certificates were as they are now. Nobody knows since when: now.
+    if (bad && r.certified_agent && r.on_fail === "ask")
+      for (const x of values) {
+        if (typeof x !== "string" || !AGENT_ID_RE.test(x) || agentProblem(x, r.certified_agent, peers) === undefined) continue;
+        const since = peers?.get(x)?.since ?? new Date().toISOString();
+        if (out.cert_since === undefined || !(Date.parse(since) <= Date.parse(out.cert_since))) out.cert_since = since;
+      }
   }
   // A call with an argument outside the rules never counts as checked (verify then reports args_unchecked).
   out.checked = unknown.length ? [] : out.checked.sort();

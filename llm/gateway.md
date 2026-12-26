@@ -67,7 +67,7 @@ stet act check --action refund --amount 40.00 --currency USD --mandate mandate.j
 | `once_by` in a limit | `"once_by": ["iban", "invoice"]`: a second payment with the same values of all these arguments waits for a person, on every later day too. Without it, two copies of an agent can pay one invoice twice. A call without one of these arguments is denied |
 | `approvers` | Who may approve, with the public key. Without this list no approval counts in the gateway |
 | `tool_map` | The name of an MCP tool, its action, and the arguments that hold the amount and the currency. Map every tool that moves money |
-| `arg_rules` | Rules for the arguments, for example `{ "send_report": { "to": { "email_domain": ["example.com"] } } }`. Then each argument of that action needs a rule |
+| `arg_rules` | Rules for the arguments, for example `{ "send_report": { "to": { "email_domain": ["example.com"] } } }`. Then each argument of that action needs a rule. `{ "place_order": { "seller": { "certified_agent": "verified" } } }`: the order runs only when the agent named in `seller` has a good certificate from Stet. The gateway looks it up. Use it only when the person wants it |
 | `expires` | The last day. After it everything is denied |
 
 The file is read strictly. An unknown field, a key twice, or two limits for one action and currency make it invalid, and then nothing is allowed. Leave out `approvers` and `human_approval_over` when no person approves calls.

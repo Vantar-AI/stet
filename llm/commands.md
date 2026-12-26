@@ -135,7 +135,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                own_mandate, both). Without a signed --for-request, the requester is only a claim.
                                Mandate check before a tool call: exit 0 allow, 4 ask (a person approves), 3 deny.
                                --args-file: the call's arguments (JSON object), checked against the mandate's
-                               arg_rules (recipient domains, URL hosts, allowed values). Rules but no arguments: deny.
+                               arg_rules (recipient domains, URL hosts, allowed values, certified agents). Rules but no arguments: deny.
                                An ask with a valid signed approval (--approval) exits 0 and reserves the approval for
                                this call; the decision stays ask.
                                --reserve: hold the amount against the daily limit and print its reservation id, until
@@ -147,7 +147,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   act record --action <name> --agent agent:<id> --decision allow|ask|deny [--outcome ok|error|blocked|unknown]
              [--amount .. --currency ..] [--args-file f|- | --args-sha256 h] [--result-file f | --result-sha256 h] [--tool ..]
              [--approved-by person:<email> | --approval <approval.json>] [--started-at <ISO time of the check>]
-             [--reservation <id from act check --reserve>]
+             [--reservation <id from act check --reserve>] [--mandate f] [--registry r] [--offline] [--status-max-age 300]
              [--for agent:<id> [--for-request <request.json>]]   the call was made for another agent
                                Signed receipt for one tool call (hashes of arguments and result only).
                                --approval: a signed approval; it must match the call (at --started-at) and a key in the

@@ -237,6 +237,7 @@ A rule is an object with one or more of these (all must pass), plus options:
 | `url_host: [..]` | It is an `https://` URL without user info, its host is written plainly (as the URL parser reads it: no percent escapes, no `0x7f.1`, no default port spelled out, no backslash, ASCII only), and `host[:port]` equals an entry. A port must be listed (`api.acme.com:8443`). IP addresses pass only when listed. |
 | `one_of: [..]` | It equals an entry exactly. |
 | `max_length: n` | It has at most `n` Unicode code points (not bytes, not UTF-16 units: an emoji counts 1). |
+| `certified_agent: "verified"` or `"audited"` | (since 0.30) It is the id of an agent (`agent:<domain>/<name>`) with a good certificate of this level or higher at the time of the call. See [Only certified agents](#only-certified-agents-since-030). |
 | `any: true` | Always (the argument is allowed, its value is free). Cannot be combined with other rules. |
 
 | Option | Meaning |
@@ -261,6 +262,36 @@ Limits:
 - The rules check the argument values that the hook or the gateway sees. They do not check what the tool does with them: a tool that reads the recipient from somewhere else, or sends to more people than its arguments name, is not covered.
 - Arguments are checked at the top level of the argument object. A tool that reads nested values is covered only because an unruled top-level argument (such as `options`) is denied; with `{ "any": true }` on it, its content is free.
 - Minimum verifier: 0.15. Verifiers before 0.15 ignore `arg_rules` in the summary and the two receipt fields, so they do not report `args_unchecked`. A 0.15 verifier refuses a certificate whose summary has a rule it does not know (`bad_format`).
+
+### Only certified agents (since 0.30)
+
+An agent that buys from another agent can be told to check the seller first. It can also forget it, or be talked out of it. With `certified_agent` the check is not left to the agent:
+
+```json
+"arg_rules": {
+  "place_order": {
+    "seller": { "certified_agent": "verified" },
+    "item": { "any": true }
+  }
+}
+```
+
+- **Your choice.** Nobody has to use the rule. Who writes the mandate decides it per action and argument. When it is in the mandate, the agent cannot skip it, and the certificate shows it to others.
+- `stet gateway`, `stet act check` and `stet act record` look the agent id up in the registry (`--registry`, `--offline` and `--status-max-age` count here too). Signature, dates, revocation and the public log are checked as for the agent's own certificate.
+- It fails for an agent that is not in the registry, for a revoked, expired or self-declared certificate, for a lower level, and when the registry does not answer and no cached status is fresh enough. A certificate that the other side hands over is never used.
+- `"on_fail": "ask"` lets a person approve an agent without a good certificate, for this one call. The approval counts only when the person signed it after this folder saw the certificate as it is now (`cert_since` in the answer, kept in `.stet/cache/agent-<id>.json`). A seller that is revoked after the approval needs a new one. With `--approved-by`, give `--asked-at` too.
+- At most 10 different agents in one call. With more, none passes. All lookups of one call share 12 seconds, so a slow registry may not answer for a long list: then those agents do not pass.
+- A cached certificate that is revoked, expired or replaced is looked up once more, because the agent can have a new one.
+- The terms of a deal ([DEALS.md](DEALS.md)) name no such agent: an action with this rule cannot be used for a deal.
+- With `one_of` in the same rule the agent must be on your list and have a good certificate.
+- In a call for another agent (mode `both`), the rule of the requester's mandate counts too. A delegated grant keeps the rule: with a lower level or without it, the link is refused.
+
+What it does not do:
+- It says that the named agent is certified, not that the money goes to it. The tool must use this argument to choose who is paid. A free argument such as `iban` next to it stays free.
+- It does not compare what the seller's own mandate allows.
+- A certificate that was revoked a short time ago can still pass: until the registry has published it, and then for at most `--status-max-age` (300 s by default).
+- The receipt says that the rule passed (`args_checked`), not which certificate was seen. `stet act record` checks again after the call: when the certificate was revoked while the tool ran, or the registry does not answer in 3 seconds, the receipt does not name the rule, and verify reports `args_unchecked`. `stet gateway` checks once, before the call.
+- Minimum version: 0.30 on both sides. Older versions refuse the mandate, and refuse a certificate with this rule (`bad_format`).
 
 ## Signed approvals (since 0.13)
 
