@@ -2,7 +2,7 @@
 
 > Stet is a command-line tool for the facts and the actions of AI agents. It keeps Markdown facts checked and dated, it decides before each tool call if a mandate allows it, it writes signed receipts, and it checks the certificates of other agents. Open source (MIT), npm package `@stetdev/stet`. The checks never call an LLM.
 
-Version: 0.27.0
+Version: 0.28.0
 
 These pages describe the version in the line above. `stet --version` says which one is installed.
 
