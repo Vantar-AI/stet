@@ -23,10 +23,12 @@ prog ok - allow
 prog ok - allow
 prog ok - allow
 prog ok - ask
+prog ok - ask
 read_order ok - ask
 refund_auth ok 20.01 allow
 refund_auth ok 20.10 allow
 refund_auth ok 40.02 ask
+refund_auth ok 40.13 ask
 refund_auth ok 7.11 allow
 refund_auth unknown 40.03 ask
 refund_charge ok 1.04 allow
@@ -37,4 +39,4 @@ refund_charge ok 42.08 ask
 refund_charge ok 5.12 allow
 slow ok 21.10 allow
 slow ok 9.11 allow'
-[ "$got" = "$want" ] && [ "$(wc -l <"$BANK")" -eq 14 ] && echo "e2e ok: 19 calls, 19 receipts, 14 at the bank" || { echo "WRONG:"; echo "$got"; cat "$BANK"; tail -20 "$W/start.log"; exit 1; }
+[ "$got" = "$want" ] && [ "$(wc -l <"$BANK")" -eq 15 ] && echo "e2e ok: 21 calls, 21 receipts, 15 at the bank" || { echo "WRONG:"; echo "$got"; cat "$BANK"; tail -20 "$W/start.log"; exit 1; }

@@ -40,6 +40,8 @@ await Promise.all([
   // code mode: eve checks the program twice before it starts
   (async () => { const u = `u7${n}`; await flow(u, inCode(`return await tools.refund_charge(${JSON.stringify(args("e", "11.07"))})`), 5000); })(),
   (async () => { const u = `u8${n}`, a = await flow(u, inCode(`return await tools.refund_charge(${JSON.stringify(args("f", "42.08"))})`), 5000); await yes(a, u, 5000); })(),
+  // an approved call that needs a sign-in, next to an approved program: eve sends no turn.paused for this sign-in
+  (async () => { const u = `w2${n}`, a = await flow(u, `multi ${JSON.stringify([["refund_auth", args("m", "40.13")], ["prog", { js: `/*${"x".repeat(600)}*/ return 1` }]])}`); for (const i of d.ask(a.ev)) await d.approve(a.id, i, u, "approve", 1500); await signIn(u); await d.stream(a.id, 4000, u); })(),
   // a program that the mandate sends to a person
   (async () => { const u = `w1${n}`, a = await flow(u, inCode(`/*${"x".repeat(600)}*/ return await tools.refund_charge(${JSON.stringify(args("l", "5.12"))})`), 5000); await yes(a, u, 5000); })(),
   (async () => { const u = `u9${n}`; await flow(u, call("payer", { message: call("refund_charge", args("g", "12.09")) }), 6000); })(),

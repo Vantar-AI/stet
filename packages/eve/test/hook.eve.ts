@@ -115,6 +115,16 @@ run("a sign-in of a subagent does not excuse the call that runs next to it", asy
   expect(t.state("a").waits).toBe(true);
 });
 
+run("T1: a sign-in that comes without a pause: the call goes on, a question of a tool changes nothing", async () => {
+  const t = await setup();
+  await t.ask("a", "20.00"); await t.send("call.started", { callId: "a" });
+  await t.send("interaction.opened", { request: { kind: "question" }, subject: { turnId: "turn_0" } }, other("running", "sign-in"));
+  await t.send("interaction.opened", { request: { kind: "sign-in" }, subject: { callId: "b" } }, other("running", "sign-in"));
+  expect(t.state("a").waits).toBeUndefined();
+  await t.send("interaction.opened", { request: { kind: "sign-in" }, subject: { turnId: "turn_0" } }, other("running", "sign-in"));
+  expect(t.state("a").waits).toBe(true);
+});
+
 run("R6: the program around the call that signs in gets no excuse", async () => {
   const t = await setup();
   await t.ask("b", "20.00"); await t.send("call.started", { callId: "b" });
