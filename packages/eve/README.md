@@ -36,6 +36,8 @@ An extension cannot set the approval of an agent, so this line is yours to add. 
 
 For production set two environment variables: `STET_KEY` (from `.env.local`) and `STET_DATABASE_URL`, a Postgres address. `DATABASE_URL` and `POSTGRES_URL` work too. Stet makes its own three tables (`stet_eve_*`). The key is never in the database. Without a database the calls do not run. For `eve dev` and `eve eval` on one computer, `STET_DIR` (from `init`) is a local folder. `eve start` and servers do not accept it, because each copy would have its own limit.
 
+If the log shows a "SECURITY WARNING" about SSL modes, it comes from the Postgres driver `pg`. Change `sslmode=require` to `sslmode=verify-full` in the address and it goes away.
+
 eve gives a subagent the approval rule of the agent, but not its extensions. So each folder in `agent/subagents` needs its own `extensions/stet.ts`, or its calls get no result in the log and count as `unknown` after a day. `npx @stetdev/eve check` finds a missing one, but not a subagent that another extension brings. A subagent is a tool for the agent that calls it, so its name must be in the mandate too, for example `"actions": ["refund", "payer"]`.
 
 ## The mandate
