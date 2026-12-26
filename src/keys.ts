@@ -229,16 +229,18 @@ export interface AlgOpts {
 }
 
 const MAX_PUBLIC_KEYS = 32;
+const MAX_KEPT_PEM = 2000; // a real public key PEM is under 200 characters; Node also reads one with other text around it
 const publicKeys = new Map<string, KeyObject>();
 /**
  * The key for a public PEM, read once per text. A log check asks for the same key at every line, and reading it took
  * longer than the signature. The text itself is the map key, so another key can never be returned. Throws on a text that
- * is no key (never kept). Keeps the last MAX_PUBLIC_KEYS texts.
+ * is no key (never kept). Keeps MAX_PUBLIC_KEYS texts, the oldest goes first; a very long text is read every time.
  */
 function readPublicKey(publicPem: string): KeyObject {
   const known = publicKeys.get(publicPem);
   if (known) return known;
   const key = createPublicKey(publicPem);
+  if (publicPem.length > MAX_KEPT_PEM) return key;
   if (publicKeys.size >= MAX_PUBLIC_KEYS) publicKeys.delete(publicKeys.keys().next().value!);
   publicKeys.set(publicPem, key);
   return key;

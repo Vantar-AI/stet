@@ -38,3 +38,13 @@ test("a text that is no key, or a weak key, stays refused at every call", () => 
     expect(publicKeyAlg(weak)).toBeUndefined();
   }
 });
+
+test("a very long key text gives the same answer", () => {
+  const k = pair(generateEd25519);
+  const long = "x".repeat(5000) + "\n" + k.pub;
+  const sig = k.sig({ a: 1 });
+  for (let i = 0; i < 2; i++) {
+    expect(verifyWith(long, { a: 1 }, sig)).toBe(verifyWith(k.pub, { a: 1 }, sig));
+    expect(verifyWith(long, { a: 2 }, sig)).toBe(false);
+  }
+});
