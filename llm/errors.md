@@ -68,6 +68,39 @@ Four things stop a call. The sections below have all the others.
 | `is not a stet-mandate v1` | The file is not a mandate | `"v": 1` and `"type": "stet-mandate"` | You |
 | `unknown field` | The mandate has a field that Stet does not know. Often a typing mistake that would remove a limit | Correct the name of the field. The file is then another one: a certificate that names the old one needs `stet agent init` and a new certificate | You, and show the person |
 
+**The receipt of the gateway** has the code above as `reason_code`, and often the rule in `reason_rule`: `over_action_limit`, `over_daily_limit`, `action_not_allowed`, `mandate_expired`, `argument_rule`, `other_currency`, `no_amount`, `over_approval_amount`, `over_approval_sum`, `paid_before`, `last_result_unknown`. `why` in the answer says the same in words.
+
+An approval that was there and did not count: `approvals_rejected` in the receipt has these codes. The answer of the gateway has them in words.
+
+| Code | Meaning | Next step | Who |
+|---|---|---|---|
+| `bad_form` | The file is no approval, or a field in it is wrong | The person runs `stet act approve` again. Never write or change that file | Person |
+| `not_an_approver` | The signer is not in the `approvers` of the mandate | Ask somebody who is in the list. If nobody in the list was asked, tell the user: somebody tried | Person |
+| `other_key` | The name is in the list, with another key | The person signs with the key of the list. If they did not sign, tell the user: somebody used their name | Person |
+| `other_agent` | The approval is for another agent | A new approval, with the command of the answer | Person |
+| `other_action` | The approval is for another action | The same | Person |
+| `other_amount` | Another amount or currency. `40` is not `40.00` | The same | Person |
+| `other_arguments` | The approval is for other arguments | Make the call with the arguments that the person saw, or ask for a new approval | You, or person |
+| `no_arguments` | The approval must name the arguments (`arg_rules`), and it does not | A new approval, with `--args-sha256` as in the answer | Person |
+| `other_requester` | The approval is for a call for another agent, or for none | A new approval, with `--for` as in the answer | Person |
+| `other_tool` | The approval is for another tool | A new approval, with the command of the answer | Person |
+| `no_tool` | The mandate wants the tool in the approval (`approval_binds`) | A new approval, with `--tool` | Person |
+| `other_executor` | The approval is for another gateway or folder | A new approval, with `--executor-key` of this one | Person |
+| `no_executor` | The mandate wants the gateway in the approval (`approval_binds`) | A new approval, with `--executor-key` | Person |
+| `before_last_call` | The person signed before the last call for the same thing, so they did not know of it | Show the person that call, then ask again | Person |
+| `before_certificate` | The person signed before the other agent got the certificate it has now | Show the person the certificate, then ask again | Person |
+| `not_yet` | The approval is from the future: a clock is wrong | Correct the clock | Person |
+| `no_time` | The call has no time that can be read | A bug: show the message | You, then person |
+| `no_approvers_list` | The list of approvers could not be read | Look at the mandate, or at `.stet/people.yml` | Person |
+
+`expired` and `used` can stand there too: the time of the approval is over, or another call had it. Ask the person again. `bad_signature` too: the file was changed after the signature, or it is forged. Tell the user, and the person runs `stet act approve` again.
+
+One more code for `reason_rule`:
+
+| Code | Meaning | Next step | Who |
+|---|---|---|---|
+| `log_not_writable` | The gateway cannot write a receipt, so nothing runs | Repair the folder: a full disk, or a missing right. The log of the gateway names it | Person |
+
 ## 3. Repair after a denial: the sum of the day
 
 With `max_per_day` each call needs a complete log. Three things break the sum:
@@ -218,7 +251,7 @@ From `stet agent verify`, and from `cert.reasons` of a denied call.
 | `bad_revocation_list` | The list is damaged or not signed as it must be | Do not use the certificate. Tell the issuer | Issuer |
 | `wba_key_missing` | The web key in the certificate is not in the key list of the domain | The operator corrects the list | Other side |
 | `bad_disclosure` | A field that was shown does not fit the certificate | Ask for the file of `stet agent present` again | Other side |
-| `build_changed` | The agent now runs another model, tool or mandate than the certificate names | Order a new certificate before you deploy | Person |
+| `build_changed` | The agent now runs another model, tool or mandate than the certificate names. It stops each call | `stet agent diff` shows the change. Get a new certificate for the new build. With the old build the calls run again, but `stet agent verify --receipts` still finds the change | You; the order: person |
 | `build_unreported` | The receipts do not say which build ran | Name the build: `certificate.md`, section 5 | You |
 | `retest_due` | A prompt changed. The certificate stays valid | A new test of the behaviour, then renew | Person |
 | `active` | The registry shows the certificate as good | Nothing. `stet agent verify` still decides | You |

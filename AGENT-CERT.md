@@ -649,6 +649,10 @@ Every receipt names the build it was written with (`build_sha256`, `build_materi
 
 A prompt change counts as material at `audited` and with `prompts_material`. Without `--receipts`, verify cannot see a change and says so (`build not checked`).
 
+Since 0.31 the check before a call compares too: `stet act check --cert` and `stet gateway` deny with `build_changed` when the folder now names another material build than the certificate, or one that does not compute. They compare under the certificate's own mandate. Until 0.30 only `--receipts` and `stet agent diff --enforce` found it. There is no rollout time here, other than in the table above: the certificate and the build change in the same step.
+
+**While a new certificate is on order**, `.stet/config.yml` and `request.json` name the next build, and the agent still runs the old one. Name the old one for the process that runs: `STET_BUILD=<folder>/.stet/agent/builds/<agent.build.sha256 of the certificate>.json`, set before you change the config. Without it the calls stop from the change of the config on. And after `stet agent init` with a new mandate, each receipt names the build under that new mandate, so `stet agent verify --receipts` with the old certificate says `build_changed`. When the new certificate is there: put it in place, take `STET_BUILD` away and start again, in one step. Use `--cert <file>` for this: with a serial or an agent id the registry decides when the new certificate counts. The folder says which build it is; Stet does not see what another process really runs ([LIMITS.md](LIMITS.md)).
+
 ### After a change
 
 `stet agent diff [<cert.json>]` (default: `.stet/agent/certificate.json`, then `self-declared.json`) lists what changed since the certificate's build, each field with its class (`material`, `prompts`, `code`), and the next step. It finds the certified manifest in `.stet/agent/builds/<sha256>.json` (`stet agent build` keeps every manifest there). Without it, only the class is known.

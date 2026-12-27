@@ -4,6 +4,7 @@
 import { randomBytes, createPublicKey } from "node:crypto";
 import { AMOUNT_RE, MAX_NAME, isBounded } from "./bounds";
 import { keyFingerprint, publicKeyAlg, publicPemOf, signWith, verifyWith, type SigningKey } from "./keys";
+import { clean } from "./show";
 
 export interface Approver {
   id: string; // person:<email>
@@ -21,6 +22,7 @@ export interface Approval {
   on_behalf_of?: string; // since 0.15: the requester the call runs for; absent = only a call with no requester
   tool?: string; // since 0.24: only a call of this tool
   executor_key_sha256?: string; // since 0.24: only where this key signs the receipt (the gateway key or the folder key)
+  reason?: string; // since 0.31: why the person approved, in the person's own words. Signed; no check reads it
   approver: string;
   approved_at: string;
   expires_at: string;
@@ -38,6 +40,7 @@ export interface ApprovalInput {
   onBehalfOf?: string; // since 0.15: the call runs for this agent (stet act approve --for)
   tool?: string; // since 0.24 (stet act approve --tool)
   executorKeySha256?: string; // since 0.24 (stet act approve --executor-key)
+  reason?: string; // since 0.31 (stet act approve --reason)
   binds?: ApprovalBind[]; // the mandate's approval_binds: refuse to sign an approval that cannot count
   by: string;
   ttl?: string; // 30s, 15m, 2h; default 15m, at most 24h
@@ -75,7 +78,12 @@ const HEX64 = /^[0-9a-f]{64}$/;
 const NONCE_RE = /^[0-9a-f]{32}$/;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const AGENT_RE = /^(?=.{1,324}$)agent:([a-z0-9-]+(?:\.[a-z0-9-]+)+)\/([a-z0-9][a-z0-9._-]{0,63})$/;
-const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "on_behalf_of", "tool", "executor_key_sha256", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
+const KEYS = ["type", "v", "agent", "action", "amount", "currency", "args_sha256", "on_behalf_of", "tool", "executor_key_sha256", "reason", "approver", "approved_at", "expires_at", "nonce", "key_sha256", "sig"];
+
+/** Since 0.31: one line of plain text. No control, invisible or direction characters (clean in show.ts): what a reader sees is what was signed. Never by "is this character assigned": that differs between versions of Node. */
+export const MAX_REASON = 500;
+const REASON_RULE = `reason must be one line of 1 to ${MAX_REASON} characters, with no control or invisible characters and no space at its ends`;
+const reasonOk = (t: unknown): t is string => typeof t === "string" && t.length > 0 && t.length <= MAX_REASON && t === t.trim() && clean(t) === t;
 
 /** "15m" → milliseconds. Throws outside 1 s to 24 h. */
 export function parseTtl(ttl: string): number {
@@ -134,6 +142,7 @@ export function makeApproval(priv: SigningKey, i: ApprovalInput, now = new Date(
   if (i.onBehalfOf !== undefined && (!AGENT_RE.test(i.onBehalfOf) || i.onBehalfOf === i.agent)) throw new Error("--for must be another agent's id agent:<domain>/<name>");
   if (i.tool !== undefined && !toolOk(i.tool)) throw new Error(`--tool must be a tool name of 1 to ${MAX_NAME} characters`);
   if (i.executorKeySha256 !== undefined && !HEX64.test(i.executorKeySha256)) throw new Error("--executor-key must be a public key (PEM), a certificate, or the key's sha256");
+  if (i.reason !== undefined && !reasonOk(i.reason)) throw new Error(`--${REASON_RULE}`);
   for (const [bind, value, flag] of [["tool", i.tool, "--tool"], ["executor", i.executorKeySha256, "--executor-key"]] as const) if (value === undefined && i.binds?.includes(bind)) throw new Error(`${flag} is required: the mandate's approval_binds has ${JSON.stringify(bind)}`);
   const ttl = parseTtl(i.ttl ?? DEFAULT_TTL);
   const body: Omit<Approval, "sig"> = {
@@ -147,6 +156,7 @@ export function makeApproval(priv: SigningKey, i: ApprovalInput, now = new Date(
     on_behalf_of: i.onBehalfOf,
     tool: i.tool,
     executor_key_sha256: i.executorKeySha256,
+    reason: i.reason,
     approver: i.by,
     approved_at: now.toISOString(),
     expires_at: new Date(now.getTime() + ttl).toISOString(),
@@ -175,6 +185,7 @@ export function approvalShapeProblems(a: unknown): string[] {
   if (x.on_behalf_of !== undefined && (typeof x.on_behalf_of !== "string" || !AGENT_RE.test(x.on_behalf_of))) p.push("on_behalf_of must be agent:<domain>/<name>");
   if (x.tool !== undefined && !toolOk(x.tool)) p.push("tool must be a tool name of 1 to 256 characters");
   if (x.executor_key_sha256 !== undefined && (typeof x.executor_key_sha256 !== "string" || !HEX64.test(x.executor_key_sha256))) p.push("executor_key_sha256 must be a sha256 hex digest");
+  if (x.reason !== undefined && !reasonOk(x.reason)) p.push(REASON_RULE);
   for (const k of ["approved_at", "expires_at"]) if (typeof x[k] === "string" && (!ISO_RE.test(x[k] as string) || Number.isNaN(Date.parse(x[k] as string)))) p.push(`${k} must be an ISO time in UTC`);
   if (!p.length) {
     const life = Date.parse(x.expires_at as string) - Date.parse(x.approved_at as string);
@@ -184,41 +195,53 @@ export function approvalShapeProblems(a: unknown): string[] {
   return p;
 }
 
+/** Since 0.31: why an approval does not count, as a code for a receipt (approvals_rejected), and as a text for a person. */
+export type ApprovalIssueCode = (typeof APPROVAL_ISSUE_CODES)[number];
+export const APPROVAL_ISSUE_CODES = ["bad_form", "other_agent", "other_action", "other_amount", "other_arguments", "no_arguments", "other_requester", "other_tool", "no_tool", "other_executor", "no_executor", "before_last_call", "before_certificate", "no_time", "expired", "not_yet", "not_an_approver", "other_key", "bad_signature", "used", "no_approvers_list"] as const;
+export interface ApprovalIssue {
+  code: ApprovalIssueCode;
+  text: string;
+}
+
+/** The texts of approvalIssues. Empty means approved. */
+export const approvalProblems = (a: unknown, exp: ApprovalExpect, approvers: Approver[] | undefined): string[] => approvalIssues(a, exp, approvers).map((x) => x.text);
+
 /**
  * All reasons why `a` does not approve the action `exp`. Empty means approved.
  * `approvers` undefined: the signer cannot be checked (no list), only the fields and times are.
  */
-export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: Approver[] | undefined): string[] {
-  const p = approvalShapeProblems(a);
-  if (p.length) return p;
+export function approvalIssues(a: unknown, exp: ApprovalExpect, approvers: Approver[] | undefined): ApprovalIssue[] {
+  const shape = approvalShapeProblems(a);
+  if (shape.length) return shape.map((text) => ({ code: "bad_form", text }));
+  const p: ApprovalIssue[] = [];
   const x = a as Approval;
-  if (x.agent !== exp.agent) p.push(`agent: the approval is for ${x.agent}, the call is by ${exp.agent}`);
-  if (x.action !== exp.action) p.push(`action: the approval is for ${x.action}, the call is ${exp.action}`);
+  if (x.agent !== exp.agent) p.push({ code: "other_agent", text: `agent: the approval is for ${x.agent}, the call is by ${exp.agent}` });
+  if (x.action !== exp.action) p.push({ code: "other_action", text: `action: the approval is for ${x.action}, the call is ${exp.action}` });
   // Exact strings: "150.00" and "150" are different approvals. The approver signs what the hook will record.
   const money = (amount?: string, currency?: string) => (amount === undefined && currency === undefined ? "no amount" : `${amount ?? "?"} ${currency ?? "?"}`);
-  if (x.amount !== exp.amount || x.currency !== exp.currency) p.push(`amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}`);
-  if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push("args_sha256: the approval is for other arguments");
+  if (x.amount !== exp.amount || x.currency !== exp.currency) p.push({ code: "other_amount", text: `amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}` });
+  if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push({ code: "other_arguments", text: "args_sha256: the approval is for other arguments" });
   // Argument rules (0.15): a person approves values, so the approval must name exactly these arguments.
-  if (exp.require_args && x.args_sha256 === undefined) p.push("args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)");
+  if (exp.require_args && x.args_sha256 === undefined) p.push({ code: "no_arguments", text: "args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)" });
   // Since 0.15: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
-  if (x.on_behalf_of !== exp.on_behalf_of) p.push(`on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}`);
+  if (x.on_behalf_of !== exp.on_behalf_of) p.push({ code: "other_requester", text: `on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}` });
   // Since 0.24: a tool or an executor in the approval always holds. approval_binds in the mandate makes them needed.
-  if (x.tool !== undefined && x.tool !== exp.tool) p.push(`tool: the approval is for ${JSON.stringify(x.tool)}, the call is ${exp.tool === undefined ? "of no named tool" : JSON.stringify(exp.tool.slice(0, MAX_NAME))}`);
-  else if (x.tool === undefined && exp.binds?.includes("tool")) p.push("tool: the approval names no tool, and the mandate's approval_binds needs it (stet act approve --tool, stet 0.24 or newer)");
-  if (x.executor_key_sha256 !== undefined && x.executor_key_sha256 !== exp.executor_key_sha256) p.push("executor_key_sha256: the approval is for another gateway or agent folder (another key signs this call)");
-  else if (x.executor_key_sha256 === undefined && exp.binds?.includes("executor")) p.push("executor_key_sha256: the approval names no executor, and the mandate's approval_binds needs it (stet act approve --executor-key, stet 0.24 or newer)");
+  if (x.tool !== undefined && x.tool !== exp.tool) p.push({ code: "other_tool", text: `tool: the approval is for ${JSON.stringify(x.tool)}, the call is ${exp.tool === undefined ? "of no named tool" : JSON.stringify(exp.tool.slice(0, MAX_NAME))}` });
+  else if (x.tool === undefined && exp.binds?.includes("tool")) p.push({ code: "no_tool", text: "tool: the approval names no tool, and the mandate's approval_binds needs it (stet act approve --tool, stet 0.24 or newer)" });
+  if (x.executor_key_sha256 !== undefined && x.executor_key_sha256 !== exp.executor_key_sha256) p.push({ code: "other_executor", text: "executor_key_sha256: the approval is for another gateway or agent folder (another key signs this call)" });
+  else if (x.executor_key_sha256 === undefined && exp.binds?.includes("executor")) p.push({ code: "no_executor", text: "executor_key_sha256: the approval names no executor, and the mandate's approval_binds needs it (stet act approve --executor-key, stet 0.24 or newer)" });
   // Whole seconds: an approval of the same second counts.
-  if (exp.signed_after !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.signed_after) / 1000))) p.push(`the approval (${x.approved_at}) is from before the last call for the same thing (${exp.signed_after}): a person must look first what that one did, then approve again`);
-  if (exp.cert_since !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.cert_since) / 1000))) p.push(`the approval (${x.approved_at}) is from before the certificate of the other agent was as it is now (seen ${exp.cert_since}): show the person the new reason, then approve again`);
+  if (exp.signed_after !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.signed_after) / 1000))) p.push({ code: "before_last_call", text: `the approval (${x.approved_at}) is from before the last call for the same thing (${exp.signed_after}): a person must look first what that one did, then approve again` });
+  if (exp.cert_since !== undefined && !(Math.floor(Date.parse(x.approved_at) / 1000) >= Math.floor(Date.parse(exp.cert_since) / 1000))) p.push({ code: "before_certificate", text: `the approval (${x.approved_at}) is from before the certificate of the other agent was as it is now (seen ${exp.cert_since}): show the person the new reason, then approve again` });
   const at = Date.parse(exp.at);
-  if (Number.isNaN(at)) p.push("the call has no valid time");
+  if (Number.isNaN(at)) p.push({ code: "no_time", text: "the call has no valid time" });
   else {
-    if (at > Date.parse(x.expires_at)) p.push(`expired: the approval was valid until ${x.expires_at}, the call is at ${exp.at}`);
-    if (at + CLOCK_SKEW_MS < Date.parse(x.approved_at)) p.push(`the approval (${x.approved_at}) is later than the call (${exp.at})`);
+    if (at > Date.parse(x.expires_at)) p.push({ code: "expired", text: `expired: the approval was valid until ${x.expires_at}, the call is at ${exp.at}` });
+    if (at + CLOCK_SKEW_MS < Date.parse(x.approved_at)) p.push({ code: "not_yet", text: `the approval (${x.approved_at}) is later than the call (${exp.at})` });
   }
   if (approvers) {
     const listed = approvers.filter((y) => y.id.toLowerCase() === x.approver.toLowerCase());
-    if (!listed.length) p.push(`${x.approver} is not in the mandate's approvers`);
+    if (!listed.length) p.push({ code: "not_an_approver", text: `${x.approver} is not in the mandate's approvers` });
     else {
       const key = listed.find((y) => {
         try {
@@ -227,10 +250,10 @@ export function approvalProblems(a: unknown, exp: ApprovalExpect, approvers: App
           return false;
         }
       });
-      if (!key) p.push(`the approval is signed with a key that is not listed for ${x.approver}`);
+      if (!key) p.push({ code: "other_key", text: `the approval is signed with a key that is not listed for ${x.approver}` });
       else {
         const { sig, ...body } = x;
-        if (!verifyWith(key.key, body, sig)) p.push("bad signature");
+        if (!verifyWith(key.key, body, sig)) p.push({ code: "bad_signature", text: "bad signature" });
       }
     }
   }

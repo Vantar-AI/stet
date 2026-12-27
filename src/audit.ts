@@ -3,7 +3,7 @@
 // Everything in a receipt except its signature is written by whoever holds the receipt key: the report treats
 // it as a claim, checks its shape, and never lets it decide what counts as checked.
 import { clean, md } from "./show";
-import { addDecimal, DECISIONS, DRILL_NOTES, DRILL_TOOL, drillShapeProblem, OUTCOMES } from "./act";
+import { addDecimal, DECISIONS, DRILL_NOTES, DRILL_TOOL, drillShapeProblem, OUTCOMES, stopReasonProblem } from "./act";
 import { AGENT_ID_RE, type CertCheck } from "./agentcert";
 import { sha } from "./keys";
 import { frameworkById, frameworkSection, type FrameworkSection } from "./frameworkmap";
@@ -102,6 +102,12 @@ export interface ActRow {
   approver?: string;
   // the signed approval in the receipt: valid / bad (checked against the certificate's approvers) / unchecked
   approval?: "valid" | "bad" | "unchecked";
+  // since 0.31: why the decision is not allow (codes of the gateway), the approvals that did not count
+  // ("<approver as claimed> (<codes>)"), and what the person wrote with --reason
+  reason_code?: string;
+  reason_rule?: string;
+  approvals_rejected?: string[];
+  approval_reason?: string;
   on_behalf_of?: string;
   on_behalf_request: boolean; // a signed request is in the receipt (checked only with a certificate)
   signed_by: "gateway" | "agent" | "none"; // the key whose signature verifies, not what the receipt says
@@ -233,7 +239,19 @@ function actShape(r: Receipt): string[] {
   if (hasA !== hasC) out.push("amount and currency go together");
   if (hasA && (typeof r.amount !== "string" || !AMOUNT_RE.test(r.amount))) out.push("amount is not a decimal with at most 18 digits before and 8 after the point");
   if (hasC && (typeof r.currency !== "string" || !CURRENCY_RE.test(r.currency))) out.push("currency is not an ISO 4217 code");
+  const badReason = stopReasonProblem(r);
+  if (badReason) out.push(badReason);
   return out;
+}
+
+/** Since 0.31: the reason fields of a receipt whose form holds. Else actShape reports them, and no row shows them. */
+function whyOf(r: Receipt): Pick<ActRow, "reason_code" | "reason_rule" | "approvals_rejected"> {
+  if (r.reason_code === undefined || stopReasonProblem(r)) return {};
+  return {
+    reason_code: r.reason_code,
+    ...(r.reason_rule !== undefined ? { reason_rule: r.reason_rule } : {}),
+    ...(r.approvals_rejected ? { approvals_rejected: [...r.approvals_rejected.map((x) => `${x.approver ?? (x.nonce ? "a name of another form" : "no valid form")} (${x.codes.join(" ")})`), ...(r.approvals_rejected_total ? [`${r.approvals_rejected_total} in all`] : [])] } : {}),
+  };
 }
 
 /** The drill ended at most this long before the receipt was written (the receipt is written right after). */
@@ -498,6 +516,8 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       ...(outcome ? { outcome } : {}),
       ...(approver ? { approver } : {}),
       ...(approvalState ? { approval: approvalState } : {}),
+      ...whyOf(r),
+      ...(str(approval?.reason) ? { approval_reason: approval!.reason } : {}),
       ...(str(r.on_behalf_of) ? { on_behalf_of: r.on_behalf_of } : {}),
       on_behalf_request: r.on_behalf_request !== undefined && r.on_behalf_request !== null,
       signed_by: signer,
@@ -692,7 +712,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
 
 // ---------- CSV (one row per act receipt) ----------
 
-const CSV_COLUMNS = ["index", "id", "ts", "started_at", "agent", "action", "amount", "currency", "decision", "outcome", "approver", "approval", "on_behalf_of", "on_behalf_request", "signed_by", "build_sha256", "line_sha256", "problems"] as const;
+const CSV_COLUMNS = ["index", "id", "ts", "started_at", "agent", "action", "amount", "currency", "decision", "outcome", "approver", "approval", "on_behalf_of", "on_behalf_request", "signed_by", "build_sha256", "line_sha256", "problems", "reason_code", "reason_rule", "approvals_rejected", "approval_reason"] as const;
 
 /**
  * One CSV cell. Text from receipts is the agent's. A cell is quoted when it holds a separator of any locale
@@ -722,7 +742,9 @@ export function renderCsv(rows: ActRow[]): string {
 const fmtAmounts = (a: Amounts) => Object.entries(a).map(([c, v]) => `${clean(v)} ${clean(c)}`).join(", ") || "-";
 const fmtCounts = (m: Record<string, number>) => Object.entries(m).map(([k, n]) => `${clean(k)} ${n}`).join(", ");
 const approvalText = (x: ActRow) => (x.approval === "valid" ? " (signed, valid)" : x.approval === "bad" ? " (signed, does not count)" : x.approval === "unchecked" ? " (signed, not checked)" : " (name only)");
-const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${x.amount ? ` ${clean(x.amount)} ${clean(x.currency)}` : ""}  decision ${clean(x.decision) || "-"}  outcome ${clean(x.outcome) || "-"}${x.approver ? `  by ${clean(x.approver)}${approvalText(x)}` : ""}${x.drill ? `  [drill]${x.signed_by === "gateway" ? " gateway key, no running gateway" : ""}` : x.signed_by === "gateway" ? "  via gateway" : ""}${x.problems.length ? `  [${x.problems.map(clean).join(", ")}]` : ""}`;
+const row = (x: ActRow) => `${clean(x.id)}  ${clean(x.ts)}  ${clean(x.action)}${x.amount ? ` ${clean(x.amount)} ${clean(x.currency)}` : ""}  decision ${clean(x.decision) || "-"}  outcome ${clean(x.outcome) || "-"}${x.approver ? `  by ${clean(x.approver)}${approvalText(x)}` : ""}${x.drill ? `  [drill]${x.signed_by === "gateway" ? " gateway key, no running gateway" : ""}` : x.signed_by === "gateway" ? "  via gateway" : ""}${whyText(x) ? `  why ${clean(whyText(x))}` : ""}${x.problems.length ? `  [${x.problems.map(clean).join(", ")}]` : ""}`;
+/** Since 0.31: "mandate_deny: over_action_limit; rejected approval: person:x@y.com (not_an_approver); reason in the approval: "…". */
+const whyText = (x: ActRow): string => [x.reason_code ? `${x.reason_code}${x.reason_rule ? `: ${x.reason_rule}` : ""}` : "", ...(x.approvals_rejected ?? []).map((a) => `rejected approval: ${a}`), x.approval_reason ? `reason in the approval: ${JSON.stringify(x.approval_reason)}` : ""].filter(Boolean).join("; ");
 const resultLine = (r: AuditReport) => (r.ok ? "✓ the log verifies and no problem falls in the period" : `✗ ${r.problems.length} problem${r.problems.length === 1 ? "" : "s"} in the period${r.integrity.ok ? "" : ", the log does not verify"}`);
 const drillLine = (d: DrillSummary) =>
   d.last
@@ -823,7 +845,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
     if (!rows.length) return o.push("None.", "");
     o.push(mdRow(head), `|${head.map(() => "---").join("|")}|`, ...rows.map(mdRow), "");
   };
-  const acts = (xs: ActRow[]) => table(["#", "Receipt", "Time (UTC)", "Action", "Amount", "Decision", "Outcome", "Approver", "Signed by", "Problems"], xs.map((x) => [x.index, x.id, x.ts, x.drill ? `${x.action} [drill]` : x.action, x.amount ? `${x.amount} ${x.currency ?? ""}` : "", x.decision ?? "", x.outcome ?? "", x.approver ? `${x.approver}${approvalText(x)}` : "", x.signed_by, x.problems.join(", ")]));
+  const acts = (xs: ActRow[]) => table(["#", "Receipt", "Time (UTC)", "Action", "Amount", "Decision", "Outcome", "Approver", "Signed by", "Why", "Problems"], xs.map((x) => [x.index, x.id, x.ts, x.drill ? `${x.action} [drill]` : x.action, x.amount ? `${x.amount} ${x.currency ?? ""}` : "", x.decision ?? "", x.outcome ?? "", x.approver ? `${x.approver}${approvalText(x)}` : "", x.signed_by, whyText(x), x.problems.join(", ")]));
   o.push(`# Stet audit report: ${r.period.from} to ${r.period.to} (UTC)`, "");
   o.push(`Source: ${md(r.source)}. Generated ${md(r.generated)}. Result: **${md(resultLine(r))}**.`, "");
   for (const n of r.notes) o.push(`- ${md(n)}`);

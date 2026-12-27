@@ -14,7 +14,7 @@ import { withStateLock } from "./issuer";
 import { factValidity, rootOf } from "./validity";
 import { readFactBytes, type FactFile } from "./scan";
 import { makeDir, readInside, readKey, refuseLinks, withFile, writeAll, writeInside } from "./safefs";
-import { BuildError, buildManifest, buildPath, loadBuildInput, mandateHash, manifestProblems, type BuildManifest } from "./build";
+import { BuildError, buildManifest, buildPath, loadBuildInput, mandateHash, manifestProblems, underMandate, type BuildManifest } from "./build";
 
 export interface FactRef {
   file: string;
@@ -52,6 +52,14 @@ export interface DrillRecord {
   };
 }
 
+/** Since 0.31: an approval that was there for the call and did not count (RECEIPTS.md, Why a call was stopped). Codes only. */
+export interface RejectedApproval {
+  sha256: string; // of the file
+  approver?: string; // the name that the file claims; left out when its form is not valid
+  nonce?: string;
+  codes: string[];
+}
+
 export interface Receipt {
   v: 1;
   id: string;
@@ -86,6 +94,10 @@ export interface Receipt {
   on_behalf_of?: string; // since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
   on_behalf_request?: OnBehalfRequest; // since 0.15: the requester's signed request for this call, when it signed one
   status?: { source: "registry" | "cache"; fetched_at: string; list_key: string; list_updated: string; list_sha256: string }; // since 0.21, kind act: the revocation list the decision used (RECEIPTS.md, Status at decision time)
+  reason_code?: string; // since 0.31, kind act, decision not allow: why, as a code (the reason of stet gateway), RECEIPTS.md
+  reason_rule?: string; // since 0.31, with reason_code: the rule behind it, such as over_action_limit
+  approvals_rejected?: RejectedApproval[]; // since 0.31, kind act, decision not allow: approvals for this call that did not count
+  approvals_rejected_total?: number; // since 0.31, only when there were more than the list holds
   drill?: DrillRecord; // since 0.24, kind act, outcome blocked: a kill-switch drill (GATEWAY.md, Kill-switch drill)
   seq?: number; // since 0.17, opt-in (receipts.seq): 0-based position of this line in the log, signed (RECEIPTS.md, Sequence numbers)
   prev: string | null; // sha256 of the previous receipt line: a hash chain
@@ -246,12 +258,14 @@ const buildFields = (m: BuildManifest): Pick<Receipt, "build_sha256" | "build_ma
  * .stet/config.yml (so a prompt edited without `stet agent build` still shows up), else .stet/agent/build.json.
  * A manifest whose hashes do not match its content, or a build that cannot be computed, gives no build fields:
  * the verifier then reports build_unreported instead of trusting a wrong hash. Never throws.
+ * `mandate` (since 0.31): the build as it is under this mandate, for a comparison with a certificate. A receipt never
+ * uses it.
  */
-export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "build_material_sha256" | "build_prompts_sha256" | "build_error"> {
+export function currentBuild(root: string, mandate?: string): Pick<Receipt, "build_sha256" | "build_material_sha256" | "build_prompts_sha256" | "build_error"> {
   const fromFile = (p: string) => {
     try {
       const m = JSON.parse(readFileSync(p, "utf8")) as BuildManifest;
-      return manifestProblems(m).length ? { build_error: "BAD_MANIFEST" } : buildFields(m);
+      return manifestProblems(m).length ? { build_error: "BAD_MANIFEST" } : buildFields(mandate === undefined ? m : underMandate(m, mandate));
     } catch {
       return { build_error: existsSync(p) ? "BAD_MANIFEST" : "NO_MANIFEST" };
     }
@@ -266,7 +280,7 @@ export function currentBuild(root: string): Pick<Receipt, "build_sha256" | "buil
   }
   if (input) {
     try {
-      return buildFields(buildManifest(root, input, mandateHash(root)));
+      return buildFields(buildManifest(root, input, mandate ?? mandateHash(root)));
     } catch (e) {
       // Never block a receipt, but never stay silent: the verifier treats this as build_changed (review F-001).
       return { build_error: e instanceof BuildError ? e.code : "BUILD_FAILED" };

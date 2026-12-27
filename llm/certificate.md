@@ -208,6 +208,8 @@ A certificate ends on its date, and on the last day of the mandate at the latest
 3. `stet agent init` with the same id, domain and folder key.
 4. Send the two new files, or run `stet agent self-declare` again.
 
+**The agent must go on while you wait?** Before you change `.stet/config.yml`, start it with the old build named: `STET_BUILD=<folder>/.stet/agent/builds/<agent.build.sha256 of the certificate>.json`. Else each call stops with `build_changed` until the new certificate is there. Then change the certificate, the agent and `STET_BUILD` in one step.
+
 A key that was stolen gets no new certificate: make a new folder with `stet init`, then a new request. Else keep `.stet/keys/` and `.stet/receipts/`. A new key needs a new certificate, and a certificate that names a log which is gone fails with `head_missing`.
 
 ## Usual mistakes

@@ -3,7 +3,8 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, ftruncateSync, linkSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { AGENT_ID_RE, isLookup, verifyCert, type AgentCert, type Reason } from "./agentcert";
+import { currentBuild } from "./receipts";
+import { AGENT_ID_RE, checkBuild, isLookup, verifyCert, type AgentCert, type Reason } from "./agentcert";
 import { clean, command, failure, message, said, say, shellFlag, type Shown } from "./show";
 import { ignoreLines, stetDir } from "./config";
 import { unwrapCertificate } from "./disclose";
@@ -793,6 +794,24 @@ export async function certStatus(root: string, ref: string, o: CertStatusOptions
   }
 }
 
+/**
+ * Since 0.31: does this folder run another build than its certificate names? The same rule as for receipts (checkBuild),
+ * for the receipt that would be written now: so the first call after the change is stopped, not only found later. A
+ * folder that names no build is not stopped: nothing says that it changed. Why it is another build, or undefined.
+ */
+function buildNow(root: string, cert: AgentCert, now: Date): string | undefined {
+  if (!cert.agent?.build) return undefined;
+  // Under the certificate's mandate: a renewal that is prepared (stet agent init writes the new mandate's hash) changes
+  // no running agent. That the mandate in use is the certificate's is a check of its own (mandate_changed).
+  const b = currentBuild(root, typeof cert.mandate?.sha256 === "string" ? cert.mandate.sha256 : undefined);
+  if (b.build_error !== undefined) return `the build of this folder could not be computed (${b.build_error}): run stet agent build`;
+  if (b.build_material_sha256 === undefined) return undefined;
+  // Never before the certificate: with a clock that is behind, the rule would see no receipt to compare.
+  const ts = new Date(Math.max(now.getTime(), Date.parse(cert.issued) || 0)).toISOString();
+  const { reasons } = checkBuild(cert, [JSON.stringify({ id: "now", ts, agent: cert.agent.id, ...b })]);
+  return reasons.length ? "the model, a tool, an MCP server or a prompt that counts is another one than in the certificate: stet agent diff shows it. Get a new certificate for this build, or go back to the old one. While a new certificate is on order, STET_BUILD can name the build that still runs" : undefined;
+}
+
 async function certStatusInner(root: string, ref: string, o: CertStatusOptions, at: { cert?: AgentCert }): Promise<CertStatus> {
   const now = o.now ?? new Date();
   const until = o.until ?? performance.now() + STATUS_TOTAL_MS;
@@ -879,6 +898,8 @@ async function certStatusInner(root: string, ref: string, o: CertStatusOptions, 
       if (stale) details.push(`status_stale: ${stale}`);
       return deny(`certificate ${cert!.serial ?? "?"}: ${stop.join(", ")}${details.length ? ` (${details.join("; ")})` : ""}`, { ...base(), reasons: stop, source, age_s, ...at });
     }
+    const other = o.peer === undefined ? buildNow(root, cert!, now) : undefined;
+    if (other) return deny(`certificate ${cert!.serial ?? "?"}: build_changed (${other})`, { ...base(), reasons: ["build_changed"], source, age_s, ...at });
     return { ok: true, why: cert!.level === "self_declared" ? "self-declared certificate: signature and dates checked, not checked by Stet" : `certificate ${cert!.serial} is valid`, ...base(), reasons: [], source, age_s, ...at, warnings, ...(o.peer !== undefined ? { cert } : {}) };
   };
 

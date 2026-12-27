@@ -155,6 +155,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
                                without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- [--args-sha256 h] | --args-sha256 h]
              --by person:<email> (--key <person.pem>|- | --sign-cmd <cmd> [--pub <public.pem>]) [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
+             [--reason "goodwill, ticket 4711"]   Why, in one line. It is signed, and it stays in the receipt for good
              [--tool <name>] [--executor-key <public.pem|certificate.json|sha256>]   only for this tool, only through this
                                gateway or agent folder; needed when the mandate has approval_binds
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once

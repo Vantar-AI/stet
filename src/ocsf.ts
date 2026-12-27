@@ -51,7 +51,9 @@ const FIXED_REASON: [string, string][] = [
   ["the approval (", "the approval is later than the call"],
 ];
 /** The texts of `approvalProblems` that are fixed in src/approval.ts (no value of a writer in them). */
-const PLAIN_REASON = /^(not a JSON object|not a stet-approval v1|missing [a-z_0-9]{1,20}|approver must be person:<email>|nonce must be 32 hex characters|key_sha256 must be a sha256 hex digest|amount must be a decimal string|currency must be an ISO 4217 code|amount and currency go together|args_sha256 must be a sha256 hex digest|tool must be a tool name of 1 to 256 characters|executor_key_sha256 must be a sha256 hex digest|on_behalf_of must be agent:<domain>\/<name>|(approved_at|expires_at) must be an ISO time in UTC|expires_at must be after approved_at|an approval may live at most 24 h|args_sha256: the approval is for other arguments|the call has no valid time)$/;
+const PLAIN_REASON = /^(not a JSON object|not a stet-approval v1|missing [a-z_0-9]{1,20}|approver must be person:<email>|nonce must be 32 hex characters|key_sha256 must be a sha256 hex digest|amount must be a decimal string|currency must be an ISO 4217 code|amount and currency go together|args_sha256 must be a sha256 hex digest|tool must be a tool name of 1 to 256 characters|executor_key_sha256 must be a sha256 hex digest|on_behalf_of must be agent:<domain>\/<name>|(approved_at|expires_at) must be an ISO time in UTC|expires_at must be after approved_at|an approval may live at most 24 h|reason must be one line of 1 to 500 characters, with no control or invisible characters and no space at its ends|args_sha256: the approval is for other arguments|the call has no valid time)$/;
+/** A code leaves as it is; any other value (a text of a writer) does not. */
+const reasonCode = (v: unknown): string | null => (typeof v === "string" && /^[a-z0-9_]{1,64}$/.test(v) ? v : null);
 /** One reason for the event: an allowlist. A text this export does not know becomes a fixed text, never a copy. */
 function safeReason(p: string): string {
   if (SAFE_REASON.test(p) || PLAIN_REASON.test(p)) return p;
@@ -426,8 +428,9 @@ export function streamOcsf(receiptLines: string[], opts: OcsfOptions, emit: (lin
         const approved = act.decision === "approved" || act.decision === "approval_malformed" || act.decision === "approved_name_only";
         Object.assign(stet, {
           decision: act.decision,
-          // The receipt format has no reason code for an act decision (RECEIPTS.md, Receipts in your SIEM): always null.
-          reason_code: null,
+          // Since 0.31 stet gateway writes them. null: a receipt of an older version or of a hook, or not a code.
+          reason_code: reasonCode(r.reason_code),
+          reason_rule: reasonCode(r.reason_rule) ?? undefined,
           mandate_decision: r.decision,
           outcome: r.outcome,
           action: asText(r.action),
