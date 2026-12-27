@@ -1,6 +1,6 @@
 {
   "name": "@stetdev/eve",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Limits, approvals and signed receipts for eve agents: Stet checks each tool call before it runs, with one daily limit for all copies of the agent",
   "keywords": [
     "eve",

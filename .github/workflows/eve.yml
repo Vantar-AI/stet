@@ -3,6 +3,8 @@ name: eve
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 5 * * *" # each day with the newest eve: it changes often, and our check must still run in it
   pull_request:
     paths: ["packages/eve/**", "src/**", ".github/workflows/eve.yml"]
 permissions:
@@ -38,3 +40,5 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: bash test/e2e.sh
+        env:
+          EVE: ${{ github.event_name == 'schedule' && 'latest' || '1.28.0' }}

@@ -1,4 +1,4 @@
-import type { ApprovalConfiguration, ApprovalResponseContext } from "eve/tools/approval";
+import type { ApprovalConfiguration, ApprovalPolicy, ApprovalResponseContext } from "eve/tools/approval";
 
 import { approveCall, checkCall, listed, looksListed, readMandate } from "../../vendor/engine.mjs";
 import { callKeyOf, getStore, isFree, takeNote } from "./runtime.ts";
@@ -40,8 +40,13 @@ export const plain = (why: string): string =>
     .replace(/:\/\//g, ":\\x2f/")
     .slice(0, 400);
 
-/** For `approval` in agent/agent.ts: Stet looks at each tool call before it runs. */
-export function stetApproval(options: StetApprovalOptions): ApprovalConfiguration<Record<string, unknown>> {
+/**
+ * For `approval` in agent/agent.ts: Stet looks at each tool call before it runs.
+ *
+ * It is an object with `request`, `response` and `prompt`, the form that eve has for a tool. eve 1.28 runs it for the
+ * whole agent too, but its type for that place names only the function, so the type here says the same. Do not call it.
+ */
+export function stetApproval(options: StetApprovalOptions): ApprovalPolicy {
   const mandate = readMandate(options.mandate);
   const { approvers, unlisted = "deny" } = options;
   if (unlisted !== "deny" && unlisted !== "ignore") throw new Error('Stet: unlisted must be "deny" or "ignore"');
@@ -53,7 +58,7 @@ export function stetApproval(options: StetApprovalOptions): ApprovalConfiguratio
   const reasonKey = (callId: string, input: unknown) => JSON.stringify([callId, input]);
   const reasons = new Map<string, string>(); // for the prompt, in this process only
 
-  return {
+  const approval: ApprovalConfiguration<Record<string, unknown>> = {
     prompt: ({ callId, input, toolName }) => {
       const why = reasons.get(reasonKey(callId, input));
       return `Approve ${toolName}?${why ? ` ${why}` : ""}`;
@@ -69,7 +74,8 @@ export function stetApproval(options: StetApprovalOptions): ApprovalConfiguratio
         if (input !== undefined && (input === null || typeof input !== "object" || Array.isArray(input))) return { type: "denied", reason: "Stet: the arguments are not an object" };
         const store = await getStore();
         const callKey = callKeyOf(ctx.session.id, ctx.callId);
-        const notStarted = takeNote(callKey);
+        // Only a code mode program ({ js }) is checked twice before it starts. For another call a second check is a second run.
+        const notStarted = takeNote(callKey) && typeof input?.js === "string";
         const answer = await store.run(mandate.agent, (root) => checkCall(root, mandate, { args: { ...input }, callKey, notStarted, tool: ctx.toolName }));
         if (answer.free) isFree(callKey);
         if (answer.decision === "deny") return { type: "denied", reason: `Stet: ${answer.why}` };
@@ -112,4 +118,5 @@ export function stetApproval(options: StetApprovalOptions): ApprovalConfiguratio
       return { status: "allowed" as const };
     },
   };
+  return approval as unknown as ApprovalPolicy;
 }

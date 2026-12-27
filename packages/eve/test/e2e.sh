@@ -8,7 +8,9 @@ npm run build >/dev/null 2>&1
 W=$(mktemp -d); trap 'kill ${S:-} 2>/dev/null || true; rm -rf "$W"' EXIT
 npm pack --silent --ignore-scripts --pack-destination "$W" >/dev/null
 cp -R test/app "$W/app"; cd "$W/app"
-npm i --no-audit --no-fund --silent --prefer-offline "$W"/stetdev-eve-*.tgz
+npm i --no-audit --no-fund --silent --prefer-offline "$W"/stetdev-eve-*.tgz "eve@${EVE:-1.28.0}"
+npm i -D --no-audit --no-fund --silent --prefer-offline typescript@7 @types/node@24
+echo "eve $(node -p 'require("./node_modules/eve/package.json").version')"; npx tsc -p . # the types as a user sees them
 sed -i.bak "s#example.com/test-app#example.com/test-app-$$#" agent/mandate.json
 export EVE_TELEMETRY_DISABLED=1 STET_DATABASE_URL=$TEST_PG BANK=$W/bank.log
 STET_KEY=$(node -e 'console.log(Buffer.from(require("crypto").generateKeyPairSync("ed25519").privateKey.export({type:"pkcs8",format:"pem"})).toString("base64"))'); export STET_KEY
