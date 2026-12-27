@@ -15,7 +15,7 @@ Your agent can refund, pay or delete. You write down what it may do, in one file
 You need Node.js 24 and eve 1.28 or newer. In the root of your eve project:
 
 ```bash
-npm install @stetdev/eve
+npm install @stetdev/eve   # in a pnpm project: pnpm add @stetdev/eve
 npx @stetdev/eve init
 ```
 
@@ -77,6 +77,7 @@ A call that failed or was cut off after it was free to run is `unknown`: the mon
 ## What it does not do
 
 - It runs inside your agent. Code of the agent itself can go around it. If the agent must not have the key of the payment service at all, put `stet gateway` in front of that service instead.
+- Tested with eve 1.28. Stet gives eve an object with a check of the call and a check of the person who approves. eve documents that form for one tool, and 1.28 also runs it for the whole agent. After an update of eve, try a call that your mandate forbids before you go live.
 - Tools that the model provider runs, such as its own web search, do not go through eve's approval. Stet does not see them.
 - Signed approvals (`approvers` in the mandate), `on_behalf` and `certified_agent` need `stet gateway`. The extension refuses such a mandate at the start.
 - Who can write to your database can also take receipts away, and a new copy of the agent cannot always see that. Export the log from time to time and keep it somewhere else.

@@ -18,7 +18,7 @@ async function setup() {
   const events = ((await import("../extension/hooks/receipts.ts")).default as never as { events: Record<string, (e: unknown, c: unknown) => unknown> }).events;
   const agent = `agent:example.com/hook${n++}`;
   const a = policy.stetApproval({ approvers: "requester", mandate: {
-    v: 1, type: "stet-mandate", agent, signed_by: "person:o@example.com", actions: ["refund", "prog"],
+    v: 1, type: "stet-mandate", agent, signed_by: "person:o@example.com", actions: ["refund", "prog", "read_order"],
     limits: [{ action: "refund", max_per_action: "50.00", max_per_day: "100.00", currency: "USD" }],
     tool_map: { refund_charge: { action: "refund", amount_arg: "amount", currency_arg: "currency" } }, human_approval_over: "30.00 USD", expires: "2099-12-31",
   } });
@@ -27,6 +27,7 @@ async function setup() {
   return {
     ask: (callId: string, amount: string) => a.request({ callId, session, toolInput: { amount, currency: "USD" }, toolName: "refund_charge" } as never),
     prog: (callId: string) => a.request({ callId, session, toolInput: { js: "1" }, toolName: "prog" } as never),
+    raw: (req: object) => a.request({ session, ...req } as never),
     yes: (callId: string) => a.response!({ request: { callId, principal: anna, toolName: "refund_charge" }, response: { decision: "approve", principal: anna }, session } as never),
     send: (type: string, data: object, view: unknown = emptySessionView()) => events[type]!({ data, type }, { now: new Date(), session, view }),
     receipts: () => { const d = join(root(), ".stet/receipts"); return readdirSync(d).filter((f) => f.endsWith(".jsonl")).flatMap((f) => readFileSync(join(d, f), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { outcome: string; amount: string })).map((x) => `${x.outcome} ${x.amount}`); },
@@ -123,6 +124,15 @@ run("T1: a sign-in that comes without a pause: the call goes on, a question of a
   expect(t.state("a").waits).toBeUndefined();
   await t.send("interaction.opened", { request: { kind: "sign-in" }, subject: { turnId: "turn_0" } }, other("running", "sign-in"));
   expect(t.state("a").waits).toBe(true);
+});
+
+run("T2: an approved call that is not a program does not run twice, also when two checks come before the start", async () => {
+  const t = await setup();
+  const del = () => t.raw({ callId: "d", toolInput: { id: "7" }, toolName: "read_order" });
+  expect(await del()).toBeUndefined();
+  await t.yes("d");
+  await del();
+  expect(await del()).toMatchObject({ type: "denied" });
 });
 
 run("R6: the program around the call that signs in gets no excuse", async () => {
