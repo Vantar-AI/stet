@@ -13,15 +13,16 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
 import { parseToolMap, type ToolMapEntry } from "./mandate";
-import { askAgain, asksOverAmount, sumKeys, ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApproval, countsToday, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome } from "./act";
+import { askAgain, asksOverAmount, sumKeys, ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApprovalIssues, CLAIMED_PERSON, countsToday, MAX_REJECTED, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome, type StopReason } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
+import { approvalShapeProblems, type Approval } from "./approval";
 import { clean, failure, message, ours, relay, say, shellArg, warn } from "./show";
 import { pinWarning, policyProblem } from "./anchor";
 import { stetDir } from "./config";
 import { unwrapCertificate } from "./disclose";
 import { canonical, keyFingerprint, publicPemOf, sha } from "./keys";
 import { certStatus, STATUS_TOTAL_MS, shownText, stopped, stopState, type CertStatus, type CertStatusOptions, type StatusAsOf } from "./killswitch";
-import { ensureKeys, logProblem } from "./receipts";
+import { ensureKeys, logProblem, type RejectedApproval } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { checkPeers } from "./peercheck";
 import { makeDir, readKey, writeInside } from "./safefs";
@@ -433,7 +434,7 @@ export class Gateway {
         if (sent) throw e;
         if (known.reserved?.reservation !== undefined) this.release(known.reserved);
         const why = clip(`the gateway's check failed (${(e as Error)?.message ?? String(e)}): denied`);
-        this.receipt({ tool, action: mapped.action, args_sha256, started_at: new Date().toISOString(), ...(mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {}), ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}), ...(known.status ? { status: known.status } : {}), outcome: "blocked", decision: "deny" });
+        this.receipt({ tool, action: mapped.action, args_sha256, started_at: new Date().toISOString(), ...(mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {}), ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}), ...(known.status ? { status: known.status } : {}), outcome: "blocked", decision: "deny", why: stopReason("internal_error") });
         this.log(`DENY ${shownName(tool)} (${shownName(mapped.action)}): internal_error: ${why}`);
         return toolError(id, "internal_error", "deny", why, {});
       }
@@ -446,20 +447,22 @@ export class Gateway {
     {
       const started_at = new Date().toISOString();
       const base: Omit<ReceiptBase, "amount" | "currency"> = { tool, action: mapped.action, args_sha256, started_at, ...(forAgent ? { on_behalf_of: forAgent, on_behalf_request: forReq } : {}) };
-      const block = (decision: Decision, reason: GatewayReason, text: string, extra: Record<string, unknown> = {}) => {
+      const block = (decision: Decision, reason: GatewayReason, text: string, extra: Record<string, unknown> = {}, rule?: string, rejected?: RejectedApproval[]) => {
         const why = decision === "deny" ? clip(text) : text; // an ask has a whole command, and only names of the mandate
         const money = mapped.ok && mapped.amount !== undefined ? { amount: mapped.amount, currency: mapped.currency } : {};
-        this.receipt({ ...base, ...money, outcome: "blocked", decision });
+        this.receipt({ ...base, ...money, outcome: "blocked", decision, why: stopReason(reason, rule, rejected) });
         this.log(`${decision.toUpperCase()} ${shownName(tool)} (${shownName(mapped.action)}): ${reason}: ${why}`);
         return toolError(id, reason, decision, why, extra);
       };
+      // A deny of the mandate: in observe mode the call runs, and its receipt says why it would have been stopped.
+      const refuse = (r: ReceiptBase, reason: GatewayReason, text: string, rule?: string, extra: Record<string, unknown> = {}) => (this.o.observe ? this.run(id, { ...r, why: stopReason(reason, rule) }, "deny", forward) : block("deny", reason, text, extra, rule));
       // 1. Kill switch: also in observe mode.
       const stop = stopState(this.root);
-      if (stop) return block("deny", "stopped", stop.why, { code: stop.code });
+      if (stop) return block("deny", "stopped", stop.why, { code: stop.code }, stop.code);
       const s = await this.status();
       this.settle(s);
       if (s.status_as_of) base.status = known.status = s.status_as_of; // since 0.21: every receipt after this point names the list
-      if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } });
+      if (!s.ok) return block("deny", "cert_invalid", s.why, { cert: { reasons: s.reasons, serial: s.serial } }, s.reasons[0]);
       if (s.agent !== undefined && s.agent !== this.agent) return block("deny", "cert_invalid", `the certificate is for ${s.agent}, this gateway acts for ${this.agent}`);
       if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== this.mandateSha) return block("deny", "mandate_changed", "--mandate is not the certificate's mandate (sha256 differs)");
       let now: string;
@@ -471,10 +474,10 @@ export class Gateway {
       if (now !== this.mandateSha) return block("deny", "mandate_changed", "the mandate file changed since the gateway started: restart the gateway");
       // No call without a receipt (since 0.24 every call, not only one with a limit). Observe mode never blocks: the log says it.
       const noLog = this.unwritten ? "the last receipt could not be written" : this.logBlocked();
-      if (noLog && !this.o.observe) return block("deny", "mandate_deny", `${noLog}, so no call runs until one can be written again. This denial tries it: repair the folder (the gateway's log names the error), then call again`);
+      if (noLog && !this.o.observe) return block("deny", "mandate_deny", `${noLog}, so no call runs until one can be written again. This denial tries it: repair the folder (the gateway's log names the error), then call again`, {}, "log_not_writable");
       // 2. Mapping and arguments. In observe mode a deny is recorded, not enforced.
-      if (metaBad) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "on_behalf_denied", metaBad);
-      if (!mapped.ok) return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", mapped.reason, mapped.why);
+      if (metaBad) return refuse(base, "on_behalf_denied", metaBad);
+      if (!mapped.ok) return refuse(base, mapped.reason, mapped.why);
       // Money-name rule (a safety net; strict_args is the real control): a tool that is NOT in tool_map, under a
       // mandate with approval or limits, whose arguments carry a money-like name at any depth: the amount would
       // never be checked, so deny (review F-4, N-2). Tools in tool_map are the mandate author's decision.
@@ -482,7 +485,7 @@ export class Gateway {
         const money = moneyArg(args);
         if (money !== undefined) {
           const why = money === "" ? `the arguments of ${tool} are too deep or too large to check for money names` : `argument ${JSON.stringify(money)} looks like money, but ${tool} is not in the mandate's tool_map: map it with amount_arg and currency_arg`;
-          return this.o.observe ? this.run(id, base, "deny", forward) : block("deny", "bad_arguments", why);
+          return refuse(base, "bad_arguments", why, "unmapped_money");
         }
       }
       // 3. Decide, with the same code as stet act check.
@@ -491,7 +494,7 @@ export class Gateway {
       let allowedArgs: string[] | undefined;
       if (this.mandate.arg_rules?.has(input.action) || this.mandate.limits?.some((l) => l.action === input.action && (l.approval_sum_by || l.once_by))) {
         const ra = ruleArgs(this.toolMap?.get(tool), args);
-        if ("why" in ra) return this.o.observe ? this.run(id, { ...base, amount: input.amount, currency: input.currency }, "deny", forward) : block("deny", "bad_arguments", ra.why);
+        if ("why" in ra) return refuse({ ...base, amount: input.amount, currency: input.currency }, "bad_arguments", ra.why);
         callArgs = ra.args;
         allowedArgs = [...ra.allowed];
       }
@@ -510,9 +513,9 @@ export class Gateway {
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
       if (d.decision === "deny") {
         const why = /(?:has a limit|moves money[^:]*): pass --amount/.test(d.why) ? `${input.action} ${/has a limit/.test(d.why) ? "has a limit" : "moves money"}: map the tool in the mandate's tool_map with amount_arg and currency_arg` : d.why;
-        return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", why);
+        return refuse(full, "mandate_deny", why, d.rule);
       }
-      if (cut) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", "mandate_deny", cut);
+      if (cut) return refuse(full, "mandate_deny", cut, "log_incomplete");
       // 3b. On behalf of another agent: only stricter than the own decision (RECEIPTS.md, On behalf of another agent).
       let obo: OnBehalfResult | undefined;
       if (forAgent) {
@@ -523,7 +526,7 @@ export class Gateway {
         })();
         obo = await checkOnBehalf(this.root, this.mandate, { agent: this.agent, requester: forAgent, request: forReq, forCert: this.peerCerts.get(forAgent), ...input, args_sha256, executor_key_sha256: this.executorKey(), args: peerArgs.args, allowedArgs: peerArgs.allowed, money: input.amount === undefined ? moneyArg(args) : undefined, at: started_at, sums: this.sums }, status);
         if (obo.operator_hint) this.log(`for the operator: ${obo.operator_hint}`);
-        if (!obo.ok) return this.o.observe ? this.run(id, full, "deny", forward) : block("deny", obo.code ?? "on_behalf_denied", obo.why, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
+        if (!obo.ok) return refuse(full, obo.code ?? "on_behalf_denied", obo.why, undefined, { on_behalf: { for: forAgent, mode: obo.mode, ...(obo.requester_cert ? { requester_cert: obo.requester_cert } : {}) } });
       }
       if (obo?.sum_keys) full.sum_keys = sum_keys = { ...obo.sum_keys, ...sum_keys };
       // A signed request is good for one call: reserve its nonce only when the call runs.
@@ -535,10 +538,14 @@ export class Gateway {
         if (full.reservation !== undefined) this.release(full);
         if (obo?.nonce) releaseRequest(this.root, obo.nonce);
       };
+      let overRule: string | undefined; // since 0.31: the rule behind `over`
       const reserve = (): string | undefined => {
         if (!this.o.observe) {
           const s = reserveSpend(this.root, [{ m: this.mandate }, ...(obo?.requester_mandate ? [{ m: obo.requester_mandate, requester: forAgent }] : [])], { agent: this.agent, ...input, ...(forAgent ? { on_behalf_of: forAgent } : {}), started_at, by: "gateway", decision: d.decision, signed_after: d.signed_after, args_sha256, sum_keys }, this.sums);
-          if (s.why !== undefined) return (over = s.why);
+          if (s.why !== undefined) {
+            overRule = s.rule;
+            return (over = s.why);
+          }
           full.reservation = s.id;
           known.reserved = full;
         }
@@ -548,7 +555,7 @@ export class Gateway {
       };
       if (d.decision === "allow") {
         const used = reserve();
-        if (used && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", used);
+        if (used && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", used, {}, overRule);
         return this.run(id, full, "allow", forward);
       }
       // 4. ask: a signed approval in the approvals folder, reserved for this call.
@@ -556,11 +563,12 @@ export class Gateway {
       // up a person's approval.
       let requestUsedWhy: string | undefined;
       const found = this.findApproval({ agent: this.agent, ...input, tool, executor_key_sha256: this.executorKey(), args_sha256, on_behalf_of: forAgent, at: started_at, signed_after: d.signed_after, cert_since: d.cert_since }, () => (requestUsedWhy = reserve()), release);
-      if (requestUsedWhy && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", requestUsedWhy);
-      if (found.approval) return this.run(id, full, "ask", forward, found.approval);
+      if (requestUsedWhy && !this.o.observe) return block("deny", over ? "mandate_deny" : "requester_unsigned", requestUsedWhy, {}, overRule);
+      const asked: ReceiptBase = Object.assign(full, { why: stopReason("approval_required", d.rule, found.rejected) }); // the same object: its reservation is given back through it
+      if (found.approval) return this.run(id, asked, "ask", forward, found.approval);
       if (this.o.observe) {
         reserve();
-        return this.run(id, full, "ask", forward);
+        return this.run(id, asked, "ask", forward);
       }
       const request = { agent: this.agent, action: input.action, amount: input.amount, currency: input.currency, args_sha256, tool, args_preview: preview(rawArgs), approvals_dir: this.approvalsDir, ...(forAgent ? { on_behalf_of: forAgent } : {}) };
       const mandatePath = resolve(this.o.mandateFile);
@@ -580,14 +588,21 @@ export class Gateway {
         `--out ${shellQuote(outFile)}`,
       ].join(" ");
       const none = this.mandate.approvers ? "" : " The mandate lists no approvers, so no approval can count: add approvers to the mandate first.";
-      return block("ask", "approval_required", `${d.why}. Nothing ran.${none} An approver runs: ${cmd} Then call the tool again with the same arguments.`, { approval_request: request, command: cmd, ...(found.problems.length ? { approvals_rejected: found.problems } : {}) });
+      return block("ask", "approval_required", `${d.why}. Nothing ran.${none} An approver runs: ${cmd} Then call the tool again with the same arguments.`, { approval_request: request, command: cmd, ...(found.problems.length ? { approvals_rejected: found.problems } : {}) }, d.rule, found.rejected);
     }
   }
 
   /** The first approval in the folder that approves this call and could be reserved. Problems of near misses. */
-  private findApproval(exp: Parameters<typeof checkApproval>[2], beforeReserve: () => string | undefined = () => undefined, release: () => void = () => {}): { approval?: unknown; problems: string[] } {
+  private findApproval(exp: Parameters<typeof checkApprovalIssues>[2], beforeReserve: () => string | undefined = () => undefined, release: () => void = () => {}): { approval?: unknown; problems: string[]; rejected: RejectedApproval[] } {
     let gate: string | undefined | null = null; // null: not asked yet
     const problems: string[] = [];
+    const rejected: RejectedApproval[] = []; // since 0.31, for the receipt: only files that are for this call
+    const reject = (bytes: Buffer, doc: unknown, codes: string[]) => {
+      const args = (doc as { args_sha256?: unknown }).args_sha256;
+      if (typeof args === "string" && /^[0-9a-f]{64}$/.test(args) && args !== exp.args_sha256) return; // a file for another call, such as one that was used
+      const a = approvalShapeProblems(doc).length ? undefined : (doc as Approval);
+      rejected.push({ sha256: sha(bytes), ...(a && CLAIMED_PERSON.test(a.approver) ? { approver: a.approver } : {}), ...(a ? { nonce: a.nonce } : {}), codes: [...new Set(codes)] });
+    };
     let files: string[] = [];
     try {
       // Newest first; every file is looked at up to the cap (review F-7).
@@ -605,37 +620,41 @@ export class Gateway {
         files = files.slice(0, MAX_APPROVAL_FILES);
       }
     } catch {
-      return { problems };
+      return { problems, rejected };
     }
     for (const f of files) {
       const path = join(this.approvalsDir, f);
       let doc: unknown;
+      let bytes: Buffer;
       try {
         if (!statSync(path).isFile() || statSync(path).size > MAX_APPROVAL_BYTES) continue;
-        doc = JSON.parse(readFileSync(path, "utf8"));
+        bytes = readFileSync(path);
+        doc = JSON.parse(bytes.toString("utf8"));
       } catch {
         continue;
       }
       const d = doc as { agent?: unknown; action?: unknown };
       if (!doc || typeof doc !== "object" || d.agent !== exp.agent || d.action !== exp.action) continue;
-      const p = checkApproval(this.root, doc, exp, { doc: this.mandate, path: this.o.mandateFile });
+      const p = checkApprovalIssues(this.root, doc, exp, { doc: this.mandate, path: this.o.mandateFile });
       if (p.length) {
-        problems.push(`${f}: ${p.join("; ")}`);
+        problems.push(`${f}: ${p.map((x) => x.text).join("; ")}`);
+        reject(bytes, doc, p.map((x) => x.code));
         continue;
       }
       if (gate === null) {
         approvalNonces(this.root); // before the request is reserved: it throws when the folder cannot be used
         gate = beforeReserve();
       }
-      if (gate) return { problems };
+      if (gate) return { problems, rejected };
       if (!reserveNonce(this.root, (doc as { nonce: string }).nonce, { agent: exp.agent, action: exp.action, args_sha256: exp.args_sha256, by: "gateway" })) {
         problems.push(`${f}: this approval was reserved by another call already (same nonce)`);
+        reject(bytes, doc, ["used"]);
         continue;
       }
-      return { approval: doc, problems };
+      return { approval: doc, problems, rejected };
     }
     if (gate === undefined) release(); // the request was reserved, but no approval: give it back (review N-4)
-    return { problems };
+    return { problems, rejected };
   }
 
   /** Why the receipt of a call could not be written, checked before the call goes out. The error is for the log only. */
@@ -651,7 +670,7 @@ export class Gateway {
     const stop = stopState(this.root);
     if (stop) {
       if (r.reservation !== undefined) this.release(r);
-      this.receipt({ ...r, outcome: "blocked", decision: "deny" });
+      this.receipt({ ...r, outcome: "blocked", decision: "deny", why: stopReason("stopped", stop.code) });
       this.log(`DENY ${shownName(r.tool)} (${shownName(r.action)}): stopped: ${stop.why}`);
       return toolError(id, "stopped", "deny", stop.why, { code: stop.code });
     }
@@ -720,6 +739,7 @@ export class Gateway {
         onBehalfRequest: r.on_behalf_request,
         statusAsOf: r.status,
         reservation: r.reservation,
+        why: r.why,
       });
       this.unwritten = false;
     } catch (e) {
@@ -744,7 +764,17 @@ interface ReceiptBase {
   sum_keys?: Record<string, string>; // since 0.28: approval_sum_by
   status?: StatusAsOf; // since 0.21: the revocation list the decision used
   reservation?: string; // since 0.24: the file of this call in .stet/spend (never in the receipt)
+  why?: StopReason; // since 0.31: only with decision ask or deny
 }
+
+/** At most MAX_REJECTED: first the approvals of a valid form, so that files of junk push none of them out. Then how many there were. */
+const rejectedOf = (all: RejectedApproval[] = []): StopReason => {
+  const list = [...all.filter((x) => x.nonce !== undefined), ...all.filter((x) => x.nonce === undefined)].slice(0, MAX_REJECTED);
+  return { ...(list.length ? { approvals_rejected: list } : {}), ...(all.length > list.length ? { approvals_rejected_total: all.length } : {}) };
+};
+
+/** Since 0.31: what the receipt says of a call that the mandate did not simply allow. Codes only (RECEIPTS.md). */
+const stopReason = (reason: GatewayReason, rule?: string, rejected?: RejectedApproval[]): StopReason => ({ reason_code: reason, ...(rule !== undefined && rule !== reason ? { reason_rule: rule } : {}), ...rejectedOf(rejected) });
 
 function toolError(id: string | number, reason: GatewayReason, decision: Decision, why: string, extra: Record<string, unknown>): Response {
   const detail = { stet_gateway: { decision, reason, why, ...extra } };

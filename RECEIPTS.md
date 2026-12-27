@@ -40,7 +40,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), `seq` (0.17, only with `receipts: { seq: true }`), `status` (0.21, gateway receipts) and `drill` (0.24, only written by `stet agent drill`). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), `seq` (0.17, only with `receipts: { seq: true }`), `status` (0.21, gateway receipts), `drill` (0.24, only written by `stet agent drill`) and `reason_code`, `reason_rule`, `approvals_rejected` and `approvals_rejected_total` (0.31, gateway receipts). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -64,6 +64,9 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
 | `status` | no | (0.21) The revocation list the decision used and when this folder fetched it. `stet gateway` writes it. See [Status at decision time](#status-at-decision-time-since-021). |
+| `reason_code` | no | (0.31) Only with `decision` `ask` or `deny`: why, as a code of `stet gateway`. See [Why a call was stopped](#why-a-call-was-stopped-since-031). |
+| `reason_rule` | no | (0.31) Only with `reason_code`: the rule behind it, such as `over_action_limit`. |
+| `approvals_rejected`, `approvals_rejected_total` | no | (0.31) Only with `reason_code`: 1 to 8 approvals that were there for this call and did not count. The total only when there were more than 8. |
 | `drill` | no | (0.24) The record of one kill-switch drill, written by `stet agent drill` on a receipt with outcome `blocked`: mode, start and end time, result, reason codes, the reason of each probe, the time from the stop to the first denied probe, and for a revocation drill the list's times. See [GATEWAY.md](GATEWAY.md#kill-switch-drill-since-024). A bad form, or another outcome than `blocked`, is `bad_act`. A drill record is the statement of whoever holds the signing key (with no gateway key: the agent itself). Stet checks signature and form, not that the stop was set. `time_to_deny_ms` is measured inside the drill process. A receipt with `drill` and `checked_by: "gateway"` is written by `stet agent drill` with the gateway key in its own process: no gateway process checked it. |
 
 `facts` is `[]`. `tool` is the framework's tool name.
@@ -293,6 +296,44 @@ What it does not do:
 - The receipt says that the rule passed (`args_checked`), not which certificate was seen. `stet act record` checks again after the call: when the certificate was revoked while the tool ran, or the registry does not answer in 3 seconds, the receipt does not name the rule, and verify reports `args_unchecked` (not for an `ask` that a person approved, when the rule has `"on_fail": "ask"`). `stet gateway` checks once, before the call.
 - Minimum version: 0.30 on both sides. Older versions refuse the mandate, and refuse a certificate with this rule (`bad_format`).
 
+## Why a call was stopped (since 0.31)
+
+`stet gateway` writes the reason into the receipt of each call that the mandate did not simply allow. Before 0.31 only the caller got it. The fields hold codes, never the text of `why`: that text can hold values of the call.
+
+```json
+{ "decision": "ask", "outcome": "blocked", "reason_code": "approval_required", "reason_rule": "over_approval_amount",
+  "approvals_rejected": [{ "sha256": "<sha256 of the file>", "approver": "person:owner@acme.com", "nonce": "<32 hex>", "codes": ["not_an_approver"] }] }
+```
+
+- `reason_code` is the reason in the table of [GATEWAY.md](GATEWAY.md#what-it-does), for example `mandate_deny` or `cert_invalid`.
+- `reason_rule` says more, when there is more to say:
+
+| `reason_code` | `reason_rule` |
+|---|---|
+| `mandate_deny` | `mandate_expired`, `action_not_allowed`, `bad_amount`, `bad_currency`, `no_amount`, `two_limits`, `other_currency`, `over_action_limit`, `over_daily_limit`, `no_arguments`, `argument_rule`, `bad_approval_amount`, `log_incomplete` (today's sum cannot be trusted), `log_not_writable`. When a call at the same moment took the rest of a limit: `over_daily_limit`, `over_approval_sum`, `paid_before` or `last_result_unknown` |
+| `approval_required` | `over_approval_amount`, `over_approval_sum`, `other_currency`, `argument_rule`, `paid_before` (`once_by`), `last_result_unknown` (the same call has no known result yet), `signed_only` |
+| `cert_invalid` | The first of `cert.reasons`, such as `revoked`, `expired`, `status_unchecked` or `build_changed` |
+| `bad_arguments` | `unmapped_money` (a money name on a tool that is not in `tool_map`) |
+| `stopped` | `stop_unreadable` |
+
+- Of several rules, it is the one that `why` names first. A reader must accept codes that it does not know.
+- A call that a person approved and that ran has them too: `reason_code` `approval_required` says why a person was needed.
+- `stet gateway --observe`: the call runs, and the receipt says why it would have been stopped.
+- `stet act record` does not write these fields: it records what the caller says about a check that ran before.
+
+`approvals_rejected` shows a try to approve that did not count, for example by somebody who is not in `approvers`. It lists the files in the approvals folder for this call that did not count: with the same `args_sha256`, or with none. A file for another agent, another action or other arguments is not listed. At most 8: first those of a valid form, then the others, each group with the newest first. When there were more, `approvals_rejected_total` says how many.
+
+| Member | Meaning |
+|---|---|
+| `sha256` | sha256 of the file |
+| `approver` | The name in the file. **A claim, not a proof:** anybody can write a name into a file. Left out when the file has no valid form, or when the name is not a plain `person:<email>` (letters, digits and `._%+-`) |
+| `nonce` | The approval's nonce. Left out when the file has no valid form |
+| `codes` | Why it did not count: `bad_form`, `other_amount`, `no_arguments`, `other_requester`, `other_tool`, `no_tool`, `other_executor`, `no_executor`, `before_last_call`, `before_certificate`, `no_time`, `expired`, `not_yet`, `not_an_approver`, `other_key` (the person is listed, with another key), `bad_signature`, `used`, `no_approvers_list` |
+
+`stet act approve` that refuses on the person's own machine writes no file and no receipt: nobody but that person sees it.
+
+`stet receipts verify` ignores the fields as before. `stet agent verify --receipts` and `stet report --audit` check their form (`bad_act`). The audit report shows them under Why, and its CSV has `reason_code`, `reason_rule`, `approvals_rejected` and `approval_reason` as the last columns.
+
 ## Signed approvals (since 0.13)
 
 `approved_by` alone is a name. Anyone who can run `stet act record` can type any name. A signed approval binds one call to a person's own key (`stet person keygen`).
@@ -316,13 +357,14 @@ The approval (`stet-approval` v1):
 | `on_behalf_of` | no | (0.15) The agent the call is made for. When left out, the approval covers only a call with no requester ([On behalf of another agent](#on-behalf-of-another-agent-since-015)) |
 | `tool` | no | (0.24) The tool of the call, as the receipt's `tool` (1 to 256 characters). `stet act approve --tool`. When left out, the approval covers any tool that `tool_map` maps to the action |
 | `executor_key_sha256` | no | (0.24) sha256 of the public key (SPKI DER) that signs the call's receipt: the gateway key, else the folder key. `stet act approve --executor-key <public.pem, certificate or sha256>`. When left out, the approval covers any gateway or folder of the agent |
+| `reason` | no | (0.31) Why the person approved, in their own words: one line of 1 to 500 characters, with no control or invisible characters. `stet act approve --reason`. It is signed, and no check reads it. It stays in the receipt for good, so do not write personal data in it |
 | `approver` | yes | `person:<email>` |
 | `approved_at`, `expires_at` | yes | ISO times in UTC. At most 24 h apart. Default `--ttl` is 15 minutes |
 | `nonce` | yes | 32 hex characters, random. An approval is good for one call |
 | `key_sha256` | yes | sha256 of the approver's public key (SPKI DER) |
 | `sig` | yes | Ed25519 by the approver's key over the canonical JSON of all other fields (same rules as [Signature](#signature)) |
 
-Unknown fields are not allowed. So Stet before 0.24 refuses an approval with `tool` or `executor_key_sha256` (`unknown field`): use them only where every gateway, hook and verifier is 0.24 or newer.
+Unknown fields are not allowed. So Stet before 0.24 refuses an approval with `tool` or `executor_key_sha256` (`unknown field`), and Stet before 0.31 one with `reason`: use them only where every gateway, hook and verifier is new enough. An older `stet agent verify --receipts` reports such a call as `approval_bad`.
 
 `approval_binds` in the mandate (optional, since 0.24, needs `approvers`) makes these fields needed: `["tool"]`, `["executor"]` or both. `stet agent init` copies it into the certificate's mandate summary, so `stet agent verify` applies it too (`approval_bad`). A field that is in the approval is always checked, also without `approval_binds`. The command that `stet gateway` shows then has `--tool` and `--executor-key`. At start the gateway warns when more than one tool runs an action that can need an approval and `approval_binds` has no `tool`. A tool with a name of more than 256 characters cannot be bound: its calls stay blocked. Minimum version for the field: 0.24.0 (0.23 ignores it in the summary and in a mandate file).
 
@@ -543,7 +585,7 @@ For each line, in order:
 stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
-The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.15, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`).
+The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.15, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`). Since 0.31, `test/vectors/receipts/reason/` has three gateway receipts with `reason_code`, one of them with `approvals_rejected` and one with an approval that has a `reason`, and a second log with a reason code of a wrong form (`bad_act`) (`bun scripts/make-reason-vectors.ts`).
 
 A signature has exactly one encoding: 86 base64 characters plus `==`, and it must decode and encode back to the same text. Other forms fail.
 
@@ -861,7 +903,7 @@ The export does **not** check the approval's signature, and it does not check th
   - `approval_malformed` (rows 8 to 10): the receipt names an approver and holds an `approval` that fails a check: not a `stet-approval` in the right form (an empty object, missing fields, a wrong type), another approver, or an approval for another agent, action, amount, requester or arguments, or one that was expired or not yet made at the time of the call. The call ran: High. `unmapped.stet.approval_problems` and `status_detail` list the reasons.
   - `approved_name_only` (rows 11 to 13): only a typed name. `stet report --audit` counts it as `name_only`, not as valid. **Where your mandate requires approvers, alert on `unmapped.stet.decision` = `approved_name_only`** (and on `approval_malformed`).
   - An `approval` object without `approved_by` did not count when the receipt was written: rows 14 to 16.
-- `unmapped.stet.reason_code` is always `null` today. An `act` receipt holds the decision, not why: the reason code of `stet gateway` (for example `mandate_deny`) goes to the caller in the tool error and is not in the signed receipt. A reason code in the SIEM needs a new receipt field first.
+- `unmapped.stet.reason_code` is the receipt's `reason_code` (since 0.31), and `unmapped.stet.reason_rule` its rule. `null`: the call was allowed, or an older version or a hook wrote the receipt, or the value is not a code.
 - A receipt with `ts_backwards` or `ts_future` is at least Medium in every row. A receipt with `unmappable` is High in every row.
 - `read`, `attest`, `sign` and `deal` receipts have no decision: `status_id` 1, `severity_id` 1, and no `action_id` or `disposition_id`. A fact that was not valid shows in `unmapped.stet.facts` (`valid: false`, `reason`).
 
@@ -893,7 +935,7 @@ The command output counts these receipts (`unmappable`). Look at each one: whoev
 | `ts_backwards` | `true` when the receipt's `ts` is before the `ts` of an earlier line (a `ts` in the future does not count as an earlier line) |
 | `ts_future` | `true` when the receipt's `ts` is more than 5 minutes after the time of the run |
 | `unmappable` | Why the receipt could not be mapped in full |
-| `decision`, `reason_code`, `mandate_decision`, `outcome` | `act` only, see above |
+| `decision`, `reason_code`, `reason_rule`, `mandate_decision`, `outcome` | `act` only, see above |
 | `action`, `amount`, `currency`, `args_sha256`, `result_sha256`, `started_at`, `checked_by`, `args_checked`, `args_rules_sha256` | `act` only, from the receipt. `checked_by` is `gateway` or `agent` |
 | `approved_by`, `approval_verified`, `approval_signer`, `approval_key_sha256`, `approval_sha256` | `act` with an approver or an approval. The approval itself is not copied |
 | `approval_problems` | `approval_malformed` only: the reasons, as a list of texts. Each reason is a fixed text, or holds only amounts, currency codes and times that passed a form check: no field name, action or id from the approval is copied |

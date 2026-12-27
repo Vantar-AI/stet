@@ -191,6 +191,13 @@ export function buildManifest(root: string, input: BuildInput, mandate_sha256: s
   return { ...body, material_sha256: sha(canonical(material)), prompts_sha256: sha(canonical(body.prompts)), sha256: sha(canonical(body)) };
 }
 
+/** The same build under another mandate (since 0.31, killswitch.ts): the hashes follow. */
+export function underMandate(m: BuildManifest, mandate_sha256: string): BuildManifest {
+  const { material_sha256: _m, prompts_sha256, sha256: _s, ...rest } = m;
+  const body = { ...rest, mandate_sha256 };
+  return { ...body, material_sha256: sha(canonical(materialOf(body))), prompts_sha256, sha256: sha(canonical(body)) };
+}
+
 /** Problems with a manifest read from disk (hashes recomputed). */
 export function manifestProblems(m: BuildManifest): string[] {
   const p: string[] = [];

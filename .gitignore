@@ -16,6 +16,7 @@ dist/
 !test/vectors/receipts/approval/public.pem
 !test/vectors/receipts/approval/approver.pub.pem
 !test/vectors/receipts/gateway/*.pub.pem
+!test/vectors/receipts/reason/*.pub.pem
 !test/vectors/receipts/drill/public.pem
 !test/vectors/receipts/sums/*.public.pem
 !test/vectors/receipts/once/*.public.pem

@@ -49,7 +49,7 @@ import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.30.0";
+const VERSION = "0.31.0";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -172,6 +172,7 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
                                without the approval counting, and the exit code is 1
   act approve --agent agent:<id> --action <name> [--amount .. --currency ..] [--args-file f|- [--args-sha256 h] | --args-sha256 h]
              --by person:<email> (--key <person.pem>|- | --sign-cmd <cmd> [--pub <public.pem>]) [--ttl 15m] [--mandate f] [--out f] [--for agent:<id>]
+             [--reason "goodwill, ticket 4711"]   (0.31) Why, in one line. It is signed, and it stays in the receipt for good
              [--tool <name>] [--executor-key <public.pem|certificate.json|sha256>]   (0.24) only for this tool, only through this
                                gateway or agent folder; needed when the mandate has approval_binds
                                A person signs one call with their own key (stet person keygen). Valid up to --ttl (max 24h), use once
@@ -2287,6 +2288,9 @@ async function auditReportCommand(root: string, flags: Flags) {
   process.exitCode = r.ok && !ledger?.no_receipt.length && !ledger?.other_account.length && answers?.rule?.fits !== false ? 0 : 1;
 }
 
+/** What stet act approve reads. Any other flag is refused: the person would think that it counts. */
+const APPROVE_FLAGS: ReadonlySet<string> = new Set(["root", "json", "agent", "action", "amount", "currency", "args", "args-file", "args-sha256", "by", "key", "sign-cmd", "pub", "ttl", "mandate", "out", "for", "tool", "executor-key", "reason"]);
+
 async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
@@ -2504,12 +2508,18 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       // internal_error (since 0.24): the check itself failed. Never exit 0 for it, also in observe mode (as the gateway).
       process.exitCode = A.checkExitCode(r, !!approval?.approved_by, observe);
       const said = approval?.approved_by ? `, signed approval by ${approval.approved_by}` : approval?.problems ? `, approval not valid: ${approval.problems.join("; ")}` : "";
+      delete (r as { rule?: string }).rule; // for the receipt of the gateway only: several checks above change the decision and `why`
       return out({ ...r, action, ...(r.decision === "ask" ? { asked_at: now } : {}), ...(approval ? { approval } : {}), ...(reservation !== undefined ? { reservation } : {}), ...(cert ? { cert } : {}), ...(observe ? { mode: "observe" } : {}) }, () => say`${ours(r.decision.toUpperCase())} ${action}: ${message(r.why, r)}${said}${reservation !== undefined ? say` (reserved: ${reservation})` : ""}${cert ? say` (${cert.why})` : ""}${observe ? " (observe mode: not blocked)" : ""}`, flags);
     }
     if (pos[0] === "approve") {
       const { makeApproval } = await import("./approval");
       const { publicPemOf, sha, samePublicKey } = await import("./keys");
       personOnly("stet act approve", flags, ""); // --agent names the agent of the call
+      if (pos.length > 1) fail("BAD_ARGS", `Nothing was approved. Not a flag: ${pos.slice(1).map((x) => JSON.stringify(x)).join(", ")}. A text with spaces needs quotes: --reason "goodwill, ticket 4711"`, flags);
+      // Since 0.31: a person who signs must not lose a flag without a word (--reason was read by nobody until 0.30).
+      const unread = Object.keys(flags).filter((k) => !APPROVE_FLAGS.has(k));
+      if (unread.length) fail("BAD_ARGS", `Nothing was approved. This command has no ${unread.map((k) => `--${k}`).join(", ")}`, flags);
+      if (flags.reason === true) fail("BAD_ARGS", '--reason needs a text, like --reason "goodwill, ticket 4711"', flags);
       const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
       const args = readArg("args");
       // Both: the hash says which arguments the person was asked about, so a file that changed since then is refused.
@@ -2536,6 +2546,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         binds,
         by: by!,
         ttl: str(flags, "ttl"),
+        reason: str(flags, "reason"),
       };
       const text = args?.toString("utf8");
       const plainText = (() => {
@@ -2554,6 +2565,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         "for another agent": what.onBehalfOf,
         "only through the key": what.executorKeySha256,
         valid: `${what.ttl ?? "15m"}, one call`,
+        reason: what.reason,
         mandate: mandateFile,
       });
       const priv = (await personSigner(flags, by!, listed?.map((x) => x.key), "--key <person.pem>|- or --sign-cmd <command> is required (the approver's own key, from stet person keygen)"))!;

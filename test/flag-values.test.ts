@@ -30,7 +30,7 @@ test("G4-012: the lists of flags without a value, and with an optional one, are 
   const read = (re: RegExp) => new Set([...src.matchAll(re)].map((m) => (m[1] ?? m[2])!));
   const asSwitch = read(/flags(?:\.([a-z]+)|\["([a-z-]+)"\]) (?:===|!==) true/g);
   // These two are a switch in one command and a value elsewhere, or their `=== true` is the message "needs a value".
-  const both = ["root", "auditor", "enforce", "principal", "out", "nonce-dir", "root-sign-cmd"];
+  const both = ["root", "auditor", "enforce", "principal", "out", "nonce-dir", "root-sign-cmd", "reason"];
   expect([...asSwitch].filter((k) => !NO_VALUE_FLAGS.has(k) && !both.includes(k))).toEqual([]);
   const withValue = read(/\b(?:str|num|list|need|int)\((?:flags, )?"([a-z-]+)"/g);
   expect([...NO_VALUE_FLAGS].filter((k) => withValue.has(k))).toEqual([]);

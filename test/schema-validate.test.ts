@@ -66,6 +66,16 @@ test("a gateway act receipt with status passes the receipt schema; a bad status 
   expect(receipt({ ...act, status: { ...status, source: "peer" } })).toBe(false);
 });
 
+// 0.31: why a call was stopped. The schema accepts what the gateway writes, and no text in place of a code.
+test("receipts with reason_code, approvals_rejected and an approval with a reason pass the receipt schema", () => {
+  const lines = (f: string) => readFileSync(join(import.meta.dir, "vectors", "receipts", "reason", f), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  for (const r of lines("chain.jsonl")) ok(receipt, r, r.reason_rule);
+  expect(receipt(lines("bad-reason.jsonl").at(-1))).toBe(false);
+  const r = lines("chain.jsonl")[1];
+  const x = r.approvals_rejected[0];
+  for (const list of [[], [{ ...x, note: "x" }], [{ ...x, codes: ["a text"] }], [{ ...x, approver: "jane" }], Array(9).fill(x)]) expect(receipt({ ...r, approvals_rejected: list })).toBe(false);
+});
+
 // The requests of `stet page` (PAGES.md).
 test("page requests pass their schema, and a changed shape does not", () => {
   const v = validator("page-request.v1.schema.json");

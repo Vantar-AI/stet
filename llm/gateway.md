@@ -153,6 +153,9 @@ stet act approve --agent agent:example.com/support-bot --action refund --amount 
 
 Then call the tool again with the same arguments. The approval is good for one call and for 15 minutes (`--ttl`).
 
+- **The person can say why:** `--reason "goodwill, ticket 4711"`. It is signed and stays in the receipt for good, so no personal data. Do not make up a reason for the person.
+- **The receipt says why a call was stopped:** `reason_code`, such as `mandate_deny`, and `reason_rule`, such as `over_action_limit`. `approvals_rejected` lists the approvals for this call that did not count.
+
 ```sh
 (cat calls.jsonl; sleep 5) | stet gateway --upstream-cmd "node shop.mjs" --mandate mandate.json --cert .stet/agent/self-declared.json --key ~/.stet-gateway/gateway.pem --allow-self-declared
 # exit 0

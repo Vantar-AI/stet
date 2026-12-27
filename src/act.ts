@@ -8,7 +8,7 @@ import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules, type Peers } from "./argrules";
 import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, requestProblems, NO_REQUESTER_KEY, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
-import { approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type Approver } from "./approval";
+import { approvalIssues, approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type ApprovalIssue, type Approver } from "./approval";
 import { parseApproval, parseMandate as parseMandateStrict, thresholdWarning, UNKNOWN_ACTION, type ToolMapEntry } from "./mandate";
 import { AMOUNT_RE, CURRENCY_RE, bounded, MAX_NAME } from "./bounds";
 import { command, failure, message, ours, said, say, shellFlag, warn, type Shown } from "./show";
@@ -121,8 +121,11 @@ export function addDecimal(a: string, b: string): string {
 
 export { parseApproval };
 
-/** What decide returns. `code` internal_error (since 0.24): the check itself failed, so the answer is deny. */
-export type Decided = { decision: Decision; why: string; code?: "internal_error"; signed_after?: string; cert_since?: string } & ArgsResult;
+/**
+ * What decide returns. `code` internal_error (since 0.24): the check itself failed, so the answer is deny. `rule` (since
+ * 0.31): which rule said deny or ask, as a code (RECEIPTS.md, Why a call was stopped). Of several, the one that `why` names first.
+ */
+export type Decided = { decision: Decision; why: string; rule?: string; code?: "internal_error"; signed_after?: string; cert_since?: string } & ArgsResult;
 
 /**
  * The decision for one action (RECEIPTS.md, steps 1 to 7). `spentToday`: the sum of today's ok actions.
@@ -134,7 +137,7 @@ export function decide(m: MandateDoc, a: ActInput, on = today(), spentToday = "0
   // is a deny with a reason code, never a throw: a caller that does not catch must not let the call through.
   try {
     const d = decideInner(m, a, on, spentToday);
-    if (!withRequester && d.decision !== "deny" && isSignedOnly(m, a.action)) return { ...d, decision: "ask", why: `${a.action} runs only for a request signed by a certified agent whose mandate allows it, or with a person's approval (on_behalf_actions signed_only)${d.decision === "ask" ? `. Also: ${d.why}` : ""}` };
+    if (!withRequester && d.decision !== "deny" && isSignedOnly(m, a.action)) return { ...d, decision: "ask", why: `${a.action} runs only for a request signed by a certified agent whose mandate allows it, or with a person's approval (on_behalf_actions signed_only)${d.decision === "ask" ? `. Also: ${d.why}` : ""}`, rule: "signed_only" };
     return d;
   } catch (e) {
     return { decision: "deny", code: "internal_error", why: `the mandate check failed (${(e as Error)?.message ?? String(e)}): denied` };
@@ -154,42 +157,44 @@ function overDaily(lim: MandateLimit, amount: string, spent: string): string | u
 }
 
 function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string): Decided {
-  if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}` };
-  if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})` };
-  if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00` };
-  if (a.currency !== undefined && !CURRENCY_RE.test(a.currency)) return { decision: "deny", why: `currency "${a.currency}" is not an ISO 4217 code` };
+  if (m.expires && m.expires < on) return { decision: "deny", why: `the mandate expired on ${m.expires}`, rule: "mandate_expired" };
+  if (!m.actions.includes(a.action)) return { decision: "deny", why: `${a.action} is not in the mandate's actions (${m.actions.join(", ")})`, rule: "action_not_allowed" };
+  if (a.amount !== undefined && !AMOUNT_RE.test(a.amount)) return { decision: "deny", why: `amount "${a.amount}" is not a decimal like 480.00`, rule: "bad_amount" };
+  if (a.currency !== undefined && !CURRENCY_RE.test(a.currency)) return { decision: "deny", why: `currency "${a.currency}" is not an ISO 4217 code`, rule: "bad_currency" };
   // A money action (tool_map gives it amount_arg) without an amount would skip human_approval_over (review F-4).
-  if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount, or amount_actions lists it): pass --amount and --currency` };
+  if (a.amount === undefined && m.amount_actions?.includes(a.action)) return { decision: "deny", why: `${a.action} moves money (tool_map names its amount, or amount_actions lists it): pass --amount and --currency`, rule: "no_amount" };
   // One limit per action and currency (since 0.28; before: per action): the strict parser refuses a mandate with two.
   const lims: MandateLimit[] = m.limits?.filter((l) => l.action === a.action) ?? [];
-  if (new Set(lims.map((l) => l.currency)).size !== lims.length) return { decision: "deny", why: `the mandate has ${lims.length} limits for ${a.action}: one limit per action and currency` };
+  if (new Set(lims.map((l) => l.currency)).size !== lims.length) return { decision: "deny", why: `the mandate has ${lims.length} limits for ${a.action}: one limit per action and currency`, rule: "two_limits" };
   const lim = limitFor(m, a.action, a.currency);
   if (lims.length) {
-    if (a.amount === undefined || a.currency === undefined) return { decision: "deny", why: `${a.action} has a limit: pass --amount and --currency` };
-    if (!lim) return { decision: "deny", why: `the limit for ${a.action} is in ${lims.map((l) => l.currency).join(" and ")}, not ${a.currency}` };
+    if (a.amount === undefined || a.currency === undefined) return { decision: "deny", why: `${a.action} has a limit: pass --amount and --currency`, rule: "no_amount" };
+    if (!lim) return { decision: "deny", why: `the limit for ${a.action} is in ${lims.map((l) => l.currency).join(" and ")}, not ${a.currency}`, rule: "other_currency" };
   }
   if (lim && a.amount !== undefined) {
-    if (lim.max_per_action && compareDecimal(a.amount, lim.max_per_action) > 0) return { decision: "deny", why: `${a.amount} ${a.currency} is over the limit of ${lim.max_per_action} per ${a.action}` };
+    if (lim.max_per_action && compareDecimal(a.amount, lim.max_per_action) > 0) return { decision: "deny", why: `${a.amount} ${a.currency} is over the limit of ${lim.max_per_action} per ${a.action}`, rule: "over_action_limit" };
     if (lim.max_per_day) {
       const over = overDaily(lim, a.amount, spentToday);
-      if (over) return { decision: "deny", why: over };
+      if (over) return { decision: "deny", why: over, rule: "over_daily_limit" };
     }
   }
   // Argument rules (since 0.15): after the amount checks, before human_approval_over. Fail closed: no arguments, deny.
   let res: ArgsResult & { signed_after?: string; cert_since?: string } = {};
   let argAsk: string | undefined;
+  let askRule = "argument_rule";
   const rules = m.arg_rules?.get(a.action);
   if (rules) {
-    if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)` };
+    if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)`, rule: "no_arguments" };
     const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []), a.peers);
-    if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})` };
+    if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})`, rule: "argument_rule" };
     res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]), ...(c.cert_since !== undefined ? { cert_since: c.cert_since } : {}) };
     if (c.ask.length) argAsk = `${c.ask.join("; ")}: a person must approve`;
   }
   // Since 0.28, once_by: a second call for the same thing waits for a person, who must have known of the first one.
   if (lim?.once_by) {
-    if (!a.once) return { decision: "deny", why: `the mandate allows ${a.action} once for the same ${namesText(lim.once_by)} (once_by), and the call has no text or number there: pass the call's arguments (a JSON object, --args-file)` };
+    if (!a.once) return { decision: "deny", why: `the mandate allows ${a.action} once for the same ${namesText(lim.once_by)} (once_by), and the call has no text or number there: pass the call's arguments (a JSON object, --args-file)`, rule: "no_arguments" };
     if (a.once.why !== undefined) {
+      if (!argAsk) askRule = "paid_before";
       argAsk = argAsk ? `${argAsk}; ${a.once.why}` : a.once.why;
       res = { ...res, signed_after: a.once.at };
     }
@@ -198,25 +203,25 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
   // Since 0.28 a limit can have its own amount for its currency (approval_over): of two amounts the smaller one counts.
   if (m.human_approval_over !== undefined || lim?.approval_over !== undefined) {
     const h = m.human_approval_over === undefined ? undefined : parseApproval(m.human_approval_over);
-    if (!h && m.human_approval_over !== undefined) return { decision: "deny", why: `human_approval_over "${m.human_approval_over}" is not "<amount> <currency>" like "250.00 USD"` };
-    const ask = (why: string) => ({ decision: "ask" as const, why: argAsk ? `${why}; ${argAsk}` : why, ...res });
+    if (!h && m.human_approval_over !== undefined) return { decision: "deny", why: `human_approval_over "${m.human_approval_over}" is not "<amount> <currency>" like "250.00 USD"`, rule: "bad_approval_amount" };
+    const ask = (rule: string, why: string) => ({ decision: "ask" as const, why: argAsk ? `${why}; ${argAsk}` : why, rule, ...res });
     if (a.amount !== undefined) {
-      if (!a.currency) return ask(`${a.amount} has no currency, so it cannot be compared with ${m.human_approval_over}: a person must approve`);
+      if (!a.currency) return ask("other_currency", `${a.amount} has no currency, so it cannot be compared with ${m.human_approval_over}: a person must approve`);
       const over = smallerAmount(h?.currency === a.currency ? h!.amount : undefined, lim?.approval_over);
-      if (over === undefined) return ask(`human approval is set in ${h!.currency}, the amount is in ${a.currency}: a person must approve`);
+      if (over === undefined) return ask("other_currency", `human approval is set in ${h!.currency}, the amount is in ${a.currency}: a person must approve`);
       // Since 0.28: many small calls for the same thing are one large one. No sum: nobody added up, so deny.
       const sums: string[] = [];
       for (const name of lim?.approval_sum_by ?? []) {
         const had = a.sums && Object.prototype.hasOwnProperty.call(a.sums, name) ? a.sums[name] : undefined;
-        if (had === undefined) return { decision: "deny", why: `the mandate adds up ${a.action} by the argument ${JSON.stringify(name)} (approval_sum_by), and the call has no text or number there: pass the call's arguments (a JSON object, --args-file)` };
+        if (had === undefined) return { decision: "deny", why: `the mandate adds up ${a.action} by the argument ${JSON.stringify(name)} (approval_sum_by), and the call has no text or number there: pass the call's arguments (a JSON object, --args-file)`, rule: "no_arguments" };
         const total = addDecimal(had, a.amount);
         if (compareDecimal(total, over) > 0) sums.push(`${total} ${a.currency} today with the same ${JSON.stringify(name)}`);
       }
-      if (compareDecimal(a.amount, over) > 0) return ask(`${a.amount} ${a.currency} is over ${over} ${a.currency}: a person must approve`);
-      if (sums.length) return ask(`${sums.join(" and ")} (this call, and those of today that no person approved) is over ${over} ${a.currency}: a person must approve`);
+      if (compareDecimal(a.amount, over) > 0) return ask("over_approval_amount", `${a.amount} ${a.currency} is over ${over} ${a.currency}: a person must approve`);
+      if (sums.length) return ask("over_approval_sum", `${sums.join(" and ")} (this call, and those of today that no person approved) is over ${over} ${a.currency}: a person must approve`);
     }
   }
-  if (argAsk) return { decision: "ask", why: argAsk, ...res };
+  if (argAsk) return { decision: "ask", why: argAsk, rule: askRule, ...res };
   return { decision: "allow", why: m.human_approval_over !== undefined && a.amount === undefined ? `inside the mandate; no amount was given, so human_approval_over (${m.human_approval_over}) was not compared` : "inside the mandate", ...res };
 }
 
@@ -545,7 +550,7 @@ export function sameCallOpen(root: string, a: { action: string; amount?: string;
 export function askAgain<T extends Decided>(root: string, d: T, a: { action: string; amount?: string; args_sha256?: string }): T & { signed_after?: string } {
   if (d.decision === "deny") return d;
   const open = sameCallOpen(root, a);
-  return open === undefined ? d : { ...d, decision: "ask", why: d.decision === "ask" ? `${d.why}. Also: ${open.why}` : open.why, signed_after: d.signed_after !== undefined && Date.parse(d.signed_after) > Date.parse(open.at) ? d.signed_after : open.at };
+  return open === undefined ? d : { ...d, decision: "ask", why: d.decision === "ask" ? `${d.why}. Also: ${open.why}` : open.why, rule: d.rule ?? "last_result_unknown", signed_after: d.signed_after !== undefined && Date.parse(d.signed_after) > Date.parse(open.at) ? d.signed_after : open.at };
 }
 
 /** The decision with the note about open calls, when the daily limit is the reason. */
@@ -558,7 +563,7 @@ export const withNote = <T extends { decision: Decision; why: string }>(d: T, no
  * `signed_after`: the last call for the same thing that the check saw (once_by): a later one was not known to the person.
  * {}: no daily limit applies. An exception (the folder cannot be written, the lock is held) also means: do not run it.
  */
-export function reserveSpend(root: string, checks: { m: MandateDoc; requester?: string }[], a: Omit<Reservation, "v" | "type" | "amount" | "currency"> & { amount?: string; currency?: string; decision: Decision; signed_after?: string }, own?: DaySums): { id?: string; why?: string } {
+export function reserveSpend(root: string, checks: { m: MandateDoc; requester?: string }[], a: Omit<Reservation, "v" | "type" | "amount" | "currency"> & { amount?: string; currency?: string; decision: Decision; signed_after?: string }, own?: DaySums): { id?: string; why?: string; rule?: string } {
   const { amount, currency } = a;
   if (amount === undefined || currency === undefined || /^[0.]+$/.test(amount)) return {};
   const limited = checks.flatMap((c) => (c.m.limits ?? []).filter((l) => l.action === a.action && l.currency === currency && (l.max_per_day || l.approval_sum_by || l.once_by)).map((lim) => ({ ...c, lim })));
@@ -568,15 +573,15 @@ export function reserveSpend(root: string, checks: { m: MandateDoc; requester?: 
   return withReceiptLock(root, () => {
     if (free) {
       const again = sameCallOpen(root, a);
-      if (again) return { why: `${again.why}. Make the call again to ask for the approval` };
+      if (again) return { why: `${again.why}. Make the call again to ask for the approval`, rule: "last_result_unknown" };
     }
     for (const { m, requester, lim } of limited) {
       const { spent, sums, once, cut, note } = todaySpend(root, m, a, requester, own);
       const most = approvalOver(m, lim);
       const late = free || requester !== undefined ? lim.approval_sum_by?.find((n) => sums?.[n] === undefined || most === undefined || compareDecimal(addDecimal(sums[n], amount), most) > 0) : undefined;
       const over = cut ?? overDaily(lim, amount, spent) ?? (late === undefined ? undefined : `another call with the same ${JSON.stringify(late)} went out at this moment, and the sum is now over ${most} ${currency}. Make the call again to ask for the approval`);
-      if (!cut && lim.once_by && (!once || (once.at !== undefined && (requester !== undefined || a.signed_after === undefined || Date.parse(once.at) > Date.parse(a.signed_after))))) return { why: once?.why === undefined ? `the call has no text or number in ${namesText(lim.once_by)} (once_by)` : `${once.why}${requester === undefined ? ". Make the call again to ask for the approval" : `. This is a rule of ${requester}: its own person must decide`}` };
-      if (over) return { why: withNote({ decision: "deny", why: over }, note).why };
+      if (!cut && lim.once_by && (!once || (once.at !== undefined && (requester !== undefined || a.signed_after === undefined || Date.parse(once.at) > Date.parse(a.signed_after))))) return { why: once?.why === undefined ? `the call has no text or number in ${namesText(lim.once_by)} (once_by)` : `${once.why}${requester === undefined ? ". Make the call again to ask for the approval" : `. This is a rule of ${requester}: its own person must decide`}`, rule: once?.why === undefined ? "no_arguments" : "paid_before" };
+      if (over) return { why: withNote({ decision: "deny", why: over }, note).why, rule: cut ? "log_incomplete" : late !== undefined && !overDaily(lim, amount, spent) ? "over_approval_sum" : "over_daily_limit" };
     }
     return { id: writeReservation(root, { v: 1, type: "stet-reservation", agent: a.agent, action: a.action, amount, currency, ...(a.on_behalf_of !== undefined ? { on_behalf_of: a.on_behalf_of } : {}), started_at: a.started_at, by: a.by, ...(a.by === "gateway" ? { pid: process.pid, host: computerId() } : {}), ...(a.args_sha256 !== undefined ? { args_sha256: a.args_sha256 } : {}), ...(a.sum_keys && Object.keys(a.sum_keys).length ? { sum_keys: a.sum_keys } : {}), ...(free ? {} : { approved: true as const }) }) };
   });
@@ -597,7 +602,7 @@ export function decideToday(root: string, doc: MandateDoc, a: ActInput & { args_
   const sum = todaySpend(root, doc, { ...a, sum_keys });
   const { spent, sums, once, cut, note } = sum;
   let d = withNote(decide(doc, { ...a, sums, once }, today(), spent, withRequester), note);
-  if (cut && d.decision !== "deny") d = { decision: "deny", ...said("why", message(cut, sum)) };
+  if (cut && d.decision !== "deny") d = { decision: "deny", ...said("why", message(cut, sum)), rule: "log_incomplete" };
   return { ...askAgain(root, d, a), ...(a.amount !== undefined ? { spent_today: spent } : {}), ...(sum_keys ? { sum_keys } : {}) };
 }
 
@@ -631,11 +636,43 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   statusAsOf?: Receipt["status"];
   // since 0.24 (GATEWAY.md, Kill-switch drill): the record of a drill. Only with outcome blocked.
   drill?: DrillRecord;
+  // since 0.31 (stet gateway): why the decision is not allow, and the approvals that did not count.
+  why?: StopReason;
   // since 0.24: the reservation of this call (reserveSpend). Removed when the receipt is in the log.
   reservation?: string;
 }
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Since 0.31: why an act receipt's decision is not allow (RECEIPTS.md, Why a call was stopped). Codes only: no text of a call. */
+export type StopReason = Pick<Receipt, "reason_code" | "reason_rule" | "approvals_rejected" | "approvals_rejected_total">;
+export const MAX_REJECTED = 8;
+export const REASON_CODE = /^[a-z0-9_]{1,64}$/;
+
+/** In approvals_rejected the name is an unproven claim, so only a plain address: no spaces, quotes or brackets that could pass for words of Stet. */
+export const CLAIMED_PERSON = /^person:[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,185}$/;
+
+/** The shape of those fields. A string says what is wrong; undefined means it is fine, or that there are none. */
+export function stopReasonProblem(r: StopReason & Pick<Receipt, "decision">): string | undefined {
+  const { reason_code: code, reason_rule: rule, approvals_rejected: list, approvals_rejected_total: total } = r as Record<string, unknown>;
+  if (code === undefined && rule === undefined && list === undefined && total === undefined) return undefined;
+  if (typeof code !== "string" || !REASON_CODE.test(code)) return "reason_code must be a reason code (the other reason fields need it)";
+  if (rule !== undefined && (typeof rule !== "string" || !REASON_CODE.test(rule))) return "reason_rule must be a reason code";
+  if (r.decision === "allow") return "reason_code goes with decision ask or deny";
+  if (total !== undefined && (!Number.isSafeInteger(total) || (total as number) <= MAX_REJECTED || !Array.isArray(list) || list.length !== MAX_REJECTED)) return `approvals_rejected_total is only for more than ${MAX_REJECTED} approvals`;
+  if (list === undefined) return undefined;
+  if (!Array.isArray(list) || !list.length || list.length > MAX_REJECTED) return `approvals_rejected must be a list of 1 to ${MAX_REJECTED}`;
+  for (const x of list as unknown[]) {
+    if (!x || typeof x !== "object" || Array.isArray(x)) return "approvals_rejected must hold objects";
+    const a = x as Record<string, unknown>;
+    if (Object.keys(a).some((k) => !["sha256", "approver", "nonce", "codes"].includes(k))) return "approvals_rejected has an unknown member";
+    if (typeof a.sha256 !== "string" || !SHA256_HEX.test(a.sha256)) return "approvals_rejected.sha256 must be sha256 hex";
+    if (a.approver !== undefined && (typeof a.approver !== "string" || !CLAIMED_PERSON.test(a.approver))) return "approvals_rejected.approver must be person:<email>";
+    if (a.nonce !== undefined && (typeof a.nonce !== "string" || !/^[0-9a-f]{32}$/.test(a.nonce))) return "approvals_rejected.nonce must be 32 hex characters";
+    if (!Array.isArray(a.codes) || !a.codes.length || a.codes.length > 32 || !a.codes.every((c) => typeof c === "string" && REASON_CODE.test(c))) return "approvals_rejected.codes must be a list of reason codes";
+  }
+  return undefined;
+}
 
 /** Since 0.21: the shape of an act receipt's `status`. A string says what is wrong; undefined means it is fine. */
 export function statusShapeProblem(s: unknown): string | undefined {
@@ -808,18 +845,21 @@ export const releaseNonce = (root: string, nonce: string): void => giveBackNonce
  * Why `approval` does not approve this call here: fields, times, the signer (mandate approvers or people.yml),
  * and a nonce already used in this folder's receipts. Empty means approved. Never throws.
  */
-export function checkApproval(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: MandateRef): string[] {
+export const checkApproval = (root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: MandateRef): string[] => checkApprovalIssues(root, approval, exp, mandateFile).map((x) => x.text);
+
+/** The same with a code for each problem (since 0.31: approvals_rejected in the receipt). */
+export function checkApprovalIssues(root: string, approval: unknown, exp: ApprovalExpect, mandateFile?: MandateRef): ApprovalIssue[] {
   let list: ReturnType<typeof approversFor>;
   try {
     list = approversFor(root, mandateFile);
   } catch (e) {
-    return [(e as Error).message];
+    return [{ code: "no_approvers_list", text: (e as Error).message }];
   }
   // Since 0.15: with argument rules for the action, an approval must bind the arguments (review F-1).
   const require_args = exp.require_args ?? !!list.mandate?.arg_rules?.has(exp.action);
-  const p = approvalProblems(approval, { ...exp, require_args, binds: exp.binds ?? list.mandate?.approval_binds }, list.approvers).map((x) => (/not in the mandate's approvers|not listed for/.test(x) ? `${x} (approvers from ${list.from})` : x));
+  const p = approvalIssues(approval, { ...exp, require_args, binds: exp.binds ?? list.mandate?.approval_binds }, list.approvers).map((x) => (x.code === "not_an_approver" || x.code === "other_key" ? { ...x, text: `${x.text} (approvers from ${list.from})` } : x));
   const nonce = (approval as { nonce?: unknown } | null)?.nonce;
-  if (typeof nonce === "string" && readReceipts(root).some(({ receipt: r }) => r.approval?.nonce === nonce)) p.push("this approval was used already (same nonce): ask the person again");
+  if (typeof nonce === "string" && readReceipts(root).some(({ receipt: r }) => r.approval?.nonce === nonce)) p.push({ code: "used", text: "this approval was used already (same nonce): ask the person again" });
   return p;
 }
 
@@ -882,6 +922,8 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     if (bad) throw new Error(bad);
     if (i.outcome !== "blocked") throw new Error("a drill receipt has outcome blocked: the probe never runs a tool");
   }
+  // Never lose the receipt of a call for a reason that cannot be written: it is then left out.
+  const why = i.why && stopReasonProblem({ ...i.why, decision: i.decision }) === undefined ? i.why : undefined;
   if (!i.action) throw new Error("--action is required");
   if (!OUTCOMES.includes(i.outcome)) throw new Error(`--outcome must be one of ${OUTCOMES.join(", ")}`);
   if (!DECISIONS.includes(i.decision)) throw new Error(`--decision must be one of ${DECISIONS.join(", ")}`);
@@ -981,6 +1023,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     ...(request ? { on_behalf_request: request } : {}),
     ...(i.mandate ? { mandate: i.mandate.ref, mandate_sha256: i.mandate.sha256 } : {}),
     ...(i.statusAsOf !== undefined ? { status: i.statusAsOf } : {}),
+    ...(why ?? {}),
     ...(i.drill !== undefined ? { drill: i.drill } : {}),
   }, i.signer, i.reservation === undefined ? undefined : () => void (kept = settle(root, i)));
   if (kept && ((i.approval !== undefined && !counted) || requestIssues.length)) warn(say`stet: warning: ${kept}`); // the other problem is thrown
@@ -1243,6 +1286,8 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
       if (bad) add("bad_act", bad);
       else if (Date.parse(r.status.fetched_at) > t) add("bad_act", "status.fetched_at is after ts");
     }
+    const badReason = stopReasonProblem(r);
+    if (badReason) add("bad_act", badReason);
     // Since 0.24: the record of a kill-switch drill. The probe never runs, so the receipt must say blocked.
     if (r.drill !== undefined) {
       const bad = drillShapeProblem(r.drill);

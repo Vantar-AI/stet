@@ -69,14 +69,14 @@ For each `tools/call`:
 5. `deny`: a tool error. Nothing is sent upstream.
 6. `allow`, or `ask` with an approval: forward. The upstream answer goes to the client unchanged.
 
-Every call gets an `act` receipt in the gateway's folder: `outcome` `ok`, `error` (the upstream's own JSON-RPC error or `isError: true`), `unknown` (the call was sent, but no upstream answer came: the cancel grace ended, the 23 h timeout, the upstream closed or crashed, or the transport failed) or `blocked`, `decision`, `args_sha256`, `result_sha256`, `started_at`, the approval when there is one, `mandate` and `mandate_sha256`, `args_checked` and `args_rules_sha256` when the action has argument rules (since 0.15), and `checked_by: "gateway"`. It is signed with the gateway key.
+Every call gets an `act` receipt in the gateway's folder: `outcome` `ok`, `error` (the upstream's own JSON-RPC error or `isError: true`), `unknown` (the call was sent, but no upstream answer came: the cancel grace ended, the 23 h timeout, the upstream closed or crashed, or the transport failed) or `blocked`, `decision`, `args_sha256`, `result_sha256`, `started_at`, the approval when there is one, `mandate` and `mandate_sha256`, `args_checked` and `args_rules_sha256` when the action has argument rules (since 0.15), and `checked_by: "gateway"`. It is signed with the gateway key. Since 0.31 the receipt of a call with decision `ask` or `deny` also has the reason below as `reason_code`, the rule behind it as `reason_rule`, and the approvals that did not count ([RECEIPTS.md](RECEIPTS.md#why-a-call-was-stopped-since-031)).
 
 The tool error is a normal tool result with `isError: true`. Its text starts with `Blocked by stet gateway (<reason>): <why>`, and the next line is JSON: `{"stet_gateway": {decision, reason, why, ...}}`.
 
 | Reason | Decision | When |
 |---|---|---|
 | `stopped` | deny | STOP file, `STOP.clearing` file, `.stet.STOP` or `.stet/agent.STOP` file, or `STET_STOP`, or (since 0.24) a STOP path that cannot be checked ([RECEIPTS.md](RECEIPTS.md#kill-switch-since-013)). Since 0.24 the detail has `code`: `stopped` or `stop_unreadable` |
-| `cert_invalid` | deny | The certificate status is not good, or it is for another agent (`cert.reasons` lists why) |
+| `cert_invalid` | deny | The certificate status is not good, or it is for another agent (`cert.reasons` lists why). Since 0.31 also `build_changed`: the gateway's folder names another material build than the certificate ([The build](#the-build-since-031)) |
 | `mandate_changed` | deny | `--mandate` is not the certificate's mandate, or the file changed after the start |
 | `bad_arguments` | deny | `arguments` is not an object; a mapped amount or currency argument is missing or not valid; an argument outside `allowed_args` with `strict_args`; a money-looking argument name on a tool that is not in `tool_map` (or arguments too deep or too large to check) |
 | `mapped_action` | deny | A tool that is not in `tool_map` has the name of an action that `tool_map` maps to |
@@ -88,6 +88,18 @@ The tool error is a normal tool result with `isError: true`. Its text starts wit
 | `requester_cert_invalid` | deny | (0.15) The requester's certificate is not good (revoked, expired, unknown, self-declared, hides fields, status unknown) |
 | `requester_unsigned` | deny | (0.15) A signed request is needed and missing, does not verify, or was used before |
 | `requester_not_allowed` | deny | (0.15) Mode `both`: the requester's mandate does not allow the call |
+
+## The build (since 0.31)
+
+A certificate can name the agent's build: model, tools, MCP servers, prompts ([AGENT-CERT.md](AGENT-CERT.md)). Before each call the gateway computes the build of its own folder (`agent.build` in `.stet/config.yml`, else `build.json`, or `STET_BUILD`) and compares it with the certificate.
+
+- Another model, tool or MCP server, or a build that does not compute: every call is denied (`cert_invalid` with `build_changed`), also in observe mode. A changed prompt stops it only at level `audited` or with `prompts_material`.
+- To go on: a new certificate for the new build, or back to the old build. `stet agent diff` shows what changed. Get the certificate **before** you deploy the change. After the way back the calls run again, but the log keeps the receipts with the other build: `stet agent verify --receipts` says `build_changed` until there is a new certificate.
+- The certificate names no build, or the folder names none: nothing is compared, as before.
+- While a new certificate is on order: start the gateway with `STET_BUILD=<folder>/.stet/agent/builds/<agent.build.sha256 of the certificate>.json` before you change the config, and take it away together with the old certificate ([AGENT-CERT.md](AGENT-CERT.md#verify)).
+- The mandate in use is checked by itself (`mandate_changed`).
+
+**The gateway sees what its folder says, not what the agent runs.** An agent in another process or on another machine can change its model and leave this folder as it was. So the step that deploys the agent must also write `agent.build` here, and `stet agent diff --enforce` belongs in the CI job.
 
 ## On behalf of another agent (since 0.15)
 
