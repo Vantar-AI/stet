@@ -273,6 +273,8 @@ const plus = (lines: string[], k: Pair, keyId: string, e: object, ts = at(-0.4))
 const listFor = (k: Pair, keyId: string, log: string[], entries: RevocationList["entries"] = [], ts = at(0, -1000)) => signRevocations(k.priv, keyId, entries, ts, 48, logHeadOf(log));
 /** Other bytes, the same meaning and the same signature. */
 const rewrites = (line: string) => [line.replace('{"v"', '{ "v"'), line.replace('"event"', '"\\u0065vent"'), JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(line)).reverse())), line.replace('"v":1', '"v":1.0'), line.replace('"v":1', '"v":7,"v":1')];
+/** Since 0.31.1 the log check refuses the last one of these, a key twice. What the line says counts all the same. */
+const twofold = (line: string) => line.startsWith('{"v":7,"v":1');
 /** A copy of the registry with other documents. */
 let copies = 0;
 function copyWith(w: World, x: { log?: string[]; list?: object; issuer?: object }) {
@@ -298,7 +300,7 @@ test("G3-001: a mirror with a revoked issuing key and a rewritten or another fir
   w.build();
   expect((await s.check(cb.serial)).valid).toBe(false);
   for (const first of [before[0]!, ...rewrites(before[0]!), other.log()[0]!]) {
-    expect(verifyLog([first], oldIssuer, w.roots.roots).ok).toBe(true); // the signature is good each time
+    expect(verifyLog([first], oldIssuer, w.roots.roots).ok).toBe(!twofold(first)); // the signature is good each time
     const log = plus([first], w.iss, "iss-1", { event: "issue", serial: cb.serial, cert_sha256: certSha(cb) }, at(-90));
     s.show(copyWith(w, { log, list: listFor(w.iss, "iss-1", log), issuer: oldIssuer }));
     const r = await s.check(cb.serial);
@@ -321,7 +323,7 @@ test("G3-001: a rewritten last line, once, does not make the honest registry ano
   const get = () => certStatus(a.root, w.file(ca), { roots: w.roots, maxAge: 0 }); // keeps .stet/cache
   for (const last of rewrites(log.at(-1)!)) {
     s.show(copyWith(w, { log: [...log.slice(0, -1), last] }));
-    expect([(await s.check(ca.serial)).valid, (await get()).ok]).toEqual([true, true]);
+    expect([(await s.check(ca.serial)).valid, (await get()).ok]).toEqual([!twofold(last), !twofold(last)]);
     s.show(w.reg);
     expect([(await s.check(ca.serial)).reasons, (await get()).reasons]).toEqual([[], []]);
   }
