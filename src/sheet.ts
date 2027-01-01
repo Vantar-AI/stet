@@ -18,14 +18,14 @@ import { readText } from "./net";
 import { gatewayPemOfFolder, publicKeyPemOfFolder } from "./folderkeys";
 import { readReceiptLines, type Receipt } from "./receipts";
 import { addDays, today } from "./spec";
-import { parseStrictJson } from "./strict-json";
+import { parseSigned } from "./strict-json";
 import { DEFAULT_REGISTRY } from "./trust";
 
 /** A rule by name, or from a file. An error in it is an error, never "fits". */
 export function loadRule(v: string): BuyerRule {
   if (Object.hasOwn(RULES, v)) return RULES[v]!;
   if (!existsSync(v)) throw new Error(`no rule "${v}": use ${Object.keys(RULES).join(", ")}, or the name of a file`);
-  const doc = parseStrictJson(readFileSync(v, "utf8"));
+  const doc = parseSigned(readFileSync(v, "utf8"));
   const p = ruleProblems(doc);
   if (p.length) throw new Error(`${v}: ${p.join("; ")}`);
   return doc as unknown as BuyerRule;
@@ -52,13 +52,13 @@ export async function signedAnswers(cert: CertCheck | undefined, o: SignedOption
   const add = (from: string, doc: unknown) => {
     for (const d of Array.isArray(doc) ? doc : [doc]) docs.push({ from, doc: d });
   };
-  for (const p of o.files ?? []) add(p, parseStrictJson(readFileSync(p, "utf8")));
+  for (const p of o.files ?? []) add(p, parseSigned(readFileSync(p, "utf8")));
   const domain = f.cert.operator.domain;
   // Anyone can write a self-declared certificate: its addresses are not asked (the same rule as for evidence).
   if (!o.offline && !f.self_declared && cert.valid) {
     try {
       const text = await readText((o.answersUrl ?? answersAt)(domain), { publicOnly: !o.answersUrl, max: 512 * 1024, timeoutMs: 10_000, headers: { accept: "application/json" } });
-      if (text !== undefined) add(domain, parseStrictJson(text));
+      if (text !== undefined) add(domain, parseSigned(text));
     } catch (e) {
       note(`the answers that ${domain} publishes were not read: ${(e as Error).message}`, `die Antworten auf ${domain} wurden nicht gelesen: ${(e as Error).message}`);
     }
@@ -75,9 +75,9 @@ export async function signedAnswers(cert: CertCheck | undefined, o: SignedOption
       if (o.offline) return void keysErrors.set(d, "offline");
       try {
         const text = await readText((o.keysAt ?? keysUrl)(d), { publicOnly: !o.keysAt, max: 256 * 1024, timeoutMs: 10_000, headers: { accept: "application/json" } });
-        const doc = text === undefined ? undefined : JSON.parse(text);
+        const doc = text === undefined ? undefined : parseSigned(text);
         if (doc === undefined || keysDocProblems(doc).length) throw new Error("no valid keys document");
-        keys.set(d, doc);
+        keys.set(d, doc as EvidenceKeys);
       } catch (e) {
         keysErrors.set(d, (e as Error).message);
       }

@@ -2,7 +2,7 @@
 // service signs a short statement about one agent build with its own key. The certificate lists the statements
 // by hash; the issuer and `stet agent verify` check each one against the partner's published key.
 // SECURITY CODE: these checks decide whether a certificate may be issued at the audited level.
-import { parseStrictJson } from "./strict-json";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createPublicKey, type KeyObject } from "node:crypto";
@@ -370,9 +370,9 @@ async function fetchJson(url: string, overall: AbortSignal, chosen: boolean, for
     throw forAgent ? e : new Error(detailOf(e));
   }
   try {
-    return parseStrictJson(text);
-  } catch {
-    throw new Error(`${url} is not JSON, or has a key twice`);
+    return parseSigned(text);
+  } catch (e) {
+    throw new Error(`${url} ${e instanceof AmbiguousJson ? e.message : "is not JSON"}`);
   }
 }
 
@@ -426,7 +426,7 @@ export function loadStatements(dir: string): Map<string, unknown> {
     const p = join(dir, f);
     try {
       if (!statSync(p).isFile() || statSync(p).size > MAX_FETCH_BYTES) continue;
-      const doc = parseStrictJson(readFileSync(p, "utf8"));
+      const doc = parseSigned(readFileSync(p, "utf8"));
       out.set(statementSha(doc), doc);
     } catch {}
   }
@@ -438,7 +438,7 @@ export function loadKeysFiles(files: string[]): Map<string, EvidenceKeys> {
   const out = new Map<string, EvidenceKeys>();
   for (const f of files) {
     if (!existsSync(f)) throw new Error(`no such keys file: ${f}`);
-    const raw = parseStrictJson(readFileSync(f, "utf8"));
+    const raw = parseSigned(readFileSync(f, "utf8"));
     for (const d of Array.isArray(raw) ? raw : [raw]) {
       const p = keysDocProblems(d);
       if (p.length) throw new Error(`${f}: ${p.join("; ")}`);

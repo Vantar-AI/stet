@@ -13,7 +13,7 @@ import * as P from "./page";
 import { folderPrivateKey } from "./receipts";
 import { chosenRegistry, PATHS, readRegistryFile } from "./registry";
 import { writeSecret } from "./safefs";
-import { parseSigned, parseStrictJson } from "./strict-json";
+import { parseSigned } from "./strict-json";
 import { trustRoots } from "./trust";
 import { wbaDirectoryUrl } from "./wba";
 
@@ -28,7 +28,7 @@ export interface Kept {
 
 const read = (f: string): unknown => {
   try {
-    return parseStrictJson(readFileSync(f, "utf8"));
+    return parseSigned(readFileSync(f, "utf8"));
   } catch (e) {
     throw new Error(`${f}: ${(e as Error).message}`);
   }

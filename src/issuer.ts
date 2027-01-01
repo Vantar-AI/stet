@@ -441,7 +441,7 @@ function checkLog(lines: string[], issuer: IssuerDoc | undefined, roots: string[
   let prev: string | null = null;
   for (const [i, line] of lines.entries()) {
     const e = docs[i];
-    // Since 0.31.1 also a line that two readers can read in two ways. Only here: the lines that stop a key or a certificate count in any case.
+    // Since 0.31.1 also a line that two readers can read in two ways. It is not in `entries`, and the log is not good: who asks gets no for every certificate. A line that stops a key counts in any case (logKeyStops).
     if (!e || ambiguous(line, e) !== undefined) {
       problems.push({ seq: i, problem: "bad_json" });
       prev = line;

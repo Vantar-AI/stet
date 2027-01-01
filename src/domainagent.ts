@@ -8,7 +8,7 @@ import { SERIAL_RE } from "./issuer";
 import { canonical, keyFingerprint, sha } from "./keys";
 import { detailOf, readText, type Net } from "./net";
 import { PATHS, type RegistryIndex } from "./registry";
-import { parseSigned, parseStrictJson } from "./strict-json";
+import { parseSigned } from "./strict-json";
 
 export const DOMAIN_FILE = "/.well-known/stet-agent.json";
 export const CERT_FOLDER = "/.well-known/stet-agents/";
@@ -53,7 +53,7 @@ async function readJson(url: string, max: number, o: DomainRead): Promise<unknow
     throw o.forAgent ? e : new Error(detailOf(e));
   }
   try {
-    return parseStrictJson(text);
+    return parseSigned(text);
   } catch (e) {
     throw new Error(`${url} is not JSON, or it names a field twice (${(e as Error).message.slice(0, 100)})`);
   }

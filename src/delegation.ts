@@ -16,7 +16,7 @@ import { logHeadProblem, logKeyStops, verifyLog, verifyRevocations, type IssuerD
 import { canonical, keyFingerprint, publicKeyAlg, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
 import { limitsProblems, parseApproval } from "./mandate";
 import { AGENT_RE, isSignedOnly } from "./onbehalf";
-import { parseStrictJson } from "./strict-json";
+import { parseSigned } from "./strict-json";
 
 export const LINK_TYPE = "stet-delegation";
 export const CHAIN_TYPE = "stet-delegation-chain";
@@ -641,7 +641,7 @@ export function parseLink(text: string): DelegationLink {
   if (Buffer.byteLength(text) > MAX_CHAIN_BYTES) throw new DelegationError("delegation_too_long", `a link file is at most ${MAX_CHAIN_BYTES} bytes`);
   let d: unknown;
   try {
-    d = parseStrictJson(text);
+    d = parseSigned(text);
   } catch (e) {
     throw new DelegationError("delegation_bad_format", `not valid JSON for a link: ${(e as Error).message}`);
   }
@@ -740,7 +740,7 @@ export function parseChain(text: string): ChainFile {
   if (Buffer.byteLength(text) > MAX_CHAIN_BYTES) throw new DelegationError("delegation_too_long", `a chain file is at most ${MAX_CHAIN_BYTES} bytes`);
   let d: unknown;
   try {
-    d = parseStrictJson(text);
+    d = parseSigned(text);
   } catch (e) {
     return bad(`not valid JSON: ${(e as Error).message}`);
   }

@@ -145,3 +145,20 @@ test("a proof, a receipt to compare and a mandate signature with a key twice are
   expect(status(sig).status).toBe("signed");
   expect(status(twice(sig, "signed_by", '"person:bob@evil.example"'))).toMatchObject({ status: "bad", why: expect.stringContaining("has a key twice") });
 });
+
+test("a very long number or a very long text costs no time and does not throw (review R2-001 to R2-003)", () => {
+  const last = lines.at(-1)!;
+  const slow = [`0.1${"0".repeat(2_000_000)}1`, `1e-${"9".repeat(400_000)}`, `1e${"9".repeat(400_000)}`, `-${"1".repeat(1_000_000)}`];
+  const t = performance.now();
+  for (const n of slow) {
+    expect(codes(withLast(`{"x":${n},${last.slice(1)}`))).toContain("bad_json");
+    expect(() => parseSigned(`{ "x": ${n} }`)).toThrow("different ways");
+  }
+  // Also where the text is not as JSON.stringify writes it, and with quotes and backslashes in it.
+  const long = { a: `${"x".repeat(12_000_000)}\\" 1.10 \\`, b: [-0.5, 1e21, 7] };
+  expect(parseSigned(JSON.stringify(long, null, 1))).toEqual(long);
+  expect(performance.now() - t).toBeLessThan(5_000);
+  // At the limit: a double at its longest, and a number of 64 characters that is the same as a short one.
+  for (const n of ["-2.2250738585072014e-308", `1.${"0".repeat(62)}`, "1E+2", "-0.0"]) expect(() => parseSigned(`[ ${n} ]`)).not.toThrow();
+  for (const n of [`1.${"0".repeat(63)}`, "119.99999999999999999999", "1e999"]) expect(() => parseSigned(`[ ${n} ]`)).toThrow("different ways");
+});

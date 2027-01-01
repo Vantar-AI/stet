@@ -195,7 +195,11 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   put(PATHS.log, existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const index: RegistryIndex = { v: 1, built_on: on, agents: {}, domains: {} };
   const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [];
-  const logEntries = verifyLog(lines, undefined, []).entries;
+  const readLog = verifyLog(lines, undefined, []);
+  // Since 0.31.1: such a line is not in the entries, so the index would show a certificate that it ends as a good one.
+  const twofold = readLog.problems.find((p) => p.problem === "bad_json");
+  if (twofold) throw new Error(`line ${twofold.seq} of ${logPath} is not JSON, or readers can read it in different ways: nobody would accept this log. Nothing was built`);
+  const logEntries = readLog.entries;
   const { certs: all, skipped } = readCerts(state, logEntries);
   const keyOf = new Map(all.map((c) => [c.serial, c.issuer?.key_id]));
   const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));

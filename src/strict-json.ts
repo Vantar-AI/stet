@@ -35,7 +35,8 @@ export function parseStrictJson(text: string): unknown {
 
 /** Since 0.31.1: deeper than any file of Stet. A deeper one only costs time. */
 const MAX_DEPTH = 200;
-const STRINGS = /"(?:[^"\\]|\\.)*"/g;
+/** No double needs more characters. A longer number is refused before anything reads it: work on its digits costs time. */
+const MAX_NUMBER = 64;
 
 function tooDeep(text: string): boolean {
   if (text.length <= MAX_DEPTH) return false;
@@ -56,14 +57,30 @@ function tooDeep(text: string): boolean {
 /** A number as digits and a power of ten, so that 1.0, 1 and 1e0 are equal. */
 function plainNumber(x: string): string {
   const [, sign, int, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(x)!;
-  const all = `${int}${frac}`.replace(/^0+/, "");
+  const all = `${int}${frac}`.replace(/^0+/, ""); // at most MAX_NUMBER characters here
   const digits = all.replace(/0+$/, "");
   return digits ? `${sign}${digits}e${BigInt(exp) - BigInt(frac.length) + BigInt(all.length - digits.length)}` : "0";
 }
 const sameNumber = (x: string): boolean => {
+  if (x.length > MAX_NUMBER) return false;
   const n = Number(x);
   return Number.isFinite(n) && plainNumber(x) === plainNumber(String(n));
 };
+/** Is there a number that a double does not hold as it is written? `text` is valid JSON. One pass, also for a long text. */
+function oddNumber(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      for (i++; text.charCodeAt(i) !== 34; i++) if (text.charCodeAt(i) === 92) i++;
+    } else if (c === 45 || (c >= 48 && c <= 57)) {
+      const from = i;
+      while (i < text.length && "0123456789.eE+-".includes(text[i]!)) i++;
+      if (!sameNumber(text.slice(from, i))) return true;
+      i--;
+    }
+  }
+  return false;
+}
 
 /**
  * Since 0.31.1: why two readers can see different values in one signed text, or undefined. `value`: what JSON.parse made
@@ -79,8 +96,7 @@ export function ambiguous(text: string, value: unknown): string | undefined {
   } catch {
     return "has a key twice: readers can see different values in it";
   }
-  const odd = text.replace(STRINGS, '""').match(/-?\d[\d.eE+-]*/g)?.find((x) => !sameNumber(x));
-  return odd === undefined ? undefined : "has a number that readers can read in different ways";
+  return oddNumber(text) ? "has a number that readers can read in different ways" : undefined;
 }
 
 /** The text of a signed file is JSON, but not one that every reader reads in the same way. */

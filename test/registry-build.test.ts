@@ -127,6 +127,18 @@ test("F34: a build that fails writes nothing", () => {
   expect(existsSync(w.reg) ? readdirSync(w.reg) : []).toEqual([]);
 });
 
+test("a log line that two readers can read in two ways stops the build: the index would miss what the line ends (review R2-005)", () => {
+  const w = world(tmp);
+  w.issue(w.op("a"));
+  w.refresh();
+  w.build();
+  const before = read(w, "v1/index.json");
+  const log = w.log();
+  writeFileSync(join(w.state, "log.jsonl"), [...log.slice(0, -1), log.at(-1)!.replace('{"v":1', '{"v":7,"v":1')].join("\n") + "\n");
+  expect(() => w.build()).toThrow("Nothing was built");
+  expect(read(w, "v1/index.json")).toBe(before);
+});
+
 test("F95: an agent id that points to another or an older certificate is a problem", async () => {
   const w = world(tmp);
   const [a, b] = [w.op("a"), w.op("b")];

@@ -410,7 +410,7 @@ test("G7-007: a key twice is refused in every deal file, and verify says what th
     ["verify", good, twice({ v: 1, type: "stet-deal-cancel" }, "c3.json"), "--certs", certs],
   ]) {
     const r = cli(b, "deal", ...args);
-    expect([args[0], r.code, JSON.stringify(r)]).toEqual([args[0], 2, expect.stringContaining("duplicate key")]);
+    expect([args[0], r.code, JSON.stringify(r)]).toEqual([args[0], 2, expect.stringContaining("a key twice")]);
   }
   expect(existsSync(deals(b))).toBe(false);
   expect(cli(b, "deal", "verify", good, "--certs", certs).json.terms).toEqual({ action: "place_order", amount: "100.00", currency: "USD", payment: { provider: "stripe", ref: "pi_1\u001b[2J" } });
