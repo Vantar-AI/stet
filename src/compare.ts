@@ -12,6 +12,7 @@
 // SECURITY CODE: a false "distinct" hides a forked log. Fail closed on anything that does not verify.
 import { createPublicKey } from "node:crypto";
 import { canonical, verifyCanonical, type Receipt } from "./receipts";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 
 export type CompareResult = "same" | "rewrite" | "equivocation" | "fork" | "mixed_signers" | "distinct";
 
@@ -42,8 +43,9 @@ export function receiptFromText(text: string, inProof = false): Receipt {
   if (text.length > MAX_RECEIPT_TEXT) throw new Error(`too large (over ${MAX_RECEIPT_TEXT} characters): give one receipt line or one proof`);
   let doc: unknown;
   try {
-    doc = JSON.parse(text);
-  } catch {
+    doc = parseSigned(text);
+  } catch (e) {
+    if (e instanceof AmbiguousJson) throw e;
     throw new Error("not JSON (give one receipt line, or a proof from stet receipts prove)");
   }
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("not a receipt object");

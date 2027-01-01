@@ -40,7 +40,7 @@ Since 0.12 each receipt names the agent build it was made with, when there is on
 | `prev` | yes | sha256 (hex) of the previous line exactly as written, `null` for the first line |
 | `sig` | yes | Ed25519 or (since 0.13) ES256 signature, base64 ([Signature](#signature)) |
 
-Unknown fields are not allowed in v1. New fields need a new version. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), `seq` (0.17, only with `receipts: { seq: true }`), `status` (0.21, gateway receipts), `drill` (0.24, only written by `stet agent drill`) and `reason_code`, `reason_rule`, `approvals_rejected` and `approvals_rejected_total` (0.31, gateway receipts). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
+A writer puts no unknown fields in v1. New fields need a new version. A verifier only warns about a field that it does not know (`unknown_fields`, since 0.31.1), because a newer Stet can have written it. Exceptions, all optional: `deal_sha256` (0.10), the `build_*` fields (0.12), the `act` fields below (0.12), `approval`, `started_at` and `checked_by` (0.13), `on_behalf_of` and `on_behalf_request` (0.15, only written for a call made for another agent), `seq` (0.17, only with `receipts: { seq: true }`), `status` (0.21, gateway receipts), `drill` (0.24, only written by `stet agent drill`) and `reason_code`, `reason_rule`, `approvals_rejected` and `approvals_rejected_total` (0.31, gateway receipts). Verifiers before those versions still check the signature and the chain of such lines, because both cover the whole object.
 
 ## Actions (kind `act`, since 0.12)
 
@@ -577,7 +577,7 @@ Create a P-256 file key with `stet keys new --alg p256`, a hardware key with `st
 
 For each line, in order:
 
-1. Parse it as JSON. Failure: `bad_json`. Since 0.31.1 also for a line that has a key twice, at any depth: the signature covers the last of the two values, and another reader can show the first one. `v` must be 1, else `bad_version`. A field that the verifier does not know is a warning (`unknown_fields`, exit 1 with `--strict`): a newer Stet can write it, and the signature covers it.
+1. Parse it as JSON. Failure: `bad_json`. Since 0.31.1 also for a line that has a key twice, at any depth: the signature covers the last of the two values, and another reader can show the first one. The same for a number with more digits than a double keeps, and for a line nested deeper than 200 levels. `v` must be 1, else `bad_version`. A field at the top of the receipt that the verifier does not know is a warning (`unknown_fields`, exit 1 with `--strict`): a newer Stet can write it, and the signature covers it.
 2. Check `sig` against the canonical JSON of all other fields. Failure: `bad_signature`.
 3. Check that `prev` equals the sha256 of the previous raw line (`null` for the first). Failure: `broken_chain`.
 

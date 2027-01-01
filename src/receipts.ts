@@ -10,7 +10,7 @@ import { acceptHead, acceptHint, advanceHead, checkHead, filePin, headWritable, 
 import { bounded, MAX_LINE, MAX_TEXT } from "./bounds";
 import { clean, failure, said, say, warn } from "./show";
 import { ignoreKeys, loadConfig, stetDir } from "./config";
-import { hasKeyTwice } from "./strict-json";
+import { ambiguous } from "./strict-json";
 import { withStateLock } from "./issuer";
 import { factValidity, rootOf } from "./validity";
 import { readFactBytes, type FactFile } from "./scan";
@@ -760,7 +760,8 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
       prevLine = line;
       continue;
     }
-    if (hasKeyTwice(line, receipt)) problems.push({ id: receipt.id, problem: "bad_json", detail: `line ${i + 1} has a key twice: readers can see different values` });
+    const twofold = ambiguous(line, receipt);
+    if (twofold !== undefined) problems.push({ id: receipt.id, problem: "bad_json", detail: `line ${i + 1} ${twofold}` });
     if (receipt.v !== 1) problems.push({ id: receipt.id, problem: "bad_version", detail: `line ${i + 1} is not a receipt of version 1: this Stet cannot read it` });
     for (const k of Object.keys(receipt)) if (!RECEIPT_FIELDS.has(k)) newer.push(i + 1);
     if (typeof receipt.id !== "string" || !receipt.id || Number.isNaN(tsMs(receipt.ts))) odd.push(i + 1);

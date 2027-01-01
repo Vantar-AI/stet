@@ -71,7 +71,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
-                               [--strict]: warnings (receipts_failed, receipt_lock_held, witness) exit 1 too
+                               [--strict]: warnings (receipts_failed, receipt_lock_held, unknown_fields, witness) exit 1 too
                                [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others

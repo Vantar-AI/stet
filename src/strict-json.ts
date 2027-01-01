@@ -33,19 +33,63 @@ export function parseStrictJson(text: string): unknown {
   return value;
 }
 
+/** Since 0.31.1: deeper than any file of Stet. A deeper one only costs time. */
+const MAX_DEPTH = 200;
+const STRINGS = /"(?:[^"\\]|\\.)*"/g;
+
+function tooDeep(text: string): boolean {
+  if (text.length <= MAX_DEPTH) return false;
+  let depth = 0;
+  for (let i = 0, inText = false; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (inText) {
+      if (c === 92) i++;
+      else if (c === 34) inText = false;
+    } else if (c === 34) inText = true;
+    else if (c === 123 || c === 91) {
+      if (++depth > MAX_DEPTH) return true;
+    } else if (c === 125 || c === 93) depth--;
+  }
+  return false;
+}
+
+/** A number as digits and a power of ten, so that 1.0, 1 and 1e0 are equal. */
+function plainNumber(x: string): string {
+  const [, sign, int, frac = "", exp = "0"] = /^(-?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(x)!;
+  const all = `${int}${frac}`.replace(/^0+/, "");
+  const digits = all.replace(/0+$/, "");
+  return digits ? `${sign}${digits}e${BigInt(exp) - BigInt(frac.length) + BigInt(all.length - digits.length)}` : "0";
+}
+const sameNumber = (x: string): boolean => {
+  const n = Number(x);
+  return Number.isFinite(n) && plainNumber(x) === plainNumber(String(n));
+};
+
 /**
- * Since 0.31.1: does `text` hold a key twice in one object? `value`: what JSON.parse made of it. Stet and a reader that
- * keeps the first one (or a person) would see different values in one signed text. Cheap for text that JSON.stringify
- * wrote, as Stet writes receipts: a key that is there twice is never the same text again.
+ * Since 0.31.1: why two readers can see different values in one signed text, or undefined. `value`: what JSON.parse made
+ * of it. The signature covers the last of two equal keys, and another reader, or a person, can take the first one; a
+ * number with more digits than a double has is another number somewhere else. Cheap for text that JSON.stringify wrote, as
+ * Stet writes its files: such text has neither.
  */
-export function hasKeyTwice(text: string, value: unknown): boolean {
-  try {
-    if (JSON.stringify(value) === text) return false;
-  } catch {} // nested too deep for stringify: the scan below has no recursion
+export function ambiguous(text: string, value: unknown): string | undefined {
+  if (tooDeep(text)) return `is nested deeper than ${MAX_DEPTH} levels`;
+  if (JSON.stringify(value) === text) return undefined;
   try {
     parseStrictJson(text);
-    return false;
   } catch {
-    return true;
+    return "has a key twice: readers can see different values in it";
   }
+  const odd = text.replace(STRINGS, '""').match(/-?\d[\d.eE+-]*/g)?.find((x) => !sameNumber(x));
+  return odd === undefined ? undefined : "has a number that readers can read in different ways";
+}
+
+/** The text of a signed file is JSON, but not one that every reader reads in the same way. */
+export class AmbiguousJson extends Error {}
+
+/** JSON.parse for a signed file of others: throws AmbiguousJson when two readers can see different values in it. */
+export function parseSigned(text: string): unknown {
+  const v = JSON.parse(text) as unknown;
+  const why = ambiguous(text, v);
+  if (why !== undefined) throw new AmbiguousJson(`it ${why}`);
+  return v;
 }

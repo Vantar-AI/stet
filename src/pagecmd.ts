@@ -13,7 +13,7 @@ import * as P from "./page";
 import { folderPrivateKey } from "./receipts";
 import { chosenRegistry, PATHS, readRegistryFile } from "./registry";
 import { writeSecret } from "./safefs";
-import { parseStrictJson } from "./strict-json";
+import { parseSigned, parseStrictJson } from "./strict-json";
 import { trustRoots } from "./trust";
 import { wbaDirectoryUrl } from "./wba";
 
@@ -61,7 +61,7 @@ export async function registryDocs(registry?: string): Promise<P.RegistryDocs | 
   const at = chosenRegistry(registry);
   const [issuer, revoked, log] = await Promise.all([PATHS.issuer, PATHS.revoked, PATHS.log].map((p) => readRegistryFile(at, p)));
   if (issuer === undefined || revoked === undefined || log === undefined) return undefined;
-  return { issuer: JSON.parse(issuer) as P.RegistryDocs["issuer"], revoked: JSON.parse(revoked) as P.RegistryDocs["revoked"], log: log.split("\n").filter(Boolean) };
+  return { issuer: parseSigned(issuer) as P.RegistryDocs["issuer"], revoked: parseSigned(revoked) as P.RegistryDocs["revoked"], log: log.split("\n").filter(Boolean) };
 }
 
 /** What a page server reads for this certificate, read from here. `domain`: undefined when nobody read the file on it. */
@@ -85,7 +85,7 @@ export async function context(p: P.Published, o: { registry?: string; domain?: P
   const wba: Record<string, unknown> = {};
   if (need.wba) {
     try {
-      wba[need.wba] = JSON.parse(new TextDecoder().decode((await readUrl(wbaDirectoryUrl(need.wba), { publicOnly: true, max: 256 << 10, headers: { accept: "application/json" } })).body));
+      wba[need.wba] = parseSigned(new TextDecoder().decode((await readUrl(wbaDirectoryUrl(need.wba), { publicOnly: true, max: 256 << 10, headers: { accept: "application/json" } })).body));
     } catch {}
   }
   return { ...c, statements: Object.fromEntries(got.statements), keys, wba };
@@ -207,7 +207,7 @@ export const pathOf = (disclosure: string): string => {
 export async function openLink(link: string, o: { registry?: string }): Promise<{ page: P.AgentPage; shared: P.Shared; domain_problem?: string }> {
   const { site, id, key } = P.parseShareLink(link);
   const local = site.startsWith("http://"); // parseShareLink allows this only for the own computer
-  const json = async (url: string, publicOnly: boolean, max: number, more: Record<string, string> = {}) => JSON.parse(new TextDecoder().decode((await readUrl(url, { publicOnly, max, headers: { accept: "application/json", ...more } })).body)) as Record<string, unknown>;
+  const json = async (url: string, publicOnly: boolean, max: number, more: Record<string, string> = {}) => parseSigned(new TextDecoder().decode((await readUrl(url, { publicOnly, max, headers: { accept: "application/json", ...more } })).body)) as Record<string, unknown>;
   let got: Record<string, unknown>;
   try {
     got = await json(`${site}/api/v1/shared/${id}`, !local, 32 << 20, { "x-stet-open": await P.shareProof(key, id) });

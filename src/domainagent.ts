@@ -8,7 +8,7 @@ import { SERIAL_RE } from "./issuer";
 import { canonical, keyFingerprint, sha } from "./keys";
 import { detailOf, readText, type Net } from "./net";
 import { PATHS, type RegistryIndex } from "./registry";
-import { parseStrictJson } from "./strict-json";
+import { parseSigned, parseStrictJson } from "./strict-json";
 
 export const DOMAIN_FILE = "/.well-known/stet-agent.json";
 export const CERT_FOLDER = "/.well-known/stet-agents/";
@@ -142,7 +142,7 @@ export async function stetHas(domain: string, read: (rel: string) => Promise<str
   const plain = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
   const parse = (text: string | undefined, name: string): unknown => {
     try {
-      return text === undefined ? undefined : JSON.parse(text);
+      return text === undefined ? undefined : parseSigned(text);
     } catch {
       throw new Error(`${name} of the registry is not JSON: nobody can say which agents Stet knows`);
     }

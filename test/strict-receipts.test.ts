@@ -7,10 +7,15 @@ import { generateKeyPairSync } from "node:crypto";
 import { signWith } from "../src/keys";
 import { verifyText } from "../src/browser/verify";
 import { checkReceipts } from "../src/agentcert";
+import { buildAuditReport } from "../src/audit";
+import { verifyLog } from "../src/issuer";
 import { loadStatements } from "../src/evidence";
 import { parseJson } from "../src/registry";
+import { receiptFromText } from "../src/compare";
+import { mandateSigStatus } from "../src/mandatesig";
+import { verifyProof } from "../src/proofs";
 import { RECEIPT_FIELDS, verifyLines } from "../src/receipts";
-import { hasKeyTwice } from "../src/strict-json";
+import { ambiguous, parseSigned } from "../src/strict-json";
 
 const V = join(import.meta.dir, "vectors");
 const text = (f: string) => readFileSync(join(V, f), "utf8");
@@ -33,7 +38,7 @@ test("a false value before the signed one in the last line is bad_json", () => {
   expect(deep).not.toBe(last);
   const p = verifyLines(withLast(deep), pem).problems;
   expect(p.map((x) => x.problem)).toEqual(["bad_json"]);
-  expect(p[0]!.detail).toBe(`line ${lines.length} has a key twice: readers can see different values`);
+  expect(p[0]!.detail).toBe(`line ${lines.length} has a key twice: readers can see different values in it`);
 });
 
 test("stet agent verify --receipts refuses it as well", () => {
@@ -79,15 +84,38 @@ test("the known fields are those of the schema", () => {
 test("other spacing is no second key", () => {
   const spaced = JSON.stringify(JSON.parse(lines[0]!), null, 1).replace(/\n/g, "");
   expect(codes([spaced])).toEqual([]);
-  expect(hasKeyTwice('{"2":1,"1":2}', JSON.parse('{"2":1,"1":2}'))).toBe(false); // stringify sorts these
-  const deep = "[".repeat(50_000) + "]".repeat(50_000);
-  let v: unknown;
-  try {
-    v = JSON.parse(deep);
-  } catch {
-    return;
+  expect(ambiguous('{"2":1,"1":2}', JSON.parse('{"2":1,"1":2}'))).toBeUndefined(); // stringify sorts these
+});
+
+test("a line that is nested deep, or a number with too many digits, is refused fast", () => {
+  const deep = `{"v":1,"x":${"[".repeat(50_000)}${"]".repeat(50_000)}}`;
+  const t = performance.now();
+  expect(codes(Array(20).fill(deep))).toContain("bad_json");
+  expect(performance.now() - t).toBeLessThan(5000);
+  for (const [n, ok] of [["0.99999999999999999999", false], ["1e999", false], ["9007199254740993", false], ["1.0", true], ["1e2", true], ["-0.50", true], ["0.1", true], ["0.30000000000000004", true], ["1E+3", true], ["0", true], ["0.0", true]] as const) {
+    const text = `{"a": ${n}, "b": "1e999 \\" 0.99999999999999999999"}`;
+    expect([n, ambiguous(text, JSON.parse(text)) === undefined]).toEqual([n, ok]);
   }
-  expect(hasKeyTwice(deep, v)).toBe(false);
+});
+
+const twice = (t: string, key: string, v: string) => `{${JSON.stringify(key)}:${v},${t.trim().slice(1)}`;
+
+test("a line of the registry log with a key twice is refused", () => {
+  const read = (f: string) => JSON.parse(text(`agent-cert/${f}`));
+  const log = text("agent-cert/log.jsonl").trim().split("\n");
+  const roots = [text("agent-cert/root.pub.pem")];
+  const bad = [...log.slice(0, -1), twice(log.at(-1)!, "event", '"revoke"')];
+  expect(verifyLog(log, read("issuer.json"), roots).problems.map((p) => p.problem)).not.toContain("bad_json");
+  expect(verifyLog(bad, read("issuer.json"), roots).problems.map((p) => p.problem)).toContain("bad_json");
+  expect(() => parseSigned(twice('{"a":1}', "a", "2"))).toThrow("has a key twice");
+  expect(() => parseSigned("{")).toThrow(SyntaxError);
+});
+
+test("the audit report names a field that this version does not know", () => {
+  const s = sign({ ...body(), from_2030: "x" });
+  const day = String(body().ts).slice(0, 10);
+  const r = buildAuditReport({ source: "t", lines: [s.line], publicPem: s.pem, from: day, to: day });
+  expect(JSON.stringify(r).split("unknown_fields:").length).toBe(2);
 });
 
 test("certificates and tester statements with a key twice are refused", async () => {
@@ -102,4 +130,18 @@ test("certificates and tester statements with a key twice are refused", async ()
   expect(loadStatements(dir).size).toBe(1);
   writeFileSync(join(dir, "a.json"), `{"kind":"x",${st.slice(1)}`);
   expect(loadStatements(dir).size).toBe(0);
+});
+
+test("a proof, a receipt to compare and a mandate signature with a key twice are refused", () => {
+  const s = sign(body());
+  expect(receiptFromText(s.line).id).toBe(String(body().id));
+  expect(() => receiptFromText(twice(s.line, "amount", '"1.00"'))).toThrow("has a key twice");
+  expect(verifyProof({ type: "stet-receipt-proof", v: 1, receipt: twice(s.line, "amount", '"1.00"'), path: [] } as never, s.pem).problems.join()).toContain("has a key twice");
+  const dir = mkdtempSync(join(tmpdir(), "stet-twice-"));
+  const m = join(dir, "mandate.json");
+  writeFileSync(m, text("mandate-sig/mandate.json"));
+  const sig = text("mandate-sig/mandate.json.sig.json");
+  const status = (t: string) => (writeFileSync(`${m}.sig.json`, t), mandateSigStatus(dir, m, text("mandate-sig/person.pub.pem")));
+  expect(status(sig).status).toBe("signed");
+  expect(status(twice(sig, "signed_by", '"person:bob@evil.example"'))).toMatchObject({ status: "bad", why: expect.stringContaining("has a key twice") });
 });

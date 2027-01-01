@@ -3,6 +3,7 @@
 // `stet fetch` reads another domain's file and checks signature, content hashes and validity today.
 import { existsSync, readFileSync } from "node:fs";
 import { stetDir } from "./config";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { join } from "node:path";
 import { publicKeyPem, sha, signCanonical, verifyCanonical, writeReceipt } from "./receipts";
 import { conflictedPaths } from "./check";
@@ -299,9 +300,9 @@ export async function fetchFactsDoc(target: string, depth = 0, safety: FetchSafe
   }
   if (!safety.anyPath && !speaksForHost(url)) throw new Error(`${shownUrl(url)}: ${ONLY_WELL_KNOWN}`);
   try {
-    return { url, doc: JSON.parse(text) as FactsDoc, sha256: sha(text) };
-  } catch {
-    throw new Error(`${shownUrl(url)}: not JSON`);
+    return { url, doc: parseSigned(text) as FactsDoc, sha256: sha(text) };
+  } catch (e) {
+    throw new Error(`${shownUrl(url)}: ${e instanceof AmbiguousJson ? e.message : "not JSON"}`);
   }
 }
 

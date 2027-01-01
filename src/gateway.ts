@@ -12,6 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { mandateSigProblem } from "./mandatesig";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { parseToolMap, type ToolMapEntry } from "./mandate";
 import { askAgain, asksOverAmount, sumKeys, ApprovalNotCounted, RequestNotKept, ReservationKept, approvalNonces, checkApprovalIssues, CLAIMED_PERSON, countsToday, MAX_REJECTED, DaySums, decide, loadMandateBytes, mayAsk, recordAction, reserveNonce, reserveSpend, todaySpend, withNote, type Decision, type MandateDoc, type Outcome, type StopReason } from "./act";
 import { AGENT_ID_RE } from "./agentcert";
@@ -629,8 +630,9 @@ export class Gateway {
       try {
         if (!statSync(path).isFile() || statSync(path).size > MAX_APPROVAL_BYTES) continue;
         bytes = readFileSync(path);
-        doc = JSON.parse(bytes.toString("utf8"));
-      } catch {
+        doc = parseSigned(bytes.toString("utf8"));
+      } catch (e) {
+        if (e instanceof AmbiguousJson) problems.push(`${f}: ${e.message}`);
         continue;
       }
       const d = doc as { agent?: unknown; action?: unknown };

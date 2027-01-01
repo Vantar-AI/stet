@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, whole, type Shown } from "./show";
+import { parseSigned } from "./strict-json";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, attestRisk, factText, sign, StetError, wasHighRisk, type AttestResult } from "./attest";
@@ -94,7 +95,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
-                               [--strict]: warnings (receipts_failed, receipt_lock_held, witness) exit 1 too
+                               [--strict]: warnings (receipts_failed, receipt_lock_held, unknown_fields, witness) exit 1 too
                                [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
@@ -2406,7 +2407,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         let request: unknown;
         if (reqFile !== undefined) {
           try {
-            request = JSON.parse(readFileSync(resolve(reqFile), "utf8"));
+            request = parseSigned(readFileSync(resolve(reqFile), "utf8"));
           } catch {
             request = null; // unreadable: the check denies it as not valid
           }
@@ -2433,7 +2434,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         const args = callArgs;
         let doc: unknown;
         try {
-          doc = JSON.parse(readFileSync(resolve(approvalFile), "utf8"));
+          doc = parseSigned(readFileSync(resolve(approvalFile), "utf8"));
         } catch (e) {
           fail("BAD_ARGS", `--approval: cannot read ${approvalFile}: ${(e as Error).message}`, flags);
         }
@@ -2629,7 +2630,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       let approval: unknown;
       if (approvalFile) {
         try {
-          approval = JSON.parse(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
+          approval = parseSigned(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
         } catch {
           approval = null; // the call ran: still write its receipt; the approval does not count (exit 1)
         }
@@ -2638,7 +2639,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       let forRequest: unknown;
       if (forRequestFile !== undefined) {
         try {
-          forRequest = JSON.parse(readFileSync(forRequestFile === "-" ? 0 : resolve(forRequestFile), "utf8"));
+          forRequest = parseSigned(readFileSync(forRequestFile === "-" ? 0 : resolve(forRequestFile), "utf8"));
         } catch {
           forRequest = null; // the call ran: still write its receipt; the request is not kept (exit 1)
         }

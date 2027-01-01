@@ -4,6 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CborValue } from "./cbor";
+import { parseSigned } from "./strict-json";
 import { coseAlgFor, CWT, H, parseSign1, signSign1, verifySign1 } from "./cose";
 import { stetDir } from "./config";
 import { keyFingerprint, publicKeyAlg, publicPemOf, verifyWith, type SigningKey } from "./keys";
@@ -150,7 +151,7 @@ export function verifyStatements(items: { name: string; bytes: Uint8Array }[], p
     let r: Receipt;
     try {
       line = new TextDecoder("utf-8", { fatal: true }).decode(s.payload);
-      r = JSON.parse(line) as Receipt;
+      r = parseSigned(line) as Receipt;
       const { sig, ...body } = r;
       if (!verifyWith(publicPem, body, sig, { allowP256: true })) throw new Error("receipt signature does not verify with this key");
     } catch (e) {

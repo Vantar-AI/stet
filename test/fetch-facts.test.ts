@@ -58,6 +58,16 @@ const line = () => JSON.stringify(readReceipts(me).at(-1)!.receipt);
 const state = (n: string) => join(tmp, "state", n);
 const at = (ms: number) => new Date(Date.now() + ms).toISOString();
 
+test("0.31.1: a document with a false value before the signed one is not read", async () => {
+  const good = JSON.stringify(seal({}));
+  pages[WK] = () => new Response(good, { headers: { "content-type": "application/json" } });
+  expect((await get()).ok).toBe(true);
+  const bad = good.replace('"content":', '"content":"USD 1","content":');
+  expect(bad).not.toBe(good);
+  pages[WK] = () => new Response(bad, { headers: { "content-type": "application/json" } });
+  await expect(get()).rejects.toThrow("has a key twice");
+});
+
 test("F128: a document with too many facts, or with things that are no facts, makes a short answer and a short receipt", async () => {
   const fact = buildFactsDoc(pub, host).doc.facts[0]!;
   const bodies: [string, string][] = [

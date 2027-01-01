@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { AGENT_ID_RE, agentKeys, compromisedKeys, LEVEL_LABEL, renewChain, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { CERT_ROLES, futureLines, headFileProblem, keyRevoked, logHeadOf, logKeyStops, logHeadProblem, loadIssuer, loadRevocations, readLogLines, revokeLineCounts, SERIAL_RE, trustedKey, verifyLog, verifyRevocations, type IssuerDoc, type KeyStops, type LogEntry, type LogHead, type RevocationEntry, type RevocationList } from "./issuer";
 import { verifySealed } from "./keys";
-import { hasKeyTwice } from "./strict-json";
+import { ambiguous } from "./strict-json";
 import { NotRead, readText } from "./net";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY } from "./trust";
@@ -352,7 +352,8 @@ export function parseJson<T>(text: string, name: string): T {
     throw new Error(`${name} is not JSON`);
   }
   // Since 0.31.1. The signature covers the last of two values: another reader could show the first one.
-  if (hasKeyTwice(text, v)) throw new Error(`${name} has a key twice: readers can see different values in it`);
+  const why = ambiguous(text, v);
+  if (why !== undefined) throw new Error(`${name} ${why}`);
   return v;
 }
 
@@ -420,9 +421,9 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   const parse = <T>(text: string | undefined, name: string): T | undefined => {
     if (text === undefined) return undefined;
     try {
-      return JSON.parse(text) as T;
-    } catch {
-      problems.push(`${name} is not valid JSON`);
+      return parseJson<T>(text, name);
+    } catch (e) {
+      problems.push((e as Error).message);
       return undefined;
     }
   };
