@@ -270,7 +270,7 @@ export function historyFacts(h: History, m: Pick<MandateDoc, "limits" | "history
   const first = firstTimeRule(m.history, a.action);
   const rates = rateRules(m.history, a.action);
   // Without trust the call is denied. The empty sums only keep decide from a wrong reason (arguments that are missing).
-  const none = { spent, sums: sumBy && Object.fromEntries(sumBy.filter((n) => ownKey(a.sum_keys, n) !== undefined).map((n) => [n, "0"])), once: onceBy && ownKey(a.sum_keys, onceName(onceBy)) !== undefined ? {} : undefined, known: first && knownPayee([], first, a, { counts: () => false }) !== undefined ? true : undefined, calls: Object.fromEntries(rates.map((r) => [r.per_minutes, 0])) };
+  const none = { spent, sums: sumBy && Object.fromEntries(sumBy.filter((n) => ownKey(a.sum_keys, n) !== undefined).map((n) => [n, "0"])), once: onceBy && ownKey(a.sum_keys, onceName(onceBy)) !== undefined ? {} : undefined, known: first && knownPayee([], first, a, { counts: () => false, at: { began: h.now, now: h.now } }) !== undefined ? true : undefined, calls: Object.fromEntries(rates.map((r) => [r.per_minutes, 0])) };
   if (h.broken) return none;
   const needs = historyNeeds(m, a);
   if (!needs.open) return { spent };
@@ -279,12 +279,13 @@ export function historyFacts(h: History, m: Pick<MandateDoc, "limits" | "history
   // A caller that forgets to load them must not get a sum that is too low.
   if (!h.open || (needs.ended && !h.ended)) return { ...none, unread: "the calls with no receipt were not read" };
   if (h.open.problem !== undefined) return { ...none, unread: h.open.problem };
-  const past: Pick<Facts, "known" | "calls"> = { known: first && knownPayee(h.receipts, first, a, { counts: h.approved ?? (() => false), requester }) };
+  // A call is in its window, or an approval is old, at the time when the call began: so the log shows the same later. A start
+  // that is later than the clock does not count.
+  const began = Math.min(h.now, Date.parse(a.started_at ?? "") || h.now);
+  const past: Pick<Facts, "known" | "calls"> = { known: first && knownPayee(h.receipts, first, a, { counts: h.approved ?? (() => false), requester, at: { began, now: h.now } }) };
   if (rates.length) {
     const held = h.ended!;
     if (held.problem !== undefined) return { ...none, unread: held.problem };
-    // The window ends when the call began, so that the log shows the same later. A start that is later than the clock does not count.
-    const began = Math.min(h.now, Date.parse(a.started_at ?? "") || h.now);
     if (held.odd && held.odd.written > began - Math.max(...rates.map((r) => r.per_minutes)) * 60_000) return { ...none, unread: held.odd.why };
     past.calls = Object.fromEntries(rates.map((r) => [r.per_minutes, Math.max(callsInWindow(h.receipts, held.open, r, began, requester), own?.wentSince(r.action, requester, began - r.per_minutes * 60_000) ?? 0)]));
   }

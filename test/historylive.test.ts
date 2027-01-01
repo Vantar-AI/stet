@@ -1,7 +1,7 @@
 // The history rules on real folders (0.32): the decision, the reservation under the lock, the receipt, and the check of the log later.
 import { keepEnv } from "./helpers/env";
 keepEnv();
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +28,10 @@ beforeEach(() => {
   mkdirSync(join(root, ".stet"), { recursive: true });
   ensureKeys(root);
 });
-afterEach(() => rmSync(join(root, ".."), { recursive: true, force: true }));
+afterEach(() => {
+  setSystemTime();
+  rmSync(join(root, ".."), { recursive: true, force: true });
+});
 
 const file = (history: unknown, more: object = {}) => {
   const f = join(root, "mandate.json");
@@ -68,6 +71,26 @@ test("the first payment to a payee waits for a person, each other one does not, 
   expect(call(f, { action: "send_email" })).toBe("allow"); // the rule is for payout only
   expect(later(f)).toEqual([]);
   expect(readFileSync(join(root, ".stet", "receipts", readdirSync(join(root, ".stet", "receipts"))[0]!), "utf8")).not.toMatch(/3704 ?0044/);
+});
+
+test("approval_days: an old approval does not count, a payment without a person does not make it longer, and the later check agrees", () => {
+  const T = Date.parse("2027-03-01T10:00:00Z");
+  const on = (day: number, minutes = 0) => setSystemTime(T + day * 86_400_000 + minutes * 60_000);
+  const f = file([{ ...FIRST[0], approval_days: 30 }]);
+  on(0);
+  expect(call(f, money(A), { approve: true })).toBe("ask");
+  on(29);
+  expect(call(f, money(A))).toBe("allow");
+  on(30, 1);
+  const d = checkAction(root, { ...money(A), args_sha256: sha("x") }, f);
+  expect([d.decision, d.rule, d.why]).toEqual(["ask", "first_payment", expect.stringContaining("older than 30 days")]);
+  expect(call(f, money(A), { approve: true })).toBe("ask");
+  on(60);
+  expect(call(f, money(A))).toBe("allow");
+  expect(later(f)).toEqual([]);
+  // The same log under a shorter time: the payments on day 29 and 60 had no fresh approval.
+  const short = actProblemsAll(mandateFileSummary(readFileSync(file([{ ...FIRST[0], approval_days: 28 }]))), log());
+  expect(short.map((p) => [p.problem, p.detail])).toEqual([["unapproved", expect.stringContaining("more than 28 days before")], ["unapproved", expect.stringContaining("more than 28 days before")]]);
 });
 
 test("a payee on a signed list was approved already; a list for one of two names is not enough", () => {
@@ -141,8 +164,8 @@ test("a link may only tighten the rules, and the schema knows them", () => {
   const base = { actions: ["payout"] };
   const rate = (max_calls: number, more = {}) => ({ action: "payout", max_calls, per_minutes: 60, ...more });
   const sub = (child: unknown[] | undefined, parent: unknown[]) => grantSubset({ ...base, ...(child ? { history: child } : {}) }, { ...base, history: parent });
-  expect([sub(FIRST, FIRST), sub([rate(5)], [rate(5)]), sub([rate(4)], [rate(5)]), sub([...FIRST, rate(5)], [rate(5, { on_over: "ask" })]), sub([{ action: "payout", first_time_by: ["iban", "name"] }], FIRST)].map((r) => r.result === "ok" && r.narrowed)).toEqual([false, false, true, true, true]);
-  for (const [c, p] of [[undefined, FIRST], [[rate(5)], FIRST], [[{ action: "payout", first_time_by: ["name"] }], FIRST], [undefined, [rate(5)]], [[rate(6)], [rate(5)]], [[rate(5, { per_minutes: 59 })], [rate(5)]], [[rate(5, { on_over: "ask" })], [rate(5)]]] as const) expect([c, sub(c as unknown[] | undefined, p as unknown[]).result]).toEqual([c, "widened"]);
+  expect([sub(FIRST, FIRST), sub([rate(5)], [rate(5)]), sub([rate(4)], [rate(5)]), sub([...FIRST, rate(5)], [rate(5, { on_over: "ask" })]), sub([{ action: "payout", first_time_by: ["iban", "name"] }], FIRST), sub([{ ...FIRST[0], approval_days: 30 }], FIRST), sub([{ ...FIRST[0], approval_days: 30 }], [{ ...FIRST[0], approval_days: 30 }])].map((r) => r.result === "ok" && r.narrowed)).toEqual([false, false, true, true, true, true, false]);
+  for (const [c, p] of [[undefined, FIRST], [[rate(5)], FIRST], [[{ action: "payout", first_time_by: ["name"] }], FIRST], [FIRST, [{ ...FIRST[0], approval_days: 30 }]], [[{ ...FIRST[0], approval_days: 31 }], [{ ...FIRST[0], approval_days: 30 }]], [undefined, [rate(5)]], [[rate(6)], [rate(5)]], [[rate(5, { per_minutes: 59 })], [rate(5)]], [[rate(5, { on_over: "ask" })], [rate(5)]]] as const) expect([c, sub(c as unknown[] | undefined, p as unknown[]).result]).toEqual([c, "widened"]);
   // A list of payees takes the question away: only when the parent has the same list.
   const list = (l: string) => ({ arg_rules: { payout: { iban: { payee_list: l } } } });
   const g = (c: object, p: object) => grantSubset({ ...base, history: FIRST, ...c }, { ...base, history: FIRST, ...p }).result;
@@ -176,7 +199,7 @@ test("mandate new writes both rules, and says when nobody can approve", () => {
   const money = ["--amount-actions", "payout", "--max-per-action", "500.00", "--max-per-day", "900.00", "--currency", "EUR"];
   expect(run("a.json", ...money, "--first-time-by", "iban", "--max-calls", "20/60").warnings!.join()).toContain("first_time_by");
   expect(loadMandateBytes(join(root, "a.json")).doc.history).toEqual([{ action: "payout", first_time_by: ["iban"] }, { action: "payout", max_calls: 20, per_minutes: 60 }, { action: "search", max_calls: 20, per_minutes: 60 }]);
-  for (const bad of [["--first-time-by", "iban"], ["--max-calls", "20"], ["--max-calls", "0/60"], ["--max-calls", "5/1441"]]) expect([bad, run("b.json", ...bad).ok === true]).toEqual([bad, false]);
+  for (const bad of [["--first-time-by", "iban"], ["--max-calls", "20"], ["--max-calls", "0/60"], ["--max-calls", "5/1441"], ["--approval-days", "30"], [...money, "--first-time-by", "iban", "--approval-days", "0"], [...money, "--first-time-by", "iban", "--approval-days", "4000"]]) expect([bad, run("b.json", ...bad).ok === true]).toEqual([bad, false]);
 });
 
 test("the later check counts the rules of a requester, when its certificate is there", () => {

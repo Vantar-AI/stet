@@ -406,6 +406,7 @@ function subsetInner(c: NormGrant, p: NormGrant): Refusal | undefined {
     const pf = firstTimeRule(p.history, a);
     const cf = firstTimeRule(c.history, a);
     for (const name of pf?.first_time_by ?? []) if (!cf?.first_time_by.includes(name)) return widened(`history[${a}].first_time_by`, `the parent asks a person at the first ${a} with a new ${JSON.stringify(name)}, the child does not`);
+    if (pf?.approval_days !== undefined && !(cf?.approval_days !== undefined && cf.approval_days <= pf.approval_days)) return widened(`history[${a}].approval_days`, `the parent asks a person again after ${pf.approval_days} days, the child ${cf?.approval_days === undefined ? "never" : `after ${cf.approval_days}`}`);
     // Payees on a signed list do not ask. The child may have such a list only where the parent has the same one.
     const lists = (g: NormGrant, names: string[]) => names.every((n) => g.rules.get(a)?.get(n)?.payee_list !== undefined);
     if (pf && cf && lists(c, cf.first_time_by) && !lists(p, pf.first_time_by)) return widened(`history[${a}].first_time_by`, `the child has a payee list for ${cf.first_time_by.join(" and ")}, so a new payee on it asks nobody; the parent asks a person`);
