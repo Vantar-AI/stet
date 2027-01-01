@@ -28,7 +28,7 @@ const PART_KEYS = ["summary", "uri", "sha256", "format", "signed_by", "signature
 const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
 
 /** YYYY-MM-DD that is a day of the calendar (2027-02-31 is not). */
-const isRealDate = (v: string): boolean => {
+export const isRealDate = (v: string): boolean => {
   if (!DATE_RE.test(v)) return false;
   const t = Date.parse(`${v}T00:00:00Z`);
   return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === v;

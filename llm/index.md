@@ -53,6 +53,9 @@ An LLM must not run these for the person, also when it has the key or the shell.
 | `stet person lock` | a password for a key of a person |
 | `stet pin` | the list of signers and the risk rules are right |
 | `stet mandate sign` | what the agent may do |
+| `stet payee add` | who may be paid. You may only block a payee: `stet payee block` |
+| `stet payee remove` | a payee, or a block, goes off the list |
+| `stet payee sign` | the list and its blocks are right |
 | `stet answers sign` | an answer about the agent is true |
 | `stet page publish` | what a public page shows about the agent |
 | `stet page withdraw` | the page goes off |

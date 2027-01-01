@@ -79,7 +79,7 @@ A call that failed or was cut off after it was free to run is `unknown`: the mon
 - It runs inside your agent. Code of the agent itself can go around it. If the agent must not have the key of the payment service at all, put `stet gateway` in front of that service instead.
 - Tested with eve 1.28. Stet gives eve an object with a check of the call and a check of the person who approves. eve documents that form for one tool, and 1.28 also runs it for the whole agent. After an update of eve, try a call that your mandate forbids before you go live.
 - Tools that the model provider runs, such as its own web search, do not go through eve's approval. Stet does not see them.
-- Signed approvals (`approvers` in the mandate), `on_behalf` and `certified_agent` need `stet gateway`. The extension refuses such a mandate at the start.
+- Signed approvals (`approvers` in the mandate), `on_behalf`, `certified_agent` and `payee_list` need `stet gateway`. The extension refuses such a mandate at the start.
 - Who can write to your database can also take receipts away, and a new copy of the agent cannot always see that. Export the log from time to time and keep it somewhere else.
 - After you restore the database from a backup, restart all copies of the agent.
 - The database has the tool, the action, the amount, the time, the approver and a SHA-256 of the arguments, in clear text. The arguments themselves are not there, but somebody can guess short ones from the hash.

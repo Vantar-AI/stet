@@ -199,6 +199,7 @@ test("what version 1 does not do is refused at the start", () => {
   expect(() => mandate({ approvers: [{ id: "person:a@b.co", key: "x" }] })).toThrow();
   expect(() => mandate({ limit: [] })).toThrow();
   expect(() => mandate({ arg_rules: { read_order: { seller: { certified_agent: "verified" } } } })).toThrow("certified_agent");
+  expect(() => mandate({ arg_rules: { read_order: { iban: { payee_list: "suppliers" } } } })).toThrow("payee_list");
 });
 
 test("a call that never told its end gets a receipt after a day, and old marks go", () => {

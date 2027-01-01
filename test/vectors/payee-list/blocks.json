@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "type": "stet-payee-blocks",
+  "name": "suppliers",
+  "blocks": [
+    {
+      "value": "FR1420041010050500013M02606",
+      "at": "2027-01-05T10:00:00.000Z"
+    }
+  ]
+}

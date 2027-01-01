@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "type": "stet-payee-list-sig",
+  "list_sha256": "eda803beeef4a70c35fd9de53cccf29f2f10ff203eb150c03bd0f8dd054ce167",
+  "signed_by": "person:anna@example.com",
+  "signed_at": "2027-01-04T09:00:00Z",
+  "key_sha256": "4324c783efc0f1d88072eec381e04bfa975404b1e938161703ca1c124041be79",
+  "sig": "LwSRIzoFo+8T0anewb9RZaUSMuHZRjC9/jiu6/dp5z3px5CUwZeqE8J43r6WBuQfQ10rIR0vciX8D+cE3I7MDQ=="
+}

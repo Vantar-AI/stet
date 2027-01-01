@@ -83,6 +83,16 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
+  payee show [--list suppliers]   (0.32) Who may be paid (.stet/lists), and whether the list counts now. A rule of the mandate names
+                               the list: "arg_rules": { "payout": { "iban": { "payee_list": "suppliers", "on_fail": "ask" } } }
+  payee add "<payee>" | --from <file> --list suppliers --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>
+             [--until YYYY-MM-DD] [--note "..."] [--expires YYYY-MM-DD]   (0.32) A person signs the list with this payee (a file has one
+                               payee on each line). The first list needs --expires: the day when somebody must look at it again
+  payee remove "<payee>" | --from <file> --list suppliers --by .. --key ..   (0.32) Take a payee, or a block, off the list
+  payee sign --list suppliers --by .. --key .. [--expires YYYY-MM-DD]   (0.32) Sign the blocks into the list, or give it a new end
+             [--accept-unsigned]   add, remove, sign: use the list as it is in the folder, and you looked at every entry. Without it,
+                               a signature starts from the last signed list that this computer kept
+  payee block "<payee>" | --from <file> --list suppliers [--note "..."]   (0.32) Stop each payment to this payee now. Needs no signature
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
   person replace person:<email> --pub <new public.pem> [--confirm <code>]   (0.25) A new key for the same person. The facts that they signed stay valid
@@ -550,6 +560,80 @@ async function personSigner(flags: Flags, by: string, listed: string[] | undefin
   if (pub === undefined) fail("BAD_ARGS", listed === undefined ? "--sign-cmd needs --pub <the person's public.pem>: which key the command signs with" : listed.length ? `more than one key is listed for ${by}: say which one with --pub <public.pem>` : `no key is listed for ${by}`, flags);
   const { commandSigner } = await import("./signcmd");
   return commandSigner(cmd!, pub!, { person: true });
+}
+
+/** Payee lists (since 0.32, payeelist.ts). A person signs each list; only a block needs no signature, because it can only stop a payment. */
+async function payeeCommand(root: string, pos: string[], flags: Flags) {
+  const P = await import("./payeelist");
+  const sub = pos[0];
+  const usage = 'usage: stet payee show | add "<payee>" | remove "<payee>" | sign | block "<payee>"  --list <name>';
+  if (!["show", "add", "remove", "sign", "block"].includes(sub ?? "")) fail("BAD_ARGS", usage, flags);
+  for (const k of ["list", "from", "until", "note", "expires", "by", "key", "sign-cmd", "pub"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  const of: Record<string, string[]> = { from: ["add", "remove", "block"], until: ["add"], note: ["add", "block"], expires: ["add", "remove", "sign"], "accept-unsigned": ["add", "remove", "sign"] };
+  for (const [k, subs] of Object.entries(of)) if (flags[k] !== undefined && !subs.includes(sub!)) fail("BAD_ARGS", `--${k} is only for these: ${subs.join(", ")}`, flags);
+  const given = str(flags, "list");
+  if (sub === "show") {
+    if (pos.length > 1) fail("BAD_ARGS", usage, flags);
+    const names = given ? [given] : P.payeeListNames(root);
+    // An agent that asks gets no notes: they are words of people about a payee.
+    const agent = process.env.STET_AGENT?.trim().startsWith("agent:") === true;
+    const on = today();
+    const lists = names.map((name) => {
+      const use = P.loadPayeeList(root, name);
+      let files: ReturnType<typeof P.readPayeeFiles> | undefined;
+      let why: string | undefined;
+      try {
+        files = P.readPayeeFiles(root, name);
+      } catch (e) {
+        if (!agent) why = (e as Error).message; // it can have a piece of the file, and so a note
+      }
+      const plain = <T extends { note?: string }>(x: T): T => (agent && x.note !== undefined ? { ...x, note: undefined } : x);
+      return { list: name, ok: !("problem" in use), ...("problem" in use ? { problem: why ?? use.problem } : { sha256: use.sha256 }), number: files?.list?.seq, expires: files?.list?.expires, entries: (files?.list?.entries ?? []).map((e) => ({ ...plain(e), ...(e.until !== undefined && e.until < on ? { over: true } : {}) })), blocks_without_signature: (files?.blocks ?? []).map(plain), ...(files?.lost.length ? { taken_out_of_the_file: files.lost.length } : {}), ...(files?.signed ? { last_signed: files.newest!.seq } : {}) };
+    });
+    if (lists.some((l) => !l.ok)) process.exitCode = 1;
+    return out({ lists }, () => (lists.length ? lists.flatMap((l) => [
+      l.ok ? say`✓ ${l.list}: signed, number ${l.number}, ends on ${l.expires}` : say`✗ ${"problem" in l ? l.problem : ""}`,
+      ...l.entries.map((e) => say`    ${e.state === "allow" ? (e.over ? "over   " : "allow  ") : e.over ? "over   " : "BLOCKED"}  ${e.value}${e.until ? say`  until ${e.until}` : ""}${e.note ? say`  (${e.note})` : ""}`),
+      ...l.blocks_without_signature.map((b) => say`    BLOCKED  ${b.value}  since ${b.at}, not in the signed list yet${b.note ? say`  (${b.note})` : ""}`),
+      ...("taken_out_of_the_file" in l ? [say`    Somebody took ${l.taken_out_of_the_file} of these blocks out of the file. They still count on this computer`] : []),
+      ...("last_signed" in l ? [say`    This computer kept the last signed list, number ${l.last_signed}. The next signature starts from it: stet payee sign. To use the entries above instead: --accept-unsigned`] : []),
+    ]) : [say`No payee list in ${P.listsDir(root)}. A person makes the first one: stet payee add "<payee>" --list suppliers --expires <day> --by person:<email> --key <private.pem>`]), flags);
+  }
+  const name = given ?? fail("BAD_ARGS", "--list <name> is required, for example --list suppliers", flags);
+  if (!P.LIST_NAME.test(name!)) fail("BAD_ARGS", "the name of a payee list is small letters, digits, - and _ (at most 64)", flags);
+  // DE89 3704 0044 without quotes is three words: a block of the three would not stop the payee.
+  if (pos.length > 2) fail("BAD_ARGS", "give one payee, with quotes around it when it has spaces. For more than one: --from <file>, one payee on each line", flags);
+  const from = str(flags, "from");
+  const one = pos[1];
+  if (sub === "sign" ? one !== undefined : (one === undefined) === (from === undefined)) fail("BAD_ARGS", sub === "sign" ? "stet payee sign takes no payee: use stet payee add" : 'give one payee ("<payee>") or --from <file>, not both', flags);
+  const values = from !== undefined ? readFileSync(resolve(from), "utf8").replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean) : one !== undefined ? [one.trim()] : [];
+  if (sub !== "sign" && !values.length) fail("BAD_ARGS", "there is no payee in it", flags);
+  const note = str(flags, "note");
+  if (sub === "block") {
+    const r = P.blockPayees(root, name!, values, note);
+    return out({ ok: true, file: r.file, blocked: r.blocked, already: r.already }, () => [say`Blocked now: ${r.blocked + r.already} of ${values.length}${r.already ? say` (${r.already} before)` : ""}. No rule with the list ${name} lets a payment to ${values.length === 1 ? "this payee" : "these payees"} pass.`, say`  A person takes a block off with stet payee remove.`], flags);
+  }
+  personOnly(sub === "add" ? "stet payee add" : sub === "remove" ? "stet payee remove" : "stet payee sign", flags, "");
+  const by = str(flags, "by") ?? fail("BAD_ARGS", "--by person:<email> is required", flags);
+  const until = str(flags, "until");
+  const plan = P.planPayeeList(root, name!, {
+    add: sub === "add" ? values.map((value) => ({ value, state: "allow" as const, ...(until !== undefined ? { until } : {}), ...(note !== undefined ? { note } : {}) })) : [],
+    remove: sub === "remove" ? values : [],
+    expires: str(flags, "expires"),
+    folder: flags["accept-unsigned"] === true,
+  });
+  if (sub === "remove" && plan.missing.length) fail("NOT_FOUND", `not in the list ${name}: ${plan.missing.join(", ")}${plan.restored ? ". The list in the folder is not the last signed one, and a signature starts from the last signed one: stet payee sign brings it back" : ""}`, flags);
+  if (plan.unsigned !== undefined && flags["accept-unsigned"] !== true) fail("LIST_UNSIGNED", `the list ${name} does not count as it is: ${plan.unsigned}. Anybody who can write this folder can have put a payee in it. Look at every entry (${command(`stet payee show --list ${shellWord(name!, "name")}`).exact()}), then run the command again with --accept-unsigned. Nothing was signed`, flags);
+  const some = (xs: string[]) => (xs.length ? xs.join(" | ") : undefined);
+  willSign(say`this payee list as ${by}`, JSON.stringify(plan.list, null, 2), { "may be paid now": some(plan.added), "not in the list any more": some(plan.removed), "NOT BLOCKED ANY MORE": some(plan.unblocked), "blocked, now with your signature": some(plan.blocked), ends: plan.list.expires, number: plan.list.seq }, [
+    ...(plan.unsigned ? [`the list that was there did not count: ${plan.unsigned}. You sign each entry above`] : []),
+    ...(plan.restored ? [`the list in the folder is not the one that a person signed last: ${plan.restored}. This one starts from the last signed list, which this computer kept. Ask who changed the files. To use the list in the folder instead: --accept-unsigned`] : []),
+    ...(plan.theirs.length ? [`only the list in the folder blocks these, and now this list does too: ${plan.theirs.join(" | ")}`] : []),
+    ...(plan.lost.length ? [`somebody took these blocks out of the file, ask who it was: ${plan.lost.join(" | ")}`] : []),
+  ]);
+  const key = loadPeople(root)?.get(by!.toLowerCase());
+  const r = P.signPayeeList(root, plan, by!, (await personSigner(flags, by!, key === undefined ? [] : [key], "--key <private.pem> (or - for stdin), or --sign-cmd <command>, is required: a person signs each payee list"))!);
+  return out({ ok: true, file: r.file, list_sha256: r.sha256, number: plan.list.seq, expires: plan.list.expires, added: plan.added.length, removed: plan.removed.length, unblocked: plan.unblocked.length, ...(plan.restored ? { restored: plan.restored } : {}) }, () => say`Signed the payee list ${name}, number ${plan.list.seq}: ${plan.list.entries.filter((e) => e.state === "allow").length} may be paid, ${plan.list.entries.filter((e) => e.state === "block").length} blocked. It ends on ${plan.list.expires}`, flags);
 }
 
 /** The mandates that Stet knows here and that name this person: they are files of their own, and a certificate has their hash. */
@@ -1405,6 +1489,8 @@ async function main() {
         process.exitCode = st.status === "signed" ? 0 : 1;
         return;
       }
+      case "payee":
+        return await payeeCommand(root, pos, flags);
       case "person": {
         const sub = pos[0];
         if (sub === "keygen" || sub === "lock") {

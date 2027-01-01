@@ -60,6 +60,7 @@ A receipt for one tool call of the agent, for example from a framework hook afte
 | `checked_by` | no | (0.13) `"gateway"`: the check ran in `stet gateway`, outside the agent, and the receipt is signed with the certificate's `agent.gateway_key` ([GATEWAY.md](GATEWAY.md)). Any other value is `bad_act`. Exception (0.24): a receipt with `drill` is written by `stet agent drill` with the gateway key in its own process; no gateway process checked it. |
 | `args_checked` | no | (0.15) The names of the mandate's argument rules for this action that passed, sorted. Only when the mandate has `arg_rules` for the action. See [Argument rules](#argument-rules-since-015). |
 | `args_rules_sha256` | with `args_checked` | (0.15) sha256 of the canonical JSON of `arg_rules[<action>]` as written in the mandate. |
+| `payee_lists` | no | (0.32) With `args_checked`: for each payee list that the rules of the action name, its name and the SHA-256 of the signed file that the decision used ([Payee lists](#payee-lists-since-032)). |
 | `sum_keys` | no | (0.28) For each argument that `approval_sum_by` names for this action: `hmac-sha256:<64 hex>` of its value. For `once_by` one more, with all names as a JSON list as its name. See [Sums for approvals](#sums-for-approvals-since-028) and [Pay once](#pay-once-since-028). |
 | `on_behalf_of` | no | (0.15) The agent the call was made for, `agent:<domain>/<name>`, not the agent itself. Without `on_behalf_request` it is the caller's claim. See [On behalf of another agent](#on-behalf-of-another-agent-since-015). |
 | `on_behalf_request` | no | (0.15) The requester's signed request for this call, the full `stet-on-behalf-request` object. Only with `on_behalf_of`. |
@@ -241,6 +242,7 @@ A rule is an object with one or more of these (all must pass), plus options:
 | `one_of: [..]` | It equals an entry exactly. |
 | `max_length: n` | It has at most `n` Unicode code points (not bytes, not UTF-16 units: an emoji counts 1). |
 | `certified_agent: "verified"` or `"audited"` | (since 0.30) It is the id of an agent (`agent:<domain>/<name>`) with a good certificate of this level or higher at the time of the call. See [Only certified agents](#only-certified-agents-since-030). |
+| `payee_list: "suppliers"` | (since 0.32) It is a payee that a signed list in the folder allows now. See [Payee lists](#payee-lists-since-032). |
 | `any: true` | Always (the argument is allowed, its value is free). Cannot be combined with other rules. |
 
 | Option | Meaning |
@@ -296,6 +298,55 @@ What it does not do:
 - The receipt says that the rule passed (`args_checked`), not which certificate was seen. `stet act record` checks again after the call: when the certificate was revoked while the tool ran, or the registry does not answer in 3 seconds, the receipt does not name the rule, and verify reports `args_unchecked` (not for an `ask` that a person approved, when the rule has `"on_fail": "ask"`). `stet gateway` checks once, before the call.
 - Minimum version: 0.30 on both sides. Older versions refuse the mandate, and refuse a certificate with this rule (`bad_format`).
 
+### Payee lists (since 0.32)
+
+`one_of` can name the accounts that an agent may pay. But it is in the mandate: each new supplier needs a new mandate, a new signature and a new certificate. With `payee_list` the mandate names a list, and the list is a file of its own:
+
+```json
+"arg_rules": {
+  "payout": {
+    "iban": { "payee_list": "suppliers", "on_fail": "ask" },
+    "reference": { "any": true }
+  }
+}
+```
+
+| File in `.stet/lists/` | What it is |
+|---|---|
+| `suppliers.json` | The list: `{ "v": 1, "type": "stet-payee-list", "name": "suppliers", "seq": 3, "expires": "2027-06-30", "entries": [ { "value": "DE89 3704 0044 0532 0130 00", "state": "allow" } ] }`. An entry has `value`, `state` (`allow` or `block`), and optional `until` (the last day it counts) and `note` ([schema](schema/payee-list.v1.schema.json)). |
+| `suppliers.json.sig.json` | The signature of a person from `.stet/people.yml` over the SHA-256 of the list. |
+| `suppliers.blocks.json` | Blocks without a signature (`stet payee block`). |
+
+| The payee | Decision | `rule` |
+|---|---|---|
+| is allowed in the list | the rule passes, the limits still count | |
+| is not in the list, or its `until` is over | `on_fail`: `deny`, or `ask` | `payee_not_listed` |
+| is blocked, in the list or without a signature | always `deny` | `payee_blocked` |
+| any payee, while the list does not count | always `deny` | `payee_list_invalid` |
+
+- **The list does not count** when it is missing, not signed, changed after the signature, signed by a person who is not in `.stet/people.yml`, over (`expires`), not readable, or older than the newest one that this computer saw (`seq`, kept in the state folder). It then allows nobody.
+- **A block works at once.** `stet payee block "<payee>" --list suppliers` needs no signature, because it can only stop a payment. An agent may do it too. Only a person takes a block off, with a signed list. Each user also keeps the blocks that they saw in their own state folder, so a block stays when somebody deletes the file. It ends with a list that a person signs after it.
+- **How values are compared.** An allow is strict: only spaces make no difference, and the letter case of an IBAN. A block is broad: spaces, dots, hyphens and letter case make no difference, as in `approval_sum_by`. So `janedoe@x.com` does not get the money for `jane.doe@x.com`, and a block of one stops both.
+- **Who signs.** `stet payee add`, `remove` and `sign` are for a person. They show the whole list and what changes, then sign. When the list in the folder is not the newest one that a person signed, an agent could have put a payee in it, or an old list back. Then the next signature starts from the newest signed list, which this computer kept, and the command says so. Only blocks come over from the folder. When you changed the file yourself, look at every entry and use `--accept-unsigned`: then the list in the folder counts.
+- **When the commands stop (`LIST_UNSIGNED`).** This computer has no copy of the newest signed list, or two people signed two different lists with the same number. The person looks at every entry and uses `--accept-unsigned`. The command then names what changes against the last signed list: who may be paid now, and who is not in the list any more.
+- **The receipt** has `payee_lists`: the name of each list that the rules of the action name, with the SHA-256 of the signed file that was used. It holds no payee. The gateway names the list that it decided with. `stet act record` checks again after the call and names the list as it is then: when a person took the payee off in between, verify reports `args_unchecked`. A receipt whose mandate names a list and that does not name it is `args_unchecked`.
+- **For others.** The certificate shows that there is a list, and its name. It does not show who is on it.
+- **Test vectors:** `test/vectors/payee-list`. `manifest.json` has the expected answer for each case.
+- While the list does not count, each call of the action is denied, also one that leaves out an `optional` argument. So is a call with more than 1,000 values for the argument, or with a value that is no text. An approval does not help.
+- An action with this rule cannot be used for a deal, and the eve extension refuses such a mandate.
+- In a call for another agent (mode `both`), a rule with a list in the requester's mandate never passes: this folder does not have that list. A delegated grant must name the same list, else the link is refused.
+
+What it does not do:
+- It does not know whether an account belongs to the supplier. When a supplier sends new bank details, a person must check them by another channel before the list is signed.
+- It compares one argument. A tool that takes the account from somewhere else is not covered.
+- The memory is in the state folder of each user: the newest signed list and the blocks. When the gateway runs as another user, a block reaches it only through the file, and somebody can delete that file before the next call. So sign a block soon: `stet payee sign`.
+- A moved folder starts with an empty memory, because the memory belongs to the path.
+- A block and a signature are compared by their times. When the clock of the person who signs is fast, a block that somebody made on another computer in those minutes can end. Keep the clocks right.
+- The memory has limits. Somebody who can write there can put an old list back. A computer that never saw the list takes an older signed one, or misses a block whose file was deleted.
+- The signature names the list, not the folder. A list that the same person signed in another folder, under the same name and with a higher number, counts here too. Give a test list another name.
+- Who may sign is in `.stet/people.yml`. Without a pin (`stet pin`), an agent that can write the folder can add a person of its own. Pin the folder first.
+- Minimum version: 0.32 on both sides. Older versions refuse the mandate, and refuse a certificate with this rule (`bad_format`).
+
 ## Why a call was stopped (since 0.31)
 
 `stet gateway` writes the reason into the receipt of each call that the mandate did not simply allow. Before 0.31 only the caller got it. The fields hold codes, never the text of `why`: that text can hold values of the call.
@@ -310,8 +361,8 @@ What it does not do:
 
 | `reason_code` | `reason_rule` |
 |---|---|
-| `mandate_deny` | `mandate_expired`, `action_not_allowed`, `bad_amount`, `bad_currency`, `no_amount`, `two_limits`, `other_currency`, `over_action_limit`, `over_daily_limit`, `no_arguments`, `argument_rule`, `bad_approval_amount`, `log_incomplete` (today's sum cannot be trusted), `log_not_writable`. When a call at the same moment took the rest of a limit: `over_daily_limit`, `over_approval_sum`, `paid_before` or `last_result_unknown` |
-| `approval_required` | `over_approval_amount`, `over_approval_sum`, `other_currency`, `argument_rule`, `paid_before` (`once_by`), `last_result_unknown` (the same call has no known result yet), `signed_only` |
+| `mandate_deny` | `mandate_expired`, `action_not_allowed`, `bad_amount`, `bad_currency`, `no_amount`, `two_limits`, `other_currency`, `over_action_limit`, `over_daily_limit`, `no_arguments`, `argument_rule`, `payee_blocked`, `payee_not_listed`, `payee_list_invalid` (0.32), `bad_approval_amount`, `log_incomplete` (today's sum cannot be trusted), `log_not_writable`. When a call at the same moment took the rest of a limit: `over_daily_limit`, `over_approval_sum`, `paid_before` or `last_result_unknown` |
+| `approval_required` | `over_approval_amount`, `over_approval_sum`, `other_currency`, `argument_rule`, `payee_not_listed` (0.32), `paid_before` (`once_by`), `last_result_unknown` (the same call has no known result yet), `signed_only` |
 | `cert_invalid` | The first of `cert.reasons`, such as `revoked`, `expired`, `status_unchecked` or `build_changed` |
 | `bad_arguments` | `unmapped_money` (a money name on a tool that is not in `tool_map`) |
 | `stopped` | `stop_unreadable` |

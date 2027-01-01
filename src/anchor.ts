@@ -287,6 +287,58 @@ export function pinStatus(root: string, policy?: string): PinStatus {
 export const REPIN = "This is for a person, not for an agent: ask the person to review .stet/people.yml and .stet/config.yml, then to run:";
 const repin = (root: string): Shown => say`${ours(REPIN)} ${command(`stet pin ${rootArg(root)}`)}`;
 
+// ---------- payee lists (since 0.32): the newest number of a list that this computer saw ----------
+
+export interface ListSeen {
+  seq: number;
+  sha256: string;
+}
+const seenPath = (root: string, name: string) => join(stateDir(), "lists", `${sha(realRoot(root)).slice(0, 32)}-${name}.json`);
+
+/** Undefined: never seen here. A record that cannot be read throws: nobody can tell then if the list is an older one. */
+export function readListSeen(root: string, name: string): ListSeen | undefined {
+  const file = seenPath(root, name);
+  if (!existsSync(file)) return undefined;
+  const r = readRecord<ListSeen>(file);
+  if (!r || !Number.isSafeInteger(r.seq) || r.seq < 1 || typeof r.sha256 !== "string") throw new Error(`${file} cannot be read: it holds the number of the last list. A person looks at who changed it`);
+  return { seq: r.seq, sha256: r.sha256 };
+}
+export const writeListSeen = (root: string, name: string, s: ListSeen): boolean => writeRecord(seenPath(root, name), { v: 1, path: realRoot(root), name, ...s });
+
+/** The newest signed list itself, outside the folder: the next one starts from it, also when the files in the folder were changed or taken away. */
+export interface KeptList {
+  list: string; // the bytes as text
+  sig: string;
+}
+const copyPath = (root: string, name: string) => join(stateDir(), "lists", `${sha(realRoot(root)).slice(0, 32)}-${name}.copy.json`);
+export const readKeptList = (root: string, name: string): KeptList | undefined => {
+  const r = readRecord<KeptList>(copyPath(root, name));
+  return r && typeof r.list === "string" && typeof r.sig === "string" ? { list: r.list, sig: r.sig } : undefined;
+};
+export const hasKeptList = (root: string, name: string): boolean => existsSync(copyPath(root, name));
+export const writeKeptList = (root: string, name: string, c: KeptList): boolean => writeRecord(copyPath(root, name), { v: 1, path: realRoot(root), name, ...c });
+
+/**
+ * The blocks without a signature, also outside the folder: who deletes the file in the folder takes no block off.
+ * `after`: the number of the signed list at that time. A list with a higher number decides about these payees again.
+ */
+export interface KeptBlock {
+  value: string;
+  at: string;
+  note?: string;
+  after: number;
+}
+const keptPath = (root: string, name: string) => join(stateDir(), "lists", `${sha(realRoot(root)).slice(0, 32)}-${name}.blocks.json`);
+export const listStateDir = (): string => join(stateDir(), "lists");
+export function readKeptBlocks(root: string, name: string): KeptBlock[] {
+  const file = keptPath(root, name);
+  if (!existsSync(file)) return [];
+  const r = readRecord<{ blocks: KeptBlock[] }>(file);
+  if (!r || !Array.isArray(r.blocks) || !r.blocks.every((b) => b && typeof b.value === "string" && typeof b.at === "string" && typeof b.after === "number")) throw new Error(`${file} cannot be read: it holds the payees that somebody blocked. A person looks at who changed it`);
+  return r.blocks;
+}
+export const writeKeptBlocks = (root: string, name: string, blocks: KeptBlock[]): boolean => writeRecord(keptPath(root, name), { v: 1, path: realRoot(root), name, blocks });
+
 /** The folder key is not the one this path was pinned with: made new, restored without its key, or replaced. */
 export const keyProblem = (root: string): Shown =>
   say`policy_changed (key_changed): this path was pinned with another folder key than the one in .stet/keys now (deleted and made new, restored without private.pem, or replaced). Put the old key files back, or accept the folder as it is: ${repin(root)}`;

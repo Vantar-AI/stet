@@ -1,0 +1,179 @@
+{
+  "note": "Test key only: it is sha256 of a public text (scripts/make-payee-list-vectors.ts). `on` is the day of the check. `rule` null: the rule passes. payee_not_listed may become an ask, the others are always a deny.",
+  "name": "suppliers",
+  "list_sha256": "eda803beeef4a70c35fd9de53cccf29f2f10ff203eb150c03bd0f8dd054ce167",
+  "cases": [
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": null,
+      "note": "in the list"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "de89370400440532013000",
+      "rule": null,
+      "note": "spaces make no difference, nor does the letter case of an IBAN"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "jane.doe@example.com",
+      "rule": null,
+      "note": "until is not over"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-02-28",
+      "value": "jane.doe@example.com",
+      "rule": null,
+      "note": "the last day counts"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-03-01",
+      "value": "jane.doe@example.com",
+      "rule": "payee_not_listed",
+      "note": "until is over"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "janedoe@example.com",
+      "rule": "payee_not_listed",
+      "note": "an allow is strict: a dot makes another payee"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "Jane.Doe@example.com",
+      "rule": "payee_not_listed",
+      "note": "an allow is strict: a capital makes another payee, when it is no IBAN"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "NL91 ABNA 0417 1643 00",
+      "rule": "payee_not_listed",
+      "note": "not in the list"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "GB82 WEST 1234 5698 7654 32",
+      "rule": "payee_blocked",
+      "note": "blocked in the list"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "gb82-west.1234-5698-7654-32",
+      "rule": "payee_blocked",
+      "note": "a block is broad: spaces, dots, hyphens and capitals make no difference"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "FR14 2004 1010 0505 0001 3M02 606",
+      "rule": null,
+      "note": "in the list, and the folder has no blocks"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "blocks": "blocks.json",
+      "value": "FR14 2004 1010 0505 0001 3M02 606",
+      "rule": "payee_blocked",
+      "note": "a block without a signature is stronger than an allow"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-03-31",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": null,
+      "note": "the last day of the list"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-04-01",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "the list is over"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-04-01",
+      "value": "GB82 WEST 1234 5698 7654 32",
+      "rule": "payee_blocked",
+      "note": "a block counts also when the list is over"
+    },
+    {
+      "list": "list.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "seen": {
+        "seq": 8
+      },
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "the reader saw the list number 8 before"
+    },
+    {
+      "list": "list.json",
+      "sig": null,
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "nobody signed it"
+    },
+    {
+      "list": "changed.json",
+      "sig": "list.sig.json",
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "changed after the signature"
+    },
+    {
+      "list": "list.json",
+      "sig": "other-key.sig.json",
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "signed with a key that is not listed for this person"
+    },
+    {
+      "list": "key-twice.json",
+      "sig": "key-twice.sig.json",
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "a key twice has two readings, so it is refused also with a good signature"
+    },
+    {
+      "list": "unknown-field.json",
+      "sig": "unknown-field.sig.json",
+      "on": "2027-01-10",
+      "value": "DE89 3704 0044 0532 0130 00",
+      "rule": "payee_list_invalid",
+      "note": "an unknown field is refused: it could be a limit of a newer version"
+    }
+  ]
+}

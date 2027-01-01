@@ -16,6 +16,9 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
 | `stet person lock` | a password for the key of a person |
 | `stet pin` | accepts the list of signers and the risk rules after a review |
 | `stet mandate sign` | the responsible person signs what the agent may do |
+| `stet payee add` | a person signs who may be paid. An agent may only block a payee: stet payee block |
+| `stet payee remove` | takes a payee, or a block, off the list |
+| `stet payee sign` | signs the blocks into the list, or gives it a new end |
 | `stet answers sign` | a person stands behind an answer about the agent |
 | `stet page publish` | puts a certificate and answers on a public page |
 | `stet page withdraw` | takes the page of an agent off |
@@ -59,6 +62,16 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
+  payee show [--list suppliers]   Who may be paid (.stet/lists), and whether the list counts now. A rule of the mandate names
+                               the list: "arg_rules": { "payout": { "iban": { "payee_list": "suppliers", "on_fail": "ask" } } }
+  payee add "<payee>" | --from <file> --list suppliers --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>
+             [--until YYYY-MM-DD] [--note "..."] [--expires YYYY-MM-DD]   A person signs the list with this payee (a file has one
+                               payee on each line). The first list needs --expires: the day when somebody must look at it again
+  payee remove "<payee>" | --from <file> --list suppliers --by .. --key ..   Take a payee, or a block, off the list
+  payee sign --list suppliers --by .. --key .. [--expires YYYY-MM-DD]   Sign the blocks into the list, or give it a new end
+             [--accept-unsigned]   add, remove, sign: use the list as it is in the folder, and you looked at every entry. Without it,
+                               a signature starts from the last signed list that this computer kept
+  payee block "<payee>" | --from <file> --list suppliers [--note "..."]   Stop each payment to this payee now. Needs no signature
   pin                          After a person reviewed .stet/people.yml and risk.high_paths: pin that policy outside the folder
   person add person:<email> --pub <public.pem>   List a person who may sign (review this file like code)
   person replace person:<email> --pub <new public.pem> [--confirm <code>]   A new key for the same person. The facts that they signed stay valid
