@@ -35,6 +35,7 @@ npx @stetdev/stet@latest check     # or run it without installing (@latest: npx 
 | Check another company's agent before you trust it | [4. Verify an agent](#4-verify-another-agent) |
 | Give your agent a certificate others can check | [5. Certificate](#5-a-certificate-for-your-agent) |
 | Understand a code or a denial, and repair it | [llm/errors.md](llm/errors.md) |
+| Update from 0.31 | [llm/upgrade-0.32.md](llm/upgrade-0.32.md) |
 | Update from 0.30 | [llm/upgrade-0.31.md](llm/upgrade-0.31.md) |
 | Update from 0.29 | [llm/upgrade-0.30.md](llm/upgrade-0.30.md), then the page above |
 | Update from 0.28 | [llm/upgrade-0.29.md](llm/upgrade-0.29.md), then the pages above |
