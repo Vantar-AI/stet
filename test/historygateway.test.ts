@@ -2,7 +2,7 @@
 import { keepEnv } from "./helpers/env";
 keepEnv();
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actProblemsAll, recordAction, reserveSpend, loadMandateBytes, sumKeys, todaySpend } from "../src/act";
@@ -125,9 +125,11 @@ test("somebody who can write files but has no private key makes no payee known, 
   writeFileSync(join(keys, "gateway.pub.pem"), thief.publicPem);
   expect(known()).toBe(false);
   const pub = readFileSync(join(keys, "public.pem"), "utf8");
-  writeFileSync(join(keys, "public.pem"), thief.publicPem);
+  // Stet reads the key file again when its size or its time is another one. Two changes in one tick of the clock look the same.
+  const put = (pem: string, second: number) => (writeFileSync(join(keys, "public.pem"), pem), utimesSync(join(keys, "public.pem"), second, second));
+  put(thief.publicPem, 1_800_000_001);
   expect(known()).toBe(false);
-  writeFileSync(join(keys, "public.pem"), pub);
+  put(pub, 1_800_000_002);
   // The same line with the key of the folder counts: so it is the key that decides here (LIMITS.md).
   add(readFileSync(join(keys, "private.pem"), "utf8"));
   expect(known()).toBe(true);
