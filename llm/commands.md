@@ -180,6 +180,10 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
              --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
                                The requester signs one call that another agent makes for it, with this folder's
                                receipt key. Valid 5 minutes, for one call
+  act replay --mandate <new.json> [--against <old.json>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--args-dir <dir>]
+                               What would this mandate have said to the calls in the log? It changes nothing.
+                               --args-dir: the saved arguments of the calls (one JSON file each), for rules about arguments.
+                               Exit 0: each answer is the same. 1: some are different, or nobody can tell
   act stop [--reason ".."]     Kill switch: every stet act check denies until stet act resume. STET_STOP=1 does the same
   act resume                   Remove the stop
 ```

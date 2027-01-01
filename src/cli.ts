@@ -195,6 +195,10 @@ Tool calls (see RECEIPTS.md, Actions): the mandate check, receipts, approvals an
              --executor-key <public.pem|certificate.json> [--amount .. --currency ..] [--out f]
                                (0.15) The requester signs one call that another agent makes for it, with this folder's
                                receipt key. Valid 5 minutes, for one call
+  act replay --mandate <new.json> [--against <old.json>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--args-dir <dir>]
+                               (0.32) What would this mandate have said to the calls in the log? It changes nothing.
+                               --args-dir: the saved arguments of the calls (one JSON file each), for rules about arguments.
+                               Exit 0: each answer is the same. 1: some are different, or nobody can tell
   act stop [--reason ".."]     Kill switch: every stet act check denies until stet act resume. STET_STOP=1 does the same
   act resume                   Remove the stop
 
@@ -2386,6 +2390,71 @@ async function auditReportCommand(root: string, flags: Flags) {
 /** What stet act approve reads. Any other flag is refused: the person would think that it counts. */
 const APPROVE_FLAGS: ReadonlySet<string> = new Set(["root", "json", "agent", "action", "amount", "currency", "args", "args-file", "args-sha256", "by", "key", "sign-cmd", "pub", "ttl", "mandate", "out", "for", "tool", "executor-key", "reason"]);
 
+/** `stet act replay` (since 0.32): a new mandate against the calls of the log. Reads only. */
+async function replayCommand(root: string, flags: Flags) {
+  const A = await import("./act");
+  const R = await import("./replay");
+  const { isDay } = await import("./audit");
+  const known = new Set(["root", "json", "mandate", "from", "to", "args-dir", "against"]);
+  const extra = Object.keys(flags).filter((k) => !known.has(k));
+  if (extra.length) fail("BAD_ARGS", `stet act replay does not read --${extra.join(", --")}`, flags);
+  for (const k of ["mandate", "from", "to", "args-dir", "against"]) if (flags[k] === true || flags[k] === "") fail("BAD_ARGS", `--${k} needs a value`, flags);
+  const [from, to, dir] = [str(flags, "from"), str(flags, "to"), str(flags, "args-dir")];
+  for (const d of [from, to]) if (d !== undefined && !isDay(d)) fail("BAD_ARGS", `${d} is not a day like 2026-12-31`, flags);
+  let m: ReturnType<typeof A.loadMandateBytes>;
+  let saved: ReturnType<typeof R.readArgsDir> | undefined;
+  let then: ReturnType<typeof A.loadMandateBytes> | undefined;
+  try {
+    m = A.loadMandateBytes(str(flags, "mandate"));
+    saved = dir === undefined ? undefined : R.readArgsDir(resolve(dir));
+    then = str(flags, "against") === undefined ? undefined : A.loadMandateBytes(str(flags, "against"));
+  } catch (e) {
+    return fail("BAD_ARGS", e as Error, flags);
+  }
+  const { checkedLog, verifyCanonical, verifyLines } = await import("./receipts");
+  const log = checkedLog(root);
+  if (log.problem) fail("LOG_BROKEN", `the log cannot be trusted, so nothing was compared: ${log.problem.detail}`, flags);
+  // A line that somebody else wrote can make a payee known or a sum larger. So each signature counts here, not only the chain.
+  const gatewayPem = gatewayPemOfFolder(root);
+  if (log.receipts.length) {
+    if (!existsSync(join(stetDir(root), "keys", "public.pem"))) fail("LOG_BROKEN", "the public key of this folder is missing (.stet/keys/public.pem), so nobody can check who wrote the log, and nothing was compared", flags);
+    const bad = verifyLines(log.receipts.map((x) => x.line), publicKeyPemOfFolder(root), gatewayPem).problems.find((x) => x.problem !== "broken_chain"); // checkedLog looked at the chain, and a person can have accepted a break
+    if (bad) fail("LOG_BROKEN", `the log cannot be trusted, so nothing was compared: ${bad.problem} (${bad.id}). Run stet receipts verify`, flags);
+  }
+  const signers = new Map<number, string>();
+  const signer = (i: number) => {
+    const had = signers.get(i);
+    if (had !== undefined) return had;
+    const { sig, ...body } = log.receipts[i]!.receipt;
+    const by = gatewayPem !== undefined && body.checked_by === "gateway" && verifyCanonical(body, sig, gatewayPem, { allowP256: true }) ? "gateway" : "folder";
+    signers.set(i, by);
+    return by;
+  };
+  const before = new Map([then, m].flatMap((x) => (x ? [[sha(x.bytes), x] as const] : [])));
+  const { payeesFor } = await import("./payeelist");
+  const r = R.replay(root, log.receipts.map((x) => x.receipt), m.doc, { from, to, args: saved?.byHash, toolMap: m.toolMap, before, signer, payees: (action) => payeesFor(root, m.doc.arg_rules?.get(action)) });
+  const gaps = log.receipts.some((x) => x.receipt.kind === "sign" && x.receipt.tool === "receipts accept-head");
+  const different = r.looser.length + r.stricter.length;
+  process.exitCode = different || r.cannot_tell.length || !r.calls ? 1 : 0;
+  const warnings = [...(r.calls ? [] : ["no call was compared: the log of this folder has none for these days. Is --root the right folder?"]), ...(saved?.unread.length ? [`${saved.unread.length} file${saved.unread.length === 1 ? "" : "s"} in --args-dir cannot be read as the arguments of a call (a JSON object): ${saved.unread.slice(0, 3).join(", ")}`] : []), ...(gaps ? ["a person accepted this log after lines or its key were lost (stet receipts accept-head): calls that are missing there are missing here too"] : [])];
+  const note = "It supposes that a person approves each call that asks, and that a stopped call is not made. What the agent would have done after another answer, nobody knows. Payee lists count as they are today.";
+  const group = (title: string, rows: typeof r.looser) => {
+    const by = new Map<string, typeof rows>();
+    for (const x of rows) by.set(`${x.was} -> ${x.now ?? "?"}  ${x.rule ?? ""}`.trimEnd(), [...(by.get(`${x.was} -> ${x.now ?? "?"}  ${x.rule ?? ""}`.trimEnd()) ?? []), x]);
+    return rows.length ? [say`${String(rows.length).padStart(6)} ${ours(title)}`, ...[...by].flatMap(([k, xs]) => [say`         ${String(xs.length)} x ${k}`, ...xs.slice(0, 3).map((x) => say`             line ${String(x.line)}, ${x.ts.slice(0, 16)}Z, ${x.action}${x.amount === undefined ? "" : ` ${x.amount} ${x.currency}`}: ${x.why}`), ...(xs.length > 3 ? [say`             and ${String(xs.length - 3)} more (--json has all)`] : [])])] : [];
+  };
+  return out({ ok: true, different: different > 0, ...r, note, ...(warnings.length ? { warnings } : {}) }, () => [
+    say`${String(r.calls)} call${r.calls === 1 ? "" : "s"} compared with ${m.path}`,
+    ...group("would now get through more easily. Look at these first", r.looser),
+    ...group("would now be stopped, or wait for a person", r.stricter),
+    ...group("cannot be compared: the log does not show enough", r.cannot_tell),
+    say`${String(r.same).padStart(6)} same answer`,
+    ...(r.not_compared ? [say`${String(r.not_compared).padStart(6)} not counted: the mandate did not decide them (certificate, stop, drill, repair of the log)`] : []),
+    ...warnings.map((w) => say`warning: ${w}`),
+    ours(note),
+  ], flags);
+}
+
 async function actCommand(root: string, pos: string[], flags: Flags) {
   const A = await import("./act");
   const K = await import("./killswitch");
@@ -2401,6 +2470,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
     const r = K.resumeAgent(root);
     return out({ ok: true, stopped: false, ...r }, () => (r.was_stopped ? say`Resumed: stet act check decides again.${r.also_removed ? say` Also removed ${r.also_removed}: a STOP file that a drill was moving when it ended.` : ""}${r.removed_beside ? say` Also removed ${joined(r.removed_beside)}: a stop that was set while a symbolic link was at .stet or .stet/agent.` : ""}` : say`Not stopped: nothing to resume in ${resolve(root)}`), flags);
   }
+  if (pos[0] === "replay") return await replayCommand(root, flags);
   const action = str(flags, "action") ?? fail("BAD_ARGS", "--action is required", flags);
   const input = { action: action!, amount: str(flags, "amount"), currency: str(flags, "currency") };
   const readArg = (k: string): string | Buffer | undefined => {

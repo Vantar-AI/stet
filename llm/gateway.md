@@ -71,6 +71,8 @@ stet act check --action refund --amount 40.00 --currency USD --mandate mandate.j
 | `arg_rules` | Rules for the arguments, for example `{ "send_report": { "to": { "email_domain": ["example.com"] } } }`. Then each argument of that action needs a rule. `{ "place_order": { "seller": { "certified_agent": "verified" } } }`: the order runs only when the agent named in `seller` has a good certificate from Stet. The gateway looks it up. Use it only when the person wants it. `{ "payout": { "iban": { "payee_list": "suppliers", "on_fail": "ask" } } }`: only payees on a list that a person signed, see `stet payee` in `commands.md` |
 | `expires` | The last day. After it everything is denied |
 
+Before a person signs a new limit or a new rule, run `stet act replay --mandate new.json`. It shows which calls in the log the new mandate would have stopped, and which it would have let through. It changes nothing. Add `--against` with the mandate of today, and `--args-dir` with saved arguments: without them it says `cannot_tell` for more calls.
+
 The file is read strictly. An unknown field, a key twice, or two limits for one action and currency make it invalid, and then nothing is allowed. Leave out `approvers` and `human_approval_over` when no person approves calls.
 
 The person in `signed_by` can sign the mandate. This is optional for the gateway and needed for a certificate from Stet. The folder must know the key of the person first, else `stet mandate sign` ends with exit 2. Do this before section 3: the request takes the signature with it.

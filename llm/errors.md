@@ -338,6 +338,7 @@ The answer is `{ "error": { "code", "message" } }`. Nothing was checked, so exit
 | `NEEDS_PEOPLE` | There is no `.stet/people.yml`, so nobody can sign with a key | `stet person add` | Person |
 | `NEEDS_KEY` `BAD_KEY` | A person must sign with their own key, or the key does not fit | The person gives `--key` | Person |
 | `BAD_KEYS` | The key files of the folder do not fit together | Put the right pair back from a backup. Do not make a new key | Person |
+| `LOG_BROKEN` | `stet act replay`: lines of the log were changed, added or are missing, or one has no good signature, so nothing was compared | `stet receipts verify` says which line. A person looks why | Person |
 | `NOT_STOPPED` | It looked like a stop, but the agent is **not** stopped | `stet act stop` | You, at once |
 | `BAD_BUILD` `MODEL_NOT_PINNED` | `agent.build` in `.stet/config.yml` has a mistake, or a model without an exact version | Correct it. Name the model with its date | You |
 | `WITNESS` | The witness refused the log | Read the message. The log may be older than the last one | Person |
