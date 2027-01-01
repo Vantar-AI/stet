@@ -41,5 +41,6 @@ The hook gives `stet` only `HOME`, `PATH` and `STET_STOP`. So these settings hav
 - A `Bash` rule compares the whole command. Allow a short list. A pattern for "safe" commands is easy to get around.
 - `ask` becomes a question in the window of Claude Code. The yes is a click, not a signature. Without a window (`claude -p`) nothing runs.
 - Amounts are not read. For tools that move money, use `stet gateway` with `tool_map`.
+- A mandate with `history` (first payment to a payee, number of calls) is refused: each call is stopped. Use `stet gateway` for these rules.
 - A tool that fails has no receipt for the end of the call.
 - Not tested: macOS with a real device manager, Windows.

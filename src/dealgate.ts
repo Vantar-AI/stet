@@ -199,6 +199,7 @@ function gate(o: OwnSide, deal: Deal, i: 0 | 1, role: string, open: OpenPoint[],
   // Since 0.30: a deal has two certificates of its own, and its terms name no other agent for such a rule.
   if ([...(m.doc.arg_rules?.get(t.action)?.values() ?? [])].some((r) => r.certified_agent)) return deny(`the mandate needs a certified agent in an argument of ${t.action} (certified_agent), and the terms of a deal have no such field: use another action for deals`);
   // Since 0.32: nobody reads a payee list for the terms of a deal, and its receipt would not name one.
+  if (m.doc.history?.some((r) => r.action === t.action)) return deny(`the mandate has a history rule for ${t.action}, and Stet does not check one for a deal: use another action for deals`);
   if ([...(m.doc.arg_rules?.get(t.action)?.values() ?? [])].some((r) => r.payee_list)) return deny(`the mandate has a payee list for an argument of ${t.action} (payee_list), and Stet does not check one for a deal: use another action for deals`);
   const input = { action: t.action, amount: t.amount, currency: t.currency };
   const call = { ...input, ...dealArgs(t) };

@@ -58,6 +58,8 @@ Four things stop a call. The sections below have all the others.
 | `was made already` | With `ask`: a payment with the same values (for example the same `iban` and `invoice`) ran before, or still has no result, and the mandate allows it once | Do not pay it again, and do not change a value to get through. Tell the user which receipt the message names. A person looks if it was paid | Person |
 | `does not say its` | With `ask`: a payment of the last 24 hours has a receipt that does not name what it paid, and this call can be the same one | Tell the user which receipt the message names. A person looks what it paid. Record each call with `--reservation`, or with `--args-file` and `--mandate` | Person |
 | `The yes of` | With `deny` and `--approved-by`: the person was asked before the earlier call, or nobody can tell | Ask the person again with the new reason, then give `--asked-at` with the `asked_at` of that answer. When the reason names a file that cannot be read, a person looks at that file first | Person |
+| `first_time_by` | With `ask`: nobody approved a payment to this payee yet. With `deny`: the call does not have the argument that names the payee | With `ask`: show the person the payee and where the account comes from. The person checks it by another channel. Do not make a small test payment. With `deny`: give the argument, with `--args-file` in `stet act check` | Person, or you |
+| `max_calls` | Too many calls of this action in the last minutes | Stop and look why you make so many calls. Do not use another action for the same thing. Later calls are allowed again when the time is over | You, and tell the person |
 | `once_by` | With `deny`: the call does not have an argument that names the payment | Give the argument, with `--args-file` in `stet act check` | You |
 | `approval_sum_by` | With `deny`: the call does not have the argument that the mandate adds up by, so nobody can add it up | Give the argument, with `--args-file` in `stet act check` | You |
 | `nobody knows if it worked` | With `ask`: the same call was sent in the last 24 hours and has no known result. A second one could pay twice | Do not change the call to get through. A person looks into the payment system, and then approves it or not | Person |
@@ -71,7 +73,7 @@ Four things stop a call. The sections below have all the others.
 | `is not a stet-mandate v1` | The file is not a mandate | `"v": 1` and `"type": "stet-mandate"` | You |
 | `unknown field` | The mandate has a field that Stet does not know. Often a typing mistake that would remove a limit | Correct the name of the field. The file is then another one: a certificate that names the old one needs `stet agent init` and a new certificate | You, and show the person |
 
-**The receipt of the gateway** has the code above as `reason_code`, and often the rule in `reason_rule`: `over_action_limit`, `over_daily_limit`, `action_not_allowed`, `mandate_expired`, `argument_rule`, `payee_blocked`, `payee_not_listed`, `payee_list_invalid`, `other_currency`, `no_amount`, `over_approval_amount`, `over_approval_sum`, `paid_before`, `last_result_unknown`. `why` in the answer says the same in words.
+**The receipt of the gateway** has the code above as `reason_code`, and often the rule in `reason_rule`: `over_action_limit`, `over_daily_limit`, `action_not_allowed`, `mandate_expired`, `argument_rule`, `payee_blocked`, `payee_not_listed`, `payee_list_invalid`, `other_currency`, `no_amount`, `over_approval_amount`, `over_approval_sum`, `first_payment`, `too_many_calls`, `paid_before`, `last_result_unknown`. `why` in the answer says the same in words.
 
 An approval that was there and did not count: `approvals_rejected` in the receipt has these codes. The answer of the gateway has them in words.
 
@@ -300,6 +302,7 @@ Tester statements in a certificate (`stet evidence verify`):
 | `unapproved` | A call ran that a person did not approve | Ask the operator | Other side |
 | `approval_bad` `approval_reused` | The approval does not fit the call, is over, or was used twice | Ask the operator | Other side |
 | `approval_unsigned` | A warning: the approval is only a name | Put `approvers` into the mandate | Person |
+| `history_unchecked` | A warning: you gave only a part of the log. It does not show if a person approved the first payment to a payee (`first_time_by`) | Give the whole log, from its first receipt | You |
 | `args_unchecked` `args_rules_mismatch` | The argument rules of the mandate were not checked for this call | Record with `--args-file` and `--mandate` | You |
 | `on_behalf_claimed` | A warning: the other agent is only named, it did not sign | Ask for a signed request | You |
 | `requester_cert_missing` | The call was made for another agent, and you did not give its certificate. Nobody checked this call. It does not say that the call was wrong | Get the certificate of that agent and give `--for-cert <file>` | You |

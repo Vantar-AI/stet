@@ -54,6 +54,11 @@ test("allowed: no word of its own, then a receipt; denied: 2 with the reason, an
 
 test("every problem ends with 2", () => {
   const root = folder();
+  // The hook cannot hold a history rule (a yes here is a click), so it says so and lets nothing through.
+  const counted = join(tmp, "counted.json");
+  writeFileSync(counted, JSON.stringify({ ...JSON.parse(readFileSync(mandate, "utf8")), history: [{ action: "Bash", max_calls: 1, per_minutes: 60 }] }));
+  const h = hook("pre", root, call("Bash", { command: "ls" }), { mandate: counted });
+  expect([h.code, h.err]).toEqual([2, expect.stringContaining("history rules")]);
   const ok = call("Bash", { command: "ls" });
   const cases: [string, () => { code: number | null }][] = [
     ["no stet", () => hook("pre", root, ok, { stet: join(tmp, "gone.js") })],

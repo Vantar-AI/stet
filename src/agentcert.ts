@@ -84,6 +84,7 @@ export interface MandateSummary {
   counterparties?: string;
   human_approval_over?: string;
   approvers?: Approver[]; // since 0.13: who may sign approvals (RECEIPTS.md, Signed approvals)
+  history?: unknown[]; // since 0.32: rules about earlier calls, as written (historyrules.ts)
   arg_rules?: Record<string, unknown>; // since 0.15: copied from the mandate as written (RECEIPTS.md, Argument rules)
   // since 0.15: may this agent act for another agent (RECEIPTS.md, On behalf of another agent). Only when set.
   on_behalf?: OnBehalfMode;
@@ -344,6 +345,7 @@ function mandateFrom(bytes: Buffer, file: string, uri: string | undefined, forma
       ...(m.approval_binds !== undefined ? { approval_binds: m.approval_binds } : {}),
       ...(m.amount_actions !== undefined ? { amount_actions: m.amount_actions } : {}),
     };
+    if (m.history !== undefined) summary.history = m.history;
     if (m.arg_rules_raw !== undefined) summary.arg_rules = m.arg_rules_raw; // as written (receipts carry its hash)
   }
   return { part: { summary, uri, sha256: sha(bytes), format: fmt, signed_by }, agent, expires };

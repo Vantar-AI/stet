@@ -36,7 +36,7 @@ cat check.json
 # shows "reservation"
 ```
 
-`--reserve` holds the amount against the daily limit, so two calls at the same moment cannot both take the last amount. When the mandate has none of `max_per_day`, `approval_sum_by` and `once_by` for the action, there is no `reservation` in the answer: leave the flag out in the next step.
+`--reserve` holds the amount against the daily limit, so two calls at the same moment cannot both take the last amount. When the mandate has none of `max_per_day`, `approval_sum_by`, `once_by` and `max_calls` for the action, there is no `reservation` in the answer: leave the flag out in the next step.
 
 Now run the tool. Then record it with the same action, amount, currency and arguments:
 
@@ -147,6 +147,7 @@ options = ClaudeAgentOptions(
 ## Usual mistakes
 
 - **No receipt for a call that failed.** Record it, with `unknown` when you are not sure. The reservation else counts until midnight UTC.
+- **`first_time_by` and a receipt with only the hash.** The payee is then not in the receipt, so the next payment to it waits for a person again. Give the arguments with `--args-file` to `stet act record`, and `--mandate`.
 - **A receipt without the amount.** Then the sum of the day is not known, and each call with a daily limit is denied until a person repairs it (`errors.md`).
 - **The check and the tool get different arguments.** Give both the same values.
 - **`--reserve` without `--agent`.** `BAD_ARGS`, exit 2. Exit 2 is not a yes: do not run the tool.

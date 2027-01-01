@@ -368,6 +368,13 @@ test("decideChain: the reason names the certificate, not only the amount", async
   expect(d.cert_since).toBeDefined();
 });
 
+test("decideChain: each layer has its own facts for its history rules", () => {
+  const rule = (...by: string[]) => [{ action: "delete_customer", first_time_by: by }];
+  const m = doc({}, { arg_rules: undefined, history: rule("id"), approvers: [{ id: "person:jane@acme.com", key: generateEd25519().publicPem }] });
+  const chain = (history?: object) => decideChain(md(m), cr([{ actions: ["delete_customer"], history: rule("id", "name") }]), { action: "delete_customer", args: { id: "1", name: "x" }, known: true }, at(60), { root: "0", links: ["0"], ...(history ? { history } : {}) } as never).decision;
+  expect([chain(), chain({ root: { known: true }, links: [{}] }), chain({ root: { known: true }, links: [{ known: false }] }), chain({ root: { known: true }, links: [{ known: true }] })]).toEqual(["deny", "deny", "ask", "allow"]);
+});
+
 function cli(args: string[]) {
   const r = Bun.spawnSync(["bun", CLI, ...args, "--json"], { env: { ...(process.env as Record<string, string>) }, stdout: "pipe", stderr: "pipe" });
   let json: Record<string, unknown> = {};

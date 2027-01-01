@@ -223,6 +223,8 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "approval-over", // mandate new (since 0.26)
   "approval-sum-by", // mandate new (since 0.28)
   "once-by", // mandate new (since 0.28)
+  "first-time-by", // mandate new (since 0.32)
+  "max-calls", // mandate new (since 0.32)
   "approver",
   "max-per-action",
   "max-per-day",

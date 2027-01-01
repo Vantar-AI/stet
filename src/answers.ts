@@ -8,6 +8,7 @@ import { certCheckFacts, type CertCheck, type CertCheckFacts } from "./agentcert
 import type { AuditReport } from "./audit";
 import { compareDecimal } from "./deal";
 import type { EvidenceFacts } from "./frameworkmap";
+import { firstTimeRule, historyAsks, historyProblems, isRate, type HistoryRule } from "./historyrules";
 import { STALE_GRACE_MS } from "./issuer";
 import { keyFingerprint } from "./keys";
 import type { LedgerResult } from "./ledger";
@@ -135,9 +136,10 @@ const NO_MANDATE = (hidden: number) =>
  * amount over human_approval_over that its limits still allow. An amount in another currency always waits (act.ts).
  * One action that waits says nothing about the others: a test action with a high limit must not cover the payments.
  */
-export function waits(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string; approval_over?: string; approval_sum_by?: string[] }[]; amount_actions?: string[]; arg_rules?: unknown }): { yes: string[]; never: string[] } {
+export function waits(m: { human_approval_over?: string; limits?: { action: string; currency?: string; max_per_action?: string; max_per_day?: string; approval_over?: string; approval_sum_by?: string[] }[]; amount_actions?: string[]; arg_rules?: unknown; history?: unknown }): { yes: string[]; never: string[] } {
   const h = m.human_approval_over === undefined ? undefined : parseApproval(m.human_approval_over);
   const rules = (m.arg_rules ?? {}) as Record<string, unknown>;
+  const history = historyOf(m);
   const of = byAction(m.limits);
   const can = (l: { currency?: string; max_per_action?: string; max_per_day?: string; approval_over?: string; approval_sum_by?: string[] }) => {
     // Since 0.28 a limit can name its own amount (approval_over): of two amounts in one currency the smaller one counts.
@@ -150,7 +152,7 @@ export function waits(m: { human_approval_over?: string; limits?: { action: stri
   const w = { yes: [] as string[], never: [] as string[] };
   for (const a of acts) {
     const ls = of.get(a) ?? [];
-    const sure = (Object.hasOwn(rules, a) && asks(rules[a])) || (!ls.length && !!h);
+    const sure = !!firstTimeRule(history, a) || (Object.hasOwn(rules, a) && asks(rules[a])) || (!ls.length && !!h);
     const never = sure ? [] : ls.filter((l) => !can(l));
     if (sure || (ls.length && !never.length)) w.yes.push(a);
     else if (never.length === ls.length) w.never.push(a);
@@ -176,6 +178,9 @@ const amountActions = (m: NonNullable<CertCheck["mandate"]>) => new Set([...(m.l
 /** The amounts over which a person must approve: human_approval_over, and approval_over of a limit (since 0.28). */
 export const approvalAmounts = (m: { human_approval_over?: string; limits?: { currency?: string; approval_over?: string }[] }): string[] => [...new Set([...(m.human_approval_over ? [m.human_approval_over] : []), ...(m.limits ?? []).filter((l) => l.approval_over !== undefined).map((l) => `${l.approval_over} ${l.currency}`)])];
 /** Rules that make a call wait for a person because of its arguments. */
+const historyOf = (m: { history?: unknown }): HistoryRule[] | undefined => (m.history !== undefined && !historyProblems(m.history, "history").length ? (m.history as HistoryRule[]) : undefined);
+/** Since 0.32: the actions whose first payment to a payee waits for a person. */
+const firstActions = (m: { history?: unknown }): number => (historyOf(m) ?? []).filter((r) => !isRate(r)).length;
 const askRules = (m: NonNullable<CertCheck["mandate"]>) => Object.values(m.arg_rules ?? {}).filter(asks).length;
 const NO_MONEY = t(
   "the mandate names no amount. When the agent moves no money, Stet or an auditor can say that this question does not apply",
@@ -225,12 +230,13 @@ const RULES: Record<string, Rule> = {
     if (!cert) return undefined;
     if (!m) return open(NO_MANDATE(hidden));
     const rules = askRules(m);
+    const first = firstActions(m);
     const over = approvalAmounts(m);
-    if (!over.length && !rules) return amountActions(m).size ? no(cert.by, t("no action waits for a person", "keine Handlung wartet auf einen Menschen")) : open(NO_MONEY);
-    const en = [over.length ? `over ${over.join(" or ")}` : "", rules ? `by a rule for the arguments of ${many(rules, "action")}` : ""].filter(Boolean).join(", and ");
-    const de = [over.length ? `über ${over.join(" oder ")}` : "", rules ? `durch eine Regel für die Argumente von ${many(rules, "Handlung", "Handlungen")}` : ""].filter(Boolean).join(" und ");
+    if (!over.length && !rules && !first) return amountActions(m).size ? no(cert.by, historyAsks(historyOf(m)) ? t("no action waits for a person because of its amount or its payee, only after many calls in a short time", "keine Handlung wartet wegen Betrag oder Empfänger auf einen Menschen, nur nach vielen Aufrufen in kurzer Zeit") : t("no action waits for a person", "keine Handlung wartet auf einen Menschen")) : open(NO_MONEY);
+    const en = [over.length ? `over ${over.join(" or ")}` : "", rules ? `by a rule for the arguments of ${many(rules, "action")}` : "", first ? `before the first payment to a new payee (${many(first, "action")})` : ""].filter(Boolean).join(", and ");
+    const de = [over.length ? `über ${over.join(" oder ")}` : "", rules ? `durch eine Regel für die Argumente von ${many(rules, "Handlung", "Handlungen")}` : "", first ? `vor der ersten Zahlung an einen neuen Empfänger (${many(first, "Handlung", "Handlungen")})` : ""].filter(Boolean).join(" und ");
     const w = waits(m);
-    if (!w.yes.length && !w.never.length && !rules) return open(t("the mandate does not say which actions move money (limits or amount_actions)", "das Mandat sagt nicht, welche Handlungen Geld bewegen (limits oder amount_actions)"));
+    if (!w.yes.length && !w.never.length && !rules && !first) return open(t("the mandate does not say which actions move money (limits or amount_actions)", "das Mandat sagt nicht, welche Handlungen Geld bewegen (limits oder amount_actions)"));
     if (w.never.length && !w.yes.length) return no(cert.by, t(`the limits let no call of ${w.never.join(", ")} wait for a person: nobody is ever asked`, `die Grenzen lassen keinen Aufruf von ${w.never.join(", ")} auf einen Menschen warten: niemand wird je gefragt`));
     if (w.never.length) return open(t(`${w.never.join(", ")} never waits for a person, ${w.yes.join(", ")} can: Stet or an auditor must say if that is enough`, `${w.never.join(", ")} wartet nie auf einen Menschen, ${w.yes.join(", ")} schon: Stet oder ein Prüfer muss sagen, ob das reicht`));
     if (!m.approvers?.length) return no(cert.by, t(`a person must approve ${en}, but the mandate names no key of an approver: a typed name is enough`, `ein Mensch muss freigeben (${de}), aber das Mandat nennt keinen Schlüssel dafür: ein getippter Name genügt`));
@@ -240,7 +246,7 @@ const RULES: Record<string, Rule> = {
   approver_separate: ({ cert, mandate: m, hidden }) => {
     if (!cert) return undefined;
     if (!m) return open(NO_MANDATE(hidden));
-    if (!m.approvers?.length) return amountActions(m).size || approvalAmounts(m).length || askRules(m) ? no(cert.by, t("the mandate names no key of an approver", "das Mandat nennt keinen Schlüssel für Freigaben")) : open(NO_MONEY);
+    if (!m.approvers?.length) return amountActions(m).size || approvalAmounts(m).length || askRules(m) || firstActions(m) ? no(cert.by, t("the mandate names no key of an approver", "das Mandat nennt keinen Schlüssel für Freigaben")) : open(NO_MONEY);
     const mandate = cert.f.cert.mandate;
     const own = new Set([cert.f.receipt_key_sha256, cert.f.gateway_key_sha256].filter(Boolean));
     const fp = (pem: unknown) => {

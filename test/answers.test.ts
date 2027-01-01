@@ -318,6 +318,18 @@ test("an approval over an amount that no call can reach is a no", async () => {
   }
 });
 
+test("history rules: the first payment to a payee is a reason of its own, and many calls are no answer about amounts", async () => {
+  const f = join(tmp, "history.json");
+  const { human_approval_over: _, ...m } = MANDATE() as Record<string, unknown>;
+  const first = [{ action: "payment.send", first_time_by: ["iban"] }];
+  const many = [{ action: "payment.send", max_calls: 1000, per_minutes: 1, on_over: "ask" }];
+  for (const [o, answer, text] of [[{ history: first }, "yes", "before the first payment to a new payee (1 action): signed by"], [{ history: many }, "no", "only after many calls"], [{ history: many, human_approval_over: "999999 EUR" }, "no", "nobody is ever asked"]] as const) {
+    writeFileSync(f, JSON.stringify(own({ ...m, ...o } as never)));
+    const r = row(answerSheet({ on: ON, cert: await verify(f) }), "person_approves");
+    expect([JSON.stringify(o), r.answer, JSON.stringify(r)]).toEqual([JSON.stringify(o), answer, expect.stringContaining(text)]);
+  }
+});
+
 test("a company that the reader did not name takes no question off the list, and its address is not asked", async () => {
   const cert = await verify();
   const d = signed(cert, "org:wp.example", auditor, [{ id: "log_complete", answer: "does_not_apply", on: "2026-12-05" }]);

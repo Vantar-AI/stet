@@ -34,6 +34,8 @@ try {
     } catch {}
     return { code: r.status, why: said.why ?? said.error?.message ?? r.error?.message ?? "no answer from stet" };
   };
+  // Here a yes is a click that no receipt shows, and a failed call has no receipt: neither rule could be held. So say it.
+  if (step === "pre" && JSON.parse(readFileSync(mandate, "utf8")).history !== undefined) block("the mandate has history rules, and this hook cannot hold them: use stet gateway");
   if (step === "pre") {
     const r = stet("check");
     if (r.code === 4) {

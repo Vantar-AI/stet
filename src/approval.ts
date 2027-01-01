@@ -222,7 +222,7 @@ export function approvalIssues(a: unknown, exp: ApprovalExpect, approvers: Appro
   if (x.amount !== exp.amount || x.currency !== exp.currency) p.push({ code: "other_amount", text: `amount: the approval is for ${money(x.amount, x.currency)}, the call is ${money(exp.amount, exp.currency)}` });
   if (x.args_sha256 !== undefined && x.args_sha256 !== exp.args_sha256) p.push({ code: "other_arguments", text: "args_sha256: the approval is for other arguments" });
   // Argument rules (0.15): a person approves values, so the approval must name exactly these arguments.
-  if (exp.require_args && x.args_sha256 === undefined) p.push({ code: "no_arguments", text: "args_sha256: the action has argument rules (arg_rules), so the approval must name the arguments (--args-file or --args-sha256)" });
+  if (exp.require_args && x.args_sha256 === undefined) p.push({ code: "no_arguments", text: "args_sha256: the action has argument rules (arg_rules) or a rule for the first payment (first_time_by), so the approval must name the arguments (--args-file or --args-sha256)" });
   // Since 0.15: the person sees for whom the call runs. An approval without on_behalf_of covers only a call with no requester.
   if (x.on_behalf_of !== exp.on_behalf_of) p.push({ code: "other_requester", text: `on_behalf_of: the approval is for ${x.on_behalf_of ? `a call for ${x.on_behalf_of}` : "a call with no requester"}, the call is ${exp.on_behalf_of ? `for ${exp.on_behalf_of}` : "for no requester"}` });
   // Since 0.24: a tool or an executor in the approval always holds. approval_binds in the mandate makes them needed.

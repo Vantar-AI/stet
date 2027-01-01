@@ -27,6 +27,7 @@ import { ensureKeys, logProblem, type RejectedApproval } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { checkPeers } from "./peercheck";
 import { payeesFor } from "./payeelist";
+import { firstTimeRule, rateRules } from "./historyrules";
 import { makeDir, readKey, writeInside } from "./safefs";
 import { today } from "./spec";
 import { AMOUNT_RE, CURRENCY_RE } from "./bounds";
@@ -276,7 +277,7 @@ export class Gateway {
     this.approvalsDir = resolve(o.approvalsDir ?? join(stetDir(this.root), "approvals", "inbox"));
     const write = o.log ?? ((l: string) => warn(say`stet gateway: ${l}`));
     this.log = (l) => void write(clean(l)); // one event is one line, whatever text a client or a file puts in it
-    if (o.key) this.gatewayPub = publicPemOf(o.key);
+    if (o.key) this.gatewayPub = this.sums.signer = publicPemOf(o.key);
     for (const f of o.peerCerts ?? []) {
       let id: unknown;
       try {
@@ -310,7 +311,7 @@ export class Gateway {
     else if (s.mandate_sha256 !== undefined && s.mandate_sha256 !== g.mandateSha) g.log(`warning: --mandate is not the certificate's mandate (sha256 ${g.mandateSha.slice(0, 12)}… vs ${s.mandate_sha256.slice(0, 12)}…): every call will be denied`);
     const noLog = logProblem(g.root);
     if (noLog) g.log(`warning: ${o.observe ? "calls will run without receipts" : "every call will be denied"} until a receipt can be written: ${noLog}`);
-    if (asksOverAmount(g.mandate) && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over (or approval_over, or once_by) but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
+    if (asksOverAmount(g.mandate) && !g.mandate.approvers) g.log("warning: the mandate has human_approval_over (or approval_over, once_by or a history rule that asks) but no approvers: no signed approval can count, so every ask is blocked (add approvers, RECEIPTS.md, Signed approvals)");
     if (g.mandateWarning) g.log(`warning: ${g.mandateWarning}`);
     const shared = g.sharedActions();
     if (shared.length) g.log(`warning: an approval names the action, not the tool: ${shared.join("; ")}. One approval lets any of these tools run once with the same arguments. To bind it, add "approval_binds": ["tool"] to the mandate (RECEIPTS.md, Signed approvals)`);
@@ -494,7 +495,7 @@ export class Gateway {
       const input = { action: mapped.action, amount: mapped.amount, currency: mapped.currency };
             let callArgs: Record<string, unknown> | undefined;
       let allowedArgs: string[] | undefined;
-      if (this.mandate.arg_rules?.has(input.action) || this.mandate.limits?.some((l) => l.action === input.action && (l.approval_sum_by || l.once_by))) {
+      if (this.mandate.arg_rules?.has(input.action) || firstTimeRule(this.mandate.history, input.action) || this.mandate.limits?.some((l) => l.action === input.action && (l.approval_sum_by || l.once_by))) {
         const ra = ruleArgs(this.toolMap?.get(tool), args);
         if ("why" in ra) return refuse({ ...base, amount: input.amount, currency: input.currency }, "bad_arguments", ra.why);
         callArgs = ra.args;
@@ -509,8 +510,8 @@ export class Gateway {
       });
       const payees = payeesFor(this.root, this.mandate.arg_rules?.get(input.action));
       let sum_keys = sumKeys(this.root, [this.mandate], { ...input, args: callArgs });
-      const { spent, sums, once, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys, args_sha256 }, undefined, this.sums);
-      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once, peers, payees }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
+      const { spent, sums, once, known: knownBefore, calls, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys, args_sha256 }, undefined, this.sums);
+      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once, known: knownBefore, calls, peers, payees }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
       const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256, payee_lists: d.payee_lists };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
@@ -682,6 +683,8 @@ export class Gateway {
     const day = today();
     const count = (on: string, amount: string) => this.sums.add(on, r, r.on_behalf_of, amount, r.sum_keys, decision !== "allow");
     if (r.amount !== undefined) count(day, r.amount);
+    // A requester has rules of its own (mode both). Without max_calls there is nothing to count.
+    if (r.on_behalf_of !== undefined || rateRules(this.mandate.history, r.action).length) this.sums.went(r.action, r.on_behalf_of, Date.parse(r.started_at));
     let res: Response;
     try {
       res = await forward();

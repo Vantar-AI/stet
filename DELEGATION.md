@@ -197,6 +197,8 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | `limits[].approval_over` (0.28) | the parent has it: the child has it, and it is not higher. The parent has none, but a `human_approval_over` in another currency (then every amount in this currency asks): the child has none | missing, higher, or new in a currency where the parent always asks |
 | `limits[].approval_sum_by` (0.28) | every name of the parent is in the child's list | a name that is left out |
 | `limits[].once_by` (0.28) | the parent has it: the child has it with the same names | missing, or other names |
+| `history[].first_time_by` (0.32) | the parent has it: the child has it for the action, with every name of the parent. A payee list for all its names only where the parent has the same lists | missing, a name that is left out, or a payee list that the parent does not have (a payee on it asks nobody) |
+| `history[].max_calls` (0.32) | the parent has it: the child has a rule for the same `per_minutes`, not higher, and `on_over: "ask"` only when the parent has it | missing for these minutes, higher, or `ask` where the parent denies |
 | `human_approval_over` | the parent has it: the child has it, same currency, not higher | missing, higher, another currency |
 | `arg_rules`, action | the parent has rules for the action: the child has rules | no child rules |
 | `arg_rules`, argument names | the child's rules name exactly the parent's arguments: no new one, and none left out, also not an `optional` one | a new argument; an argument left out. Reason for the optional case: an enforcement point may let an argument without a rule pass (`tool_map` `allowed_args`, amount arguments), and then a child without the rule does not check a value the parent checks |
@@ -213,7 +215,7 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | two kinds that do not match | not decided | `undecidable` (for example a `url_host` child under an `email_domain` parent) |
 | a rule kind the code does not know | not decided | `undecidable` |
 
-`decideChain` reads no registry. For a `certified_agent` rule in the root or in a link, the caller looks the agents up (`checkPeers`, src/peercheck.ts) and passes the result as `peers`. Without it no agent passes: the call is denied, or a person is asked when the rule has `"on_fail": "ask"`. In the same way the caller reads the lists of a `payee_list` rule (`payeesFor`, src/payeelist.ts) and passes them as `payees`. Without them the call is denied.
+`decideChain` reads no registry. For a `certified_agent` rule in the root or in a link, the caller looks the agents up (`checkPeers`, src/peercheck.ts) and passes the result as `peers`. Without it no agent passes: the call is denied, or a person is asked when the rule has `"on_fail": "ask"`. In the same way the caller reads the lists of a `payee_list` rule (`payeesFor`, src/payeelist.ts) and passes them as `payees`. Without them the call is denied. For `history` rules the caller passes `known` and `calls` of `todaySpend` (src/act.ts) in `spent.history`, for the root and for each link: each layer has its own rules. Without them the call is denied.
 
 Both sides are read by the same parsers and normalisers that enforce a mandate (`parseArgRules`, `limitsProblems`, `compareDecimal`). The parent of link 1 is the root's mandate summary; a summary that this check cannot read (two limits for one action and currency, a bad amount, an unknown field) is `undecidable`.
 

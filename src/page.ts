@@ -4,6 +4,7 @@
 // - nothing here is a stored verdict: the state is found again each time, with the checks of `stet agent verify`.
 // - `stet page publish` shows what becomes public with agentPage, the same function that makes the page.
 // This file runs in the browser too: no files, no network.
+import { historyProblems, historyText, type HistoryRule } from "./historyrules";
 import { answerSheet, SOURCE_LABEL, type Answer, type Finding, type Source } from "./answers";
 import { answersProblems, checkAnswers, MAX_ANSWER_DOCS, type AnswersDoc } from "./answersdoc";
 import { AGENT_ID_RE, certCheckFacts, certSha, certShapeProblems, LEVEL_LABEL, openWarnings, supersededSerials, verifyCert, type AgentCert, type CertCheck, type Level } from "./agentcert";
@@ -127,6 +128,10 @@ export function textProblems(cert: AgentCert): string[] {
     for (const f of ["approval_sum_by", "once_by"] as const) for (const k of l[f] ?? []) text(`mandate.summary.limits.${f}`, k, 100);
   });
   list("approvers", m?.approvers, (a) => text("mandate.summary.approvers.id", a.id, 300));
+  list("history", m?.history as { action?: unknown; first_time_by?: unknown[] }[] | undefined, (h) => {
+    text("mandate.summary.history.action", h.action, 100);
+    for (const k of h.first_time_by ?? []) text("mandate.summary.history.first_time_by", k, 100);
+  });
   list("arg_rules", Object.keys(m?.arg_rules ?? {}), (k) => text("mandate.summary.arg_rules", k, 100));
   text("mandate.summary.human_approval_over", m?.human_approval_over, 60);
   return p;
@@ -342,6 +347,7 @@ export interface AgentPage {
     host?: string;
     actions: string[];
     limits?: { action: string; per_action?: string; per_day?: string; currency: string }[];
+    history?: { action: string; rule: string }[]; // since 0.32: rules about earlier calls, in words; shown with the limits
     approval_over?: string;
     people?: { responsible?: string; mandate_signed_by?: string; approvers: string[] };
     hidden_fields: number; // hidden in the certificate itself
@@ -522,11 +528,12 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean; sh
   const sheet = o.short ? { rows: [], counts: { yes: 0, no: 0, not_checked: 0, does_not_apply: 0 }, notes: [] } : answerSheet({ on: onDay(c), cert: check, signed: docs.flatMap((x) => x.r.findings) });
   const own = new Set(docs.flatMap((x) => x.r.findings.map((f) => f.finding.why)));
   const limits = m?.limits?.map((l) => ({ action: l.action, ...(l.max_per_action ? { per_action: l.max_per_action } : {}), ...(l.max_per_day ? { per_day: l.max_per_day } : {}), ...(l.approval_over ? { approval_over: l.approval_over } : {}), ...(l.approval_sum_by ? { approval_sum_by: l.approval_sum_by } : {}), ...(l.once_by ? { once_by: l.once_by } : {}), currency: l.currency }));
+  const history = m?.history !== undefined && !historyProblems(m.history, "history").length ? (m.history as HistoryRule[]).map((r) => ({ action: r.action, rule: historyText(r) })) : undefined;
   const approvers = (m?.approvers ?? []).map((a) => a.id.replace(/^person:/, ""));
   const people = { ...(view.operator.responsible_person ? { responsible: view.operator.responsible_person.replace(/^person:/, "") } : {}), ...(view.mandate.signed_by ? { mandate_signed_by: view.mandate.signed_by.replace(/^person:/, "") } : {}), approvers };
   const held: Exclude<Show, "files">[] = [];
   if (!show.has("people") && (people.responsible || people.mandate_signed_by || approvers.length || p.answers.some((a) => a.signer.startsWith("person:")))) held.push("people");
-  if (!show.has("limits") && (limits?.length || m?.human_approval_over)) held.push("limits");
+  if (!show.has("limits") && (limits?.length || history?.length || m?.human_approval_over)) held.push("limits");
   if (!show.has("notes") && p.answers.some((a) => a.answers.some((x) => x.note))) held.push("notes");
 
   const signatures: Signature[] = [
@@ -573,6 +580,7 @@ export function agentPage(p: Published, c: PageContext, o: { share?: boolean; sh
     ...(view.agent.runtime?.host ? { host: view.agent.runtime.host.replace(/^declared: /, "") } : {}),
     actions: Array.isArray(m?.actions) ? m.actions : [],
     ...(show.has("limits") && limits?.length ? { limits } : {}),
+    ...(show.has("limits") && history?.length ? { history } : {}),
     ...(show.has("limits") && m?.human_approval_over ? { approval_over: m.human_approval_over } : {}),
     ...(show.has("people") ? { people } : {}),
     hidden_fields: d.hidden,
