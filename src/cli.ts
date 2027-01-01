@@ -2612,7 +2612,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       return out({ ok: true, file: resolve(file), requester: q.requester, agent: q.agent, nonce: q.nonce, issued_at: q.issued_at }, () => say`Wrote ${file}: ${q.requester} asks ${q.agent} to run ${action} (valid 5 minutes, for one call)`, flags);
     }
     if (pos[0] === "record") {
-      const notes = recordNotes ?? [];
+      const notes = [...(recordNotes ?? [])]; // its own list: recordNotes decides below whether the reservation is read
       const read = (k: string) => {
         try {
           return readArg(k);

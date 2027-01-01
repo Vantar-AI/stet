@@ -195,11 +195,17 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   put(PATHS.log, existsSync(logPath) ? readFileSync(logPath, "utf8") : "");
   const index: RegistryIndex = { v: 1, built_on: on, agents: {}, domains: {} };
   const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [];
-  const readLog = verifyLog(lines, undefined, []);
-  // Since 0.31.1: such a line is not in the entries, so the index would show a certificate that it ends as a good one.
-  const twofold = readLog.problems.find((p) => p.problem === "bad_json");
-  if (twofold) throw new Error(`line ${twofold.seq} of ${logPath} is not JSON, or readers can read it in different ways: nobody would accept this log. Nothing was built`);
-  const logEntries = readLog.entries;
+  const logEntries = verifyLog(lines, undefined, []).entries;
+  // Since 0.31.1: such a line is not in the entries, so the index would show a certificate that it ends as a good one. No
+  // crash makes one: somebody wrote it. A line that a crash cut stops no build, so that a revocation still gets out.
+  const twofold = lines.findIndex((l) => {
+    try {
+      return ambiguous(l, JSON.parse(l)) !== undefined;
+    } catch {
+      return false;
+    }
+  });
+  if (twofold >= 0) throw new Error(`line ${twofold} of ${logPath} can be read in different ways, and nobody would accept this log: put back log.jsonl from your own copy of the state. Nothing was built`);
   const { certs: all, skipped } = readCerts(state, logEntries);
   const keyOf = new Map(all.map((c) => [c.serial, c.issuer?.key_id]));
   const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));

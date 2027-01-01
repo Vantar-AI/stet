@@ -254,6 +254,12 @@ test("on the command line: mandate new, act check --reserve, act record", async 
   expect(await run("act", "check", ...call, "--reserve")).toMatchObject({ code: 4, decision: "ask" });
   expect((await run("act", "record", ...call, "--reservation", first.reservation, "--decision", "allow", "--outcome", "ok")).code).toBe(0);
   expect(log()[0]!.started_at).toBeDefined(); // from the reservation
+  // A file with an approval that cannot be read: the command says why, and the receipt keeps its start time (review R3-001).
+  const other = [...call.slice(0, -1), JSON.stringify({ ...args(), ref: "other" })];
+  const held = await run("act", "check", ...other, "--reserve");
+  writeFileSync(join(tmp, "twice.json"), '{"amount":"1.00","amount":"480.00"}');
+  expect(await run("act", "record", ...other, "--reservation", held.reservation, "--decision", "allow", "--outcome", "ok", "--approval", "twice.json")).toMatchObject({ code: 1, written: true, ignored: expect.arrayContaining([expect.stringContaining("has a key twice")]) });
+  expect(log()[1]!.started_at).toBeDefined();
   const again = await run("act", "check", ...call, "--reserve");
   expect(again).toMatchObject({ code: 4, decision: "ask" });
   expect(again.why).toContain("outcome ok");

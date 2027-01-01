@@ -11,7 +11,7 @@ import { checkAnswers, MAX_ANSWER_DOCS } from "../answersdoc";
 import { applyRule, RULES, type RuleResult } from "../buyrule";
 import { summary } from "../paper";
 import { today } from "../spec";
-import { ambiguous, parseStrictJson } from "../strict-json";
+import { ambiguous, parseSigned } from "../strict-json";
 import { DEFAULT_REGISTRY, PINNED_ROOTS } from "../trust";
 
 export const STET_VERSION = "__STET_VERSION__";
@@ -58,7 +58,7 @@ export function answers(report: AgentVerifyReport, o: { rule?: string; signed?: 
   if (o.signed?.trim()) {
     let doc: unknown;
     try {
-      doc = parseStrictJson(o.signed);
+      doc = parseSigned(o.signed);
     } catch {
       throw new Error("the signed answers are not JSON: paste the file as it is");
     }

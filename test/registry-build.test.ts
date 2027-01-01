@@ -137,6 +137,9 @@ test("a log line that two readers can read in two ways stops the build: the inde
   writeFileSync(join(w.state, "log.jsonl"), [...log.slice(0, -1), log.at(-1)!.replace('{"v":1', '{"v":7,"v":1')].join("\n") + "\n");
   expect(() => w.build()).toThrow("Nothing was built");
   expect(read(w, "v1/index.json")).toBe(before);
+  // A crash cut the last line: the build goes on, so that a list with a new revocation still gets out.
+  writeFileSync(join(w.state, "log.jsonl"), [...log, log.at(-1)!.slice(0, 40)].join("\n") + "\n");
+  expect(() => w.build()).not.toThrow();
 });
 
 test("F95: an agent id that points to another or an older certificate is a problem", async () => {
