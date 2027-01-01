@@ -78,7 +78,7 @@ export interface ActContext {
 const ROLLOUT_MS = 24 * 3600 * 1000;
 const SKEW_MS = 5 * 60 * 1000; // as the kill switch (AGENT-CERT.md, Revocation)
 // Problems of the receipt itself (signature, chain, order): its fields, its time included, cannot be trusted.
-const INTEGRITY = new Set(["bad_signature", "broken_chain", "bad_seq", "seq_missing", "truncated", "ts_backwards", "bad_ts", "bad_json"]);
+const INTEGRITY = new Set(["bad_signature", "broken_chain", "bad_seq", "seq_missing", "truncated", "ts_backwards", "bad_ts", "bad_json", "bad_version"]);
 // Problems that live in the other block or are reported per check there.
 const ELSEWHERE = new Set(["mandate_mismatch"]);
 const KNOWN_SAFE_REASONS = new Set(["mandate_breach", "operator_request", "non_payment", "misstatement"]);

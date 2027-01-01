@@ -4,6 +4,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { stetDir } from "./config";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { inclusionPath, merkleRoot, rootFromPath } from "./merkle";
 import { publicKeyPem, readReceipts, sha, signCanonical, verifyCanonical, verifyReceipts, type Receipt } from "./receipts";
 import { writeInside } from "./safefs";
@@ -81,11 +82,11 @@ export function verifyProof(p: ReceiptProof, publicPem: string): ProofCheck {
   if (p.checkpoint?.type !== "stet-receipt-checkpoint" || !verifyCanonical(cpBody, cpSig, publicPem, { allowP256: true })) problems.push("checkpoint signature does not match the key");
   let receipt: Receipt | undefined;
   try {
-    receipt = JSON.parse(p.receipt) as Receipt;
+    receipt = parseSigned(p.receipt) as Receipt;
     const { sig, ...body } = receipt;
     if (!verifyCanonical(body, sig, publicPem, { allowP256: true })) problems.push("receipt signature does not match the key");
-  } catch {
-    problems.push("receipt is not JSON");
+  } catch (e) {
+    problems.push(e instanceof AmbiguousJson ? `receipt: ${e.message}` : "receipt is not JSON");
   }
   if (!Number.isInteger(p.index) || p.index < 0) problems.push("index must be a whole number");
   // Since 0.17: a receipt that carries seq states its own position; it must be the position the path proves.

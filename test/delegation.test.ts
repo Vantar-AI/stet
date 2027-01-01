@@ -105,10 +105,10 @@ describe("link format", () => {
     for (const t of [top, nested, deep]) {
       expect(t).not.toBe(text);
       expect(code(() => parseLink(t))).toBe("delegation_bad_format");
-      expect(() => parseLink(t)).toThrow(/duplicate key/);
+      expect(() => parseLink(t)).toThrow(/a key twice/);
     }
     // The escaped form of a key is the same key.
-    expect(() => parseLink(text.replace('"max_depth":2', '"max_\\u0064epth":0,"max_depth":2'))).toThrow(/duplicate key/);
+    expect(() => parseLink(text.replace('"max_depth":2', '"max_\\u0064epth":0,"max_depth":2'))).toThrow(/a key twice/);
   });
 
   test("negative: unknown fields are refused at every level", () => {

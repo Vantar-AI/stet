@@ -274,7 +274,9 @@ Tester statements in a certificate (`stet evidence verify`):
 | Code | Meaning | Next step | Who |
 |---|---|---|---|
 | `broken_chain` `bad_seq` `seq_missing` | A line is missing, was added, or stands in another place | Take the whole log, from the first line. If it stays, the log was changed | Person |
-| `bad_json` | A line is damaged, for example by a crash during a write | Commands that read the log stop until a person repairs it | Person |
+| `bad_json` | A line is damaged, for example by a crash during a write. Or it has a key twice, so that two readers can see two values: somebody changed it after Stet wrote it | Commands that read a damaged log stop until a person repairs it. For a key twice, take the log from its source again | Person |
+| `bad_version` | A line is not a receipt of version 1 | Use the newest Stet. If it stays, Stet did not write this line | Person |
+| `unknown_fields` | A warning: a receipt has a field that this Stet does not know | Use the newest Stet: `npm i -g @stetdev/stet@latest` | You |
 | `bad_amount` | A receipt has an amount that is no plain number | A person looks who wrote it | Person |
 | `truncated` | The log lost lines that Stet wrote | Put back the backup, or `stet receipts accept-head` after a look | Person |
 | `head_missing` | The certificate names a receipt that the log does not have | The operator gives the whole log. When it is lost: a new certificate | Other side |

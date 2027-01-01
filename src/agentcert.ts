@@ -1410,7 +1410,7 @@ export function checkReceipts(cert: AgentCert, lines: string[], view?: { summary
       if (gk && (r.outcome === "ok" || r.outcome === "error" || r.outcome === "unknown")) notVia.push(r.id);
     }
   }
-  const warnings: string[] = [];
+  const warnings: string[] = (v.warnings ?? []).filter((w) => w.startsWith("unknown_fields")); // bad_ts is a problem here
   // Since 0.24: the certificate names the last receipt at check time. A log without that line was cut or started
   // again, and what it held then is not shown. A log that the gateway writes in a folder of its own never had it.
   const head = cert.receipts?.head_sha256;

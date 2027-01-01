@@ -10,6 +10,7 @@ import { acceptHead, acceptHint, advanceHead, checkHead, filePin, headWritable, 
 import { bounded, MAX_LINE, MAX_TEXT } from "./bounds";
 import { clean, failure, said, say, warn } from "./show";
 import { ignoreKeys, loadConfig, stetDir } from "./config";
+import { ambiguous } from "./strict-json";
 import { withStateLock } from "./issuer";
 import { factValidity, rootOf } from "./validity";
 import { readFactBytes, type FactFile } from "./scan";
@@ -715,24 +716,34 @@ function readParsedFile(fd: number, path: string, f: string): ParsedLine[] {
 export interface VerifyResult {
   ok: boolean;
   count: number;
-  warnings?: string[]; // since 0.17, folder mode: receipts_failed, receipt_lock_held; since 0.24 always: bad_ts (verify --strict exits 1 on these)
-  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "truncated" | "key_changed" | "bad_seq" | "seq_missing" | import("./witness").WitnessProblem; detail?: string }[];
+  warnings?: string[]; // since 0.17, folder mode: receipts_failed, receipt_lock_held; since 0.24 always: bad_ts, since 0.31.1 unknown_fields (verify --strict exits 1 on these)
+  problems: { id: string; problem: "bad_signature" | "broken_chain" | "bad_json" | "bad_version" | "truncated" | "key_changed" | "bad_seq" | "seq_missing" | import("./witness").WitnessProblem; detail?: string }[];
 }
 
 /** The time of a receipt's ts; NaN when it is not the form Stet writes (ISO, UTC). Another form is read by the local clock. */
 export const tsMs = (ts: unknown): number => (typeof ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(ts) ? Date.parse(ts) : NaN);
+
+/** Every field of a receipt that this version knows (schema/receipt.v1.schema.json, compared in test/strict-receipts.test.ts). */
+export const RECEIPT_FIELDS: ReadonlySet<string> = new Set([
+  "v", "id", "ts", "kind", "agent", "tool", "facts", "prev", "sig", "seq", "query", "mandate", "mandate_sha256", "deal_sha256", "build_sha256", "build_material_sha256", "build_prompts_sha256", "build_error",
+  "action", "amount", "currency", "args_sha256", "result_sha256", "outcome", "decision", "approved_by", "approval", "started_at", "checked_by", "args_checked", "args_rules_sha256", "sum_keys", "on_behalf_of", "on_behalf_request",
+  "status", "drill", "reason_code", "reason_rule", "approvals_rejected", "approvals_rejected_total",
+]);
 
 /**
  * Verify receipt lines in order against one public key. Usable by any third party (see RECEIPTS.md).
  * `gatewayPem` (since 0.13, GATEWAY.md): also accept an `act` receipt with checked_by "gateway" signed by this key.
  * `warnings`: receipts whose signature and chain hold, but whose id or ts no Stet writes. The log check goes on past them
  * (an export needs that); stet agent verify counts them as problems (bad_ts, bad_act).
+ * Since 0.31.1 a line with a key twice is bad_json (the signature covers only the last of the two values), another `v`
+ * is bad_version, and fields that this version does not know are a warning: a newer Stet can write them.
  */
 export function verifyLines(lines: string[], publicPem: string, gatewayPem?: string, opts: { signatures?: boolean } = {}): VerifyResult {
   const problems: VerifyResult["problems"] = [];
   let prevLine: string | null = null;
   let count = 0;
   const odd: number[] = [];
+  const newer: number[] = []; // lines with a field that this version does not know
   let seqStarted = false; // since 0.17: once a line has seq, every later line must have it
   for (const [i, line] of lines.entries()) {
     count++;
@@ -749,6 +760,10 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
       prevLine = line;
       continue;
     }
+    const twofold = ambiguous(line, receipt);
+    if (twofold !== undefined) problems.push({ id: receipt.id, problem: "bad_json", detail: `line ${i + 1} ${twofold}` });
+    if (receipt.v !== 1) problems.push({ id: receipt.id, problem: "bad_version", detail: `line ${i + 1} is not a receipt of version 1: this Stet cannot read it` });
+    for (const k of Object.keys(receipt)) if (!RECEIPT_FIELDS.has(k)) newer.push(i + 1);
     if (typeof receipt.id !== "string" || !receipt.id || Number.isNaN(tsMs(receipt.ts))) odd.push(i + 1);
     const { sig, ...rest } = receipt;
     // The gateway key first where it may sign: such a line is nearly always signed by it. Either key is enough.
@@ -762,8 +777,10 @@ export function verifyLines(lines: string[], publicPem: string, gatewayPem?: str
     } else if (seqStarted) problems.push({ id: receipt.id, problem: "seq_missing", detail: `line ${i + 1} has no seq after a line that had one` });
     prevLine = line;
   }
-  const warnings = odd.length ? [`bad_ts: ${odd.length} receipt(s) with no readable time or id (first: line ${odd[0]}). Their signature and their place in the chain are checked, their day and order cannot be: stet agent verify --receipts reports them as problems`] : undefined;
-  return { ok: problems.length === 0, count, problems, ...(warnings ? { warnings } : {}) };
+  const warnings: string[] = [];
+  if (odd.length) warnings.push(`bad_ts: ${odd.length} receipt(s) with no readable time or id (first: line ${odd[0]}). Their signature and their place in the chain are checked, their day and order cannot be: stet agent verify --receipts reports them as problems`);
+  if (newer.length) warnings.push(`unknown_fields: ${new Set(newer).size} receipt(s) with a field that this version of Stet does not know (first: line ${newer[0]}). The signature covers it, nothing else was checked about it: use the newest Stet`);
+  return { ok: problems.length === 0, count, problems, ...(warnings.length ? { warnings } : {}) };
 }
 
 /** `use` gets the lines that were checked, for a caller that goes on with them. */

@@ -5,6 +5,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { failure, message, said } from "./show";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { policyProblem } from "./anchor";
 import { loadConfig } from "./config";
 import { keyFingerprint, publicPemOf, sealWith, sha, verifySealed, type SigningKey } from "./keys";
@@ -112,9 +113,9 @@ function sigStatus(root: string, mandateFile: string, pubPem: string | undefined
   if (!existsSync(p)) return { status: "unsigned" };
   let s: Partial<MandateSig>;
   try {
-    s = JSON.parse(readFileSync(p, "utf8")) as Partial<MandateSig>;
-  } catch {
-    return { status: "bad", why: `${p} is not valid JSON` };
+    s = parseSigned(readFileSync(p, "utf8")) as Partial<MandateSig>;
+  } catch (e) {
+    return { status: "bad", why: `${p}: ${e instanceof AmbiguousJson ? e.message : "not valid JSON"}` };
   }
   if (s.v !== 1 || s.type !== "stet-mandate-sig" || typeof s.signed_by !== "string" || typeof s.mandate_sha256 !== "string" || typeof s.sig !== "string" || typeof s.signed_at !== "string" || typeof s.key_sha256 !== "string")
     return { status: "bad", why: "the signature file has the wrong shape" };
@@ -169,7 +170,7 @@ export function certMandateSignature(root: string, mandateFile: string, mandateS
   const st = mandateSigStatus(root, mandateFile);
   if (st.status === "unsigned") return undefined;
   if (st.status === "bad") throw new Error(`the mandate signature (${mandateSigPath(mandateFile)}) does not hold: ${st.why}`);
-  const s = JSON.parse(readFileSync(mandateSigPath(mandateFile), "utf8")) as MandateSig;
+  const s = parseSigned(readFileSync(mandateSigPath(mandateFile), "utf8")) as MandateSig;
   if (s.mandate_sha256 !== mandateSha) throw new Error("the mandate changed while the request was built");
   const key = loadPeople(root)!.get(s.signed_by.toLowerCase())!;
   return { signed_at: s.signed_at, key: key.trim() + "\n", sig: s.sig };

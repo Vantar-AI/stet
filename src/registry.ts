@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { AGENT_ID_RE, agentKeys, compromisedKeys, LEVEL_LABEL, renewChain, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { CERT_ROLES, futureLines, headFileProblem, keyRevoked, logHeadOf, logKeyStops, logHeadProblem, loadIssuer, loadRevocations, readLogLines, revokeLineCounts, SERIAL_RE, trustedKey, verifyLog, verifyRevocations, type IssuerDoc, type KeyStops, type LogEntry, type LogHead, type RevocationEntry, type RevocationList } from "./issuer";
 import { verifySealed } from "./keys";
+import { ambiguous } from "./strict-json";
 import { NotRead, readText } from "./net";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY } from "./trust";
@@ -195,6 +196,16 @@ export function buildRegistry(state: string, out: string, opts: { on?: string; u
   const index: RegistryIndex = { v: 1, built_on: on, agents: {}, domains: {} };
   const lines = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean) : [];
   const logEntries = verifyLog(lines, undefined, []).entries;
+  // Since 0.31.1: such a line is not in the entries, so the index would show a certificate that it ends as a good one. No
+  // crash makes one: somebody wrote it. A line that a crash cut stops no build, so that a revocation still gets out.
+  const twofold = lines.findIndex((l) => {
+    try {
+      return ambiguous(l, JSON.parse(l)) !== undefined;
+    } catch {
+      return false;
+    }
+  });
+  if (twofold >= 0) throw new Error(`line ${twofold} of ${logPath} can be read in different ways, and nobody would accept this log: put back log.jsonl from your own copy of the state. Nothing was built`);
   const { certs: all, skipped } = readCerts(state, logEntries);
   const keyOf = new Map(all.map((c) => [c.serial, c.issuer?.key_id]));
   const superseded = supersededSerials(logEntries, issuer, (s) => keyOf.get(s));
@@ -344,11 +355,16 @@ export function normRegistry(registry: string): string {
 /** JSON.parse whose error names the source and never repeats its text: the file may be another one than meant. */
 export function parseJson<T>(text: string, name: string): T {
   if (!text.trim()) throw new Error(`${name} is empty`);
+  let v: T;
   try {
-    return JSON.parse(text) as T;
+    v = JSON.parse(text) as T;
   } catch {
     throw new Error(`${name} is not JSON`);
   }
+  // Since 0.31.1. The signature covers the last of two values: another reader could show the first one.
+  const why = ambiguous(text, v);
+  if (why !== undefined) throw new Error(`${name} ${why}`);
+  return v;
 }
 
 /** Plain http only to this machine: over a network anyone on the way could answer. Throws and names the https address. */
@@ -415,9 +431,9 @@ export async function verifyRegistry(source: string, opts: { roots: string[]; ro
   const parse = <T>(text: string | undefined, name: string): T | undefined => {
     if (text === undefined) return undefined;
     try {
-      return JSON.parse(text) as T;
-    } catch {
-      problems.push(`${name} is not valid JSON`);
+      return parseJson<T>(text, name);
+    } catch (e) {
+      problems.push((e as Error).message);
       return undefined;
     }
   };

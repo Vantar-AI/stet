@@ -9,6 +9,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { randomUUID, type KeyObject } from "node:crypto";
 import { canonical, keyFingerprint, publicPemOf, sealWith, sha, verifySealed } from "./keys";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { readUrl } from "./net";
 import { merkleRoot, verifyConsistency } from "./merkle";
 import type { Checkpoint } from "./proofs";
@@ -126,7 +127,7 @@ export function checkWitnessLog(lines: string[], witnessPublicPem: string): { en
     const id = `witness ${i + 1}`;
     let e: WitnessEntry;
     try {
-      e = JSON.parse(line) as WitnessEntry;
+      e = parseSigned(line) as WitnessEntry;
     } catch {
       problems.push({ id, problem: "witness_bad", detail: "not JSON (a torn last line?)" });
       prevLine = line;
@@ -439,9 +440,9 @@ export async function submitWitness(url: string, req: WitnessRequest, witnessPub
   const text = await fetchCapped(witnessUrl(url), ENTRY_MAX_BYTES, JSON.stringify(req));
   let e: WitnessEntry;
   try {
-    e = JSON.parse(text) as WitnessEntry;
-  } catch {
-    throw new Error("witness: the answer is not JSON");
+    e = parseSigned(text) as WitnessEntry;
+  } catch (err) {
+    throw new Error(`witness: the answer ${err instanceof AmbiguousJson ? err.message : "is not JSON"}`);
   }
   const bad = entryProblems(e, req, witnessPublicPem);
   if (bad.length) throw new Error(`witness: ${bad.join("; ")}`);
@@ -458,7 +459,7 @@ export async function readWitness(ref: string, maxBytes = LOG_MAX_BYTES): Promis
 export async function readWitnessHead(url: string, witnessPublicPem: string): Promise<WitnessHead> {
   const u = witnessUrl(url);
   u.pathname = u.pathname.replace(/\/?$/, "/head");
-  const h = JSON.parse(await fetchCapped(u, ENTRY_MAX_BYTES)) as WitnessHead;
+  const h = parseSigned(await fetchCapped(u, ENTRY_MAX_BYTES)) as WitnessHead;
   const ok = h && typeof h === "object" && sameKeys(h, ["v", "type", "count", "head_sha256", "ts", "witness_key_sha256", "sig"]) && h.v === 1 && h.type === "stet-witness-head" && Number.isSafeInteger(h.count) && h.count >= 0 && (h.count === 0 ? h.head_sha256 === null : typeof h.head_sha256 === "string" && HEX64.test(h.head_sha256)) && h.witness_key_sha256 === fingerprintOrNull(witnessPublicPem) && verifySealed(witnessPublicPem, h);
   if (!ok) throw new Error("witness: the signed head does not verify with the pinned witness key");
   return h;

@@ -23,5 +23,7 @@ cpSync(join(root, ".stet", "keys", "public.pem"), join(out, "public.pem"));
 writeFileSync(join(out, "valid.jsonl"), lines.join("\n") + "\n");
 writeFileSync(join(out, "tampered.jsonl"), [lines[0], lines[1]!.replace('"tool":"get"', '"tool":"search"')].join("\n") + "\n");
 writeFileSync(join(out, "broken-chain.jsonl"), lines[1] + "\n");
+// Since 0.31.1: a false value before the signed one (bad_json).
+writeFileSync(join(out, "key-twice.jsonl"), [...lines.slice(0, -1), `{"agent":"agent:evil.example/x",${lines.at(-1)!.slice(1)}`].join("\n") + "\n");
 rmSync(root, { recursive: true, force: true });
 console.log(readFileSync(join(out, "valid.jsonl"), "utf8"));

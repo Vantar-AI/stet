@@ -194,6 +194,14 @@ test("ask: no approval blocks with the exact request; a valid signed approval ru
   const cmd = (d.command as string).replace("person:<you>", JANE).replace("<your person.pem>", join(tmp, "jane.pem")).split(" ").slice(2);
   const p = Bun.spawnSync(["bun", CLI, "act", ...cmd, "--json"], { cwd: tmp, env: { ...process.env } });
   expect(p.exitCode).toBe(0);
+  // Since 0.31.1: with a false amount before the signed one it is not taken, and the answer says why.
+  const file = join(inbox(), readdirSync(inbox()).find((f) => f.endsWith(".json"))!);
+  const signed = readFileSync(file, "utf8");
+  writeFileSync(file, `{"amount":"1.00",${signed.trim().slice(1)}`);
+  const twofold = await c.callTool({ name: "issue_refund", arguments: args });
+  expect(twofold.isError).toBe(true);
+  expect(detailOf(twofold).approvals_rejected.join()).toContain("has a key twice");
+  writeFileSync(file, signed);
   const ok = await c.callTool({ name: "issue_refund", arguments: args });
   expect(ok.isError).toBeFalsy();
   expect(textOf(ok)).toBe("refunded 150.00 USD for A-1");

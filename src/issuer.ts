@@ -5,6 +5,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomBytes, type KeyObject } from "node:crypto";
 import { canonical, generateEd25519, keyFingerprint, publicKeyAlg, publicPemOf, samePublicKey, sealWith, sha, verifySealed, type SigningKey } from "./keys";
+import { ambiguous, AmbiguousJson, parseSigned } from "./strict-json";
 import { today } from "./spec";
 import { clean, command, failure, ours, raw, say, type Shown, shellFlag, warn } from "./show";
 
@@ -277,7 +278,7 @@ function findKeyStops(lines: string[] | undefined, issuer: IssuerDoc | undefined
   for (const [i, line] of [...lines, ...remembered].entries()) {
     let e: LogEntry;
     try {
-      e = JSON.parse(line) as LogEntry;
+      e = JSON.parse(line) as LogEntry; // also with a key twice: a line that stops a key is never left out. The log check refuses it
     } catch {
       continue;
     }
@@ -440,7 +441,8 @@ function checkLog(lines: string[], issuer: IssuerDoc | undefined, roots: string[
   let prev: string | null = null;
   for (const [i, line] of lines.entries()) {
     const e = docs[i];
-    if (!e) {
+    // Since 0.31.1 also a line that two readers can read in two ways. It is not in `entries`, and the log is not good: who asks gets no for every certificate. A line that stops a key counts in any case (logKeyStops).
+    if (!e || ambiguous(line, e) !== undefined) {
       problems.push({ seq: i, problem: "bad_json" });
       prev = line;
       continue;
@@ -882,9 +884,9 @@ function logChainProblem(lines: string[]): string | undefined {
   for (const [i, line] of lines.entries()) {
     let e: LogEntry;
     try {
-      e = JSON.parse(line) as LogEntry;
-    } catch {
-      return `line ${i} is not JSON`;
+      e = parseSigned(line) as LogEntry;
+    } catch (err) {
+      return `line ${i} ${err instanceof AmbiguousJson ? err.message : "is not JSON"}`;
     }
     if (e.seq !== i) return `line ${i} has seq ${e.seq}`;
     if (e.prev !== prev) return `line ${i} does not chain to line ${i - 1}`;

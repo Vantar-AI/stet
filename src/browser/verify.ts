@@ -11,7 +11,7 @@ import { checkAnswers, MAX_ANSWER_DOCS } from "../answersdoc";
 import { applyRule, RULES, type RuleResult } from "../buyrule";
 import { summary } from "../paper";
 import { today } from "../spec";
-import { parseStrictJson } from "../strict-json";
+import { ambiguous, parseSigned } from "../strict-json";
 import { DEFAULT_REGISTRY, PINNED_ROOTS } from "../trust";
 
 export const STET_VERSION = "__STET_VERSION__";
@@ -26,6 +26,8 @@ export async function verifyText(text: string): Promise<AgentVerifyReport> {
   } catch {
     throw new Error("this is not JSON: paste the certificate file as it is");
   }
+  const why = ambiguous(text, doc);
+  if (why !== undefined) throw new Error(`this file ${why}. So it is not accepted`);
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("this is not a certificate: expected a JSON object");
   return verifyDocument(doc, opts());
 }
@@ -56,7 +58,7 @@ export function answers(report: AgentVerifyReport, o: { rule?: string; signed?: 
   if (o.signed?.trim()) {
     let doc: unknown;
     try {
-      doc = parseStrictJson(o.signed);
+      doc = parseSigned(o.signed);
     } catch {
       throw new Error("the signed answers are not JSON: paste the file as it is");
     }

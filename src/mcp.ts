@@ -1,4 +1,5 @@
 import { pinWarning, policyProblem } from "./anchor";
+import { parseSigned } from "./strict-json";
 import { loadPeople } from "./people";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -45,7 +46,7 @@ export async function startMcp(rootIn: string) {
   const root = resolve(rootIn);
   const wrong = policyProblem(root) ?? pinWarning(root);
   if (wrong) warn(say`stet mcp: warning: ${wrong}`);
-  const server = new McpServer({ name: "stet", version: "0.31.0" }, { instructions: INSTRUCTIONS });
+  const server = new McpServer({ name: "stet", version: "0.31.1" }, { instructions: INSTRUCTIONS });
   // An error is one line for the agent: a name of others in it (an offer, a certificate) cannot add lines of its own.
   const failed = (e: unknown) => ({ isError: true, content: [{ type: "text" as const, text: String(message((e as Error).message)) }] });
   const register = server.registerTool.bind(server) as (name: string, config: object, run: (...a: unknown[]) => unknown) => unknown;
@@ -207,7 +208,7 @@ export async function startMcp(rootIn: string) {
     // The deal alone in the first part, to send on as it is; what was checked in a second part.
     async ({ offer, role, cert, issuer_file, online, approval }) => {
       const g = await G();
-      const issuer = issuer_file === undefined ? undefined : (JSON.parse(readFile(issuer_file)) as import("./issuer").IssuerDoc);
+      const issuer = issuer_file === undefined ? undefined : (parseSigned(readFile(issuer_file)) as import("./issuer").IssuerDoc);
       const r = await g.acceptOffer({ root, ...(await own()), approval }, { offer: offer as unknown as import("./deal").Deal, role, certs: cert ? [cert as unknown as Cert] : [], issuer, online: online ? { forAgent: true } : undefined });
       if (g.isNotSigned(r)) return notSigned(r, r.decision === "ask" ? "" : undefined);
       return { content: [...json(r.deal).content, ...json({ offer_signature: cert ? "valid" : "not_checked", file: r.file, ...(r.not_checked?.length ? { not_checked: r.not_checked } : {}), ...(r.already_signed ? { already_signed: true } : {}), ...(r.warning ? { warning: r.warning } : {}) }).content] };
@@ -217,7 +218,7 @@ export async function startMcp(rootIn: string) {
     "stet_deal_verify",
     { description: "Check a signed deal or deal bundle: both signatures, both mandates and limits, approvals and cancel records. Returns valid, cancelled, disputed or invalid, and in not_checked what this check could not see: read these points before you rely on a valid deal. Read-only; no network unless online is true.", inputSchema: { deal: z.record(z.string(), z.unknown()), certs: z.array(z.record(z.string(), z.unknown())).optional(), records: z.array(z.record(z.string(), z.unknown())).optional(), issuer_file: z.string().optional().describe("stet-issuer.json inside the fact folder: needed for certificates that Stet issued"), cancel_received: z.string().optional().describe("the UTC time when you received the cancel record, for a cancel of one side inside its window"), online: z.boolean().optional().describe("true: ask the registry how each certificate stood on the deal date"), strict: z.boolean().optional().describe("true: strict_failed when a point is not checked. Use it when a decision depends on the result.") } },
     async ({ deal, certs, records, issuer_file, cancel_received, online, strict }) => {
-      const issuer = issuer_file === undefined ? undefined : (JSON.parse(readFile(issuer_file)) as import("./issuer").IssuerDoc);
+      const issuer = issuer_file === undefined ? undefined : (parseSigned(readFile(issuer_file)) as import("./issuer").IssuerDoc);
       const doc = deal as Record<string, unknown>;
       const isBundle = doc.type === "stet-deal-bundle";
       const d = await D();

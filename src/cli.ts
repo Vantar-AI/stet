@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { block, clean, command, joined, json, md, mdCode, message, ours, pad, paste, print, printJson, printValue, raw, say, shellFlag, shellWord, show, warn, whole, type Shown } from "./show";
+import { AmbiguousJson, parseSigned } from "./strict-json";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { attest, attestRisk, factText, sign, StetError, wasHighRisk, type AttestResult } from "./attest";
@@ -49,7 +50,7 @@ import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.31.0";
+const VERSION = "0.31.1";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -94,7 +95,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
   receipts [verify] [--limit N]                    Show or verify the signed receipt chain
   receipts query <search text>                     Find receipts for a search (search text is stored as a keyed hash)
   receipts verify --file <x.jsonl> --key <public.pem>   Verify someone else's receipts (auditors)
-                               [--strict]: warnings (receipts_failed, receipt_lock_held, witness) exit 1 too
+                               [--strict]: warnings (receipts_failed, receipt_lock_held, unknown_fields, witness) exit 1 too
                                [--gateway-key <gateway.pub.pem>]: also accept stet gateway act receipts (GATEWAY.md)
   receipts checkpoint              Sign a Merkle root (RFC 9162) over all receipts so far
   receipts prove <receipt-id> [--out f]   Proof that one receipt is in the log, without the others
@@ -1250,7 +1251,7 @@ async function main() {
           const f = pos[1] ?? fail("BAD_ARGS", "missing <proof.json>", flags);
           const keyFile = str(flags, "key");
           const { verifyProof, proofKey } = await import("./proofs");
-          const v = verifyProof(JSON.parse(readFileSync(resolve(f!), "utf8")), keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
+          const v = verifyProof(parseSigned(readFileSync(resolve(f!), "utf8")) as Parameters<typeof verifyProof>[0], keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
           out(v, () => (v.valid ? say`✓ receipt ${v.receipt?.id} (${v.receipt?.kind} by ${v.receipt?.agent}) is in the signed log` : say`✗ ${joined(v.problems, "; ")}`), flags);
           process.exitCode = v.valid ? 0 : 1;
           return;
@@ -1608,7 +1609,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     }
     case "verify": {
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
-      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      const r = parseSigned(readFileSync(resolve(f), "utf8")) as BehaviorReport; // a key twice is refused
       const key = knownKey(r);
       const found = verifyReport(r, key);
       // Signature and hashes are good, but nobody said whose key this is: anyone can make such a report (since 0.24).
@@ -1632,7 +1633,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     case "card": {
       // A dated source card for the AIUC catastrophe model (draft: a person reviews it before use).
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
-      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      const r = parseSigned(readFileSync(resolve(f), "utf8")) as BehaviorReport; // a key twice is refused
       const key = knownKey(r) ?? fail("BAD_ARGS", "the card says who was tested, so give the agent's receipt key: --key <public.pem>", flags);
       if (!verifyReport(r, key).valid) fail("BAD_ARGS", "the report does not verify: run stet behave verify first", flags);
       const card = sourceCard(r, f);
@@ -1644,7 +1645,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
       if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
       const bytes = readFileSync(resolve(f!));
-      const r = JSON.parse(bytes.toString("utf8")) as BehaviorReport;
+      const r = parseSigned(bytes.toString("utf8")) as BehaviorReport;
       ensureKeys(root);
       const { folderPrivateKey, publicKeyPem } = await import("./receipts");
       const { samePublicKey } = await import("./keys");
@@ -2406,7 +2407,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         let request: unknown;
         if (reqFile !== undefined) {
           try {
-            request = JSON.parse(readFileSync(resolve(reqFile), "utf8"));
+            request = parseSigned(readFileSync(resolve(reqFile), "utf8"));
           } catch {
             request = null; // unreadable: the check denies it as not valid
           }
@@ -2433,7 +2434,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
         const args = callArgs;
         let doc: unknown;
         try {
-          doc = JSON.parse(readFileSync(resolve(approvalFile), "utf8"));
+          doc = parseSigned(readFileSync(resolve(approvalFile), "utf8"));
         } catch (e) {
           fail("BAD_ARGS", `--approval: cannot read ${approvalFile}: ${(e as Error).message}`, flags);
         }
@@ -2611,7 +2612,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       return out({ ok: true, file: resolve(file), requester: q.requester, agent: q.agent, nonce: q.nonce, issued_at: q.issued_at }, () => say`Wrote ${file}: ${q.requester} asks ${q.agent} to run ${action} (valid 5 minutes, for one call)`, flags);
     }
     if (pos[0] === "record") {
-      const notes = recordNotes ?? [];
+      const notes = [...(recordNotes ?? [])]; // its own list: recordNotes decides below whether the reservation is read
       const read = (k: string) => {
         try {
           return readArg(k);
@@ -2619,6 +2620,7 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
           notes.push(`--${k}-file cannot be read (${(e as Error).message}): the receipt has no hash of it`);
         }
       };
+      const unreadable = (e: unknown) => (e instanceof AmbiguousJson ? e.message : "the file cannot be read, or is not JSON");
       // One line of output for every form of the receipt: written, and what is wrong with it.
       const done = (r: import("./receipts").Receipt, extra: object, text: string) => {
         if (notes.length) process.exitCode = 1;
@@ -2629,8 +2631,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       let approval: unknown;
       if (approvalFile) {
         try {
-          approval = JSON.parse(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
-        } catch {
+          approval = parseSigned(readFileSync(approvalFile === "-" ? 0 : resolve(approvalFile), "utf8"));
+        } catch (e) {
+          notes.push(`--approval: ${unreadable(e)}`);
           approval = null; // the call ran: still write its receipt; the approval does not count (exit 1)
         }
       }
@@ -2638,8 +2641,9 @@ async function actCommand(root: string, pos: string[], flags: Flags) {
       let forRequest: unknown;
       if (forRequestFile !== undefined) {
         try {
-          forRequest = JSON.parse(readFileSync(forRequestFile === "-" ? 0 : resolve(forRequestFile), "utf8"));
-        } catch {
+          forRequest = parseSigned(readFileSync(forRequestFile === "-" ? 0 : resolve(forRequestFile), "utf8"));
+        } catch (e) {
+          notes.push(`--for-request: ${unreadable(e)}`);
           forRequest = null; // the call ran: still write its receipt; the request is not kept (exit 1)
         }
       }
@@ -2726,9 +2730,8 @@ async function dealCommand(root: string, pos: string[], flags: Flags) {
   const readJson = <T>(f: string | undefined, what: string): T => {
     if (!f) fail("BAD_ARGS", `missing ${what}`, flags);
     // A key twice: one program reads the first value, another one the last.
-    return parseStrictJson(readFileSync(resolve(f!), "utf8")) as T;
+    return parseSigned(readFileSync(resolve(f!), "utf8")) as T;
   };
-  const { parseStrictJson } = await import("./strict-json");
   const G = await import("./dealgate");
   // This agent's own certificate: --cert, else the issued one, else the self-declared one.
   const own = () => {
@@ -3734,9 +3737,9 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
     if (!f) fail("BAD_ARGS", "missing <statement.json>", flags);
     if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
     try {
-      return JSON.parse(readFileSync(resolve(f!), "utf8")) as unknown;
+      return parseSigned(readFileSync(resolve(f!), "utf8"));
     } catch {
-      return fail("BAD_ARGS", `${f} is not JSON`, flags);
+      return fail("BAD_ARGS", `${f} is not JSON, or has a key twice`, flags);
     }
   };
   // Keys of the statement's issuer: from --evidence-keys, else https://<domain>/.well-known/stet-evidence-keys.json.
