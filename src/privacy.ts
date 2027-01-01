@@ -73,6 +73,11 @@ export function sumKey(root: string, name: string, ...values: string[]): string 
   return `hmac-sha256:${createHmac("sha256", hmacFile(root, "sum.key")).update(JSON.stringify([name, ...plain])).digest("hex")}`;
 }
 
+/** Since 0.32, first_time_by: the same with the values as they are. There "equal" lets a payment through, so the caller makes the form, and it is strict. */
+export function sumKeyExact(root: string, name: string, ...values: string[]): string {
+  return `hmac-sha256:${createHmac("sha256", hmacFile(root, "sum.key")).update(JSON.stringify([name, ...values])).digest("hex")}`;
+}
+
 /** A stable pseudonym for a person id: `person:anon-<16 hex>`. Agents keep their id. */
 export function pseudonym(root: string, id: string): string {
   if (!id.startsWith("person:")) return id;

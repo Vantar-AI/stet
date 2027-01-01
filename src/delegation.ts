@@ -9,6 +9,7 @@ import { createPublicKey, randomBytes } from "node:crypto";
 import { decide, mandateFromBytes, type ActInput, type Decided, type Decision, type MandateDoc } from "./act";
 import { certSha, verifyCert, type AgentCert, type MandateLimit, type MandateSummary } from "./agentcert";
 import { parseTtl } from "./approval";
+import { firstTimeRule, historyProblems, rateRules, type HistoryRule } from "./historyrules";
 import { AGENT_LEVELS, checkArgs, parseArgRules, RULE_KEYS, type ArgRule, type ArgRules } from "./argrules";
 import { compareDecimal } from "./deal";
 import { deepFreeze, isMarkedChain, isMarkedRoot, markChain, markMandate, markRoot, markedMandate } from "./delegation-internal";
@@ -158,7 +159,7 @@ function delegateIdProblem(delegator: string, delegate: string): string | undefi
 // ---------- the grant ----------
 
 /**
- * What a link hands on. Only these four fields: everything else of a mandate (approvers, tool_map, the on_behalf
+ * What a link hands on. Only these five fields: everything else of a mandate (approvers, tool_map, the on_behalf
  * fields, counterparties, expires) stays with the root and cannot be set by a link.
  */
 export interface Grant {
@@ -166,9 +167,10 @@ export interface Grant {
   limits?: MandateLimit[];
   human_approval_over?: string;
   arg_rules?: Record<string, unknown>; // as written, the form of a mandate's arg_rules
+  history?: unknown[]; // since 0.32: as written, the form of a mandate's history
 }
 
-const GRANT_KEYS = ["actions", "limits", "human_approval_over", "arg_rules"];
+const GRANT_KEYS = ["actions", "limits", "human_approval_over", "arg_rules", "history"];
 
 /**
  * Shape problems of a grant, each with its path. Strict, as the mandate parser (mandate.ts): an unknown field, an
@@ -184,7 +186,7 @@ export function grantProblems(v: unknown, at = "grant"): string[] {
 }
 
 function grantProblemsInner(v: unknown, at: string): string[] {
-  if (!isObj(v)) return [`${at} must be an object { actions, limits, human_approval_over, arg_rules }`];
+  if (!isObj(v)) return [`${at} must be an object { actions, limits, human_approval_over, arg_rules, history }`];
   const p: string[] = [];
   for (const k of Object.keys(v)) if (!GRANT_KEYS.includes(k)) p.push(`${at}: unknown field ${JSON.stringify(k)} (a grant holds only ${GRANT_KEYS.join(", ")}; everything else stays with the root mandate)`);
   const a = v.actions;
@@ -201,6 +203,7 @@ function grantProblemsInner(v: unknown, at: string): string[] {
     if (!lp.length) (v.limits as MandateLimit[]).forEach((l, i) => listed(l.action, `${at}.limits[${i}].action`));
   }
   if (v.human_approval_over !== undefined && (typeof v.human_approval_over !== "string" || !APPROVAL_RE.test(v.human_approval_over))) p.push(`${at}.human_approval_over must be "<amount> <currency>" with one space, like "250.00 USD" (at most 8 decimals)`);
+  if (v.history !== undefined) p.push(...historyProblems(v.history, `${at}.history`, actionsOk ? actions : undefined));
   if (v.arg_rules !== undefined) {
     try {
       for (const action of parseArgRules(v.arg_rules, at)?.keys() ?? []) listed(action, `${at}.arg_rules.${action}`);
@@ -220,6 +223,7 @@ export function grantAsMandate(g: Grant): MandateDoc {
     ...(g.limits ? { limits: g.limits } : {}),
     ...(g.human_approval_over !== undefined ? { human_approval_over: g.human_approval_over } : {}),
     ...(g.arg_rules ? { arg_rules: parseArgRules(g.arg_rules, "grant"), arg_rules_raw: g.arg_rules } : {}),
+    ...(g.history ? { history: g.history as HistoryRule[] } : {}),
   };
 }
 
@@ -230,6 +234,7 @@ export function grantFromSummary(s: MandateSummary): Grant {
     ...(s.limits !== undefined ? { limits: s.limits } : {}),
     ...(s.human_approval_over !== undefined ? { human_approval_over: s.human_approval_over } : {}),
     ...(s.arg_rules !== undefined ? { arg_rules: s.arg_rules } : {}),
+    ...(s.history !== undefined ? { history: s.history } : {}),
   };
 }
 
@@ -246,6 +251,7 @@ interface NormGrant {
   limits: Map<string, MandateLimit[]>; // one per currency
   approval?: { amount: string; currency: string };
   rules: ArgRules;
+  history: HistoryRule[];
 }
 
 /**
@@ -268,6 +274,10 @@ function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
       if (lp.length) return lp.join("; ");
     }
     if (v.human_approval_over !== undefined && (typeof v.human_approval_over !== "string" || !parseApproval(v.human_approval_over))) return "the parent's human_approval_over cannot be read";
+    if (v.history !== undefined) {
+      const hp = historyProblems(v.history, "history");
+      if (hp.length) return hp.join("; ");
+    }
   }
   const g = v as Grant;
   let rules: ArgRules | undefined;
@@ -278,7 +288,7 @@ function normGrant(v: unknown, side: "grant" | "parent"): NormGrant | string {
   }
   const limits = new Map<string, MandateLimit[]>();
   for (const l of g.limits ?? []) limits.set(l.action, [...(limits.get(l.action) ?? []), l]);
-  return { actions: g.actions, limits, approval: g.human_approval_over !== undefined ? parseApproval(g.human_approval_over) : undefined, rules: rules ?? new Map() };
+  return { actions: g.actions, limits, approval: g.human_approval_over !== undefined ? parseApproval(g.human_approval_over) : undefined, rules: rules ?? new Map(), history: (g.history ?? []) as HistoryRule[] };
 }
 
 const IPV4 = /^\d{1,3}(?:\.\d{1,3}){3}$/;
@@ -392,6 +402,22 @@ function subsetInner(c: NormGrant, p: NormGrant): Refusal | undefined {
     if (compareDecimal(c.approval.amount, p.approval.amount) > 0) return widened("human_approval_over", `${c.approval.amount} is over the parent's ${p.approval.amount}`);
   }
   for (const a of c.actions) {
+    // One name more makes more payees new ones. One less knows a payee that the parent does not.
+    const pf = firstTimeRule(p.history, a);
+    const cf = firstTimeRule(c.history, a);
+    for (const name of pf?.first_time_by ?? []) if (!cf?.first_time_by.includes(name)) return widened(`history[${a}].first_time_by`, `the parent asks a person at the first ${a} with a new ${JSON.stringify(name)}, the child does not`);
+    // Payees on a signed list do not ask. The child may have such a list only where the parent has the same one.
+    const lists = (g: NormGrant, names: string[]) => names.every((n) => g.rules.get(a)?.get(n)?.payee_list !== undefined);
+    if (pf && cf && lists(c, cf.first_time_by) && !lists(p, pf.first_time_by)) return widened(`history[${a}].first_time_by`, `the child has a payee list for ${cf.first_time_by.join(" and ")}, so a new payee on it asks nobody; the parent asks a person`);
+    for (const pr of rateRules(p.history, a)) {
+      const at = `history[${a}].max_calls`;
+      const cr = rateRules(c.history, a).find((r) => r.per_minutes === pr.per_minutes);
+      if (!cr) return widened(at, `the parent limits the calls in ${pr.per_minutes} minutes, the child does not`);
+      if (cr.max_calls > pr.max_calls) return widened(at, `${cr.max_calls} is over the parent's ${pr.max_calls}`);
+      if (cr.on_over === "ask" && pr.on_over !== "ask") return widened(`history[${a}].on_over`, "the child asks a person where the parent denies");
+    }
+  }
+  for (const a of c.actions) {
     const pr = p.rules.get(a);
     if (!pr) continue;
     const cr = c.rules.get(a);
@@ -442,8 +468,11 @@ export function grantSubset(child: unknown, parent: unknown): SubsetResult {
 
 const RANK: Record<Decision, number> = { allow: 0, ask: 1, deny: 2 };
 
+type HistoryFacts = Pick<ActInput, "known" | "calls">;
 export interface ChainSpent {
   root: string; // today's sum of the whole folder for this action and currency (spentToday)
+  // Since 0.32, for history rules: `known` and `calls` of todaySpend, for the root and for each link (each has its own rules). Left out: a layer with such a rule denies.
+  history?: { root: HistoryFacts; links: HistoryFacts[] };
   links: string[]; // per link, in chain order: today's sum of every call made under that link AND under the links below it (its whole subtree)
 }
 
@@ -492,8 +521,9 @@ export function decideChain(handle: MandateDoc, chain: ChainResult, a: ActInput,
     const isSum = (x: unknown) => typeof x === "string" && SUM_RE.test(x);
     if (!spent || !isSum(spent.root) || !Array.isArray(spent.links) || spent.links.length !== grants.length || !spent.links.every(isSum)) return fail("one sum (a plain decimal) for the root and one for each link is needed");
     const layers = grants.map((g) => grantAsMandate(g)); // throws on a malformed grant
-    const rootDecided = decide(root, a, on, spent.root);
-    const all: Decided[] = [rootDecided, ...layers.map((m, i) => decide(m, a, on, spent.links[i]!))];
+    const facts = (f: HistoryFacts | undefined): ActInput => ({ ...a, known: f?.known, calls: f?.calls });
+    const rootDecided = decide(root, facts(spent.history?.root), on, spent.root);
+    const all: Decided[] = [rootDecided, ...layers.map((m, i) => decide(m, facts(spent.history?.links[i]), on, spent.links[i]!))];
     const decisions = all.map((d) => d.decision);
     // A signed_only action never runs for a delegate: no link can carry it.
     if (isSignedOnly(root, a.action)) return { decision: "deny", code: "delegation_denied", layer: "root", why: `${a.action} is signed_only in the root mandate: it cannot be delegated`, decisions };
@@ -890,7 +920,7 @@ export function rootMandate(bytes: Buffer | string): MandateDoc {
 
 // The fields of a certificate's mandate summary that this check knows (mandate.ts SUMMARY_KEYS). A summary with
 // another field may carry a restriction this code would not see: not decided.
-const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
+const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "history", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
 
 function rootProblems(r: unknown): string[] {
   if (!isObj(r)) return ["the root view is not an object"];

@@ -80,6 +80,8 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
               [--approval-over "250.00 EUR" --approver person:<email>=<public.pem>] [--expires YYYY-MM-DD]   (0.26) Write a mandate to read and sign
               [--approval-sum-by iban]   (0.28) Payments of one day with the same value of this argument count together for --approval-over
               [--once-by iban,invoice]   (0.28) A second payment with the same values of all these arguments waits for a person (--approver)
+              [--first-time-by iban]   (0.32) The first payment with a new value of this argument waits for a person (--approver)
+              [--max-calls 20/60]   (0.32) At most 20 calls of each action in 60 minutes. More are denied
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
                                signature, and an unsigned mandate when .stet/config.yml has mandate.require_signature: true
@@ -1923,7 +1925,11 @@ async function newMandate(file: string, flags: Flags) {
   const over = str(flags, "approval-over");
   const onceBy = split("once-by");
   if (over !== undefined && !approvers.length) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
-  if (approvers.length && over === undefined && !onceBy.length) fail("BAD_ARGS", '--approver needs --approval-over "1000.00 EUR" or --once-by iban,invoice: when a person approves', flags);
+  const firstBy = split("first-time-by");
+  if (flags["first-time-by"] !== undefined && (!firstBy.length || !money.length)) fail("BAD_ARGS", "--first-time-by iban needs --amount-actions: the first payment with a new value of that argument then waits for a person", flags);
+  const [, most, minutes] = /^(\d{1,6})\/(\d{1,4})$/.exec(str(flags, "max-calls") ?? "") ?? [];
+  if (flags["max-calls"] !== undefined && most === undefined) fail("BAD_ARGS", "--max-calls 20/60: at most 20 calls of each action in 60 minutes", flags);
+  if (approvers.length && over === undefined && !onceBy.length && !firstBy.length) fail("BAD_ARGS", '--approver needs --approval-over "1000.00 EUR", --once-by iban,invoice or --first-time-by iban: when a person approves', flags);
   // Since 0.28: many small calls with the same value of an argument (the account, the invoice) are one large one.
   const sumBy = split("approval-sum-by");
   const [, overAmount, overCurrency] = /^\s*(\S+)\s+([A-Z]{3})\s*$/.exec(over ?? "") ?? [];
@@ -1932,6 +1938,7 @@ async function newMandate(file: string, flags: Flags) {
   const doc = {
     v: 1, type: "stet-mandate", agent, actions,
     ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily, ...(sumBy.length ? { approval_over: overAmount, approval_sum_by: sumBy } : {}), ...(onceBy.length ? { once_by: onceBy } : {}) })), amount_actions: money } : {}),
+    ...(firstBy.length || most !== undefined ? { history: [...(firstBy.length ? money.map((action) => ({ action, first_time_by: firstBy })) : []), ...(most !== undefined ? actions.map((action) => ({ action, max_calls: Number(most), per_minutes: Number(minutes) })) : [])] } : {}),
     ...(over !== undefined ? { human_approval_over: over } : {}),
     ...(approvers.length ? { approvers } : {}),
     ...(str(flags, "expires") ? { expires: str(flags, "expires") } : {}),
@@ -1947,6 +1954,7 @@ async function newMandate(file: string, flags: Flags) {
   const warnings = [
     ...(approvers.some((a) => a.id.toLowerCase() === by!.toLowerCase()) ? [`${by} signs the mandate and also approves: a second person is better`] : []),
     ...(over !== undefined && (await import("./answers")).waits(doc).never.length ? [`the limits allow no amount over ${over}: nobody is ever asked to approve ${onceBy.length ? "an amount" : ""}`.trimEnd() + `. Take a smaller amount for --approval-over`] : []),
+    ...(firstBy.length && !approvers.length ? ["no --approver: in stet gateway nobody can approve the first payment to a payee (first_time_by), so it stays blocked"] : []),
     ...(onceBy.length && !approvers.length ? ["no --approver: in stet gateway nobody can approve a second payment (once_by), so it stays blocked"] : []),
   ];
   return out({ ok: true, file: resolve(file), mandate_sha256: sha(Buffer.from(text)), ...(warnings.length ? { warnings } : {}) }, () => say`Wrote ${file}\n${block(text)}${joined(warnings.map((w) => say`\n  warning: ${w}`), "")}\n  Next: ${by} reads it and runs:\n    ${command(`stet mandate sign ${shellWord(file, "mandate.json", [file])} --by ${shellWord(by!, "person:<email>", [file])} --key <private.pem>`)}`, flags);

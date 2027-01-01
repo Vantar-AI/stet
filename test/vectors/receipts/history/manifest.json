@@ -1,0 +1,58 @@
+{
+  "note": "Each log is checked with the public key beside it and with mandate.json. `problems`: the line (from 1) and the problem that stet agent verify --receipts names for it; {} means none.",
+  "mandate": "mandate.json",
+  "cases": [
+    {
+      "log": "first-approved.jsonl",
+      "public_key": "first-approved.public.pem",
+      "note": "a person approved the first payment to each account; the same account in another form is not new",
+      "problems": {}
+    },
+    {
+      "log": "first-alone.jsonl",
+      "public_key": "first-alone.public.pem",
+      "note": "the second account was paid the first time, and no person approved it",
+      "problems": {
+        "2": "unapproved"
+      }
+    },
+    {
+      "log": "first-failed.jsonl",
+      "public_key": "first-failed.public.pem",
+      "note": "the approved payment failed: the account is still new",
+      "problems": {
+        "2": "unapproved"
+      }
+    },
+    {
+      "log": "first-unknown.jsonl",
+      "public_key": "first-unknown.public.pem",
+      "note": "nobody knows if the approved payment worked: the account is still new",
+      "problems": {
+        "2": "unapproved"
+      }
+    },
+    {
+      "log": "window-moves.jsonl",
+      "public_key": "window-moves.public.pem",
+      "note": "a call that began exactly 60 minutes before is out of the window",
+      "problems": {}
+    },
+    {
+      "log": "window-full.jsonl",
+      "public_key": "window-full.public.pem",
+      "note": "three calls began in less than 60 minutes",
+      "problems": {
+        "3": "over_limit"
+      }
+    },
+    {
+      "log": "window-errors.jsonl",
+      "public_key": "window-errors.public.pem",
+      "note": "a call that failed or has no known result is in the window, a stopped one is not",
+      "problems": {
+        "4": "over_limit"
+      }
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 // Static Stet registry: built offline from the issuer state, served as plain files (Cloudflare Pages or any host).
 import { clean, shellFlag } from "./show";
 import { newlyShown } from "./disclose";
+import { historyProblems, historyText, type HistoryRule } from "./historyrules";
 import { KEYID_RE } from "./wba";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -67,6 +68,7 @@ export function verifyPage(cert: AgentCert, status: AgentStatus, registryUrl: st
   const ok = status === "active";
   const s = cert.mandate.summary;
   const limits = (s?.limits ?? []).map((l) => `<li>${esc(l.action)}: ${l.max_per_action ? `max ${esc(l.max_per_action)} ${esc(l.currency)} per action` : ""}${l.max_per_action && l.max_per_day ? ", " : ""}${l.max_per_day ? `max ${esc(l.max_per_day)} ${esc(l.currency)} per day` : ""}${l.approval_over ? `, a person approves over ${esc(l.approval_over)} ${esc(l.currency)}${l.approval_sum_by ? ` (calls of one day with the same ${esc(l.approval_sum_by.join(" or "))} count together)` : ""}` : ""}${l.once_by ? `, a second one with the same ${esc(l.once_by.join(" and "))} waits for a person` : ""}</li>`).join("");
+  const history = s?.history !== undefined && !historyProblems(s.history, "history").length ? (s.history as HistoryRule[]).map((r) => `<li>${esc(r.action)}: ${esc(historyText(r))}</li>`).join("") : "";
   const row = (k: string, v: string) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`;
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -81,7 +83,7 @@ ${row("Operator", `${esc(cert.operator.legal_name)} (${esc(cert.operator.domain)
 ${cert.agent.purpose ? row("Purpose", esc(cert.agent.purpose)) : ""}
 ${row("Autonomy", esc(cert.agent.autonomy))}
 ${s ? row("May do", Array.isArray(s.actions) ? esc(s.actions.join(", ")) : "not shown by the operator") : ""}
-${limits ? row("Limits", `<ul>${limits}</ul>`) : ""}
+${limits ? row("Limits", `<ul>${limits}</ul>`) : ""}${history ? row("Rules about earlier calls", `<ul>${history}</ul>`) : ""}
 ${s?.human_approval_over ? row("Human approval over", esc(s.human_approval_over)) : ""}
 ${cert.agent.build ? row("Build", `<code>${esc(cert.agent.build.material_sha256.slice(0, 16))}</code> (material hash, ${esc(cert.agent.build.proof)} by the operator). A material change to model, tools, MCP servers or mandate makes this certificate invalid.${buildChangedOn ? ` Last build change: ${esc(buildChangedOn)}.` : ""}`) : ""}
 ${row("Serial", `<code>${esc(cert.serial)}</code>`)}

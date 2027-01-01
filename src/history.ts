@@ -5,6 +5,7 @@ import type { ActInput, MandateDoc } from "./act";
 import type { MandateLimit } from "./agentcert";
 import { compareDecimal } from "./deal";
 import { UNKNOWN_ACTION } from "./mandate";
+import { callsInWindow, firstTimeRule, knownPayee, rateRules } from "./historyrules";
 import { PLAIN_AMOUNT, type Receipt } from "./receipts";
 import { openNote, sumKeysOk, type openReservations } from "./spend";
 
@@ -20,6 +21,8 @@ export interface History {
   now: number;
   /** The log was changed or lost lines: no sum of a gateway is compared with it, and nothing but `spent` is counted. */
   broken?: true;
+  /** first_time_by: does the approval in this receipt count (act.ts)? Missing: none does. */
+  approved?: (r: Receipt) => boolean;
   /** The calls that have no receipt yet. Missing: this mandate does not need them (historyNeeds). */
   open?: Held;
   /** The same for once_by: also calls of before, and those whose process is gone. */
@@ -27,7 +30,7 @@ export interface History {
 }
 
 /** One call, as the limits see it. */
-export type HistoryCall = Pick<ActInput, "action" | "amount" | "currency"> & { sum_keys?: Record<string, string>; args_sha256?: string };
+export type HistoryCall = Pick<ActInput, "action" | "amount" | "currency"> & { sum_keys?: Record<string, string>; args_sha256?: string; started_at?: string };
 
 export interface Facts {
   /** Today's sum of this action and currency. */
@@ -36,6 +39,10 @@ export interface Facts {
   sums?: Record<string, string>;
   /** once_by: the earlier call for the same thing. */
   once?: Before;
+  /** Since 0.32, first_time_by: a person approved a payment to this payee before. Missing: the call does not say its payee. */
+  known?: boolean;
+  /** Since 0.32, max_calls: the calls in each window, by its minutes. */
+  calls?: Record<string, number>;
   /** Why the sums cannot be trusted: a receipt without its amount, or a reservation that cannot be read. */
   uncounted?: { r: Receipt; line: number };
   unread?: string;
@@ -142,16 +149,18 @@ function paidBefore(log: readonly Receipt[], { open, problem, odd }: Held, now: 
   for (const r of log) if (r?.kind === "act" && typeof r.tool === "string" && r.tool.startsWith(REPAIR)) repairs.set(r.tool, [...(repairs.get(r.tool) ?? []), r]);
   const repaired = (r: Receipt) => repairs.size > 0 && ownKey(r.sum_keys, name) === undefined && !!repairs.get(`${REPAIR}${r.id}`)?.some((x) => x.id !== r.id && x.decision !== "deny" && countsToday(x.outcome) && x.action === r.action && x.on_behalf_of === r.on_behalf_of && x.amount !== undefined && ownKey(x.sum_keys, name) !== undefined && log.indexOf(x) > log.indexOf(r));
   let last: { at: number; what: string; same: boolean } | undefined;
-  const look = (r: Pick<Receipt, "action" | "currency" | "amount" | "sum_keys" | "args_sha256" | "on_behalf_of">, at: number, what: () => string) => {
+  const look = (r: Pick<Receipt, "action" | "currency" | "amount" | "sum_keys" | "args_sha256" | "on_behalf_of">, when: () => number, what: () => string) => {
     if (r.action !== a.action || (requester !== undefined && r.on_behalf_of !== requester)) return;
     const k = (r.sum_keys as Record<string, unknown> | undefined)?.[name];
     const same = k === key || (a.args_sha256 !== undefined && r.args_sha256 === a.args_sha256);
+    if (!same && k !== undefined) return;
+    const at = when();
     const silent = k === undefined && (r.currency === undefined || r.currency === a.currency) && !(r.amount !== undefined && /^[0.]+$/.test(r.amount)) && now - at < MAX_CALL_MS;
     if ((same || silent) && (last === undefined || at > last.at || (at === last.at && same))) last = { at, what: what(), same };
   };
-  for (const r of log) if (r?.kind === "act" && countsToday(r.outcome) && (!repaired(r) || (a.args_sha256 !== undefined && r.args_sha256 === a.args_sha256))) look(r, time(r.ts), () => `receipt ${/^[\w-]{1,64}$/.test(String(r.id)) ? r.id : "with an odd id"}, outcome ${r.outcome}`);
+  for (const r of log) if (r?.kind === "act" && countsToday(r.outcome) && (!repaired(r) || (a.args_sha256 !== undefined && r.args_sha256 === a.args_sha256))) look(r, () => time(r.ts), () => `receipt ${/^[\w-]{1,64}$/.test(String(r.id)) ? r.id : "with an odd id"}, outcome ${r.outcome}`);
   // A reservation counts from the moment it was written: a person who approved before that did not know of it.
-  for (const { r, file, written } of open) look(r, Math.max(time(r.started_at), written), () => `no result yet, ${file}`);
+  for (const { r, file, written } of open) look(r, () => Math.max(time(r.started_at), written), () => `no result yet, ${file}`);
   // A file that cannot be read does not hide what the log says: both reasons, and the later time.
   const file = odd && { at: Math.min(now, odd.written), why: unread(odd.why) };
   if (last === undefined) return file ? { at: new Date(file.at).toISOString(), why: file.why } : {};
@@ -187,6 +196,23 @@ export class DaySums {
       if (this.days.size > 3) this.days.delete([...this.days.keys()].sort()[0]!); // a call can run past midnight
     }
     return m;
+  }
+  /** The public key that signs the receipts of this gateway, when it is not the key of the folder. */
+  signer?: string;
+  private calls = new Map<string, number[]>();
+  /** Since 0.32, max_calls: this gateway lets a call go out. It stays counted, whatever its result is. */
+  went(action: string, requester: string | undefined, at: number): void {
+    for (const w of new Set([undefined, requester])) {
+      const k = JSON.stringify([action, w]);
+      const all = this.calls.get(k) ?? [];
+      if (!all.length) this.calls.set(k, all);
+      all.push(at);
+      // In steps: to move the whole list at each call is slow with many calls.
+      if (all.length > 1000 && all[500]! <= at - MAX_CALL_MS) all.splice(0, 500);
+    }
+  }
+  wentSince(action: string, requester: string | undefined, from: number): number {
+    return this.calls.get(JSON.stringify([action, requester]))?.filter((t) => t > from).length ?? 0;
   }
   private key = (a: SumKey, requester: string | undefined) => JSON.stringify([a.action, a.currency, requester]);
   atLeast(on: string, a: SumKey, requester: string | undefined, logged: string): string {
@@ -228,26 +254,41 @@ function uncounted(receipts: readonly Receipt[], action: string, day: string, re
 export const REPAIR = "repair:";
 
 /** What the history of a call must hold: `open` and a checked log, `ended`, and if a repair must name the arguments. */
-export function historyNeeds(m: Pick<MandateDoc, "limits">, a: Pick<HistoryCall, "action" | "currency">): { open: boolean; ended: boolean; args: boolean } {
+export function historyNeeds(m: Pick<MandateDoc, "limits" | "history">, a: Pick<HistoryCall, "action" | "currency">): { open: boolean; ended: boolean; args: boolean; money: boolean } {
   const { approval_sum_by: sumBy, once_by: onceBy } = limitFor(m, a.action, a.currency) ?? {};
-  return { open: !!sumBy || !!onceBy || !!m.limits?.some((l) => l.action === a.action && l.max_per_day), ended: !!onceBy, args: !!sumBy || !!onceBy };
+  const first = !!firstTimeRule(m.history, a.action);
+  const rates = rateRules(m.history, a.action).length > 0;
+  const money = !!sumBy || !!onceBy || !!m.limits?.some((l) => l.action === a.action && l.max_per_day);
+  return { open: money || first || rates, ended: !!onceBy || rates, args: !!sumBy || !!onceBy, money };
 }
 
 /** What the past says about a call with an amount. `own`: a running gateway's own sums; the larger one is used. */
-export function historyFacts(h: History, m: Pick<MandateDoc, "limits">, a: HistoryCall, requester?: string, own?: DaySums): Facts {
+export function historyFacts(h: History, m: Pick<MandateDoc, "limits" | "history">, a: HistoryCall, requester?: string, own?: DaySums): Facts {
   const { approval_sum_by: sumBy, once_by: onceBy } = limitFor(m, a.action, a.currency) ?? {};
   const logged = daySum(h.receipts, a, h.day, requester);
   const spent = own && !h.broken ? own.atLeast(h.day, a, requester, logged) : logged;
+  const first = firstTimeRule(m.history, a.action);
+  const rates = rateRules(m.history, a.action);
   // Without trust the call is denied. The empty sums only keep decide from a wrong reason (arguments that are missing).
-  const none = { spent, sums: sumBy && Object.fromEntries(sumBy.filter((n) => ownKey(a.sum_keys, n) !== undefined).map((n) => [n, "0"])), once: onceBy && ownKey(a.sum_keys, onceName(onceBy)) !== undefined ? {} : undefined };
+  const none = { spent, sums: sumBy && Object.fromEntries(sumBy.filter((n) => ownKey(a.sum_keys, n) !== undefined).map((n) => [n, "0"])), once: onceBy && ownKey(a.sum_keys, onceName(onceBy)) !== undefined ? {} : undefined, known: first && knownPayee([], first, a, { counts: () => false }) !== undefined ? true : undefined, calls: Object.fromEntries(rates.map((r) => [r.per_minutes, 0])) };
   if (h.broken) return none;
   const needs = historyNeeds(m, a);
   if (!needs.open) return { spent };
-  const odd = uncounted(h.receipts, a.action, h.day, requester);
+  const odd = needs.money ? uncounted(h.receipts, a.action, h.day, requester) : undefined;
   if (odd) return { ...none, uncounted: odd };
   // A caller that forgets to load them must not get a sum that is too low.
   if (!h.open || (needs.ended && !h.ended)) return { ...none, unread: "the calls with no receipt were not read" };
   if (h.open.problem !== undefined) return { ...none, unread: h.open.problem };
+  const past: Pick<Facts, "known" | "calls"> = { known: first && knownPayee(h.receipts, first, a, { counts: h.approved ?? (() => false), requester }) };
+  if (rates.length) {
+    const held = h.ended!;
+    if (held.problem !== undefined) return { ...none, unread: held.problem };
+    // The window ends when the call began, so that the log shows the same later. A start that is later than the clock does not count.
+    const began = Math.min(h.now, Date.parse(a.started_at ?? "") || h.now);
+    if (held.odd && held.odd.written > began - Math.max(...rates.map((r) => r.per_minutes)) * 60_000) return { ...none, unread: held.odd.why };
+    past.calls = Object.fromEntries(rates.map((r) => [r.per_minutes, Math.max(callsInWindow(h.receipts, held.open, r, began, requester), own?.wentSince(r.action, requester, began - r.per_minutes * 60_000) ?? 0)]));
+  }
+  if (!needs.money) return { spent, ...past };
   const note = unknownNote(h.receipts, a, h.day, requester);
   const open = h.open.open.filter(({ r }) => r.action === a.action && r.currency === a.currency && (requester === undefined || r.on_behalf_of === requester));
   // Since 0.28: per argument of approval_sum_by, the calls with the same value (only names that this call has a key for).
@@ -256,15 +297,15 @@ export function historyFacts(h: History, m: Pick<MandateDoc, "limits">, a: Histo
         const key = a.sum_keys && Object.prototype.hasOwnProperty.call(a.sum_keys, name) ? a.sum_keys[name]! : undefined;
         if (key === undefined) return [];
         const inLog = daySum(h.receipts, a, h.day, requester, inSum(name, key, requester));
-        const withHeld = addDecimal(inLog, sumDecimals(open.filter(({ r }) => (requester !== undefined || !r.approved) && (!r.sum_keys || !Object.prototype.hasOwnProperty.call(r.sum_keys, name) || r.sum_keys[name] === key)).map((x) => x.r.amount)));
+        const withHeld = addDecimal(inLog, sumDecimals(open.filter(({ r }) => r.amount !== undefined && (requester !== undefined || !r.approved) && (!r.sum_keys || !Object.prototype.hasOwnProperty.call(r.sum_keys, name) || r.sum_keys[name] === key)).map((x) => x.r.amount!)));
         const mine = own ? own.atLeast(h.day, a, DaySums.group(requester, name, key), inLog) : inLog;
         return [[name, compareDecimal(withHeld, mine) > 0 ? withHeld : mine] as const];
       }))
     : undefined;
   const once = onceBy && paidBefore(h.receipts, h.ended!, h.now, onceBy, a, requester);
-  if (!open.length) return { spent, sums, once, note };
-  const more = sumDecimals(open.map((x) => x.r.amount));
+  if (!open.length) return { spent, sums, once, note, ...past };
+  const more = sumDecimals(open.map((x) => x.r.amount ?? "0"));
   // The gateway's own sum has its own open calls already: the larger one, never both.
   const withOpen = addDecimal(logged, more);
-  return { spent: compareDecimal(withOpen, spent) > 0 ? withOpen : spent, sums, once, note: [note, openNote(open, more, a.currency)].filter(Boolean).join(". ") };
+  return { spent: compareDecimal(withOpen, spent) > 0 ? withOpen : spent, sums, once, note: [note, openNote(open, more, a.currency)].filter(Boolean).join(". "), ...past };
 }

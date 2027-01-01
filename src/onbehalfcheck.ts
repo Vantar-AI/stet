@@ -126,10 +126,10 @@ export async function checkOnBehalf(root: string, m: MandateDoc, i: OnBehalfInpu
     // Before the sums are read, as in the gateway: a lookup takes time.
     const peers = await checkPeers(root, doc, { action: i.action, args: i.args }, status);
     const sum_keys = sumKeys(root, [doc], i);
-    const { spent, sums, once, cut, note } = todaySpend(root, doc, { action: i.action, amount: i.amount, currency: i.currency, sum_keys, args_sha256: i.args_sha256 }, i.requester, i.sums);
+    const { spent, sums, once, known, calls, cut, note } = todaySpend(root, doc, { action: i.action, amount: i.amount, currency: i.currency, sum_keys, args_sha256: i.args_sha256 }, i.requester, i.sums);
     peerKeys = sum_keys;
     // The requester's argument rules apply to the same arguments (no arguments: an action with rules denies).
-    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs, sums, once, peers }, today(), spent, true), note);
+    const d: { decision: Decision; why: string } = withNote(decide(doc, { action: i.action, amount: i.amount, currency: i.currency, args: i.args, allowedArgs: i.allowedArgs, sums, once, known, calls, peers }, today(), spent, true), note);
     peer = doc;
     // The requester's threshold and limits need an amount. This agent's tool_map says nothing to the requester, so a
     // money-like argument that nobody read as the amount is a deny here, also for a mapped tool.

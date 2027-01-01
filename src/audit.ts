@@ -5,6 +5,7 @@
 import { clean, md } from "./show";
 import { addDecimal, DECISIONS, DRILL_NOTES, DRILL_TOOL, drillShapeProblem, OUTCOMES, stopReasonProblem } from "./act";
 import { AGENT_ID_RE, type CertCheck } from "./agentcert";
+import { historyProblems, historyText, type HistoryRule } from "./historyrules";
 import { sha } from "./keys";
 import { frameworkById, frameworkSection, type FrameworkSection } from "./frameworkmap";
 import { verifyCanonical, verifyLines, type Receipt } from "./receipts";
@@ -148,7 +149,7 @@ export interface AuditReport {
   integrity: { ok: boolean; signatures_and_chain: boolean; head_checked: "kept_head" | "folder_head" | "none"; truncated: boolean; problems: AuditProblem[] };
   certificate:
     | null
-    | { checked: true; status: CertCheck["status"]; valid: boolean; label: string | null; serial?: string; level?: string; agent?: string; operator?: string; not_before?: string; expires?: string; issuer?: string; reasons: string[]; mandate_checked?: boolean; retest_due?: boolean; mandate?: { actions: string[]; limits?: unknown[]; human_approval_over?: string; approvers?: string[]; on_behalf?: string }; warnings: string[] }
+    | { checked: true; status: CertCheck["status"]; valid: boolean; label: string | null; serial?: string; level?: string; agent?: string; operator?: string; not_before?: string; expires?: string; issuer?: string; reasons: string[]; mandate_checked?: boolean; retest_due?: boolean; mandate?: { actions: string[]; limits?: unknown[]; history?: unknown[]; human_approval_over?: string; approvers?: string[]; on_behalf?: string }; warnings: string[] }
     | { checked: false; why: string };
   kinds: Record<string, number>;
   actions: { action: string; calls: number; outcomes: Record<string, number>; decisions: Record<string, number>; amounts_ran: Amounts; not_summed: number; drill_records?: number }[];
@@ -604,7 +605,7 @@ export function buildAuditReport(i: AuditInput): AuditReport {
       reasons: [...c.reasons],
       ...(c.receipts?.mandate_checked !== undefined ? { mandate_checked: c.receipts.mandate_checked } : {}),
       ...(c.retest_due ? { retest_due: true } : {}),
-      ...(m ? { mandate: { actions: m.actions, ...(m.limits ? { limits: m.limits } : {}), ...(m.human_approval_over ? { human_approval_over: m.human_approval_over } : {}), ...(m.approvers ? { approvers: m.approvers.map((x) => x.id) } : {}), ...(m.on_behalf ? { on_behalf: String(m.on_behalf) } : {}) } } : {}),
+      ...(m ? { mandate: { actions: m.actions, ...(m.limits ? { limits: m.limits } : {}), ...(m.history ? { history: m.history } : {}), ...(m.human_approval_over ? { human_approval_over: m.human_approval_over } : {}), ...(m.approvers ? { approvers: m.approvers.map((x) => x.id) } : {}), ...(m.on_behalf ? { on_behalf: String(m.on_behalf) } : {}) } } : {}),
       warnings,
     };
     // Receipt problems were split by period above (bad_receipts); self_declared is a level, not a fault. Every other
@@ -764,6 +765,7 @@ const drillLine = (d: DrillSummary) =>
 const gatewayCount = (s: AuditReport["signed_by"]) => `${s.gateway}${s.gateway_drill ? ` (of which ${s.gateway_drill} drill record${s.gateway_drill === 1 ? "" : "s"}: written by stet agent drill, not checked by a running gateway)` : ""}`;
 /** The line for the certificate. Since 0.28 a missing certificate of another agent does not read as "invalid" (the JSON has `reasons`). */
 const certResult = (c: { label?: string | null; status?: string; reasons?: string[] }): string => c.label ?? (c.reasons?.length && c.reasons.includes("receipts_unchecked") && c.reasons.every((x) => x === "receipts_unchecked" || x === "self_declared") ? `${c.reasons.includes("self_declared") ? "self-declared, " : ""}not fully checked: the certificate of another agent is missing` : (c.status ?? "-"));
+const historyTexts = (h: unknown) => (historyProblems(h, "history").length ? [] : (h as HistoryRule[]).map((r) => `${clean(r.action)}: ${clean(historyText(r))}`));
 const limitsText = (l: unknown[] | undefined) =>
   (l ?? []).map((x) => {
     const o = (x ?? {}) as Record<string, unknown>;
@@ -797,6 +799,7 @@ export function renderAuditText(r: AuditReport): string {
     if (c.mandate) {
       o.push(`  mandate actions: ${c.mandate.actions.map(clean).join(", ")}`);
       for (const l of limitsText(c.mandate.limits)) o.push(`  limit: ${l}`);
+      for (const l of historyTexts(c.mandate.history)) o.push(`  rule: ${l}`);
       if (c.mandate.human_approval_over) o.push(`  a person must approve over: ${clean(c.mandate.human_approval_over)}`);
       if (c.mandate.approvers) o.push(`  approvers: ${c.mandate.approvers.map(clean).join(", ")}`);
     }
@@ -873,6 +876,7 @@ export function renderAuditMarkdown(r: AuditReport): string {
       ["Reasons", c.reasons.join(", ") || "-"],
       ["Mandate actions", c.mandate?.actions.join(", ") ?? "-"],
       ["Limits", limitsText(c.mandate?.limits).join("; ") || "-"],
+      ...(c.mandate?.history ? [["Rules about earlier calls", historyTexts(c.mandate.history).join("; ")] as [string, string]] : []),
       ["Person must approve over", c.mandate?.human_approval_over ?? "-"],
       ["Approvers", c.mandate?.approvers?.join(", ") ?? "-"],
       ["Retest due", c.retest_due ? "yes: a minor build change since the certificate" : "no"],

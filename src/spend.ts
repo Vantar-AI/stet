@@ -17,8 +17,8 @@ export interface Reservation {
   type: "stet-reservation";
   agent: string;
   action: string;
-  amount: string;
-  currency: string;
+  amount?: string; // since 0.32 missing with currency: a call without an amount under a rule with max_calls
+  currency?: string;
   on_behalf_of?: string;
   started_at: string; // ISO time in UTC
   by: "gateway" | "act check" | "deal";
@@ -58,7 +58,7 @@ function read(root: string, file: string): Reservation | undefined {
   const x = text === undefined ? undefined : (JSON.parse(text) as Record<string, unknown> | null);
   const s = (v: unknown, max: number) => typeof v === "string" && v.length > 0 && v.length <= max;
   if (!x || typeof x !== "object" || Object.keys(x).some((k) => !KEYS.includes(k)) || x.v !== 1 || x.type !== "stet-reservation") throw new Error("not a reservation of Stet");
-  if (!s(x.agent, 1024) || !s(x.action, MAX_BYTES) || !s(x.currency, 3) || typeof x.amount !== "string" || !AMOUNT_RE.test(x.amount)) throw new Error("not a reservation of Stet");
+  if (!s(x.agent, 1024) || !s(x.action, MAX_BYTES) || ((x.amount !== undefined || x.currency !== undefined) && (!s(x.currency, 3) || typeof x.amount !== "string" || !AMOUNT_RE.test(x.amount)))) throw new Error("not a reservation of Stet");
   if (x.on_behalf_of !== undefined && !s(x.on_behalf_of, 1024)) throw new Error("not a reservation of Stet");
   if (!s(x.started_at, 40) || Number.isNaN(Date.parse(x.started_at as string))) throw new Error("not a reservation of Stet");
   if ((x.pid !== undefined && !(Number.isSafeInteger(x.pid) && (x.pid as number) > 0)) || (x.host !== undefined && !s(x.host, 1024))) throw new Error("not a reservation of Stet");

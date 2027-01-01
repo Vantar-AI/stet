@@ -7,6 +7,7 @@ import type { MandateLimit } from "./agentcert";
 import { APPROVAL_BINDS, parseApprovers, type ApprovalBind, type Approver } from "./approval";
 import { parseArgRules, type ArgRules } from "./argrules";
 import { AMOUNT_RE, bounded } from "./bounds";
+import { historyProblems, type HistoryRule } from "./historyrules";
 import { parseOnBehalf, type OnBehalfPolicy } from "./onbehalf";
 import { command, failure, say } from "./show";
 import { parseStrictJson } from "./strict-json";
@@ -19,13 +20,13 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 // Notes for people: strings at the top level only. They cannot change what is enforced and are not copied into the
 // certificate summary; the mandate hash and signature cover them like every other byte of the file.
 const NOTE_KEYS = ["$schema", "description", "comment"];
-const MANDATE_KEYS = [...NOTE_KEYS, "v", "type", "agent", "actions", "limits", "counterparties", "human_approval_over", "approvers", "tool_map", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "arg_rules", "approval_binds", "amount_actions", "expires", "signed_by"];
+const MANDATE_KEYS = [...NOTE_KEYS, "v", "type", "agent", "actions", "limits", "counterparties", "human_approval_over", "approvers", "tool_map", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "arg_rules", "history", "approval_binds", "amount_actions", "expires", "signed_by"];
 const LIMIT_KEYS = ["action", "max_per_action", "max_per_day", "currency", "approval_over", "approval_sum_by", "once_by"];
 const MAX_SUM_BY = 8;
 const MAX_NAME = 128; // characters of a name in approval_sum_by and once_by: each receipt and each reserved amount holds them
 /** The fields of a certificate's `mandate` and `mandate.summary` (schema/agent-cert.v1.schema.json). */
 const PART_KEYS = ["summary", "uri", "sha256", "format", "signed_by", "signature"];
-const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
+const SUMMARY_KEYS = ["actions", "limits", "counterparties", "human_approval_over", "approvers", "arg_rules", "history", "on_behalf", "on_behalf_actions", "on_behalf_requires_signature", "approval_binds", "amount_actions"];
 
 /** YYYY-MM-DD that is a day of the calendar (2027-02-31 is not). */
 export const isRealDate = (v: string): boolean => {
@@ -179,6 +180,7 @@ export interface ParsedMandate extends Partial<OnBehalfPolicy> {
   agent?: string;
   actions: string[];
   limits?: MandateLimit[];
+  history?: HistoryRule[]; // since 0.32
   counterparties?: string;
   human_approval_over?: string;
   approvers?: Approver[];
@@ -282,6 +284,7 @@ function parseMandateStrict(text: string, where: string): ParsedMandate {
     p.push(...lp);
     if (!lp.length) (d.limits as MandateLimit[]).forEach((l, i) => listed(l.action, `limits[${i}].action`));
   }
+  if (d.history !== undefined) p.push(...historyProblems(d.history, "history", actionsOk ? actions : undefined));
   if (typeof d.human_approval_over === "string" && !parseApproval(d.human_approval_over)) p.push(`human_approval_over must be "<amount> <currency>" like "250.00 USD" (at most 8 decimals), not ${JSON.stringify(d.human_approval_over)}`);
   const binds = d.approval_binds === undefined ? undefined : bindsProblem(d.approval_binds);
   if (binds) p.push(binds);
@@ -308,6 +311,7 @@ function parseMandateStrict(text: string, where: string): ParsedMandate {
     agent: d.agent as string | undefined,
     actions,
     limits: d.limits as MandateLimit[] | undefined,
+    ...(d.history !== undefined ? { history: d.history as HistoryRule[] } : {}),
     counterparties: d.counterparties as string | undefined,
     human_approval_over: d.human_approval_over as string | undefined,
     approvers,
@@ -384,6 +388,7 @@ export function mandatePartProblems(m: unknown, o: PartRules): string[] {
     p.push(...lp);
     if (strict && !lp.length && actionsOk) (s.limits as MandateLimit[]).forEach((l, i) => !(s.actions as string[]).includes(l.action) && p.push(`mandate.summary.limits[${i}].action: ${JSON.stringify(l.action)} is not in actions`));
   }
+  if (s.history !== undefined) p.push(...historyProblems(s.history, "mandate.summary.history", actionsOk && !o.hidden ? (s.actions as string[]) : undefined));
   if (s.counterparties !== undefined && typeof s.counterparties !== "string") p.push("mandate.summary.counterparties must be a string");
   if (s.human_approval_over !== undefined && (typeof s.human_approval_over !== "string" || !parseApproval(s.human_approval_over))) p.push('mandate.summary.human_approval_over must be "<amount> <currency>" like "250.00 USD"');
   const binds = s.approval_binds === undefined ? undefined : bindsProblem(s.approval_binds);
