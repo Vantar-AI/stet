@@ -612,6 +612,9 @@ test("only show.ts and termstate.ts write to the terminal, and a value in a prin
     'cli.ts r.search ? "The search of the server may name this agent." : "The search of the server does not name this agent."',
     'cli.ts share ? "Whoever has the link can read this until" : "Everybody can read this at"',
     'cli.ts v.hidden_fields === 1 ? "field" : "fields"',
+    // stet act replay: the titles of its groups, and the sentence about what it supposes.
+    "cli.ts note",
+    "cli.ts title",
     "cli.ts q.id",
     "cli.ts q.text[lang]",
     "paper.ts ANSWER_LABEL[r.answer][l].toUpperCase()",

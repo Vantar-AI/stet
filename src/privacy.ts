@@ -56,6 +56,9 @@ export function queryHmac(root: string, text: string): string {
   return `hmac-sha256:${createHmac("sha256", secret(root, "query")).update(text.normalize("NFC")).digest("hex")}`;
 }
 
+/** Did this folder make keyed values already (sumKey makes the secret when it is missing)? */
+export const hasSumKey = (root: string): boolean => existsSync(join(stetDir(root), "keys", "sum.key"));
+
 /** A value without what people write in different ways: spaces, signs, letter case. */
 export function plainValue(value: string): string {
   // Letters that nobody sees (U+3164 and others) do not make another value.

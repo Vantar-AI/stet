@@ -230,6 +230,29 @@ Test vectors: `test/vectors/receipts/history`. Its `manifest.json` has the probl
 
 What they do not find: a payee in another folder, an account that changed behind the same value (a name or an e-mail address instead of the account), and a loop that is slower than the number.
 
+### Replay: a new mandate against old calls (since 0.32)
+
+A new limit or a new rule can stop more than you want. Before a person signs the mandate, look what it would have said to the calls of the last weeks:
+
+```bash
+stet act replay --mandate new.json [--against old.json] [--from 2026-12-01] [--to 2026-12-31] [--args-dir ./saved-arguments]
+```
+
+- It asks the new mandate about each `act` receipt of the log, with the calls before it. It uses the same code as the live check. It writes nothing in the folder, and no call goes out.
+- First it checks that the log is whole and that each line has a good signature. When not, it compares nothing (`LOG_BROKEN`, exit 2).
+- The answer has four groups. `looser`: calls that would now get through more easily; they come first. `stricter`: calls that would now be stopped or wait for a person. `cannot_tell`: the log does not show enough. `same`: a number. `not_compared` counts calls that the mandate did not decide (certificate, stop, drill), and repairs of the log.
+- Exit 0: each answer is the same. Exit 1: some are different, or nobody can tell, or there was no call to compare. Exit 2: wrong input.
+- **`tool_map` counts too.** For a call of `stet gateway` it reads the action and the amount again, with the `tool_map` of the new mandate. For that it needs the arguments of the call, or `--against` with the mandate of that time: when both mandates read a tool in the same way, the receipt says enough.
+- **A receipt has no arguments, only their hash.** For a rule about arguments that is new (`arg_rules`, `first_time_by`, `once_by`, `approval_sum_by`), save the arguments of the calls: one file with one JSON object for each call, with the ending `.json`, in one folder. Any file name is good. A file counts only when its hash is in a receipt. Without it the call is `cannot_tell`, never a guess. When the same rules checked the call then, the receipt says enough. Not for a `payee_list`: the receipt does not say who the payee was, so nobody can look on the list of today.
+- When a call is `cannot_tell`, the next ones are judged for each case: that it was stopped, allowed, or approved. When the cases give different answers, the next call is `cannot_tell` too (`earlier_call`).
+- It supposes that a person approves each call that asks, and that a stopped call is not made. So with `first_time_by` only the first payment to each account is `ask`. A call that was stopped then stays out of the sums of the next ones.
+- Payee lists count as they are today. Calls that ran at the same time count as open, as they did live. A new `certified_agent` rule, and the mandate of a requester in mode `both`, are `cannot_tell`.
+- A log with many thousand calls of one action a day can take a minute.
+- A receipt without `started_at` is judged at the time when the call ended. That is so for a call that ran more than 24 hours.
+- When a person accepted a log that had lost lines (`stet receipts accept-head`), these calls are missing here too, and a warning says so.
+
+Nobody knows what the agent would have done after another answer. A replay without differences is no promise for new calls.
+
 ### Approvals by name (since 0.28)
 
 Without `approvers` in the mandate, a program can ask a person and then run `stet act check --reserve --approved-by person:<email>`. That name does not say what the person knew. Two programs can ask two people about one payment, and both say yes. So when the check finds an earlier call for the same thing ([The same call again](#the-same-call-again-since-028), [Pay once](#pay-once-since-028)), the name counts only with `--asked-at`: the `asked_at` of the answer (`"decision": "ask"`) that the person saw. Without it, or when the earlier call came after the question, the answer is `deny` and says to ask again. The time is a claim of the program, as the name is. A signed approval has its own time. The hooks in `examples/` give `--asked-at`: update your copy.
