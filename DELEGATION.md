@@ -198,6 +198,7 @@ The rule is **subset, not strict subset**: a link may hand on exactly what its p
 | `limits[].approval_sum_by` (0.28) | every name of the parent is in the child's list | a name that is left out |
 | `limits[].once_by` (0.28) | the parent has it: the child has it with the same names | missing, or other names |
 | `history[].first_time_by` (0.32) | the parent has it: the child has it for the action, with every name of the parent. A payee list for all its names only where the parent has the same lists | missing, a name that is left out, or a payee list that the parent does not have (a payee on it asks nobody) |
+| `history[].approval_days` (0.32) | the parent has it: the child has it for the action, with the same number of days or fewer | missing, or more days |
 | `history[].max_calls` (0.32) | the parent has it: the child has a rule for the same `per_minutes`, not higher, and `on_over: "ask"` only when the parent has it | missing for these minutes, higher, or `ask` where the parent denies |
 | `human_approval_over` | the parent has it: the child has it, same currency, not higher | missing, higher, another currency |
 | `arg_rules`, action | the parent has rules for the action: the child has rules | no child rules |

@@ -29,16 +29,28 @@ test("the reader takes both kinds and refuses every doubt", () => {
 });
 
 const PAYEE = firstName(["iban"]);
+const AT = { began: NOW, now: NOW };
 test("a payee is known only after an ok call that a person approved", () => {
   const call = { sum_keys: { [PAYEE]: key("a") } };
-  const known = (x: Partial<Receipt>, requester?: string) => knownPayee([r(x)], FIRST, call, { counts: () => true, requester });
+  const known = (x: Partial<Receipt>, requester?: string) => knownPayee([r(x)], FIRST, call, { counts: () => true, requester, at: AT });
   expect(known({})).toBe(true);
   for (const x of [{ outcome: "unknown" }, { outcome: "error" }, { outcome: "blocked" }, { decision: "allow" }, { approved_by: undefined }, { action: "other" }, { kind: "read" }, { sum_keys: { [PAYEE]: key("b") } }, { sum_keys: undefined }] as Partial<Receipt>[]) expect([x, known(x)]).toEqual([x, false]);
   // The person here is not one of the requester's.
   expect([known({}, "agent:b.example/x"), known({ on_behalf_of: "agent:b.example/x" }, "agent:b.example/x")]).toEqual([false, false]);
-  expect(knownPayee([r({})], FIRST, {}, { counts: () => true })).toBeUndefined();
+  expect(knownPayee([r({})], FIRST, {}, { counts: () => true, at: AT })).toBeUndefined();
   // Who signed it, and who approved: only the caller can say (act.ts approvedHere).
-  expect(knownPayee([r({})], FIRST, call, { counts: () => false })).toBe(false);
+  expect(knownPayee([r({})], FIRST, call, { counts: () => false, at: AT })).toBe(false);
+});
+
+test("an approval counts for approval_days, from the payment to the start of the next call", () => {
+  const call = { sum_keys: { [PAYEE]: key("a") } };
+  const DAY = 86_400_000;
+  const old = (ms: number, x: Partial<Receipt> = {}, began = NOW) => knownPayee([r({ ts: new Date(NOW - ms).toISOString(), ...x })], { ...FIRST, approval_days: 30 }, call, { counts: () => true, at: { began, now: NOW } });
+  expect([old(0), old(30 * DAY), old(30 * DAY + 1), old(31 * DAY, {}, NOW - DAY)]).toEqual([true, true, false, true]);
+  expect([old(-1), old(0, { ts: "yesterday" })]).toEqual([false, false]); // later than the clock, or no time at all
+  expect(historyProblems([{ ...FIRST, approval_days: 3650 }], "history")).toEqual([]);
+  for (const v of [0, 3651, 1.5, "30", null, -1]) expect([v, historyProblems([{ ...FIRST, approval_days: v }], "history").length]).toEqual([v, 1]);
+  expect(historyProblems([{ ...RATE, approval_days: 30 }], "history").join()).toContain("unknown field");
 });
 
 test("the window slides, a failed call counts, a stopped one does not, and an odd time is now", () => {

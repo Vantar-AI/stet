@@ -1,5 +1,6 @@
 // The mandate's `history` rules (since 0.32, RECEIPTS.md "History rules"): what earlier calls mean for the next one.
 //   { "action": "payout", "first_time_by": ["iban"] }                                   the first payment to a payee waits for a person
+//   { "action": "payout", "first_time_by": ["iban"], "approval_days": 90 }              and again when that approval is older than 90 days
 //   { "action": "payout", "max_calls": 10, "per_minutes": 60, "on_over": "deny" }       at most 10 calls in each 60 minutes
 // SECURITY CODE (rope 1). They stand at the top level of the mandate, so that a Stet before 0.32 refuses the mandate. A rule
 // can only make a decision stricter. This file reads no file and no clock, as history.ts.
@@ -9,6 +10,7 @@ import { countsToday, ISO_UTC, ownKey } from "./history";
 export interface FirstTimeRule {
   action: string;
   first_time_by: string[]; // argument names: a payee is known when one earlier call had the same values of all of them
+  approval_days?: number; // the payment that a person approved makes the payee known for so many days; left out: for always
 }
 export interface RateRule {
   action: string;
@@ -24,7 +26,8 @@ const MAX_NAMES = 8; // as approval_sum_by
 const MAX_NAME = 128;
 export const MAX_CALLS = 100_000;
 export const MAX_MINUTES = 1440; // one day
-const FIRST_KEYS = ["action", "first_time_by"];
+export const MAX_APPROVAL_DAYS = 3650;
+const FIRST_KEYS = ["action", "first_time_by", "approval_days"];
 const RATE_KEYS = ["action", "max_calls", "per_minutes", "on_over"];
 
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -50,6 +53,7 @@ export function historyProblems(v: unknown, at: string, actions?: readonly strin
     if (first) {
       const by = r.first_time_by;
       if (!Array.isArray(by) || !by.length || by.length > MAX_NAMES || new Set(by).size !== by.length || !by.every((x) => typeof x === "string" && x && x[0] !== "[" && x.length <= MAX_NAME)) p.push(`${here}.first_time_by must be a list of 1 to ${MAX_NAMES} argument names like ["iban"], each once, not longer than ${MAX_NAME} characters and not with "[" at the start`);
+      if (r.approval_days !== undefined && !whole(r.approval_days, MAX_APPROVAL_DAYS)) p.push(`${here}.approval_days must be a whole number from 1 to ${MAX_APPROVAL_DAYS}`);
       return;
     }
     if (!whole(r.max_calls, MAX_CALLS)) p.push(`${here}.max_calls must be a whole number from 1 to ${MAX_CALLS}`);
@@ -63,7 +67,13 @@ export function historyProblems(v: unknown, at: string, actions?: readonly strin
 export const firstName = (names: readonly string[]): string => JSON.stringify({ first_time_by: [...names].sort() });
 
 /** A rule in words, for a page or a report. */
-export const historyText = (r: HistoryRule): string => (isRate(r) ? `at most ${r.max_calls} calls in ${r.per_minutes} minutes, more ${r.on_over === "ask" ? "wait for a person" : "are denied"}` : `a person approves the first one with a new ${r.first_time_by.join(" + ")}`);
+export const historyText = (r: HistoryRule): string => (isRate(r) ? `at most ${r.max_calls} calls in ${r.per_minutes} minutes, more ${r.on_over === "ask" ? "wait for a person" : "are denied"}` : `a person approves the first one with a new ${r.first_time_by.join(" + ")}${r.approval_days === undefined ? "" : `, and again after ${r.approval_days} days`}`);
+
+/**
+ * Does a payment that a person approved, written at `paid`, still count for a call that began at `began`? Both in milliseconds.
+ * A time that cannot be read does not count: then a person is asked once more.
+ */
+export const stillCounts = (rule: FirstTimeRule, paid: number, began: number): boolean => rule.approval_days === undefined || began - paid <= rule.approval_days * 86_400_000;
 
 export const firstTimeRule = (rules: readonly HistoryRule[] | undefined, action: string): FirstTimeRule | undefined => rules?.find((r): r is FirstTimeRule => r.action === action && !isRate(r));
 export const rateRules = (rules: readonly HistoryRule[] | undefined, action: string): RateRule[] => (rules ?? []).filter((r): r is RateRule => r.action === action && isRate(r));
@@ -87,13 +97,19 @@ export function parseHistory(v: unknown, where: string): HistoryRule[] | undefin
  * `counts`: was the receipt really signed here, and the approval by somebody who may approve under this mandate (act.ts)? Nobody
  * else can say so: a line in the log is only text. It costs two signature checks, so the newest receipt is first: after a change
  * of approver the old ones do not count, and the new one is at the end.
+ * `at`, for approval_days: when this call began, and the clock. A receipt that is later than the clock does not count then.
  */
-export function knownPayee(log: readonly Receipt[], rule: FirstTimeRule, call: { sum_keys?: Record<string, string> }, o: { counts: (r: Receipt) => boolean; requester?: string }): boolean | undefined {
+export function knownPayee(log: readonly Receipt[], rule: FirstTimeRule, call: { sum_keys?: Record<string, string> }, o: { counts: (r: Receipt) => boolean; requester?: string; at: { began: number; now: number } }): boolean | undefined {
   const name = firstName(rule.first_time_by);
   const key = ownKey(call.sum_keys, name);
   if (key === undefined) return undefined;
   if (o.requester !== undefined) return false;
-  return log.findLast((r) => r?.kind === "act" && r.action === rule.action && r.outcome === "ok" && r.decision === "ask" && r.approved_by !== undefined && ownKey(r.sum_keys, name) === key && o.counts(r)) !== undefined;
+  const fresh = (r: Receipt) => {
+    if (rule.approval_days === undefined) return true;
+    const t = typeof r.ts === "string" && ISO_UTC.test(r.ts) ? Date.parse(r.ts) : Number.NaN;
+    return t <= o.at.now && stillCounts(rule, t, o.at.began);
+  };
+  return log.findLast((r) => r?.kind === "act" && r.action === rule.action && r.outcome === "ok" && r.decision === "ask" && r.approved_by !== undefined && ownKey(r.sum_keys, name) === key && fresh(r) && o.counts(r)) !== undefined;
 }
 
 /**

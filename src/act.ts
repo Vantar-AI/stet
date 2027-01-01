@@ -20,7 +20,7 @@ import { mandateSigProblem } from "./mandatesig";
 import { giveBackNonce, nonceDirs, takeNonce } from "./nonces";
 import { checkedLog, lastLine, publicKeyPem, readReceipts, withReceiptLock, writeReceipt, type DrillRecord, type Receipt, folderPrivateKey, tsMs, verifyCanonical } from "./receipts";
 import { addDecimal, countsToday, DaySums, daySum, historyFacts, historyNeeds, ISO_UTC, limitFor, MAX_CALL_MS, namesText, onceName, ownKey, REPAIR, type Before, type HistoryCall } from "./history";
-import { firstName, firstTimeRule, historyAsks, historyProblems, parseHistory, rateRules, type HistoryRule, type RateRule } from "./historyrules";
+import { firstName, firstTimeRule, historyAsks, historyProblems, parseHistory, rateRules, stillCounts, type HistoryRule, type RateRule } from "./historyrules";
 import { today } from "./spec";
 import { hasFolderKey, sumKey, sumKeyExact } from "./privacy";
 import { computerId, openReservations, releaseReservation, reservationOf, sumKeysOk, writeReservation, type Reservation } from "./spend";
@@ -214,7 +214,7 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
   // Since 0.32, first_time_by: always a person, whatever the amount is.
   if (first) {
     if (a.known === undefined) return { decision: "deny", why: `the first ${a.action} with a new ${namesText(first.first_time_by)} waits for a person (first_time_by), and the call has no text or number there: pass the call's arguments (a JSON object, --args-file)`, rule: "no_arguments" };
-    if (!a.known && !listed) askToo(`this is the first ${a.action} with this ${namesText(first.first_time_by)} (first_time_by): a person must approve`, "first_payment");
+    if (!a.known && !listed) askToo(`this is the first ${a.action} with this ${namesText(first.first_time_by)} (first_time_by)${first.approval_days === undefined ? "" : `, or the last approval is older than ${first.approval_days} days`}: a person must approve`, "first_payment");
   }
   if (rateAsk) askToo(rateAsk, "too_many_calls");
   // Since 0.28, once_by: a second call for the same thing waits for a person, who must have known of the first one.
@@ -1177,7 +1177,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
   };
   // A list that is not valid makes the certificate invalid (mandatePartProblems): nothing to count with it here.
   const rules = m?.history !== undefined && !historyProblems(m.history, "history").length ? (m.history as HistoryRule[]) : undefined;
-  const known = new Set<string>(); // since 0.32, first_time_by: action and payee that a person approved
+  const known = new Map<string, number>(); // since 0.32, first_time_by: action and payee that a person approved, and when it was paid
   const went: Went = new Map(); // since 0.32, max_calls: the calls of an action, of this agent and for each requester
   // A part of a log does not say what was before it.
   const whole = receipts.length === 0 || receipts[0]!.prev === null;
@@ -1301,14 +1301,16 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     if (first) {
       const key = ownKey(r.sum_keys, firstName(first.first_time_by));
       const payee = JSON.stringify([r.action, key]);
+      // Without started_at the log does not say when the check was: it can be up to a day before the receipt.
+      const began = typeof r.started_at === "string" ? Date.parse(r.started_at) : t - MAX_CALL_MS;
       const raw = m?.arg_rules && Object.prototype.hasOwnProperty.call(m.arg_rules, r.action) ? ((m.arg_rules[r.action] ?? {}) as Record<string, { payee_list?: unknown } | undefined>) : {};
       const listed = first.first_time_by.every((n) => Object.prototype.hasOwnProperty.call(raw, n) && raw[n]?.payee_list !== undefined && Array.isArray(r.args_checked) && r.args_checked.includes(n));
       if (key === undefined) add("args_unchecked", `the first ${r.action} with a new ${namesText(first.first_time_by)} waits for a person (first_time_by), the receipt does not name the value`);
-      else if (r.decision === "allow" && !listed && !known.has(payee)) {
-        if (whole) add("unapproved", `the first ${r.action} with this ${namesText(first.first_time_by)} (first_time_by), and no person approved it`);
+      else if (r.decision === "allow" && !listed && !(known.has(payee) && stillCounts(first, known.get(payee)!, began))) {
+        if (whole || known.has(payee)) add("unapproved", known.has(payee) ? `a person approved this ${namesText(first.first_time_by)} more than ${first.approval_days} days before (approval_days), and nobody again` : `the first ${r.action} with this ${namesText(first.first_time_by)} (first_time_by), and no person approved it`);
         else before0++;
       }
-      if (r.outcome === "ok" && r.decision === "ask" && (approvers ? approved : r.approved_by !== undefined)) known.add(payee);
+      if (r.outcome === "ok" && r.decision === "ask" && (approvers ? approved : r.approved_by !== undefined)) known.set(payee, t);
     }
     if (!Number.isNaN(t) && rateRules(rules, r.action).length) {
       const start = typeof r.started_at === "string" ? Date.parse(r.started_at) : t;

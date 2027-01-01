@@ -36,6 +36,7 @@ const H = [{ action: "pay", first_time_by: ["iban"] }, { action: "pay", max_call
 const L = { action: "pay", currency: "EUR", max_per_action: "400.00", max_per_day: "1200.00" };
 const AR = { pay: { iban: { one_of: ["X1", "X2", "X3"], on_fail: "ask" }, ref: { max_length: 2 }, i: { any: true } } };
 const NEXT: object[] = [
+  { limits: [L], history: [{ ...H[0], approval_days: 1 }] }, { limits: [L], history: [{ ...H[0], approval_days: 3 }, { action: "pay", max_calls: 4, per_minutes: 400 }], arg_rules: AR },
   { limits: [L], history: H }, { limits: [{ ...L, approval_over: "250.00", approval_sum_by: ["iban"], once_by: ["iban", "ref"] }] }, { limits: [L], arg_rules: AR },
   { limits: [{ ...L, approval_over: "150.00", approval_sum_by: ["iban"], once_by: ["ref"] }], history: [H[0], { action: "pay", max_calls: 3, per_minutes: 300 }], arg_rules: AR },
   { limits: [{ action: "pay", currency: "EUR", max_per_action: "520.00", once_by: ["iban", "ref"] }, { action: "pay", currency: "USD", max_per_action: "300.00", max_per_day: "500.00", approval_over: "100.00", approval_sum_by: ["ref"] }], history: [{ action: "pay", first_time_by: ["iban", "ref"] }] },

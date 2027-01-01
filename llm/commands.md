@@ -60,6 +60,7 @@ Form: `stet <command> [options]`. In a pipe, or with `--json`, the answer is JSO
               [--approval-sum-by iban]   Payments of one day with the same value of this argument count together for --approval-over
               [--once-by iban,invoice]   A second payment with the same values of all these arguments waits for a person (--approver)
               [--first-time-by iban]   The first payment with a new value of this argument waits for a person (--approver)
+              [--approval-days 90]   ... and again when that approval is older than 90 days
               [--max-calls 20/60]   At most 20 calls of each action in 60 minutes. More are denied
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad

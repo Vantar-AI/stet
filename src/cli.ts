@@ -81,6 +81,7 @@ Usage: stet <command> [options]   (JSON output when piped or with --json)
               [--approval-sum-by iban]   (0.28) Payments of one day with the same value of this argument count together for --approval-over
               [--once-by iban,invoice]   (0.28) A second payment with the same values of all these arguments waits for a person (--approver)
               [--first-time-by iban]   (0.32) The first payment with a new value of this argument waits for a person (--approver)
+              [--approval-days 90]   (0.32) ... and again when that approval is older than 90 days
               [--max-calls 20/60]   (0.32) At most 20 calls of each action in 60 minutes. More are denied
   mandate sign <mandate.json> --by person:<email> --key <private.pem>|- | --sign-cmd <cmd>   The responsible person signs the mandate (writes <mandate>.sig.json)
   mandate verify <mandate.json> [--pub f]   signed / not signed / bad (exit 0 only for signed). act check and gateway deny a bad
@@ -1931,6 +1932,8 @@ async function newMandate(file: string, flags: Flags) {
   if (over !== undefined && !approvers.length) fail("BAD_ARGS", '--approval-over "1000.00 EUR" and --approver person:<email>=<public.pem> go together: over which amount a person approves, and with which key', flags);
   const firstBy = split("first-time-by");
   if (flags["first-time-by"] !== undefined && (!firstBy.length || !money.length)) fail("BAD_ARGS", "--first-time-by iban needs --amount-actions: the first payment with a new value of that argument then waits for a person", flags);
+  const days = str(flags, "approval-days");
+  if (flags["approval-days"] !== undefined && (!/^[1-9]\d{0,3}$/.test(days ?? "") || !firstBy.length)) fail("BAD_ARGS", "--approval-days 90 needs --first-time-by: a payee that a person approved more than 90 days ago then waits for a person again", flags);
   const [, most, minutes] = /^(\d{1,6})\/(\d{1,4})$/.exec(str(flags, "max-calls") ?? "") ?? [];
   if (flags["max-calls"] !== undefined && most === undefined) fail("BAD_ARGS", "--max-calls 20/60: at most 20 calls of each action in 60 minutes", flags);
   if (approvers.length && over === undefined && !onceBy.length && !firstBy.length) fail("BAD_ARGS", '--approver needs --approval-over "1000.00 EUR", --once-by iban,invoice or --first-time-by iban: when a person approves', flags);
@@ -1942,7 +1945,7 @@ async function newMandate(file: string, flags: Flags) {
   const doc = {
     v: 1, type: "stet-mandate", agent, actions,
     ...(money.length ? { limits: money.map((action) => ({ action, currency, max_per_action: each, max_per_day: daily, ...(sumBy.length ? { approval_over: overAmount, approval_sum_by: sumBy } : {}), ...(onceBy.length ? { once_by: onceBy } : {}) })), amount_actions: money } : {}),
-    ...(firstBy.length || most !== undefined ? { history: [...(firstBy.length ? money.map((action) => ({ action, first_time_by: firstBy })) : []), ...(most !== undefined ? actions.map((action) => ({ action, max_calls: Number(most), per_minutes: Number(minutes) })) : [])] } : {}),
+    ...(firstBy.length || most !== undefined ? { history: [...(firstBy.length ? money.map((action) => ({ action, first_time_by: firstBy, ...(days === undefined ? {} : { approval_days: Number(days) }) })) : []), ...(most !== undefined ? actions.map((action) => ({ action, max_calls: Number(most), per_minutes: Number(minutes) })) : [])] } : {}),
     ...(over !== undefined ? { human_approval_over: over } : {}),
     ...(approvers.length ? { approvers } : {}),
     ...(str(flags, "expires") ? { expires: str(flags, "expires") } : {}),
