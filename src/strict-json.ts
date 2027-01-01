@@ -32,3 +32,20 @@ export function parseStrictJson(text: string): unknown {
   }
   return value;
 }
+
+/**
+ * Since 0.31.1: does `text` hold a key twice in one object? `value`: what JSON.parse made of it. Stet and a reader that
+ * keeps the first one (or a person) would see different values in one signed text. Cheap for text that JSON.stringify
+ * wrote, as Stet writes receipts: a key that is there twice is never the same text again.
+ */
+export function hasKeyTwice(text: string, value: unknown): boolean {
+  try {
+    if (JSON.stringify(value) === text) return false;
+  } catch {} // nested too deep for stringify: the scan below has no recursion
+  try {
+    parseStrictJson(text);
+    return false;
+  } catch {
+    return true;
+  }
+}

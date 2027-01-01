@@ -11,7 +11,7 @@ import { checkAnswers, MAX_ANSWER_DOCS } from "../answersdoc";
 import { applyRule, RULES, type RuleResult } from "../buyrule";
 import { summary } from "../paper";
 import { today } from "../spec";
-import { parseStrictJson } from "../strict-json";
+import { hasKeyTwice, parseStrictJson } from "../strict-json";
 import { DEFAULT_REGISTRY, PINNED_ROOTS } from "../trust";
 
 export const STET_VERSION = "__STET_VERSION__";
@@ -26,6 +26,7 @@ export async function verifyText(text: string): Promise<AgentVerifyReport> {
   } catch {
     throw new Error("this is not JSON: paste the certificate file as it is");
   }
+  if (hasKeyTwice(text, doc)) throw new Error("this file has a key twice: readers can see different values in it, so it is not accepted");
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) throw new Error("this is not a certificate: expected a JSON object");
   return verifyDocument(doc, opts());
 }

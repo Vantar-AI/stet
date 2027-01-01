@@ -61,7 +61,9 @@ test("G7-016: the way out for a state that has such a certificate: revoke it, ta
     v.revoke(odd.serial);
     renameSync(file, join(v.base, "away.json"));
     const next = v.issue(v.op("d"), v.iss, at(-0.1));
-    expect(next.serial).toBe(n === "middle" ? "sac_2026_000004" : "sac_2026_000003");
+    // The numbers start again each year: around the new year the two certificates can have different years.
+    const year = next.serial.slice(0, 9);
+    expect(next.serial).toBe(`${year}${!odd.serial.startsWith(year) ? "000001" : n === "middle" ? "000004" : "000003"}`);
     v.refresh();
     const { skipped } = buildRegistry(v.state, v.reg, { url: "https://stet.vantar.xyz" });
     expect(skipped.map((s) => s.serial)).toEqual([odd.serial]);

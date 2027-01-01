@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { AGENT_ID_RE, agentKeys, compromisedKeys, LEVEL_LABEL, renewChain, supersededSerials, verifyCert, type AgentCert, type CertCheck } from "./agentcert";
 import { CERT_ROLES, futureLines, headFileProblem, keyRevoked, logHeadOf, logKeyStops, logHeadProblem, loadIssuer, loadRevocations, readLogLines, revokeLineCounts, SERIAL_RE, trustedKey, verifyLog, verifyRevocations, type IssuerDoc, type KeyStops, type LogEntry, type LogHead, type RevocationEntry, type RevocationList } from "./issuer";
 import { verifySealed } from "./keys";
+import { hasKeyTwice } from "./strict-json";
 import { NotRead, readText } from "./net";
 import { today } from "./spec";
 import { DEFAULT_REGISTRY } from "./trust";
@@ -344,11 +345,15 @@ export function normRegistry(registry: string): string {
 /** JSON.parse whose error names the source and never repeats its text: the file may be another one than meant. */
 export function parseJson<T>(text: string, name: string): T {
   if (!text.trim()) throw new Error(`${name} is empty`);
+  let v: T;
   try {
-    return JSON.parse(text) as T;
+    v = JSON.parse(text) as T;
   } catch {
     throw new Error(`${name} is not JSON`);
   }
+  // Since 0.31.1. The signature covers the last of two values: another reader could show the first one.
+  if (hasKeyTwice(text, v)) throw new Error(`${name} has a key twice: readers can see different values in it`);
+  return v;
 }
 
 /** Plain http only to this machine: over a network anyone on the way could answer. Throws and names the https address. */

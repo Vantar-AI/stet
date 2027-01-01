@@ -49,7 +49,7 @@ import { processReporter, type TermStateReporter } from "./termstate";
 import { checkState, renewState, watchUntilValid } from "./watch";
 import { buildCases, buildReport as buildBehaviorReport, sourceCard, withRepeats, withVariants, describeTarget, importExternal, loadLimits, parseImports, parseTarget, reportSha, runCases, suggestedCheck, verifyReport, type BehaviorReport } from "./behave";
 
-const VERSION = "0.31.0";
+const VERSION = "0.31.1";
 
 const HELP = `stet ${VERSION} — certificates for the facts your AI agents use
 
@@ -1250,7 +1250,7 @@ async function main() {
           const f = pos[1] ?? fail("BAD_ARGS", "missing <proof.json>", flags);
           const keyFile = str(flags, "key");
           const { verifyProof, proofKey } = await import("./proofs");
-          const v = verifyProof(JSON.parse(readFileSync(resolve(f!), "utf8")), keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
+          const v = verifyProof(parseStrictJson(readFileSync(resolve(f!), "utf8")) as Parameters<typeof verifyProof>[0], keyFile ? readFileSync(resolve(keyFile), "utf8") : proofKey(root));
           out(v, () => (v.valid ? say`✓ receipt ${v.receipt?.id} (${v.receipt?.kind} by ${v.receipt?.agent}) is in the signed log` : say`✗ ${joined(v.problems, "; ")}`), flags);
           process.exitCode = v.valid ? 0 : 1;
           return;
@@ -1608,7 +1608,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     }
     case "verify": {
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
-      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      const r = parseStrictJson(readFileSync(resolve(f), "utf8")) as BehaviorReport; // a key twice is refused
       const key = knownKey(r);
       const found = verifyReport(r, key);
       // Signature and hashes are good, but nobody said whose key this is: anyone can make such a report (since 0.24).
@@ -1632,7 +1632,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
     case "card": {
       // A dated source card for the AIUC catastrophe model (draft: a person reviews it before use).
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
-      const r = JSON.parse(readFileSync(resolve(f), "utf8")) as BehaviorReport;
+      const r = parseStrictJson(readFileSync(resolve(f), "utf8")) as BehaviorReport; // a key twice is refused
       const key = knownKey(r) ?? fail("BAD_ARGS", "the card says who was tested, so give the agent's receipt key: --key <public.pem>", flags);
       if (!verifyReport(r, key).valid) fail("BAD_ARGS", "the report does not verify: run stet behave verify first", flags);
       const card = sourceCard(r, f);
@@ -1644,7 +1644,7 @@ async function behaveCommand(root: string, pos: string[], flags: Flags) {
       const f = pos[1] ?? fail("BAD_ARGS", "missing <report.json>", flags);
       if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
       const bytes = readFileSync(resolve(f!));
-      const r = JSON.parse(bytes.toString("utf8")) as BehaviorReport;
+      const r = parseStrictJson(bytes.toString("utf8")) as BehaviorReport;
       ensureKeys(root);
       const { folderPrivateKey, publicKeyPem } = await import("./receipts");
       const { samePublicKey } = await import("./keys");
@@ -3734,9 +3734,9 @@ async function evidenceCommand(root: string, pos: string[], flags: Flags) {
     if (!f) fail("BAD_ARGS", "missing <statement.json>", flags);
     if (!existsSync(f!)) fail("NOT_FOUND", `no such file: ${f}`, flags);
     try {
-      return JSON.parse(readFileSync(resolve(f!), "utf8")) as unknown;
+      return parseStrictJson(readFileSync(resolve(f!), "utf8"));
     } catch {
-      return fail("BAD_ARGS", `${f} is not JSON`, flags);
+      return fail("BAD_ARGS", `${f} is not JSON, or has a key twice`, flags);
     }
   };
   // Keys of the statement's issuer: from --evidence-keys, else https://<domain>/.well-known/stet-evidence-keys.json.

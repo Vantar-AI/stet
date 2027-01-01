@@ -577,7 +577,7 @@ Create a P-256 file key with `stet keys new --alg p256`, a hardware key with `st
 
 For each line, in order:
 
-1. Parse it as JSON. Failure: `bad_json`.
+1. Parse it as JSON. Failure: `bad_json`. Since 0.31.1 also for a line that has a key twice, at any depth: the signature covers the last of the two values, and another reader can show the first one. `v` must be 1, else `bad_version`. A field that the verifier does not know is a warning (`unknown_fields`, exit 1 with `--strict`): a newer Stet can write it, and the signature covers it.
 2. Check `sig` against the canonical JSON of all other fields. Failure: `bad_signature`.
 3. Check that `prev` equals the sha256 of the previous raw line (`null` for the first). Failure: `broken_chain`.
 
@@ -585,7 +585,7 @@ For each line, in order:
 stet receipts verify --file receipts.jsonl --key public.pem
 ```
 
-The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), and a log with the first line removed (`broken_chain`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.15, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`). Since 0.31, `test/vectors/receipts/reason/` has three gateway receipts with `reason_code`, one of them with `approvals_rejected` and one with an approval that has a `reason`, and a second log with a reason code of a wrong form (`bad_act`) (`bun scripts/make-reason-vectors.ts`).
+The test vectors give a known public key, a valid log, a log with one changed field (`bad_signature`), a log with the first line removed (`broken_chain`), and a log with a key twice in the last line (`key-twice.jsonl`, `bad_json`). Since 0.13, `test/vectors/receipts/approval/` adds an `act` receipt with a signed approval, its receipt key, the approver's public key and the mandate that lists it (`bun scripts/make-approval-vectors.ts`).  Since 0.15, `test/vectors/receipts/args/` has a mandate with `arg_rules` and two gateway `act` receipts, one with `args_checked` (`bun scripts/make-args-vectors.ts`). Since 0.31, `test/vectors/receipts/reason/` has three gateway receipts with `reason_code`, one of them with `approvals_rejected` and one with an approval that has a `reason`, and a second log with a reason code of a wrong form (`bad_act`) (`bun scripts/make-reason-vectors.ts`).
 
 A signature has exactly one encoding: 86 base64 characters plus `==`, and it must decode and encode back to the same text. Other forms fail.
 

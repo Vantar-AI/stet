@@ -26,6 +26,7 @@ Email malte@vantar.xyz with "stet security" in the subject, or open a private ad
 | Use a cancel record of one deal for another one with the same terms | The v2 hash names one offer; an offer is accepted once in a folder | 0.24 |
 | Date a deal back to before the revocation of a stolen key | `disputed` when the certificate was revoked for `key_compromise` or an unknown reason, also after the deal | 0.24 |
 | Change or remove receipt lines | Hash chain + Ed25519; head kept outside the folder detects deleted tail lines (`truncated`), also after new receipts, until a person runs `stet receipts accept-head`; no daily limit is trusted meanwhile | 0.2 / 0.7 / 0.24 |
+| Write a second, false value before the signed one in a receipt, a certificate, a tester statement or a behaviour report, so that a person or another program reads the false one | A key twice is refused: `bad_json` for a receipt, an error for the other files. Stet itself always used the signed value. Before 0.31.1 the check said ok | 0.31.1 |
 | Re-encode a signature | One encoding per signature | 0.7 |
 | Revoked agent certificate shown as valid | Online check fails closed (`status_unchecked`); revoke entries in the signed log count | 0.7 |
 | A certificate file, its `status_uri`, or a pasted URL names a registry of its maker, which says "not revoked" | Only the registry that the verifier chose (`--registry`, `STET_REGISTRY`, else the pinned Stet registry) is asked for the status; another address is only named in a message | 0.24 |
