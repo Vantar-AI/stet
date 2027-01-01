@@ -332,8 +332,10 @@ function ruleSubset(c: ArgRule, p: ArgRule, at: string): Refusal | undefined {
     if (!c.certified_agent) return widened("certified_agent", "the parent needs a certificate of the agent, the child does not");
     if (AGENT_LEVELS.indexOf(c.certified_agent) < AGENT_LEVELS.indexOf(p.certified_agent)) return widened("certified_agent", `the parent needs the level ${p.certified_agent}, the child ${c.certified_agent}`);
   }
-  c = { ...c, certified_agent: undefined };
-  p = { ...p, certified_agent: undefined };
+  // Since 0.32: the same list. Nobody reads a list here either.
+  if (p.payee_list !== undefined && c.payee_list !== p.payee_list) return widened("payee_list", `the parent needs a payee of its list ${p.payee_list}, the child ${c.payee_list === undefined ? "has no list" : `has the list ${c.payee_list}`}`);
+  c = { ...c, certified_agent: undefined, payee_list: undefined };
+  p = { ...p, certified_agent: undefined, payee_list: undefined };
   if (p.any) return undefined;
   if (c.any) return widened("any", "the child lets any value pass, the parent has a rule");
   if (c.one_of) {

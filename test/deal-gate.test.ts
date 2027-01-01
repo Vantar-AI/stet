@@ -102,6 +102,16 @@ test("F55: a deal gets the decision of stet act check, with the certificate alon
   }
 }, 30_000);
 
+test("0.32: an action whose mandate has a payee list signs no deal, also when the argument is optional", async () => {
+  for (const [i, optional] of [undefined, true].entries()) {
+    const rules = { items: { any: true, optional: true }, iban: { payee_list: "suppliers", ...(optional ? { optional } : {}) } };
+    const a = agent(`p${i}`, { ...RULES, arg_rules: { place_order: rules } });
+    const r = refused(await makeOffer(a.side, { terms: T() }));
+    expect([r.decision, r.why.includes("payee_list")]).toEqual(["deny", true]);
+    expect([nothing(a), held(a)]).toEqual([0, 0]);
+  }
+});
+
 test("0.30: an action whose mandate needs a certified agent signs no deal, also when the argument is optional", async () => {
   for (const [i, optional] of [undefined, true].entries()) {
     const rules = { items: { any: true, optional: true }, seller: { certified_agent: "verified", ...(optional ? { optional } : {}) } };

@@ -29,6 +29,7 @@ export function readMandate(value: unknown): Mandate {
   if (m.approvers !== undefined) throw no('"approvers" (signed approvals)');
   if (m.on_behalf !== undefined || m.on_behalf_actions !== undefined || m.on_behalf_requires_signature !== undefined) throw no('"on_behalf"');
   if (JSON.stringify(m.arg_rules_raw ?? {}).includes('"certified_agent"')) throw no('the rule "certified_agent"');
+  if (JSON.stringify(m.arg_rules_raw ?? {}).includes('"payee_list"')) throw no('the rule "payee_list"');
   const doc = mandateFromBytes(bytes, "mandate");
   const asks = m.human_approval_over !== undefined || !!m.limits?.some((l) => l.approval_over !== undefined || l.once_by !== undefined) || JSON.stringify(m.arg_rules_raw ?? {}).includes('"on_fail":"ask"');
   return { agent: m.agent, bytes, sha256: sha(bytes), doc, toolMap: m.tool_map, asks };

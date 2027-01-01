@@ -7,6 +7,7 @@ import { stetDir } from "./config";
 import type { MandateLimit, MandateSummary } from "./agentcert";
 import { parseStrictJson } from "./strict-json";
 import { argRulesHash, checkArgs, parseArgRules, type ArgRules, type Peers } from "./argrules";
+import { listHashes, listHashesOk, payeesFor, type Payees } from "./payeelist";
 import { AGENT_RE as AGENT_ID_RE, isSignedOnly, modeFor, requestProblems, NO_REQUESTER_KEY, requestShapeProblems, type OnBehalfRequest } from "./onbehalf";
 import { approvalIssues, approvalProblems, approvalShapeProblems, type Approval, type ApprovalExpect, type ApprovalIssue, type Approver } from "./approval";
 import { parseApproval, parseMandate as parseMandateStrict, thresholdWarning, UNKNOWN_ACTION, type ToolMapEntry } from "./mandate";
@@ -43,6 +44,8 @@ export interface ActInput {
   // Since 0.28, for a limit with once_by: the earlier call with the same values (todaySpend), {} when there is none. Left
   // out: nobody looked, or the call does not have the arguments, and decide says deny.
   once?: Before;
+  // Since 0.32, for a payee_list rule: the lists as read from the folder (payeesFor). Left out: the rule does not pass.
+  payees?: Payees;
   // Since 0.30, for a certified_agent rule: what checkPeers (peercheck.ts) found. Left out: nobody looked, and the rule does not pass.
   peers?: Peers;
 }
@@ -97,6 +100,7 @@ export function summaryAsMandate(sum: MandateSummary): MandateDoc {
 export interface ArgsResult {
   args_checked?: string[];
   args_rules_sha256?: string;
+  payee_lists?: Record<string, string>; // since 0.32: payee list -> sha256 of the signed file that was used
 }
 
 export { addDecimal, countsToday, DaySums, MAX_CALL_MS, onceName, parseApproval };
@@ -167,10 +171,11 @@ function decideInner(m: MandateDoc, a: ActInput, on: string, spentToday: string)
   const rules = m.arg_rules?.get(a.action);
   if (rules) {
     if (!a.args || typeof a.args !== "object" || Array.isArray(a.args)) return { decision: "deny", why: `${a.action} has argument rules in the mandate: pass the call's arguments (a JSON object, --args-file)`, rule: "no_arguments" };
-    const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []), a.peers);
-    if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})`, rule: "argument_rule" };
-    res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]), ...(c.cert_since !== undefined ? { cert_since: c.cert_since } : {}) };
+    const c = checkArgs(rules, a.args, new Set(a.allowedArgs ?? []), a.peers, a.payees);
+    if (c.deny.length) return { decision: "deny", why: `${c.deny.join("; ")} (mandate arg_rules for ${a.action})`, rule: c.rule ?? "argument_rule" };
+    res = { args_checked: c.checked, args_rules_sha256: argRulesHash(m.arg_rules_raw?.[a.action]), ...((used) => (used ? { payee_lists: used } : {}))(listHashes(a.payees)), ...(c.cert_since !== undefined ? { cert_since: c.cert_since } : {}) };
     if (c.ask.length) argAsk = `${c.ask.join("; ")}: a person must approve`;
+    if (c.ask.length && c.rule) askRule = c.rule;
   }
   // Since 0.28, once_by: a second call for the same thing waits for a person, who must have known of the first one.
   if (lim?.once_by) {
@@ -402,6 +407,7 @@ export function checkAction(root: string, a: ActInput & { args_sha256?: string }
 
 /** decide with today's sum: the log, and the calls that have no receipt yet. */
 export function decideToday(root: string, doc: MandateDoc, a: ActInput & { args_sha256?: string }, withRequester = false): Decided & { signed_after?: string; spent_today?: string; sum_keys?: Record<string, string> } {
+  a = { ...a, payees: payeesFor(root, doc.arg_rules?.get(a.action)) };
   const sum_keys = sumKeys(root, [doc], a);
   const sum = todaySpend(root, doc, { ...a, sum_keys });
   const { spent, sums, once, cut, note } = sum;
@@ -431,6 +437,7 @@ export interface RecordInput extends Omit<ActInput, "args"> {
   // `args` and a mandate that has rules for the action, recordAction checks the rules on `args` itself.
   argsChecked?: string[];
   argsRulesSha256?: string;
+  payeeLists?: Record<string, string>; // since 0.32: payee_lists of decide
   // Since 0.28: the sum_keys of the check (gateway). Without them recordAction makes them from `args` and the mandate.
   sumKeys?: Record<string, string>;
   // since 0.15 (RECEIPTS.md, On behalf of another agent): the agent the call was made for, and its signed request.
@@ -532,10 +539,10 @@ export function drillShapeProblem(d: unknown): string | undefined {
 }
 
 /** The argument rules result for a recorded call: from the caller, else from the mandate's rules on the raw args. */
-function recordArgsResult(i: RecordInput): ArgsResult {
+function recordArgsResult(root: string, i: RecordInput): ArgsResult {
   if (i.argsChecked !== undefined || i.argsRulesSha256 !== undefined) {
     if (!Array.isArray(i.argsChecked) || !i.argsChecked.every((x) => typeof x === "string") || typeof i.argsRulesSha256 !== "string" || !/^[0-9a-f]{64}$/.test(i.argsRulesSha256)) throw new Error("argsChecked (names) and argsRulesSha256 (sha256 hex) go together");
-    return { args_checked: [...i.argsChecked].sort(), args_rules_sha256: i.argsRulesSha256 };
+    return { args_checked: [...i.argsChecked].sort(), args_rules_sha256: i.argsRulesSha256, ...(i.payeeLists !== undefined ? { payee_lists: i.payeeLists } : {}) };
   }
   if (i.args === undefined) return {};
   let doc: MandateDoc;
@@ -552,8 +559,10 @@ function recordArgsResult(i: RecordInput): ArgsResult {
   } catch {
     args = undefined;
   }
-  const checked = args && typeof args === "object" && !Array.isArray(args) ? checkArgs(rules, args as Record<string, unknown>, undefined, i.peers).checked : [];
-  return { args_checked: checked, args_rules_sha256: argRulesHash(doc.arg_rules_raw?.[i.action]) };
+  const payees = payeesFor(root, rules);
+  const used = listHashes(payees);
+  const checked = args && typeof args === "object" && !Array.isArray(args) ? checkArgs(rules, args as Record<string, unknown>, undefined, i.peers, payees).checked : [];
+  return { args_checked: checked, args_rules_sha256: argRulesHash(doc.arg_rules_raw?.[i.action]), ...(used ? { payee_lists: used } : {}) };
 }
 
 /** The reservation is for this call: agent, action, amount, currency and requester. */
@@ -757,7 +766,7 @@ export function recordAction(root: string, i: RecordInput): Receipt {
     } catch {}
   }
   const args_sha256 = i.args !== undefined ? sha(i.args) : i.argsSha256;
-  const argsRes = recordArgsResult(i);
+  const argsRes = recordArgsResult(root, i);
   const keys = recordSumKeys(root, i);
   const unnamed = countsToday(i.outcome) ? unnamedPayment(i, keys) : undefined;
   if (unnamed) warn(say`stet: warning: this receipt does not say its ${unnamed} (once_by), so for 24 hours each other ${i.action} waits for a person: record a call with --reservation, or with --args-file and --mandate`);
@@ -1078,6 +1087,7 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
     // Since 0.15: args_checked (names) and args_rules_sha256 go together.
     const hasArgs = r.args_checked !== undefined || r.args_rules_sha256 !== undefined;
     const argsShapeOk = !hasArgs || (Array.isArray(r.args_checked) && r.args_checked.every((x) => typeof x === "string") && typeof r.args_rules_sha256 === "string" && /^[0-9a-f]{64}$/.test(r.args_rules_sha256));
+    if (r.payee_lists !== undefined && (!hasArgs || !listHashesOk(r.payee_lists))) add("bad_act", "payee_lists must name payee lists with the sha256 of each, and goes with args_checked");
     if (!argsShapeOk) add("bad_act", "args_checked (a list of argument names) and args_rules_sha256 (sha256 hex) go together");
     if (r.sum_keys !== undefined && !sumKeysOk(r.sum_keys)) add("bad_act", "sum_keys must be an object of argument names and hmac-sha256 values");
     // Since 0.21: the revocation list the decision used. Its times are the gateway's claim, signed with the receipt.
@@ -1131,6 +1141,9 @@ export function actProblemsAll(m: MandateSummary | undefined, receipts: Receipt[
           const onFail = (n: string) => ((raw as Record<string, { on_fail?: unknown } | undefined>)[n]?.on_fail === "ask" ? "ask" : "deny");
           const missing = names.filter((n) => !r.args_checked!.includes(n) && (r.decision === "allow" || onFail(n) === "deny"));
           if (missing.length) add("args_unchecked", `rule${missing.length === 1 ? "" : "s"} for ${missing.map((n) => JSON.stringify(n)).join(", ")} did not pass (decision ${r.decision})`);
+          // Since 0.32: a rule with a payee list passed or asked because of one signed list. Without its hash nobody can say which.
+          const lists = [...new Set(names.map((n) => (raw as Record<string, { payee_list?: unknown } | undefined>)[n]?.payee_list).filter((x): x is string => typeof x === "string"))].filter((l) => !(listHashesOk(r.payee_lists) && Object.prototype.hasOwnProperty.call(r.payee_lists, l)));
+          if (lists.length) add("args_unchecked", `the receipt does not name the payee list ${lists.join(", ")} that was used`);
         }
       } else if (hasArgs) add("args_rules_mismatch", `the receipt names argument rules, the certificate's mandate has none for ${r.action}`);
     }

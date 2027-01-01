@@ -65,10 +65,13 @@ Four things stop a call. The sections below have all the others.
 | `has argument rules in the mandate` | The check needs the arguments | Give the arguments with `--args-file` | You |
 | `with outcome unknown` | The sum has calls that failed or timed out and may have worked | They count until midnight UTC. The message names the receipts. See section 3 | Person |
 | `cannot be trusted` | The sum of today is not known. The rest of the message says why, see section 3 | See section 3 | Person |
+| `a person blocked this payee` | The payee is blocked in the payee list. No approval lets it pass | Tell the person. Do not pay in another way | Person |
+| `not in the payee list` | Nobody allowed this payee yet | The person checks the account by another channel, then runs `stet payee add` | Person |
+| `allows nobody` | The payee list is missing, not signed, over, or changed after the signature. The rest of the message says which | `stet payee show`, then the person looks at each entry and signs it again | Person |
 | `is not a stet-mandate v1` | The file is not a mandate | `"v": 1` and `"type": "stet-mandate"` | You |
 | `unknown field` | The mandate has a field that Stet does not know. Often a typing mistake that would remove a limit | Correct the name of the field. The file is then another one: a certificate that names the old one needs `stet agent init` and a new certificate | You, and show the person |
 
-**The receipt of the gateway** has the code above as `reason_code`, and often the rule in `reason_rule`: `over_action_limit`, `over_daily_limit`, `action_not_allowed`, `mandate_expired`, `argument_rule`, `other_currency`, `no_amount`, `over_approval_amount`, `over_approval_sum`, `paid_before`, `last_result_unknown`. `why` in the answer says the same in words.
+**The receipt of the gateway** has the code above as `reason_code`, and often the rule in `reason_rule`: `over_action_limit`, `over_daily_limit`, `action_not_allowed`, `mandate_expired`, `argument_rule`, `payee_blocked`, `payee_not_listed`, `payee_list_invalid`, `other_currency`, `no_amount`, `over_approval_amount`, `over_approval_sum`, `paid_before`, `last_result_unknown`. `why` in the answer says the same in words.
 
 An approval that was there and did not count: `approvals_rejected` in the receipt has these codes. The answer of the gateway has them in words.
 
@@ -327,6 +330,7 @@ The answer is `{ "error": { "code", "message" } }`. Nothing was checked, so exit
 | `ERROR` | The message says what failed | Read it | You |
 | `NOT_FOUND` | A file or folder is not there | Correct the path. `stet init` when the folder has no key | You |
 | `NETWORK` | The network or the server did not answer | Try again | You |
+| `LIST_UNSIGNED` | The payee list in the folder is not the newest one that a person signed (changed, not signed, or older), and this computer has no copy of the newest one. Or two people signed different lists with the same number | The person looks at each entry with `stet payee show`, then runs the command again with `--accept-unsigned` | Person |
 | `PERSON_ONLY` | The command is a decision of a person, and `STET_AGENT` says that you are an agent | Ask the person. Do not remove `STET_AGENT` | Person |
 | `NEEDS_PEOPLE` | There is no `.stet/people.yml`, so nobody can sign with a key | `stet person add` | Person |
 | `NEEDS_KEY` `BAD_KEY` | A person must sign with their own key, or the key does not fit | The person gives `--key` | Person |

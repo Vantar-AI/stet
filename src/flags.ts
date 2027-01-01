@@ -226,6 +226,9 @@ export const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "approver",
   "max-per-action",
   "max-per-day",
+  "list", // payee (since 0.32)
+  "until", // payee add (since 0.32)
+  "accept-unsigned", // payee add, remove, sign (since 0.32)
 ]);
 
 /**
@@ -262,6 +265,7 @@ export const DECISION_COMMANDS = [
 
 /** Flags that are a switch: they take no value. The others need one. test/flag-values.test.ts compares this with cli.ts. */
 export const NO_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "accept-unsigned", // payee (since 0.32)
   "accept-new-key", "all", "allow-self-declared", "audit", "bind-code", "binding", "canonical", "changed", "expect-revoked", "headers", "help", "hide-unmapped",
   "issuing", "json", "local-sources", "mandate-not-checked", "no-password", "no-receipt", "observe", "offline", "online", "password", "questions", "rebuild-from-log", "record-nonce", "renew", "replace",
   "require-presence", "reserve", "revocation", "skip-uncertified", "sources", "stats", "status", "strict", "term-state",

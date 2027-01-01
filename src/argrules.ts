@@ -5,6 +5,7 @@
 import { domainToASCII } from "./browser/url-shim"; // not node:url: Node 24 takes names that Node 20 refuses
 import { canonical, sha } from "./keys";
 import { AGENT_RE as AGENT_ID_RE } from "./onbehalf";
+import { LIST_NAME, listProblem, payeeProblem, type PayeeRule, type Payees } from "./payeelist";
 
 export type OnFail = "deny" | "ask";
 
@@ -28,6 +29,7 @@ export interface ArgRule {
   url_host?: string[]; // normalized like email_domain, optional ":port"; IP literals only when listed
   max_length?: number;
   certified_agent?: AgentLevel; // since 0.30: the id of an agent whose certificate is good now, of this level or higher
+  payee_list?: string; // since 0.32: the name of a signed list of payees (payeelist.ts)
   any?: true; // the argument is allowed, its value is not checked (still: present unless optional)
   on_fail: OnFail;
   optional: boolean;
@@ -36,7 +38,7 @@ export interface ArgRule {
 /** action -> argument name -> rule. */
 export type ArgRules = Map<string, Map<string, ArgRule>>;
 
-const KINDS = ["email_domain", "one_of", "url_host", "max_length", "certified_agent", "any"] as const;
+const KINDS = ["email_domain", "one_of", "url_host", "max_length", "certified_agent", "payee_list", "any"] as const;
 export const RULE_KEYS: readonly string[] = [...KINDS, "on_fail", "optional"];
 const MAX_LIST = 1000;
 const MAX_VALUES = 1000; // values in one array argument
@@ -197,6 +199,10 @@ export function parseArgRules(v: unknown, where = "mandate"): ArgRules | undefin
         if (!level) throw new Error(`${at}.certified_agent must be ${AGENT_LEVELS.join(" or ")}`);
         rule.certified_agent = level;
       }
+      if (x.payee_list !== undefined) {
+        if (typeof x.payee_list !== "string" || !LIST_NAME.test(x.payee_list)) throw new Error(`${at}.payee_list must be the name of a list: small letters, digits, - and _`);
+        rule.payee_list = x.payee_list;
+      }
       m.set(name, rule);
     }
     out.set(action, m);
@@ -301,6 +307,7 @@ export interface ArgCheck {
   checked: string[]; // argument names whose rule passed (sorted); empty when an argument without a rule was passed
   deny: string[]; // why, for failed rules with on_fail deny, and for arguments without a rule
   ask: string[]; // why, for failed rules with on_fail ask
+  rule?: PayeeRule; // since 0.32: the payee list is the reason of the first problem in deny, or else in ask
   cert_since?: string; // the newest `since` of the agents that failed a certified_agent rule with on_fail ask
 }
 
@@ -310,8 +317,9 @@ export interface ArgCheck {
  * array counts as missing. Every argument needs a rule (use { "any": true } for one whose value is free): an
  * argument without a rule (a bcc, a nested options object) denies. `allowed`: more argument names that may pass
  * without a rule (the gateway's tool_map allowed_args and amount arguments). `peers`: for certified_agent rules.
+ * `payees`: for payee_list rules. A blocked payee and a list that cannot be trusted are a deny, whatever on_fail says.
  */
-export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>, allowed: ReadonlySet<string> = new Set(), peers?: Peers): ArgCheck {
+export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unknown>, allowed: ReadonlySet<string> = new Set(), peers?: Peers, payees?: Payees): ArgCheck {
   const out: ArgCheck = { checked: [], deny: [], ask: [] };
   const unknown = Object.keys(args).filter((k) => !rules.has(k) && !allowed.has(k));
   for (const k of unknown) out.deny.push(`argument ${JSON.stringify(k)} has no rule in the mandate's arg_rules (add one, or { "any": true })`);
@@ -319,6 +327,13 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
     const fail = (why: string) => (r.on_fail === "ask" ? out.ask : out.deny).push(`argument ${JSON.stringify(name)}: ${why}`);
     const v = Object.prototype.hasOwnProperty.call(args, name) ? args[name] : undefined;
     const missing = v === undefined || (Array.isArray(v) && v.length === 0);
+    // A list that does not count stops the action, also a call that names no payee: the receipt could not say which list it was.
+    const list = r.payee_list ? listProblem(r.payee_list, payees) : undefined;
+    if (missing && list) {
+      out.deny.push(`argument ${JSON.stringify(name)}: ${list}`);
+      if (out.deny.length === 1) out.rule = "payee_list_invalid";
+      continue;
+    }
     if (missing) {
       if (r.optional) out.checked.push(name);
       else fail(Array.isArray(v) ? "an empty list counts as missing (the mandate has a rule for it)" : "missing (the mandate has a rule for it)");
@@ -329,8 +344,11 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
       continue;
     }
     const values = Array.isArray(v) ? v : [v];
-    if (values.length > MAX_VALUES) {
-      fail(`more than ${MAX_VALUES} values`);
+    // An ask would hide from the person that one of them is blocked, or that nobody can say so.
+    const unread = values.length > MAX_VALUES ? `more than ${MAX_VALUES} values` : r.payee_list && values.some((x) => typeof x !== "string") ? "must be a string or a list of strings" : undefined;
+    if (unread !== undefined) {
+      if (r.payee_list) out.deny.push(`argument ${JSON.stringify(name)}: ${unread}`);
+      else fail(unread);
       continue;
     }
     // The first bad value is enough, but a person who is asked about certificates must hear of each agent.
@@ -346,6 +364,23 @@ export function checkArgs(rules: Map<string, ArgRule>, args: Record<string, unkn
         if (p) bad = `${at}${JSON.stringify(x.length > 200 ? `${x.slice(0, 200)}…` : x)}: ${p}`;
       }
       if (bad) problems.set(x, bad);
+    }
+    // Every value is looked up, also after another one failed: an ask must not hide a payee that a person blocked.
+    if (r.payee_list) {
+      const found = values.filter((x): x is string => typeof x === "string").map((x) => ({ x, p: payeeProblem(x, r.payee_list!, payees) })).filter((y) => y.p !== undefined);
+      const worst = found.find((y) => y.p!.rule !== "payee_not_listed") ?? found[0];
+      if (worst) {
+        const text = `${JSON.stringify(worst.x.length > 200 ? `${worst.x.slice(0, 200)}…` : worst.x)}: ${worst.p!.why}`;
+        if (worst.p!.rule !== "payee_not_listed") {
+          out.deny.push(`argument ${JSON.stringify(name)}: ${text}`);
+          if (out.deny.length === 1) out.rule = worst.p!.rule;
+          continue;
+        }
+        if (!problems.size) {
+          if (!(r.on_fail === "ask" ? out.ask : out.deny).length && (r.on_fail === "deny" || !out.deny.length)) out.rule = worst.p!.rule;
+          problems.set(worst.x, text);
+        }
+      }
     }
     if (problems.size) fail([...problems.values(), ...(problems.size === MAX_TOLD ? ["there can be more, not named here"] : [])].join("; "));
     else out.checked.push(name);

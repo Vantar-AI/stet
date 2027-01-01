@@ -188,6 +188,13 @@
       "pattern": "^[0-9a-f]{64}$",
       "description": "Since 0.15, kind act: sha256 of the canonical JSON of arg_rules[action] as written in the mandate. With args_checked."
     },
+    "payee_lists": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+      "description": "Since 0.32, kind act: for each payee list that the mandate's argument rules name (payee_list), the sha256 of the signed list that the decision used."
+    },
     "sum_keys": {
       "type": "object",
       "additionalProperties": { "type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$" },

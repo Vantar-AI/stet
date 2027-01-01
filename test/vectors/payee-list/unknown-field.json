@@ -1,0 +1,28 @@
+{
+  "v": 1,
+  "type": "stet-payee-list",
+  "name": "suppliers",
+  "seq": 7,
+  "expires": "2027-03-31",
+  "entries": [
+    {
+      "value": "DE89 3704 0044 0532 0130 00",
+      "state": "allow",
+      "max": "100.00"
+    },
+    {
+      "value": "jane.doe@example.com",
+      "state": "allow",
+      "until": "2027-02-28"
+    },
+    {
+      "value": "GB82 WEST 1234 5698 7654 32",
+      "state": "block",
+      "note": "changed bank details, call first"
+    },
+    {
+      "value": "FR14 2004 1010 0505 0001 3M02 606",
+      "state": "allow"
+    }
+  ]
+}

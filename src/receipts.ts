@@ -90,6 +90,7 @@ export interface Receipt {
   approval?: Approval; // since 0.13: the signed approval for an ask (RECEIPTS.md, Signed approvals)
   args_checked?: string[]; // since 0.15, kind act: the mandate's argument rules that passed (names), RECEIPTS.md
   args_rules_sha256?: string; // since 0.15, kind act: sha256 of the action's arg_rules as written in the mandate
+  payee_lists?: Record<string, string>; // since 0.32, kind act: payee list -> sha256 of the signed file that the decision used
   sum_keys?: Record<string, string>; // since 0.28, kind act: argument name -> keyed hash of its value (approval_sum_by), RECEIPTS.md
   checked_by?: "gateway"; // since 0.13, kind act: checked by stet gateway, signed with agent.gateway_key (GATEWAY.md)
   on_behalf_of?: string; // since 0.15, kind act: the agent the call was made for (RECEIPTS.md, On behalf of another agent)
@@ -726,7 +727,7 @@ export const tsMs = (ts: unknown): number => (typeof ts === "string" && /^\d{4}-
 /** Every field of a receipt that this version knows (schema/receipt.v1.schema.json, compared in test/strict-receipts.test.ts). */
 export const RECEIPT_FIELDS: ReadonlySet<string> = new Set([
   "v", "id", "ts", "kind", "agent", "tool", "facts", "prev", "sig", "seq", "query", "mandate", "mandate_sha256", "deal_sha256", "build_sha256", "build_material_sha256", "build_prompts_sha256", "build_error",
-  "action", "amount", "currency", "args_sha256", "result_sha256", "outcome", "decision", "approved_by", "approval", "started_at", "checked_by", "args_checked", "args_rules_sha256", "sum_keys", "on_behalf_of", "on_behalf_request",
+  "action", "amount", "currency", "args_sha256", "result_sha256", "outcome", "decision", "approved_by", "approval", "started_at", "checked_by", "args_checked", "args_rules_sha256", "payee_lists", "sum_keys", "on_behalf_of", "on_behalf_request",
   "status", "drill", "reason_code", "reason_rule", "approvals_rejected", "approvals_rejected_total",
 ]);
 

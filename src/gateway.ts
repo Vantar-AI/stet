@@ -26,6 +26,7 @@ import { certStatus, STATUS_TOTAL_MS, shownText, stopped, stopState, type CertSt
 import { ensureKeys, logProblem, type RejectedApproval } from "./receipts";
 import { checkOnBehalf, reserveRequest, type OnBehalfCode, type OnBehalfResult, releaseRequest } from "./onbehalfcheck";
 import { checkPeers } from "./peercheck";
+import { payeesFor } from "./payeelist";
 import { makeDir, readKey, writeInside } from "./safefs";
 import { today } from "./spec";
 import { AMOUNT_RE, CURRENCY_RE } from "./bounds";
@@ -506,10 +507,11 @@ export class Gateway {
         if (this.peerHints.size < 100 && !this.peerHints.has(h)) this.log(`for the operator: ${h}`); // each once, not at every call
         this.peerHints.add(h);
       });
+      const payees = payeesFor(this.root, this.mandate.arg_rules?.get(input.action));
       let sum_keys = sumKeys(this.root, [this.mandate], { ...input, args: callArgs });
       const { spent, sums, once, cut, note } = todaySpend(this.root, this.mandate, { ...input, sum_keys, args_sha256 }, undefined, this.sums);
-      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once, peers }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
-      const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256 };
+      const d = askAgain(this.root, withNote(decide(this.mandate, { ...input, args: callArgs, allowedArgs, sums, once, peers, payees }, today(), spent, forAgent !== undefined), note), { ...input, args_sha256 });
+      const full: ReceiptBase = { ...base, sum_keys, amount: input.amount, currency: input.currency, args_checked: d.args_checked, args_rules_sha256: d.args_rules_sha256, payee_lists: d.payee_lists };
       // A check that failed inside decide is never "observed": the call is blocked (internal_error).
       if (d.code === "internal_error") return block("deny", "internal_error", d.why);
       if (d.decision === "deny") {
@@ -731,6 +733,7 @@ export class Gateway {
         approval: r.approval,
         argsChecked: r.args_checked,
         argsRulesSha256: r.args_rules_sha256,
+        payeeLists: r.payee_lists,
         sumKeys: r.sum_keys,
         mandateFile: { doc: this.mandate, path: this.o.mandateFile },
         startedAt: r.started_at,
@@ -763,6 +766,7 @@ interface ReceiptBase {
   started_at: string;
   args_checked?: string[]; // since 0.15: from decide
   args_rules_sha256?: string;
+  payee_lists?: Record<string, string>; // since 0.32
   sum_keys?: Record<string, string>; // since 0.28: approval_sum_by
   status?: StatusAsOf; // since 0.21: the revocation list the decision used
   reservation?: string; // since 0.24: the file of this call in .stet/spend (never in the receipt)
